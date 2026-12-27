@@ -102,5 +102,11 @@ func taskDetail(r daemon.Result) string {
 	if r.Rounds > 0 {
 		parts = append(parts, fmt.Sprintf("repairs=%d", r.Rounds))
 	}
+	if r.IssueState != "" {
+		parts = append(parts, "issue="+r.IssueState)
+	}
+	if r.Cleanup != "" {
+		parts = append(parts, r.Cleanup)
+	}
 	return strings.Join(parts, " ")
 }

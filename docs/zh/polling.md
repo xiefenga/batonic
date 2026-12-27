@@ -37,3 +37,9 @@ CI 和评审并发查询。默认的 `ci.mode: auto` 需要两次观测均无信
 两类检查都有明确结果后，原 Coder 按精确会话 ID 恢复，将两类问题合并到一次返修。`repair.max_rounds` 默认为三次。复审默认恢复原 Reviewer 会话，设置 `review.session` 为 `fresh` 可新建会话。会话丢失、授权撤销、意外头提交、目标分支变化和写入结果不确定都会阻塞任务。`AwaitingMerge` 表示上次观测时适用的检查都已通过。继续轮询可发现后续变化。
 
 全局 `prompts/review.md` 和 `prompts/repair.md` 可覆盖内置模板。除编码模板字段外，还可使用 `.PullRequest`、`.Branch`、`.HeadSHA`、`.Round`、`.CIFailed`。代理使用限定范围的凭据直接读取评审意见与作业日志。
+
+## 人类合并后
+
+即使 Issue 已关闭也请再次轮询。Batonic 独立跟踪 PR，确认合并后记录为 `Done`，并报告 Issue 的实际状态。合入非默认目标分支后，Issue 可能仍然开放。未经合并直接关闭 PR 会阻塞任务。Batonic 不会关闭 Issue。
+
+默认的 `workspace.cleanup: on_merge` 要求合并者的 GitHub 类型为 User、头提交未变化且托管工作树可核验并且干净。该身份类型无法证明分支保护强制仅允许人类合并。存在未保存改动或无法核验的工作树会保留。开发者工作目录和本地分支也会保留。如需保留托管工作树，设置 `workspace.cleanup: never`。

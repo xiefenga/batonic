@@ -176,14 +176,28 @@ func (d dispatcher) track(ctx context.Context, t store.Task) (Result, error) {
 	return out, nil
 }
 
+// A confirmed merge ends execution even if the issue stayed open. Only
+// the platform can report issue closure. Cleanup follows the durable update.
 func (d dispatcher) terminal(ctx context.Context, t store.Task, r github.Revision) (Result, error) {
 	var err error
-	if r.Merged {
-		done, e := d.db.Transition(ctx, t, "Done", "", r.IssueState)
-		return result(done), e
-	}
-	if t.Phase != "Blocked" {
+	switch {
+	case r.Merged:
+		t, err = d.db.Transition(ctx, t, "Done", "", r.IssueState)
+	case r.Closed && t.Phase != "Blocked":
 		t, err = d.db.Transition(ctx, t, "Blocked", "closed_unmerged", r.IssueState)
 	}
-	return result(t), err
+	if err != nil {
+		return Result{}, err
+	}
+	out := result(t)
+	out.IssueState = r.IssueState
+	out.OpenThreads = r.OpenThreads
+	if r.Merged {
+		if r.MergedByType == "User" {
+			out.Cleanup = d.cleanup(ctx, t, r)
+		} else {
+			out.Cleanup = "worktrees retained (merging user could not be verified)"
+		}
+	}
+	return out, nil
 }

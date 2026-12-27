@@ -37,3 +37,9 @@ CI and review are observed concurrently. The default `ci.mode: auto` requires tw
 After both gates settle, the original Coder resumes by exact session ID and handles both causes in one repair. The default `repair.max_rounds` is three. Re-reviews resume the Reviewer unless `review.session` is `fresh`. Missing sessions, revoked authorization, unexpected heads, base changes and uncertain writes block work. `AwaitingMerge` means both applicable gates passed on the last observation. Continue polling to detect changes.
 
 Global `prompts/review.md` and `prompts/repair.md` can override the embedded templates. In addition to the coding fields, use `.PullRequest`, `.Branch`, `.HeadSHA`, `.Round` and `.CIFailed`. The agents read findings and job logs directly with scoped credentials.
+
+## After a human merge
+
+Poll again even if the issue is closed. Batonic tracks the PR independently, records a confirmed merge as `Done` and reports the issue's actual state. A non-default target can leave the issue open. Closing the PR without merging blocks the task. Batonic does not close issues.
+
+With the default `workspace.cleanup: on_merge`, cleanup requires a merge attributed to a GitHub User, an unchanged head and verified clean managed trees. This actor type cannot prove that branch protections enforce human-only merges. Dirty or unverifiable trees are retained. The developer checkout and local branches are preserved. Set `workspace.cleanup: never` to retain managed trees.
