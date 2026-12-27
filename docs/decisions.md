@@ -27,6 +27,8 @@ These choices guide the [M0 work](roadmap.md). The CLI uses Cobra. Batonic is li
 | Build and test | Use native Go commands and `testing`. Avoid extra task runners and test frameworks. Introduce GoReleaser in M8. |
 | Maintenance | Use Dependabot for Go modules and GitHub Actions. Pin actions to full commit SHAs. |
 
+The foreground CLI defaults to INFO. Callers can enable DEBUG when constructing the handler. Events are `cli.execute` (DEBUG), `cli.invalid_arguments` and `cli.output_failed` (ERROR). Allowed fields are time, level, fixed event names, a fixed usage hint and unsigned integer IDs (`project_id`, `task_id`, `run_id`). The CLI omits raw arguments and error text and writes no log files.
+
 ### M0 checks
 
 Run GitHub Actions on pull requests, pushes to `main` and manual dispatch. Cancel superseded runs on the same PR. Set timeouts, grant only read access to repository contents and keep ordinary checks independent of live accounts, secrets and paid models. Keep real integration probes separate.
