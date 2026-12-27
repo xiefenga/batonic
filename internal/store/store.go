@@ -1,0 +1,216 @@
+// Package store persists Batonic's local registrations in SQLite.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	_ "modernc.org/sqlite"
+)
+
+// Store owns the user's SQLite connection.
+type Store struct{ db *sql.DB }
+
+// Open creates or migrates the database inside an absolute Batonic home.
+func Open(ctx context.Context, home string) (*Store, error) {
+	if !filepath.IsAbs(home) {
+		return nil, errors.New("use an absolute Batonic home")
+	}
+	if err := os.MkdirAll(home, 0700); err != nil {
+		return nil, errors.New("cannot create Batonic home; check directory permissions")
+	}
+	path := filepath.Join(home, "batonic.db")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, errors.New("cannot open batonic.db; check file permissions")
+	}
+	if err = f.Close(); err != nil {
+		return nil, err
+	}
+	path = filepath.ToSlash(path)
+	if runtime.GOOS == "windows" {
+		path = "/" + path
+	}
+	u := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_txlock=immediate"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil, errors.New("cannot initialize SQLite")
+	}
+	db.SetMaxOpenConns(1)
+	if err := migrate(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &Store{db: db}, nil
+}
+
+// Close releases the database.
+func (s *Store) Close() error { return s.db.Close() }
+
+func migrate(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("open registration database: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var version int
+	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	switch version {
+	case 0:
+		_, err = tx.ExecContext(ctx, `
+CREATE TABLE projects (
+ id INTEGER PRIMARY KEY,
+ path TEXT NOT NULL UNIQUE,
+ host TEXT NOT NULL,
+ repository TEXT NOT NULL COLLATE NOCASE,
+ repository_id INTEGER NOT NULL CHECK(repository_id > 0),
+ owner_id INTEGER NOT NULL CHECK(owner_id > 0),
+ owner_login TEXT NOT NULL,
+ author_name TEXT NOT NULL,
+ author_email TEXT NOT NULL,
+ UNIQUE(host,repository_id), UNIQUE(host,repository)
+) STRICT;
+CREATE TABLE project_apps (
+ project_id INTEGER NOT NULL REFERENCES projects(id),
+ role TEXT NOT NULL CHECK(role IN ('Coder','Reviewer')),
+ app_id INTEGER NOT NULL CHECK(app_id > 0),
+ bot_id INTEGER NOT NULL CHECK(bot_id > 0),
+ installation_id INTEGER NOT NULL CHECK(installation_id > 0),
+ slug TEXT NOT NULL,
+ bot_login TEXT NOT NULL,
+ key_ref TEXT NOT NULL,
+ PRIMARY KEY(project_id,role),
+ UNIQUE(project_id,app_id), UNIQUE(project_id,bot_id), UNIQUE(project_id,installation_id)
+) STRICT;
+PRAGMA user_version=1;`)
+		if err != nil {
+			return fmt.Errorf("create registration tables: %w", err)
+		}
+	case 1:
+	default:
+		return errors.New("unsupported batonic.db version; use a compatible Batonic release")
+	}
+	return tx.Commit()
+}
+
+// Project is a verified GitHub registration. ID is assigned locally.
+type Project struct {
+	ID, OwnerID, RepositoryID                                   int64
+	Path, Host, Repository, OwnerLogin, AuthorName, AuthorEmail string
+	Coder, Reviewer                                             App
+}
+
+// App binds one role to an installation. KeyRef identifies a system credential.
+type App struct {
+	AppID, BotID, InstallationID int64
+	Slug, BotLogin, KeyRef       string
+}
+
+// ErrNotFound indicates that this checkout has no registration.
+var ErrNotFound = errors.New("project not registered")
+
+func (a App) valid(owner int64, role string) bool {
+	return a.AppID > 0 && a.BotID > 0 && a.InstallationID > 0 && a.Slug != "" &&
+		a.BotLogin == a.Slug+"[bot]" && a.KeyRef == fmt.Sprintf("github.com/%d/%d/%s", owner, a.AppID, role)
+}
+
+func (p Project) valid() bool {
+	owner, repo, _ := strings.Cut(p.Repository, "/")
+	return filepath.IsAbs(p.Path) && filepath.Clean(p.Path) == p.Path && p.Host == "github.com" &&
+		owner != "" && repo != "" && !strings.ContainsAny(p.Repository, ":@?#\\ \r\n") && !strings.Contains(repo, "/") &&
+		p.OwnerID > 0 && p.RepositoryID > 0 && p.OwnerLogin != "" && p.AuthorName != "" && p.AuthorEmail != "" &&
+		p.Coder.valid(p.OwnerID, "Coder") && p.Reviewer.valid(p.OwnerID, "Reviewer") &&
+		p.Coder.AppID != p.Reviewer.AppID && p.Coder.BotID != p.Reviewer.BotID &&
+		p.Coder.InstallationID != p.Reviewer.InstallationID && !strings.EqualFold(p.Coder.Slug, p.Reviewer.Slug)
+}
+
+// Register atomically saves both roles. A repeated request must match the
+// existing binding. A different path, identity or remote requires investigation.
+func (s *Store) Register(ctx context.Context, p Project) (int64, error) {
+	if !p.valid() {
+		return 0, errors.New("check project path, owner and both GitHub App bindings")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	current, err := find(ctx, tx, p.Path)
+	if err == nil {
+		if p.ID == 0 {
+			p.ID = current.ID
+		}
+		if current != p {
+			return 0, errors.New("project binding changed; verify the registered owner, repository and Apps")
+		}
+		return current.ID, nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return 0, err
+	}
+	if p.ID != 0 {
+		return 0, errors.New("cannot assign an existing project ID to a new path")
+	}
+	err = tx.QueryRowContext(ctx, `INSERT INTO projects(path,host,repository,repository_id,owner_id,owner_login,author_name,author_email)
+ VALUES(?,?,?,?,?,?,?,?) RETURNING id`, p.Path, p.Host, p.Repository, p.RepositoryID, p.OwnerID, p.OwnerLogin, p.AuthorName, p.AuthorEmail).Scan(&p.ID)
+	if err != nil {
+		return 0, fmt.Errorf("register project; check for duplicate repository bindings: %w", err)
+	}
+	for _, role := range []struct {
+		name string
+		app  App
+	}{{"Coder", p.Coder}, {"Reviewer", p.Reviewer}} {
+		a := role.app
+		_, err = tx.ExecContext(ctx, `INSERT INTO project_apps(project_id,role,app_id,bot_id,installation_id,slug,bot_login,key_ref)
+ VALUES(?,?,?,?,?,?,?,?)`, p.ID, role.name, a.AppID, a.BotID, a.InstallationID, a.Slug, a.BotLogin, a.KeyRef)
+		if err != nil {
+			return 0, fmt.Errorf("register %s binding: %w", role.name, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return p.ID, nil
+}
+
+// Find loads the project and both role bindings in one consistent read.
+func (s *Store) Find(ctx context.Context, path string) (Project, error) {
+	return find(ctx, s.db, path)
+}
+
+type reader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func find(ctx context.Context, r reader, path string) (Project, error) {
+	var p Project
+	c, v := &p.Coder, &p.Reviewer
+	err := r.QueryRowContext(ctx, `SELECT p.id,p.path,p.host,p.repository,p.repository_id,p.owner_id,p.owner_login,p.author_name,p.author_email,
+ c.app_id,c.bot_id,c.installation_id,c.slug,c.bot_login,c.key_ref,
+ v.app_id,v.bot_id,v.installation_id,v.slug,v.bot_login,v.key_ref
+ FROM projects p
+ LEFT JOIN project_apps c ON c.project_id=p.id AND c.role='Coder'
+ LEFT JOIN project_apps v ON v.project_id=p.id AND v.role='Reviewer'
+ WHERE p.path=?`, path).Scan(&p.ID, &p.Path, &p.Host, &p.Repository, &p.RepositoryID, &p.OwnerID, &p.OwnerLogin, &p.AuthorName, &p.AuthorEmail,
+		&c.AppID, &c.BotID, &c.InstallationID, &c.Slug, &c.BotLogin, &c.KeyRef,
+		&v.AppID, &v.BotID, &v.InstallationID, &v.Slug, &v.BotLogin, &v.KeyRef)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Project{}, ErrNotFound
+	}
+	if err != nil {
+		return Project{}, fmt.Errorf("read project registration: %w", err)
+	}
+	if !p.valid() {
+		return Project{}, errors.New("invalid stored GitHub registration")
+	}
+	return p, nil
+}
