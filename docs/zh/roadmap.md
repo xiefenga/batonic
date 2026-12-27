@@ -2,7 +2,7 @@
 
 [项目首页](../../README.md) · [需求与验收标准](requirements.md) · [架构设计](architecture.md) · [技术选型与验证](decisions.md) · [English](../roadmap.md)
 
-**M0 已完成。** CLI 已提供帮助和版本命令，M1–M8 待开发。独立[技术实验](decisions.md)为设计提供依据。每个阶段都要用 Batonic 自身完成相应验收。
+**M0 已完成，M1 和 M2 进行中。** M3–M8 待开发。独立[技术实验](decisions.md)为设计提供依据。每个阶段都要用 Batonic 自身完成相应验收。
 
 M0 后可并行推进 M1 和 M2，M3 依赖两者。先以前台单项目方式跑通 GitHub，再接入 GitLab，随后扩展为全局 Daemon。开发全过程覆盖 macOS、Windows 和 Linux。
 
@@ -26,18 +26,18 @@ M0-1 可独立推进。M0-3 和 M0-4 依赖 M0-2，M0-5 依赖 M0-4。
 
 ## M1 · ACP 执行环境
 
-- [ ] 启动配置的 ACP Server，协商能力，并行处理协议和诊断流，处理退出、超时、取消及进程树回收。
-- [ ] 创建会话并保留精确 ID，支持 `session/resume` 及 `session/load` 与回放，区分 Turn 结束和任务完成。
-- [ ] 先验证 Codex，再测 Claude Code、Pi 和 Antigravity。逐个记录版本、文件修改、终端调用、权限继承、额外授权、多轮执行和中断行为。
+- [#11](https://github.com/xiefenga/batonic/issues/11) · 启动配置的 ACP Server，协商能力，并行处理协议和诊断流，处理退出、超时、取消及进程树回收。
+- [#14](https://github.com/xiefenga/batonic/issues/14) · [#15](https://github.com/xiefenga/batonic/issues/15) · 创建会话并保留精确 ID，支持 `session/resume` 及 `session/load` 与回放，区分 Turn 结束和任务完成。
+- [#16](https://github.com/xiefenga/batonic/issues/16) · 先验证 Codex，再测 Claude Code、Pi 和 Antigravity。逐个记录版本、文件修改、终端调用、权限继承、额外授权、多轮执行和中断行为。
 
 **验收** — 创建 A 后退出，再创建 B，用第三个进程按 ID 恢复 A 并继续原任务。ID 丢失或权限冲突时阻塞，明确记录不支持的能力。
 
 ## M2 · GitHub 接入、身份与工作区
 
-- [ ] 加载全局设置和允许的本机项目差异。识别 Git Remote、核对 Owner、检查依赖，并通过 SQLite 保存注册信息。
-- [ ] 引导 Manifest 注册、安装和仓库选择。按 `{username} Batonic {role}` 注册两个 App。安全保存密钥、限制令牌范围并续期、隔离 Git 和 `gh`，诊断分支保护缺失。
-- [ ] 准备独立编码和审查 worktree，复用稳定路径并保留未提交内容。验证组织审批、安装复用和跨令牌有效期的执行。
-- [ ] 用 Batonic 复现[沙箱 PR #4](decisions.md#私有沙箱实验)。用 `git log --format=fuller` 和 `git blame` 检查两次提交，再核对平台账号关联、仓库活动与 PR 作者。
+- [#17](https://github.com/xiefenga/batonic/issues/17) · [#18](https://github.com/xiefenga/batonic/issues/18) · [#22](https://github.com/xiefenga/batonic/issues/22) · 加载全局设置和允许的本机项目差异。识别 Git Remote、核对 Owner、检查依赖，并通过 SQLite 保存注册信息。
+- [#13](https://github.com/xiefenga/batonic/issues/13) · [#19](https://github.com/xiefenga/batonic/issues/19) · [#20](https://github.com/xiefenga/batonic/issues/20) · [#21](https://github.com/xiefenga/batonic/issues/21) · 引导 Manifest 注册、安装和仓库选择。按 `{username} Batonic {role}` 注册两个 App。安全保存密钥、限制令牌范围并续期、隔离 Git 和 `gh`，诊断分支保护缺失。
+- [#12](https://github.com/xiefenga/batonic/issues/12) · [#23](https://github.com/xiefenga/batonic/issues/23) · 准备独立编码和审查 worktree，复用稳定路径并保留未提交内容。验证组织审批、安装复用和跨令牌有效期的执行。
+- [#23](https://github.com/xiefenga/batonic/issues/23) · 用 Batonic 复现[沙箱 PR #4](decisions.md#私有沙箱实验)。用 `git log --format=fuller` 和 `git blame` 检查两次提交，再核对平台账号关联、仓库活动与 PR 作者。
 
 **验收** — 核对人类作者、Coder Bot 提交者、推送和 PR 身份、邮箱关联、签名要求、Bot ID、仓库授权范围和 Reviewer 推送被拒。在具备条件的沙箱验证目标分支拒绝 Bot 直接写入和合并。无法强制核验时警告，用户原工作目录保持不变。
 

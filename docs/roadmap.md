@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [Requirements](requirements.md) · [Architecture](architecture.md) · [Decisions and validation](decisions.md) · [简体中文](zh/roadmap.md)
 
-**Current position — M0 complete.** The CLI provides help and version commands. M1–M8 are planned. Standalone [integration experiments](decisions.md) inform the design. A milestone passes when Batonic itself meets its exit criteria.
+**Current position — M0 complete. M1 and M2 in progress.** M3–M8 are planned. Standalone [integration experiments](decisions.md) inform the design. A milestone passes when Batonic itself meets its exit criteria.
 
 M1 and M2 can proceed in parallel after M0. M3 needs both. Run the first GitHub workflow in the foreground for one project. Add GitLab before scaling to a global daemon. Cover macOS, Windows and Linux throughout development.
 
@@ -26,18 +26,18 @@ M0-1 is independent. M0-3 and M0-4 follow M0-2. M0-5 follows M0-4.
 
 ## M1 · ACP runtime
 
-- [ ] Start a configured ACP server, negotiate capabilities, drain stdio, handle exits and reap the process tree on timeout or cancellation.
-- [ ] Create sessions, retain exact IDs, implement `session/resume` and `session/load` with replay, and distinguish turn completion from task completion.
-- [ ] Validate Codex first, then Claude Code, Pi and Antigravity. Record versions, file edits, terminal calls, permission inheritance, extra requests, multi-turn behavior and interruptions per agent.
+- [#11](https://github.com/xiefenga/batonic/issues/11) · Start a configured ACP server, negotiate capabilities, drain stdio, handle exits and reap the process tree on timeout or cancellation.
+- [#14](https://github.com/xiefenga/batonic/issues/14) · [#15](https://github.com/xiefenga/batonic/issues/15) · Create sessions, retain exact IDs, implement `session/resume` and `session/load` with replay, and distinguish turn completion from task completion.
+- [#16](https://github.com/xiefenga/batonic/issues/16) · Validate Codex first, then Claude Code, Pi and Antigravity. Record versions, file edits, terminal calls, permission inheritance, extra requests, multi-turn behavior and interruptions per agent.
 
 **Exit** — Create A, exit, create B and restore A in a third process. Continue the original task. A missing ID or permission conflict must block safely. Record unsupported capabilities explicitly.
 
 ## M2 · GitHub registration, identity and workspaces
 
-- [ ] Load global settings and permitted local overrides. Detect the Git remote, verify the owner, check dependencies and persist project registration in SQLite.
-- [ ] Guide Manifest registration, installation and repository selection. Register both Apps using `{username} Batonic {role}`. Store keys securely, scope and renew tokens, isolate Git and `gh`, and diagnose missing branch protections.
-- [ ] Prepare separate coding and review worktrees, reuse stable paths and preserve dirty workspaces. Test organization approval, installation reuse and a run spanning token expiry.
-- [ ] Reproduce [sandbox PR #4](decisions.md#private-sandbox-experiment) through Batonic. Check two commits with `git log --format=fuller` and `git blame`, then compare linked accounts, repository activity and the PR author.
+- [#17](https://github.com/xiefenga/batonic/issues/17) · [#18](https://github.com/xiefenga/batonic/issues/18) · [#22](https://github.com/xiefenga/batonic/issues/22) · Load global settings and permitted local overrides. Detect the Git remote, verify the owner, check dependencies and persist project registration in SQLite.
+- [#13](https://github.com/xiefenga/batonic/issues/13) · [#19](https://github.com/xiefenga/batonic/issues/19) · [#20](https://github.com/xiefenga/batonic/issues/20) · [#21](https://github.com/xiefenga/batonic/issues/21) · Guide Manifest registration, installation and repository selection. Register both Apps using `{username} Batonic {role}`. Store keys securely, scope and renew tokens, isolate Git and `gh`, and diagnose missing branch protections.
+- [#12](https://github.com/xiefenga/batonic/issues/12) · [#23](https://github.com/xiefenga/batonic/issues/23) · Prepare separate coding and review worktrees, reuse stable paths and preserve dirty workspaces. Test organization approval, installation reuse and a run spanning token expiry.
+- [#23](https://github.com/xiefenga/batonic/issues/23) · Reproduce [sandbox PR #4](decisions.md#private-sandbox-experiment) through Batonic. Check two commits with `git log --format=fuller` and `git blame`, then compare linked accounts, repository activity and the PR author.
 
 **Exit** — Verify human Git author, Coder bot committer, push and PR identities, email mapping, signing requirements, bot IDs, repository scope and Reviewer push rejection. Confirm protected targets reject bot writes and merges in a capable sandbox. Warn on unverifiable enforcement. Leave the user’s checkout intact.
 
