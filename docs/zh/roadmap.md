@@ -2,7 +2,7 @@
 
 [项目首页](../../README.md) · [需求与验收标准](requirements.md) · [架构设计](architecture.md) · [技术选型与验证](decisions.md) · [English](../roadmap.md)
 
-**M0 已完成，M1 和 M2 进行中。** M3–M8 待开发。独立[技术实验](decisions.md)为设计提供依据。每个阶段都要用 Batonic 自身完成相应验收。
+**M0 和 M1 已完成，M2 进行中。** M3–M8 待开发。独立[技术实验](decisions.md)为设计提供依据。每个阶段都要用 Batonic 自身完成相应验收。
 
 M0 后可并行推进 M1 和 M2，M3 依赖两者。先以前台单项目方式跑通 GitHub，再接入 GitLab，随后扩展为全局 Daemon。开发全过程覆盖 macOS、Windows 和 Linux。
 
@@ -25,6 +25,8 @@ M0-1 可独立推进。M0-3 和 M0-4 依赖 M0-2，M0-5 依赖 M0-4。
 **验收** — 三个平台无需外部账号即可构建、测试、查看帮助与版本。完成五项任务并通过自动化检查。
 
 ## M1 · ACP 执行环境
+
+[适配器验证](agent-validation.md) · [macOS CI 覆盖范围](https://github.com/xiefenga/batonic/issues/35)
 
 - [#11](https://github.com/xiefenga/batonic/issues/11) · 启动配置的 ACP Server，协商能力，并行处理协议和诊断流，处理退出、超时、取消及进程树回收。
 - [#14](https://github.com/xiefenga/batonic/issues/14) · [#15](https://github.com/xiefenga/batonic/issues/15) · 创建会话并保留精确 ID，支持 `session/resume` 及 `session/load` 与回放，区分 Turn 结束和任务完成。

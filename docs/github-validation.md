@@ -14,7 +14,7 @@ The [opt-in test](../internal/platform/github/sandbox_test.go) used Batonic's Go
 | Git history | Both commits in `git log --format=fuller` showed the owner as author and the Coder bot as committer. Default `git blame` attributed each line to the owner under a different commit. |
 | Platform evidence | GitHub linked both accounts and their expected email addresses. Repository activity independently identified the Coder as the branch creator and subsequent pusher. The same bot opened the PR. The sandbox identity check passed. |
 | Reviewer | The Reviewer could read the repository. A push dry run against the disposable branch returned HTTP 403. |
-| Signatures and restrictions | Both commits were unsigned. The branch rules API returned HTTP 403. The CLI warned that direct push protections and human-only merging could not be verified. |
+| Signatures and restrictions | Both commits were unsigned. The default branch reported `protected: false`. The branch rules API returned HTTP 403. The CLI warned that direct push protections and human-only merging could not be verified. |
 
 This was a controlled integration test. It did not run an autonomous issue workflow. Organization approval, rejection of bot writes and merges on a protected target, and signed commit enforcement remain unverified. No protection rules were changed. Keep [#23](https://github.com/xiefenga/batonic/issues/23) open for the remaining sandbox checks.
 

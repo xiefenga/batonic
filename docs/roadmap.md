@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [Requirements](requirements.md) · [Architecture](architecture.md) · [Decisions and validation](decisions.md) · [简体中文](zh/roadmap.md)
 
-**Current position — M0 complete. M1 and M2 in progress.** M3–M8 are planned. Standalone [integration experiments](decisions.md) inform the design. A milestone passes when Batonic itself meets its exit criteria.
+**Current position — M0 and M1 complete. M2 in progress.** M3–M8 are planned. Standalone [integration experiments](decisions.md) inform the design. A milestone passes when Batonic itself meets its exit criteria.
 
 M1 and M2 can proceed in parallel after M0. M3 needs both. Run the first GitHub workflow in the foreground for one project. Add GitLab before scaling to a global daemon. Cover macOS, Windows and Linux throughout development.
 
@@ -25,6 +25,8 @@ M0-1 is independent. M0-3 and M0-4 follow M0-2. M0-5 follows M0-4.
 **Exit** — Build, test and display help and version on all three systems without external credentials. Complete all five tasks and pass the automated checks.
 
 ## M1 · ACP runtime
+
+[Adapter validation](agent-validation.md) · [macOS CI coverage](https://github.com/xiefenga/batonic/issues/35)
 
 - [#11](https://github.com/xiefenga/batonic/issues/11) · Start a configured ACP server, negotiate capabilities, drain stdio, handle exits and reap the process tree on timeout or cancellation.
 - [#14](https://github.com/xiefenga/batonic/issues/14) · [#15](https://github.com/xiefenga/batonic/issues/15) · Create sessions, retain exact IDs, implement `session/resume` and `session/load` with replay, and distinguish turn completion from task completion.
