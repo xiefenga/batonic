@@ -15,41 +15,71 @@ import (
 //go:embed templates/coding.md
 var coding string
 
+//go:embed templates/review.md
+var review string
+
+//go:embed templates/repair.md
+var repair string
+
+// Revision identifies the verified PR and revision for review or repair.
+type Revision struct {
+	Repository, Target, Branch, HeadSHA string
+	Issue, PullRequest                  int64
+	Round                               int
+	CIFailed                            bool
+}
+
+// Review renders a review or re-review of a single exact commit.
+func Review(home string, r Revision) (Coding, error) { return followup(home, "review", review, r) }
+
+// Repair renders the instructions for one combined repair.
+func Repair(home string, r Revision) (Coding, error) { return followup(home, "repair", repair, r) }
+
+func followup(home, name, source string, r Revision) (Coding, error) {
+	if r.PullRequest <= 0 || r.HeadSHA == "" || r.Branch == "" || strings.ContainsAny(r.HeadSHA+r.Branch, "\r\n\x00") {
+		return Coding{}, errors.New("invalid pull request inputs")
+	}
+	return render(home, name, source, r)
+}
+
 // Coding is an immutable pair of prompts for a single run.
 type Coding struct{ Initial, Continue string }
 
 // Load renders a snapshot before dispatch. Only verified identifiers enter
 // templates. The agent reads the issue directly through its scoped gh command.
 func Load(home, repo string, issue int64, target string) (Coding, error) {
+	return render(home, "coding", coding, Revision{Repository: repo, Issue: issue, Target: target})
+}
+
+func render(home, name, source string, r Revision) (Coding, error) {
+	repo, issue, target := r.Repository, r.Issue, r.Target
 	if !filepath.IsAbs(home) || issue <= 0 || repo == "" || target == "" || strings.ContainsAny(repo+target, "\r\n\x00") {
 		return Coding{}, errors.New("invalid coding prompt inputs")
 	}
-	source := coding
-	path := filepath.Join(home, "prompts", "coding.md")
+	filename := name + ".md"
+	path := filepath.Join(home, "prompts", filename)
 	if _, err := os.Lstat(path); err == nil {
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return Coding{}, errors.New("cannot read global prompts/coding.md")
+			return Coding{}, errors.New("cannot read global prompts/" + filename)
 		}
 		source = string(data)
 	} else if !errors.Is(err, fs.ErrNotExist) {
-		return Coding{}, errors.New("cannot inspect global prompts/coding.md")
+		return Coding{}, errors.New("cannot inspect global prompts/" + filename)
 	}
-	tmpl, err := template.New("coding").Option("missingkey=error").Parse(source)
+	tmpl, err := template.New(name).Option("missingkey=error").Parse(source)
 	if err != nil {
-		return Coding{}, errors.New("invalid template in prompts/coding.md")
+		return Coding{}, errors.New("invalid template in prompts/" + filename)
 	}
 	var pair Coding
 	for _, dest := range []*string{&pair.Initial, &pair.Continue} {
 		var b bytes.Buffer
 		data := struct {
-			Repository   string
-			Issue        int64
-			Target       string
+			Revision
 			Continuation bool
-		}{repo, issue, target, dest == &pair.Continue}
+		}{r, dest == &pair.Continue}
 		if err := tmpl.Execute(&b, data); err != nil || strings.TrimSpace(b.String()) == "" {
-			return Coding{}, errors.New("check fields and content in prompts/coding.md")
+			return Coding{}, errors.New("check fields and content in prompts/" + filename)
 		}
 		*dest = b.String()
 	}

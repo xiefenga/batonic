@@ -36,3 +36,29 @@ func TestCoding(t *testing.T) {
 		}
 	}
 }
+
+func TestRevisionPrompts(t *testing.T) {
+	home := t.TempDir()
+	r := Revision{Repository: "org/project", Issue: 1, PullRequest: 2, Target: "main", Branch: "feature", HeadSHA: "abcdef", Round: 2, CIFailed: true}
+	review, err := Review(home, r)
+	if err != nil || !strings.Contains(review.Initial, "commit_id abcdef") || review.Initial == review.Continue {
+		t.Fatal(review, err)
+	}
+	repair, err := Repair(home, r)
+	if err != nil || !strings.Contains(repair.Initial, "failed checks") || !strings.Contains(repair.Initial, "round 2") || repair.Initial == repair.Continue {
+		t.Fatal(repair, err)
+	}
+	if err := os.Mkdir(filepath.Join(home, "prompts"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "prompts", "review.md"), []byte("review {{.PullRequest}} {{.HeadSHA}}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	v, err := Review(home, r)
+	if err != nil || v.Initial != "review 2 abcdef" {
+		t.Fatal(v, err)
+	}
+	if other, err := Repair(home, r); err != nil || other != repair {
+		t.Fatal("review override changed repair")
+	}
+}
