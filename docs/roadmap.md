@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [Requirements](requirements.md) · [Architecture](architecture.md) · [Decisions and validation](decisions.md) · [简体中文](zh/roadmap.md)
 
-**Current position — M0, M1 and M3 complete.** M2 still needs [#23](https://github.com/xiefenga/batonic/issues/23). M4 is in progress. M5–M8 are planned. Standalone [integration experiments](decisions.md) inform the design. A milestone passes when Batonic itself meets its exit criteria.
+**Current position — M0, M1, M3 and M4 complete.** M2 still needs [#23](https://github.com/xiefenga/batonic/issues/23). M5–M8 are planned. Standalone [integration experiments](decisions.md) inform the design. A milestone passes when Batonic itself meets its exit criteria.
 
 M1 and M2 can proceed in parallel after M0. M3 uses both implementations. Its sandbox results do not establish M2 branch protection or organization approval. Run the first GitHub workflow in the foreground for one project. Add GitLab before scaling to a global daemon. Cover macOS, Windows and Linux throughout development.
 
@@ -62,7 +62,7 @@ M0-1 is independent. M0-3 and M0-4 follow M0-2. M0-5 follows M0-4.
 - [#51](https://github.com/xiefenga/batonic/issues/51) · Run the Reviewer at the exact SHA. Check numeric identity, formal verdicts, stale and dismissed reviews. Display remaining thread requirements independently.
 - [#52](https://github.com/xiefenga/batonic/issues/52) · Track Checks, statuses and Actions concurrently. Implement `auto`, `required` and `disabled`. Test delayed creation, absent CI, code failures and infrastructure errors.
 - [#53](https://github.com/xiefenga/batonic/issues/53) · [#54](https://github.com/xiefenga/batonic/issues/54) · [#55](https://github.com/xiefenga/batonic/issues/55) · Add review and repair prompts. Resume the original Coder, verify a new head, support `resume` and `fresh` re-reviews and cap automatic repairs at three by default.
-- [#56](https://github.com/xiefenga/batonic/issues/56) · [#57](https://github.com/xiefenga/batonic/issues/57) · [#58](https://github.com/xiefenga/batonic/issues/58) · Track merge and issue state, verify cleanup and combine both failures in one repair. The real failing pipeline and human merge remain pending.
+- [#56](https://github.com/xiefenga/batonic/issues/56) · [#57](https://github.com/xiefenga/batonic/issues/57) · [#58](https://github.com/xiefenga/batonic/issues/58) · Track merge and issue state, verify cleanup and combine both failures in one repair. The sandbox run verified a native test failure and a human merge.
 
 **Exit** — A real agent handles simultaneous review and CI failures in one repair. Verify re-approval, human merge, issue state and safe cleanup. Start internal GitHub trials after this gate.
 
