@@ -1,0 +1,146 @@
+// Package agent runs local ACP servers for coding and review.
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"time"
+
+	acp "github.com/coder/acp-go-sdk"
+)
+
+// Command specifies a server executable, its arguments, the managed working
+// directory and the complete child environment. A nil Env means no inheritance.
+type Command struct {
+	Path string
+	Args []string
+	Dir  string
+	Env  []string
+}
+
+// Server owns one process tree and ACP connection. Call Close before replacing it.
+type Server struct {
+	conn       *acp.Connection
+	caps       acp.AgentCapabilities
+	dir        string
+	stop       context.CancelFunc
+	done       chan struct{}
+	cleanupErr error
+}
+
+// Start negotiates ACP v1. The context bounds both initialization and the
+// server's lifetime. A failed start waits for cleanup before returning.
+func Start(ctx context.Context, command Command) (*Server, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if command.Path == "" || !filepath.IsAbs(command.Dir) {
+		return nil, errors.New("specify an ACP executable and absolute working directory")
+	}
+	cmd := exec.CommandContext(ctx, command.Path, command.Args...)
+	cmd.Cancel = nil // The supervisor cancels the whole tree instead of just its leader.
+	cmd.Dir = command.Dir
+	cmd.Env = append([]string{}, command.Env...)
+	// Use OS pipes rather than Cmd's copy goroutines. Wait must observe the
+	// leader's exit even if descendants still have inherited descriptors.
+	// Leaving Stderr nil directs untrusted diagnostics to the null device.
+	input, writer, err := os.Pipe()
+	if err != nil {
+		return nil, errors.New("cannot open ACP input")
+	}
+	reader, output, err := os.Pipe()
+	if err != nil {
+		_ = writer.Close()
+		_ = input.Close()
+		return nil, errors.New("cannot open ACP output")
+	}
+	cmd.Stdin, cmd.Stdout = input, output
+
+	// Install the discard logger before starting the process. SDK parse
+	// diagnostics may include entire frames, including invalid first lines.
+	s := &Server{dir: command.Dir, done: make(chan struct{})}
+	s.conn = acp.NewConnection(s.handle, writer, reader)
+	s.conn.SetLogger(slog.New(slog.DiscardHandler))
+	tree, err := startTree(cmd)
+	// Close parent copies now so a quiet or short-lived peer signals EOF.
+	_ = input.Close()
+	_ = output.Close()
+	if err != nil {
+		_ = writer.Close()
+		_ = reader.Close()
+		return nil, errors.New("cannot start ACP server; check executable and working directory")
+	}
+	lifetime, stop := context.WithCancel(ctx)
+	s.stop = stop
+	go s.supervise(lifetime, cmd, tree, reader, writer)
+
+	response, err := acp.SendRequest[acp.InitializeResponse](s.conn, lifetime, acp.AgentMethodInitialize, acp.InitializeRequest{ProtocolVersion: acp.ProtocolVersionNumber})
+	if err != nil || ctx.Err() != nil {
+		cause := ctx.Err()
+		if cause == nil {
+			cause = errors.New("ACP initialization failed")
+		}
+		return nil, errors.Join(cause, s.Close())
+	}
+	if response.ProtocolVersion != acp.ProtocolVersionNumber {
+		return nil, errors.Join(errors.New("server does not support ACP v1"), s.Close())
+	}
+	s.caps = response.AgentCapabilities
+	return s, nil
+}
+
+// Capabilities reports the negotiated ACP capabilities.
+func (s *Server) Capabilities() acp.AgentCapabilities { return s.caps }
+
+// Done closes after cancellation, disconnection or process exit and cleanup.
+func (s *Server) Done() <-chan struct{} { return s.done }
+
+// Close stops the tree and waits for the server to exit. A cleanup error means
+// the caller cannot safely start a replacement writer.
+func (s *Server) Close() error {
+	s.stop()
+	<-s.done
+	return s.cleanupErr
+}
+
+func (s *Server) supervise(ctx context.Context, cmd *exec.Cmd, tree processTree, reader, writer *os.File) {
+	defer close(s.done)
+	defer s.stop()
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(exited) }()
+	select {
+	case <-ctx.Done():
+	case <-s.conn.Done():
+	case <-exited:
+	}
+	// A server may exit before its children. Always stop the entire group.
+	if err := tree.kill(); err != nil {
+		_ = cmd.Process.Kill()
+	}
+	<-exited
+	_ = reader.Close()
+	_ = writer.Close()
+	<-s.conn.Done()
+	defer tree.release()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		empty, err := tree.empty()
+		if err != nil || time.Now().After(deadline) {
+			s.cleanupErr = errors.New("cannot confirm ACP process tree termination")
+			return
+		}
+		if empty {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func (s *Server) handle(_ context.Context, method string, _ json.RawMessage) (any, *acp.RequestError) {
+	return nil, acp.NewMethodNotFound(method)
+}
