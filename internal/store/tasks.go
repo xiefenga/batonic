@@ -66,7 +66,10 @@ type Task struct {
 	Phase, Agent, Workspace, SessionID           string
 	BaselineSHA, Target, Branch, HeadSHA, Reason string
 	Options                                      map[string]string
-	Turns                                        int
+	Turns, RepairRounds                          int
+	CIStarted                                    int64
+	CIState, ReviewSHA, IssueState, RunWorkspace string
+	Reviewed                                     bool
 	Pending, Paused, Cancelled                   bool
 	writer                                       string
 }
@@ -123,22 +126,31 @@ func (s *Store) Task(ctx context.Context, projectID, issue int64) (Task, error) 
 	return readTask(ctx, s.db, projectID, issue)
 }
 
-func readTask(ctx context.Context, r reader, projectID, issue int64) (Task, error) {
-	var task Task
-	var options string
-	err := r.QueryRowContext(ctx, `SELECT t.id,t.project_id,t.issue,t.coder_id,t.version,t.phase,t.paused,t.cancelled,
- t.workspace,t.target,t.branch,t.head_sha,t.pull_request,t.reason,a.task_id IS NOT NULL,
- coalesce(r.id,0),coalesce(r.writer,''),coalesce(r.agent,''),coalesce(r.baseline_sha,''),
+const taskQuery = `SELECT t.id,t.project_id,t.issue,t.coder_id,t.version,t.phase,t.paused,t.cancelled,
+ t.workspace,t.target,t.branch,t.head_sha,t.pull_request,t.reason,coalesce(a.kind='implement',0),
+ t.repair_rounds,t.ci_started,t.ci_state,t.review_sha,t.issue_state,coalesce(r.workspace,''),
+ coalesce(r.id,0),coalesce(r.writer,''),coalesce(r.agent,''),coalesce((SELECT baseline_sha FROM runs WHERE task_id=t.id ORDER BY id LIMIT 1),''),
  coalesce(r.session_id,''),coalesce(r.options,'{}'),coalesce(r.turns,0)
  FROM tasks t LEFT JOIN pending_actions a ON a.task_id=t.id
  LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE task_id=t.id)
- WHERE t.project_id=? AND t.issue=?`, projectID, issue).Scan(
+`
+
+func readTask(ctx context.Context, r reader, projectID, issue int64) (Task, error) {
+	return scanTask(r.QueryRowContext(ctx, taskQuery+" WHERE t.project_id=? AND t.issue=?", projectID, issue))
+}
+
+func scanTask(row interface{ Scan(...any) error }) (Task, error) {
+	var task Task
+	var options string
+	err := row.Scan(
 		&task.ID, &task.ProjectID, &task.Issue, &task.CoderID, &task.Version, &task.Phase, &task.Paused, &task.Cancelled,
 		&task.Workspace, &task.Target, &task.Branch, &task.HeadSHA, &task.PullRequest, &task.Reason, &task.Pending,
+		&task.RepairRounds, &task.CIStarted, &task.CIState, &task.ReviewSHA, &task.IssueState, &task.RunWorkspace,
 		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns)
 	if err != nil {
 		return Task{}, err
 	}
+	task.Reviewed = task.ReviewSHA != "" && task.ReviewSHA == task.HeadSHA
 	if json.Unmarshal([]byte(options), &task.Options) != nil {
 		return Task{}, errors.New("invalid stored session settings")
 	}
@@ -164,13 +176,20 @@ func (s *Store) change(ctx context.Context, expected Task, apply func(*sql.Tx, *
 	if err := apply(tx, &task); err != nil {
 		return Task{}, err
 	}
-	err = tx.QueryRowContext(ctx, `UPDATE tasks SET version=version+1,phase=?,paused=?,cancelled=?,workspace=?,target=?,branch=?,head_sha=?,pull_request=?,reason=?
- WHERE id=? AND version=? RETURNING version`, task.Phase, task.Paused, task.Cancelled, task.Workspace, task.Target, task.Branch, task.HeadSHA, task.PullRequest, task.Reason, task.ID, task.Version).Scan(&task.Version)
+	err = tx.QueryRowContext(ctx, `UPDATE tasks SET version=version+1,phase=?,paused=?,cancelled=?,workspace=?,target=?,branch=?,head_sha=?,pull_request=?,reason=?,
+ repair_rounds=?,ci_started=?,ci_state=?,review_sha=?,issue_state=? WHERE id=? AND version=? RETURNING version`,
+		task.Phase, task.Paused, task.Cancelled, task.Workspace, task.Target, task.Branch, task.HeadSHA, task.PullRequest, task.Reason,
+		task.RepairRounds, task.CIStarted, task.CIState, task.ReviewSHA, task.IssueState, task.ID, task.Version).Scan(&task.Version)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Task{}, ErrStale
 	}
 	if err != nil {
 		return Task{}, err
+	}
+	if task.PullRequest > 0 {
+		if err := track(ctx, tx, task); err != nil {
+			return Task{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return Task{}, err
@@ -214,15 +233,15 @@ func (s *Store) Begin(ctx context.Context, t Task, agent, workspace, baselineSHA
 		if err := consume(ctx, tx, current); err != nil {
 			return err
 		}
-		current.Phase, current.Agent, current.Workspace = "Coding", agent, workspace
+		current.Phase, current.Agent, current.Workspace, current.RunWorkspace = "Coding", agent, workspace, workspace
 		current.BaselineSHA, current.Target, current.writer = baselineSHA, target, s.writer
-		return tx.QueryRowContext(ctx, `INSERT INTO runs(task_id,writer,role,purpose,agent,baseline_sha)
- VALUES(?,?,'Coder','implementation',?,?) RETURNING id`, current.ID, s.writer, agent, baselineSHA).Scan(&current.RunID)
+		return tx.QueryRowContext(ctx, `INSERT INTO runs(task_id,writer,role,purpose,agent,baseline_sha,workspace)
+ VALUES(?,?,'Coder','implementation',?,?,?) RETURNING id`, current.ID, s.writer, agent, baselineSHA, workspace).Scan(&current.RunID)
 	})
 }
 
 func (s *Store) owns(t *Task) bool {
-	return t.Phase == "Coding" && !t.Paused && t.writer == s.writer
+	return t.running() && !t.Paused && t.writer == s.writer
 }
 
 // SaveSession binds the exact opaque ACP ID and effective options once,
@@ -239,6 +258,9 @@ func (s *Store) SaveSession(ctx context.Context, t Task, sessionID string, optio
 		if !s.owns(current) || current.SessionID != "" {
 			return ErrStale
 		}
+		if err := verifySession(ctx, tx, *current, sessionID, options); err != nil {
+			return err
+		}
 		current.SessionID, current.Options = sessionID, maps.Clone(options)
 		_, err := tx.ExecContext(ctx, `UPDATE runs SET session_id=?,options=? WHERE id=?`, sessionID, string(data), current.RunID)
 		return err
@@ -250,6 +272,14 @@ func (s *Store) StartTurn(ctx context.Context, t Task) (Task, error) {
 	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
 		if !s.owns(current) || current.SessionID == "" {
 			return ErrStale
+		}
+		if current.Turns == 0 {
+			switch current.Phase {
+			case "Repairing":
+				current.RepairRounds++
+			case "RunningReview":
+				current.ReviewSHA, current.Reviewed = current.HeadSHA, true
+			}
 		}
 		return tx.QueryRowContext(ctx, `UPDATE runs SET turns=turns+1 WHERE id=? RETURNING turns`, current.RunID).Scan(&current.Turns)
 	})
@@ -263,7 +293,7 @@ func (s *Store) SetControls(ctx context.Context, t Task, paused, cancelled bool)
 		if cancelled && current.Pending {
 			return consume(ctx, tx, current)
 		}
-		if cancelled && current.Phase == "Coding" {
+		if cancelled && current.running() {
 			_, err := tx.ExecContext(ctx, `UPDATE runs SET status='cancelled',ended_at=unixepoch() WHERE id=?`, current.RunID)
 			return err
 		}
@@ -298,7 +328,7 @@ func (s *Store) Finish(ctx context.Context, t Task, result Outcome) (Task, error
 			if err := consume(ctx, tx, current); err != nil {
 				return err
 			}
-		} else if !s.owns(current) {
+		} else if current.Phase != "Coding" || !s.owns(current) {
 			return ErrStale
 		}
 		current.Phase, current.Reason = "Blocked", result.Reason
@@ -325,7 +355,7 @@ func (s *Store) Confirm(ctx context.Context, t Task, pr int64, branch, sha strin
 		return Task{}, ErrStale
 	}
 	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
-		if current.Phase != "Blocked" || current.Paused || current.Pending || current.Turns < 1 || current.SessionID == "" ||
+		if current.Phase != "Blocked" || current.PullRequest != 0 || current.Paused || current.Pending || current.Turns < 1 || current.SessionID == "" ||
 			(current.Reason != "ambiguous" && current.Reason != "uncertain") || current.Target == branch || current.BaselineSHA == sha ||
 			current.Branch != branch || current.HeadSHA != sha {
 			return ErrStale

@@ -1,0 +1,302 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"maps"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// Replace the v2 phase constraint in place so all task IDs and foreign
+// keys survive. Every v2 run used the coding workspace. CI timing starts
+// only when the new dispatcher first observes this particular revision.
+const reviewSchema = `
+ALTER TABLE tasks ADD COLUMN next_phase TEXT NOT NULL DEFAULT 'Pending'
+ CHECK(next_phase IN ('Pending','Coding','Reviewing','Blocked','RunningReview','Repairing','AwaitingMerge','Done'));
+UPDATE tasks SET next_phase=phase;
+ALTER TABLE tasks DROP COLUMN phase;
+ALTER TABLE tasks RENAME COLUMN next_phase TO phase;
+ALTER TABLE tasks ADD COLUMN repair_rounds INTEGER NOT NULL DEFAULT 0 CHECK(repair_rounds >= 0);
+ALTER TABLE tasks ADD COLUMN ci_started INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN ci_state TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN review_sha TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN issue_state TEXT NOT NULL DEFAULT '';
+ALTER TABLE runs ADD COLUMN workspace TEXT NOT NULL DEFAULT '';
+UPDATE runs SET workspace=(SELECT workspace FROM tasks WHERE tasks.id=runs.task_id);
+CREATE UNIQUE INDEX active_run ON runs(task_id) WHERE ended_at IS NULL;
+DROP INDEX coding_writer;
+CREATE UNIQUE INDEX revision_run ON runs(task_id,role,baseline_sha) WHERE purpose IN ('review','repair');
+ALTER TABLE pending_actions RENAME TO initial_actions;
+CREATE TABLE pending_actions (
+ task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
+ kind TEXT NOT NULL CHECK(kind IN ('implement','observe'))
+) STRICT;
+INSERT INTO pending_actions SELECT * FROM initial_actions;
+DROP TABLE initial_actions;
+INSERT INTO pending_actions SELECT id,'observe' FROM tasks WHERE phase='Reviewing' AND pull_request>0 AND cancelled=0;
+PRAGMA user_version=3;`
+
+func (t Task) running() bool {
+	return t.Phase == "Coding" || t.Phase == "RunningReview" || t.Phase == "Repairing"
+}
+
+func (t Task) waiting() bool {
+	return t.PullRequest > 0 && (t.Phase == "Reviewing" || t.Phase == "AwaitingMerge")
+}
+
+// The next poll observes platform state before deciding which role to start.
+// Never enqueue a second writer on replay, including while a run is active.
+func track(ctx context.Context, tx *sql.Tx, t Task) error {
+	if t.waiting() && !t.Cancelled {
+		_, err := tx.ExecContext(ctx, `INSERT INTO pending_actions(task_id,kind) VALUES(?,'observe') ON CONFLICT(task_id) DO NOTHING`, t.ID)
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM pending_actions WHERE task_id=? AND kind='observe'`, t.ID)
+	return err
+}
+
+// ListTracked returns one snapshot per PR awaiting observation, including
+// blocked tasks so the dispatcher can still recognize a human merge.
+func (s *Store) ListTracked(ctx context.Context, projectID int64) ([]Task, error) {
+	rows, err := s.db.QueryContext(ctx, taskQuery+`
+ WHERE t.project_id=? AND t.pull_request>0 AND t.cancelled=0 AND t.paused=0
+ AND (a.kind='observe' OR t.phase='Blocked') ORDER BY t.id`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var tasks []Task
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		tasks = append(tasks, t)
+	}
+	return tasks, rows.Err()
+}
+
+// Session is the latest saved ACP binding for one role.
+type Session struct {
+	Agent, Workspace, ID string
+	Options              map[string]string
+}
+
+// Session returns a zero value for a role with no saved conversation.
+func (s *Store) Session(ctx context.Context, t Task, role string) (Session, error) {
+	return session(ctx, s.db, t, role)
+}
+
+func session(ctx context.Context, r reader, t Task, role string) (Session, error) {
+	switch strings.ToLower(role) {
+	case "coder":
+		role = "Coder"
+	case "reviewer":
+		role = "Reviewer"
+	default:
+		return Session{}, errors.New("unknown agent role")
+	}
+	var ref Session
+	var options string
+	err := r.QueryRowContext(ctx, `SELECT coalesce(r.agent,''),coalesce(r.workspace,''),coalesce(r.session_id,''),coalesce(r.options,'null')
+ FROM tasks t LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE task_id=t.id AND role=? AND session_id!='')
+ WHERE t.id=? AND t.project_id=? AND t.issue=? AND t.version=? AND t.head_sha=?`, role, t.ID, t.ProjectID, t.Issue, t.Version, t.HeadSHA).Scan(&ref.Agent, &ref.Workspace, &ref.ID, &options)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Session{}, ErrStale
+	}
+	if err != nil {
+		return Session{}, err
+	}
+	if json.Unmarshal([]byte(options), &ref.Options) != nil {
+		return Session{}, errors.New("invalid stored session settings")
+	}
+	return ref, nil
+}
+
+func verifySession(ctx context.Context, tx *sql.Tx, t Task, id string, options map[string]string) error {
+	if t.Phase == "Coding" {
+		return nil
+	}
+	coder, err := session(ctx, tx, t, "Coder")
+	if err != nil {
+		return err
+	}
+	if t.Phase == "Repairing" {
+		if coder.ID != id || !maps.Equal(coder.Options, options) {
+			return ErrStale
+		}
+		return nil
+	}
+	if coder.Agent == t.Agent && coder.ID == id {
+		return ErrStale
+	}
+	prior, err := session(ctx, tx, t, "Reviewer")
+	if err != nil {
+		return err
+	}
+	if prior.ID == id && (prior.Agent != t.Agent || !maps.Equal(prior.Options, options)) {
+		return ErrStale
+	}
+	return nil
+}
+
+// BeginRun reserves a review or repair on the expected head. The workspace
+// and baseline of the original implementation remain on the task.
+func (s *Store) BeginRun(ctx context.Context, t Task, purpose, agent, workspace string) (Task, error) {
+	if strings.TrimSpace(agent) == "" || !filepath.IsAbs(workspace) || filepath.Clean(workspace) != workspace {
+		return Task{}, errors.New("expected an agent and absolute workspace")
+	}
+	role, phase := "Reviewer", "RunningReview"
+	switch purpose {
+	case "review":
+	case "repair":
+		role, phase = "Coder", "Repairing"
+	default:
+		return Task{}, errors.New("expected review or repair")
+	}
+	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
+		if current.Phase != "Reviewing" || current.Paused || current.PullRequest <= 0 || !fullSHA(current.HeadSHA) {
+			return ErrStale
+		}
+		prior, err := session(ctx, tx, *current, role)
+		if err != nil {
+			return err
+		}
+		if prior.ID != "" && prior.Workspace != workspace {
+			return ErrStale
+		}
+		if role == "Coder" {
+			if prior.ID == "" || prior.Agent != agent || current.Workspace != workspace {
+				return ErrStale
+			}
+		} else if strings.EqualFold(current.Workspace, workspace) || current.Reviewed {
+			return ErrStale
+		}
+		err = tx.QueryRowContext(ctx, `INSERT INTO runs(task_id,writer,role,purpose,agent,workspace,baseline_sha,pull_request)
+ VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id`, current.ID, s.writer, role, purpose, agent, workspace, current.HeadSHA, current.PullRequest).Scan(&current.RunID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrStale
+		}
+		if err != nil {
+			return err
+		}
+		current.Phase, current.Agent, current.RunWorkspace, current.writer = phase, agent, workspace, s.writer
+		current.SessionID, current.Options, current.Turns, current.Reason = "", map[string]string{}, 0, ""
+		return nil
+	})
+}
+
+func safeReason(reason string) bool {
+	switch reason {
+	case "authorization", "workspace", "ambiguous", "agent", "turn_limit", "uncertain", "interrupted", "configuration",
+		"review_missing", "review_dismissed", "review_conflict", "ci_timeout", "ci_infrastructure", "repair_limit",
+		"head_changed", "closed_unmerged", "session", "permission", "base_changed", "repair_unverified", "authentication", "issue_closed":
+		return true
+	}
+	return false
+}
+
+// EndRun records the verified result or a fixed blocking reason. A repair
+// advances only to a new head and resets observations for that revision.
+func (s *Store) EndRun(ctx context.Context, t Task, newHead, reason string) (Task, error) {
+	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
+		if !s.owns(current) || current.Phase == "Coding" {
+			return ErrStale
+		}
+		status, phase := "verified", "Reviewing"
+		switch {
+		case reason != "":
+			if !safeReason(reason) {
+				return errors.New("unsupported blocking reason")
+			}
+			status, phase = "blocked", "Blocked"
+		case current.Turns == 0:
+			return ErrStale
+		case current.Phase == "RunningReview":
+			if newHead != "" && newHead != current.HeadSHA {
+				return ErrStale
+			}
+		case current.Phase == "Repairing":
+			if !fullSHA(newHead) || strings.EqualFold(current.HeadSHA, newHead) {
+				return ErrStale
+			}
+			var replay bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE task_id=? AND baseline_sha=? COLLATE NOCASE)`, current.ID, newHead).Scan(&replay); err != nil {
+				return err
+			}
+			if replay {
+				return ErrStale
+			}
+			current.HeadSHA = newHead
+			current.CIState, current.CIStarted, current.Reviewed = "", 0, false
+		}
+		current.Reason, current.Phase = reason, phase
+		_, err := tx.ExecContext(ctx, `UPDATE runs SET ended_at=unixepoch(),status=?,reason=?,head_sha=? WHERE id=?`, status, reason, current.HeadSHA, current.RunID)
+		return err
+	})
+}
+
+// ObserveCI persists the discovery clock once per revision. A previously
+// observed check disappearing cannot establish an absence of configured CI.
+func (s *Store) ObserveCI(ctx context.Context, t Task, state string) (Task, error) {
+	switch state {
+	case "pending", "empty", "passed", "failed", "infrastructure", "absent":
+	default:
+		return Task{}, errors.New("unsupported CI state")
+	}
+	return s.change(ctx, t, func(_ *sql.Tx, current *Task) error {
+		if !current.waiting() || current.Paused {
+			return ErrStale
+		}
+		if current.CIStarted == 0 {
+			current.CIStarted = time.Now().Unix()
+		}
+		if state == "absent" && current.CIState != "" && current.CIState != "absent" {
+			state = "empty"
+		}
+		current.CIState = state
+		return nil
+	})
+}
+
+// Transition persists a waiting state, an intervention or a confirmed merge.
+// Issue closure is independent of PR completion.
+func (s *Store) Transition(ctx context.Context, t Task, phase, reason, issueState string) (Task, error) {
+	issueState = strings.ToLower(issueState)
+	switch issueState {
+	case "", "open", "closed", "unknown":
+	default:
+		return Task{}, errors.New("unsupported issue state")
+	}
+	switch phase {
+	case "Done":
+		if reason != "" && reason != "merged" {
+			return Task{}, ErrStale
+		}
+	case "Blocked":
+		if !safeReason(reason) {
+			return Task{}, errors.New("unsupported blocking reason")
+		}
+	case "Reviewing", "AwaitingMerge":
+		if reason != "" {
+			return Task{}, ErrStale
+		}
+	default:
+		return Task{}, ErrStale
+	}
+	return s.change(ctx, t, func(_ *sql.Tx, current *Task) error {
+		mergedWhileBlocked := current.Phase == "Blocked" && current.PullRequest > 0 && phase == "Done"
+		if current.Paused || !current.waiting() && !mergedWhileBlocked {
+			return ErrStale
+		}
+		current.Phase, current.Reason = phase, reason
+		if issueState != "" {
+			current.IssueState = issueState
+		}
+		return nil
+	})
+}
