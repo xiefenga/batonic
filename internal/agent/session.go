@@ -42,6 +42,9 @@ type sessionState struct {
 	effective map[string]string
 }
 
+// ErrAuthentication signals that the local agent needs the user to sign in.
+var ErrAuthentication = errors.New("ACP agent requires authentication")
+
 var errSession = errors.New("cannot verify the ACP session identity")
 
 // Open creates a session when saved is nil, or restores exactly the supplied
@@ -81,7 +84,7 @@ func (s *Server) Open(ctx context.Context, saved *Reference, save func(context.C
 	if saved == nil {
 		result, err = acp.SendRequest[*sessionResponse](s.conn, ctx, acp.AgentMethodSessionNew, acp.NewSessionRequest{Cwd: ref.Workspace})
 		if err != nil {
-			return Reference{}, sessionError(ctx)
+			return Reference{}, sessionError(ctx, err)
 		}
 		if result == nil || result.ID == nil {
 			return Reference{}, errSession
@@ -154,7 +157,7 @@ func (s *Server) restore(ctx context.Context, ref Reference) (*sessionResponse, 
 		// Only JSON-RPC method-not-found is unambiguous. Never retry a
 		// missing session, transport failure or permission failure as load.
 		if !errors.As(err, &rpc) || rpc.Code != -32601 {
-			return nil, sessionError(ctx)
+			return nil, sessionError(ctx, err)
 		}
 	}
 	if !s.caps.LoadSession {
@@ -162,14 +165,18 @@ func (s *Server) restore(ctx context.Context, ref Reference) (*sessionResponse, 
 	}
 	result, err := acp.SendRequest[*sessionResponse](s.conn, ctx, acp.AgentMethodSessionLoad, acp.LoadSessionRequest{SessionId: id, Cwd: ref.Workspace})
 	if err != nil {
-		return nil, sessionError(ctx)
+		return nil, sessionError(ctx, err)
 	}
 	return result, nil
 }
 
-func sessionError(ctx context.Context) error {
+func sessionError(ctx context.Context, cause error) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	var rpc *acp.RequestError
+	if errors.As(cause, &rpc) && rpc.Code == -32000 {
+		return ErrAuthentication
 	}
 	return errors.New("ACP session request failed; verify the saved session and agent access")
 }

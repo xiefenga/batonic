@@ -70,6 +70,10 @@ func serveSessions(scanner *bufio.Scanner, mode string, id int) {
 		}
 		switch msg.Method {
 		case "session/new":
+			if mode == "session-auth" {
+				rpcError(msg.ID, -32000)
+				continue
+			}
 			sid := os.Getenv("NEW_ID")
 			if err := os.WriteFile("saved-"+sid, nil, 0600); err != nil {
 				os.Exit(1)
@@ -245,5 +249,15 @@ func TestRecordingFailurePreventsReplacement(t *testing.T) {
 	}
 	if _, err := s.Open(t.Context(), nil, func(context.Context, Reference) error { return nil }); err == nil {
 		t.Fatal("accepted replacement")
+	}
+}
+
+func TestAuthenticationRequired(t *testing.T) {
+	s := startSessionServer(t, helperCommand(t, "").Dir, "auth", "", Coder)
+	if _, err := s.Open(t.Context(), nil, record); !errors.Is(err, ErrAuthentication) || strings.Contains(err.Error(), "private-token") {
+		t.Fatalf("unexpected authentication error %v", err)
+	}
+	if _, err := s.Prompt(t.Context(), "blocked"); err == nil {
+		t.Fatal("prompt accepted without authentication")
 	}
 }
