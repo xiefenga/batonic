@@ -317,3 +317,22 @@ func (s *Store) Finish(ctx context.Context, t Task, result Outcome) (Task, error
 		return err
 	})
 }
+
+// Confirm records fresh platform evidence for a stopped run without reopening
+// the writer or reserving another turn. The original end time is preserved.
+func (s *Store) Confirm(ctx context.Context, t Task, pr int64, branch, sha string) (Task, error) {
+	if pr <= 0 || !branchName(branch) || !fullSHA(sha) {
+		return Task{}, ErrStale
+	}
+	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
+		if current.Phase != "Blocked" || current.Paused || current.Pending || current.Turns < 1 || current.SessionID == "" ||
+			(current.Reason != "ambiguous" && current.Reason != "uncertain") || current.Target == branch || current.BaselineSHA == sha ||
+			current.Branch != branch || current.HeadSHA != sha {
+			return ErrStale
+		}
+		current.PullRequest, current.Branch, current.HeadSHA = pr, branch, sha
+		current.Phase, current.Reason = "Reviewing", ""
+		var id int64
+		return tx.QueryRowContext(ctx, `UPDATE runs SET status='verified',reason='',head_sha=?,pull_request=? WHERE id=? AND status='blocked' RETURNING id`, sha, pr, current.RunID).Scan(&id)
+	})
+}

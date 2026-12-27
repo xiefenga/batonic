@@ -236,3 +236,21 @@ func TestPreserveLockedTree(t *testing.T) {
 	reject(t, tree, rev)
 	checkFile(t, path, "tracked", "original\n")
 }
+
+func TestInspectCoding(t *testing.T) {
+	tree, base := fixture(t)
+	path := prepare(t, tree, base)
+	if rev, err := tree.Inspect(t.Context(), base.SHA); err != nil || rev != base {
+		t.Fatal(rev, err)
+	}
+	command(t, path, "switch", "-c", "feature/1")
+	write(t, path, "tracked", "change")
+	if _, err := tree.Inspect(t.Context(), base.SHA); err == nil {
+		t.Fatal("accepted dirty worktree")
+	}
+	command(t, path, "commit", "-am", "test")
+	rev, err := tree.Inspect(t.Context(), base.SHA)
+	if err != nil || rev.Branch != "feature/1" || rev.SHA == base.SHA {
+		t.Fatal(rev, err)
+	}
+}

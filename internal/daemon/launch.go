@@ -1,0 +1,101 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"os"
+	"strings"
+
+	"github.com/xiefenga/batonic/internal/agent"
+	"github.com/xiefenga/batonic/internal/credential"
+	"github.com/xiefenga/batonic/internal/platform/github"
+	"github.com/xiefenga/batonic/internal/store"
+	"github.com/xiefenga/batonic/internal/workspace"
+)
+
+func identity(p store.Project) (github.ProcessIdentity, *github.TokenSource, error) {
+	binding := github.Binding{
+		Host: p.Host, OwnerID: p.OwnerID, AppID: p.Coder.AppID,
+		BotID: p.Coder.BotID, RepositoryID: p.RepositoryID, InstallationID: p.Coder.InstallationID, Role: github.Coder,
+	}
+	key := credential.Key{Host: p.Host, OwnerID: p.OwnerID, AppID: p.Coder.AppID, Role: string(github.Coder)}
+	pem, err := key.Get()
+	if err != nil {
+		return github.ProcessIdentity{}, nil, err
+	}
+	defer clear(pem)
+	tokens, err := github.NewTokenSource(binding, pem)
+	return github.ProcessIdentity{Binding: binding, Repository: p.Repository, BotLogin: p.Coder.BotLogin, OwnerName: p.AuthorName, OwnerEmail: p.AuthorEmail}, tokens, err
+}
+
+type managed struct {
+	*agent.Server
+	env *github.ProcessEnv
+}
+
+func (m managed) Close() error {
+	err := m.Server.Close()
+	return errors.Join(err, m.env.Close())
+}
+
+// Pass only basic runtime settings and the user's explicit agent environment.
+// ProcessIdentity additionally strips inherited Git and hosting credentials.
+func environment(extra map[string]string) []string {
+	var env []string
+	for _, entry := range os.Environ() {
+		k, _, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(k) {
+		case "PATH", "HOME", "USER", "SHELL", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP", "USERPROFILE", "SYSTEMROOT", "COMSPEC", "APPDATA", "LOCALAPPDATA", "PATHEXT", "WINDIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME":
+			env = append(env, entry)
+		}
+	}
+	for k, v := range extra {
+		env = append(env, k+"="+v)
+	}
+	return env
+}
+
+func (d dispatcher) launch(ctx context.Context, t store.Task, id github.ProcessIdentity, tokens *github.TokenSource) (coder, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	cfg := d.cfg.Agents[t.Agent]
+	options := maps.Clone(cfg.Options)
+	if model := d.cfg.Coding.Model; model != "" {
+		if options == nil {
+			options = map[string]string{}
+		}
+		if v, ok := options["model"]; ok && v != model {
+			return nil, agent.ErrOptions
+		}
+		options["model"] = model
+	}
+	env, err := id.Start(ctx, exe, environment(cfg.Env), tokens)
+	if err != nil {
+		return nil, err
+	}
+	success := false
+	defer func() {
+		if !success {
+			_ = env.Close()
+		}
+	}()
+	if err := env.Fetch(ctx, d.p.Path, id.Repository, t.Target); err != nil {
+		return nil, err
+	}
+	path, err := d.tree(t.Issue).Prepare(ctx, workspace.Revision{SHA: t.BaselineSHA})
+	if err != nil || path != t.Workspace {
+		return nil, errors.New("cannot verify coding worktree")
+	}
+	server, err := agent.Start(ctx, agent.Command{
+		Agent: t.Agent, Role: agent.Coder, Path: cfg.Command, Args: cfg.Args, Dir: path,
+		Env: env.Env, Options: options, MaxTurns: d.cfg.Execution.MaxTurns,
+	})
+	if err != nil {
+		return nil, err
+	}
+	success = true
+	return managed{server, env}, nil
+}
