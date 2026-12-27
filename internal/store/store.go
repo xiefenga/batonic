@@ -104,7 +104,12 @@ PRAGMA user_version=1;`)
 		if _, err := tx.ExecContext(ctx, taskSchema); err != nil {
 			return fmt.Errorf("create task tables: %w", err)
 		}
+		fallthrough
 	case 2:
+		if _, err := tx.ExecContext(ctx, reviewSchema); err != nil {
+			return fmt.Errorf("migrate review and repair records: %w", err)
+		}
+	case 3:
 	default:
 		return errors.New("unsupported batonic.db version; use a compatible Batonic release")
 	}
