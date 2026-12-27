@@ -24,7 +24,7 @@ const exampleSandbox = "example/batonic-sandbox"
 // use observe with the logged branch. Never replay a write on that branch.
 func TestSandboxAttribution(t *testing.T) {
 	mode := os.Getenv("BATONIC_SANDBOX_MODE")
-	if mode == "" {
+	if mode == "" || mode == "expiry" {
 		t.Skip("requires an explicit GitHub sandbox run")
 	}
 	repo := os.Getenv("BATONIC_SANDBOX_REPO")
@@ -109,6 +109,7 @@ func sandboxID(t *testing.T, key string) int64 {
 
 type sandboxClient struct {
 	env             *ProcessEnv
+	tokens          *TokenSource
 	binding         Binding
 	base, bot, repo string
 }
@@ -154,7 +155,7 @@ func sandboxRole(t *testing.T, repo string, ownerID int64, role Role) sandboxCli
 		}
 	})
 	t.Logf("%s verified bot ID %d, installation %d and repository %d", role, b.BotID, b.InstallationID, b.RepositoryID)
-	return sandboxClient{env, b, base, app.BotLogin, repo}
+	return sandboxClient{env, tokens, b, base, app.BotLogin, repo}
 }
 
 func (s sandboxClient) command(t *testing.T, dir, name string, args ...string) *exec.Cmd {
@@ -364,4 +365,49 @@ func sandboxEnvironment() []string {
 		}
 	}
 	return env
+}
+
+// TestSandboxExpiry only reads repository metadata. Keep one source per
+// role alive across actual expiry, with a separate read-only polling grant.
+func TestSandboxExpiry(t *testing.T) {
+	if os.Getenv("BATONIC_SANDBOX_MODE") != "expiry" {
+		t.Skip("requires an explicit hour-long sandbox check")
+	}
+	repo := os.Getenv("BATONIC_SANDBOX_REPO")
+	if !sandboxAllowed("create", repo, "") {
+		t.Fatal("expected a dedicated sandbox")
+	}
+	ownerID, repoID := sandboxID(t, "OWNER_ID"), sandboxID(t, "REPOSITORY_ID")
+	for _, role := range []Role{Coder, Reviewer} {
+		t.Run(string(role), func(t *testing.T) {
+			t.Parallel()
+			s := sandboxRole(t, repo, ownerID, role)
+			if s.binding.RepositoryID != repoID {
+				t.Fatal("repository mismatch")
+			}
+			ctx := t.Context()
+			first, err := s.tokens.Token(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			old := s.tokens.agent.expires
+			poll := s.tokens.poller.expires
+			until := old
+			if poll.After(until) {
+				until = poll
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("expiry check interrupted")
+			case <-time.After(time.Until(until.Add(2 * time.Second))):
+			}
+			next, err := s.tokens.Token(ctx)
+			if err != nil || first == next || !s.tokens.agent.expires.After(old) {
+				t.Fatal("agent token renewal failed")
+			}
+			if _, err := s.tokens.DefaultBranch(ctx, repo); err != nil || !s.tokens.poller.expires.After(poll) {
+				t.Fatal("polling token renewal failed")
+			}
+		})
+	}
 }
