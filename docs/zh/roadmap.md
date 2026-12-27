@@ -2,7 +2,7 @@
 
 [项目首页](../../README.md) · [需求与验收标准](requirements.md) · [架构设计](architecture.md) · [技术选型与验证](decisions.md) · [English](../roadmap.md)
 
-**M0、M1 和 M3 已完成。** M2 仍有 [#23](https://github.com/xiefenga/batonic/issues/23) 待验收，M4–M8 待开发。独立[技术实验](decisions.md)为设计提供依据。每个阶段都要用 Batonic 自身完成相应验收。
+**M0、M1 和 M3 已完成。** M2 仍有 [#23](https://github.com/xiefenga/batonic/issues/23) 待验收，M4 进行中，M5–M8 待开发。独立[技术实验](decisions.md)为设计提供依据。每个阶段都要用 Batonic 自身完成相应验收。
 
 M0 后可并行推进 M1 和 M2，M3 使用两者的实现，其沙箱结果不能证明 M2 的分支保护或组织审批生效。先以前台单项目方式跑通 GitHub，再接入 GitLab，随后扩展为全局 Daemon。开发全过程覆盖 macOS、Windows 和 Linux。
 
@@ -57,9 +57,12 @@ M0-1 可独立推进。M0-3 和 M0-4 依赖 M0-2，M0-5 依赖 M0-4。
 
 ## M4 · GitHub 审查与返修
 
-- [ ] 让 Reviewer 审查指定 SHA，核对数字身份、正式结论、旧审批和已撤销审批，单独展示仓库的讨论解决要求。
-- [ ] 并行跟踪 Checks、提交状态与 Actions，实现 `auto`、`required` 和 `disabled`。覆盖延迟创建、无 CI、代码失败及基础设施异常。
-- [ ] 增加审查与返修 Prompt。恢复原 Coder，核验新提交，支持 `resume` 和 `fresh` 复审，默认最多自动返修三轮。
+[评审与返修验证](review-validation.md)
+
+- [#51](https://github.com/xiefenga/batonic/issues/51) · 让 Reviewer 审查指定 SHA，核对数字身份、正式结论、旧审批和已撤销审批，单独展示仓库的讨论解决要求。
+- [#52](https://github.com/xiefenga/batonic/issues/52) · 并行跟踪 Checks、提交状态与 Actions，实现 `auto`、`required` 和 `disabled`。覆盖延迟创建、无 CI、代码失败及基础设施异常。
+- [#53](https://github.com/xiefenga/batonic/issues/53) · [#54](https://github.com/xiefenga/batonic/issues/54) · [#55](https://github.com/xiefenga/batonic/issues/55) · 增加审查与返修 Prompt。恢复原 Coder，核验新提交，支持 `resume` 和 `fresh` 复审，默认最多自动返修三轮。
+- [#56](https://github.com/xiefenga/batonic/issues/56) · [#57](https://github.com/xiefenga/batonic/issues/57) · [#58](https://github.com/xiefenga/batonic/issues/58) · 跟踪合并和 Issue 状态，验证安全清理及两类失败的联合返修。真实失败流水线和人工合并仍待验收。
 
 **验收** — 真实 Agent 在同一轮返修中处理审查和 CI 失败。核验重新批准、人工合并、Issue 状态和安全清理。通过后可在 GitHub 内部试用。
 

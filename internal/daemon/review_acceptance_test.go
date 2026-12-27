@@ -1,0 +1,232 @@
+package daemon
+
+import (
+	"context"
+	"maps"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/xiefenga/batonic/internal/agent"
+	"github.com/xiefenga/batonic/internal/platform/github"
+	"github.com/xiefenga/batonic/internal/store"
+)
+
+type offlineTracking struct {
+	*offlineCoder
+	revision github.Revision
+	ci       github.CI
+}
+
+func (r *offlineTracking) ObservePullRequest(_ context.Context, repo string, issue, pr, reviewer int64, target, branch string) (github.Revision, error) {
+	if repo != "org/project" || issue != 42 || pr != 7 || reviewer != 23 || target != r.source.target || branch != "topic" {
+		r.t.Fatal("wrong review identity or pull request")
+	}
+	return r.revision, nil
+}
+
+func (r *offlineTracking) ObserveCI(_ context.Context, repo, head string) (github.CI, error) {
+	if repo != "org/project" || head != r.source.pr.HeadSHA {
+		r.t.Error("CI queried for the wrong revision")
+	}
+	return r.ci, nil
+}
+
+func reviewPass(t *testing.T, d dispatcher, phase string) Result {
+	t.Helper()
+	res, err := d.pass(t.Context(), 0)
+	if err != nil || len(res) != 1 || res[0].Issue != 42 || res[0].PullRequest != 7 || res[0].Phase != phase {
+		t.Fatalf("expected %s, got %+v %v", phase, res, err)
+	}
+	return res[0]
+}
+
+func reviewFixture(t *testing.T) (dispatcher, *offlineTracking) {
+	t.Helper()
+	d, c := acceptanceFixture(t, "release/1.5")
+	d.p.Reviewer.BotID = 23
+	d.cfg.Execution.MaxRetries = 0
+	d.cfg.CI.Mode = "required"
+	c.after = (*offlineCoder).publish
+	reviewPass(t, d, "Reviewing")
+	r := &offlineTracking{offlineCoder: c,
+		revision: github.Revision{HeadSHA: c.source.pr.HeadSHA, BaseSHA: c.source.baseline, IssueState: "open", OpenThreads: 1},
+		ci:       github.CI{HeadSHA: c.source.pr.HeadSHA, State: "failed"}}
+	d.remote = r
+	d.follow = func(context.Context, store.Task, string, string) (coder, error) {
+		t.Fatal("unexpected agent launch")
+		return nil, nil
+	}
+	return d, r
+}
+
+type offlineFollowup struct {
+	*offlineTracking
+	run      store.Task
+	ref      agent.Reference
+	restore  bool
+	closed   bool
+	onRepair func()
+}
+
+func (p *offlineFollowup) Open(ctx context.Context, prior *agent.Reference, save func(context.Context, agent.Reference) error) (agent.Reference, error) {
+	if p.restore {
+		if !reflect.DeepEqual(prior, &p.ref) {
+			p.t.Fatalf("wrong restored binding: %+v, want %+v", prior, p.ref)
+		}
+		return *prior, nil
+	}
+	if prior != nil {
+		p.t.Fatal("unexpected prior session")
+	}
+	return p.ref, save(ctx, p.ref)
+}
+
+func (p *offlineFollowup) Close() error { p.closed = true; return nil }
+
+func (p *offlineFollowup) Prompt(ctx context.Context, text string) (agent.Turn, error) {
+	stored, err := p.observer.Task(ctx, p.run.ProjectID, p.run.Issue)
+	if err != nil || stored.RunID != p.run.RunID || stored.RunWorkspace != p.ref.Workspace || stored.Agent != p.ref.Agent || stored.Turns != 1 || stored.SessionID != p.ref.ID || !maps.Equal(stored.Options, p.ref.Options) {
+		p.t.Fatalf("session or turn not committed before prompt: %+v %v", stored, err)
+	}
+	if !strings.Contains(text, stored.HeadSHA) || !strings.Contains(text, "PR #7") || !strings.Contains(text, stored.Target) {
+		p.t.Fatal("prompt lost the revision or target")
+	}
+	if p.ref.Role == agent.Reviewer {
+		if stored.Phase != "RunningReview" || stored.ReviewSHA != stored.HeadSHA || !stored.Reviewed || !strings.Contains(text, "REQUEST_CHANGES") {
+			p.t.Fatal("missing review reservation or instructions")
+		}
+		p.revision.Verdict = "CHANGES_REQUESTED"
+		if stored.RepairRounds == 1 {
+			p.revision.Verdict = "APPROVED"
+		}
+	} else {
+		if stored.Phase != "Repairing" || stored.RepairRounds != 1 || !strings.Contains(text, "failed checks") || !strings.Contains(text, "review comments") {
+			p.t.Fatal("expected one combined repair")
+		}
+		p.onRepair()
+	}
+	return agent.Turn{StopReason: "end_turn"}, nil
+}
+
+func (p *offlineFollowup) publishRepair() {
+	path := p.ref.Workspace
+	if err := os.WriteFile(filepath.Join(path, "change.txt"), []byte("repaired\n"), 0600); err != nil {
+		p.t.Fatal(err)
+	}
+	acceptanceGit(p.t, path, "commit", "-am", "repair")
+	head := acceptanceGit(p.t, path, "rev-parse", "HEAD")
+	p.source.pr.HeadSHA = head
+	p.revision.HeadSHA, p.revision.Verdict = head, ""
+	p.ci = github.CI{HeadSHA: head, State: "pending"}
+}
+
+func TestOfflineCombinedRepair(t *testing.T) {
+	for _, mode := range []string{"resume", "fresh"} {
+		t.Run(mode, func(t *testing.T) {
+			d, r := reviewFixture(t)
+			d.cfg.Review.Session = mode
+			d.cfg.Repair.MaxRounds = 1
+			initial := r.source.pr.HeadSHA
+			var reviewPath string
+			var peers []*offlineFollowup
+			newPeer := func(run store.Task, purpose, path string) *offlineFollowup {
+				if run.Workspace != r.task.Workspace || acceptanceGit(t, path, "rev-parse", "HEAD") != r.source.pr.HeadSHA {
+					t.Fatal("lost original workspace or wrong checked-out head")
+				}
+				branch := acceptanceGit(t, path, "branch", "--show-current")
+				p := &offlineFollowup{offlineTracking: r, run: run}
+				switch len(peers) {
+				case 0, 2:
+					if reviewPath == "" {
+						reviewPath = path
+					}
+					if purpose != "review" || path == run.Workspace || path != reviewPath || branch != "" {
+						t.Fatal("expected independent detached review workspace")
+					}
+					p.ref = agent.Reference{Agent: d.cfg.Review.Agent, Role: agent.Reviewer, Workspace: path, ID: "review-A", Options: map[string]string{"mode": "review"}}
+					if len(peers) == 2 {
+						p.restore = mode == "resume"
+						if !p.restore {
+							p.ref.ID = "review-B"
+						}
+					}
+				case 1:
+					if purpose != "repair" || path != r.task.Workspace || branch != "topic" {
+						t.Fatal("expected original Coder checkout")
+					}
+					p.ref = agent.Reference{Agent: r.task.Agent, Role: agent.Coder, Workspace: path, ID: "session-A", Options: map[string]string{"mode": "native"}}
+					p.restore = true
+					p.onRepair = p.publishRepair
+				default:
+					t.Fatal("duplicate agent run")
+				}
+				peers = append(peers, p)
+				return p
+			}
+			d.follow = func(_ context.Context, run store.Task, purpose, path string) (coder, error) {
+				return newPeer(run, purpose, path), nil
+			}
+			reviewPass(t, d, "Reviewing")
+			if r.revision.Verdict != "CHANGES_REQUESTED" {
+				t.Fatal("missing initial review")
+			}
+			repaired := reviewPass(t, d, "Reviewing")
+			if repaired.Rounds != 1 || r.source.pr.HeadSHA == initial || repaired.Verdict != "" || repaired.CI != "" {
+				t.Fatalf("repair retained stale evidence: %+v", repaired)
+			}
+			reviewPass(t, d, "Reviewing")
+			for range 2 {
+				waiting := reviewPass(t, d, "Reviewing")
+				if waiting.Verdict != "APPROVED" || waiting.CI != "pending" {
+					t.Fatal(waiting)
+				}
+			}
+			r.ci.State = "passed"
+			for range 3 {
+				ready := reviewPass(t, d, "AwaitingMerge")
+				if ready.Rounds != 1 || ready.OpenThreads != 1 || ready.Verdict != "APPROVED" || ready.CI != "passed" {
+					t.Fatal(ready)
+				}
+			}
+			// A late failure on the approved revision must revoke readiness
+			// without starting a second round beyond the configured limit.
+			r.ci.State = "failed"
+			if got := reviewPass(t, d, "Blocked"); got.Reason != "repair_limit" || got.Rounds != 1 {
+				t.Fatal(got)
+			}
+			if len(peers) != 3 || r.starts != 1 || r.writes != 1 {
+				t.Fatal("unexpected number of runs or PRs")
+			}
+			for _, peer := range peers {
+				if !peer.closed {
+					t.Fatal("agent still active while waiting")
+				}
+			}
+		})
+	}
+}
+
+func TestOfflineCIBlocks(t *testing.T) {
+	for _, tc := range []struct{ name, state, reason string }{
+		{"stale", "passed", "head_changed"},
+		{"unavailable", "infrastructure", "ci_infrastructure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, r := reviewFixture(t)
+			r.revision.Verdict = "APPROVED"
+			r.ci.State = tc.state
+			if tc.name == "stale" {
+				r.ci.HeadSHA = r.source.baseline
+			}
+			for range 2 {
+				got := reviewPass(t, d, "Blocked")
+				if got.Reason != tc.reason || got.Rounds != 0 {
+					t.Fatal(got)
+				}
+			}
+		})
+	}
+}
