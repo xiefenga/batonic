@@ -187,7 +187,7 @@ func (d dispatcher) current(ctx context.Context, i github.Issue, t store.Task) b
 }
 
 func (d dispatcher) tree(issue int64) workspace.Tree {
-	return workspace.Tree{Root: d.cfg.Workspace.Root, ProjectID: d.p.ID, Repository: d.p.Path, Issue: issue, Role: workspace.Coding}
+	return workspace.ManagedTree(d.cfg.Workspace.Root, d.p.ID, issue, d.p.RepositoryID, d.p.Host, d.p.Repository)
 }
 
 // Replayed polls may observe late GitHub evidence. Never call the agent or

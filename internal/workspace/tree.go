@@ -31,6 +31,7 @@ type Tree struct {
 	ProjectID  int64
 	Issue      int64
 	Role       Role
+	binding    *binding
 }
 
 // Revision identifies a full commit ID and an optional local branch name.
@@ -108,14 +109,32 @@ func validSHA(s string) bool {
 }
 
 func (t Tree) path(ctx context.Context, rev Revision) (string, error) {
+	if !validSHA(rev.SHA) || (t.Role == Review && rev.Branch != "") {
+		return "", errors.New("expected a full commit ID and detached reviews")
+	}
+	path, err := t.location(ctx)
+	if err != nil {
+		return "", err
+	}
+	if t.binding != nil {
+		return path, t.validateStore(ctx)
+	}
+	top, err := git(ctx, t.Repository, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", err
+	}
+	if !sameDir(top, t.Repository) {
+		return "", errors.New("expected the root of the registered checkout")
+	}
+	return path, nil
+}
+
+func (t Tree) location(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	if !filepath.IsAbs(t.Root) || !filepath.IsAbs(t.Repository) || t.ProjectID <= 0 || t.Issue <= 0 || (t.Role != Coding && t.Role != Review) {
 		return "", errors.New("expected absolute workspace and repository paths, positive IDs and a valid role")
-	}
-	if !validSHA(rev.SHA) || (t.Role == Review && rev.Branch != "") {
-		return "", errors.New("expected a full commit ID and detached reviews")
 	}
 	root := filepath.Clean(t.Root)
 	project := filepath.Join(root, strconv.FormatInt(t.ProjectID, 10))
@@ -136,12 +155,8 @@ func (t Tree) path(ctx context.Context, rev Revision) (string, error) {
 	if err := outsideCheckout(issue); err != nil {
 		return "", err
 	}
-	top, err := git(ctx, t.Repository, "rev-parse", "--show-toplevel")
-	if err != nil {
-		return "", err
-	}
-	if !sameDir(top, t.Repository) {
-		return "", errors.New("expected the root of the registered checkout")
+	if t.binding != nil {
+		return path, t.checkBinding(root, project)
 	}
 	return path, nil
 }
@@ -164,6 +179,11 @@ func outsideCheckout(parent string) error {
 		if _, err := os.Lstat(filepath.Join(parent, ".git")); !errors.Is(err, os.ErrNotExist) {
 			return errors.New("managed worktrees must be outside Git checkouts")
 		}
+		if _, err := os.Lstat(filepath.Join(parent, "HEAD")); err == nil {
+			if _, err := os.Lstat(filepath.Join(parent, "objects")); err == nil {
+				return errors.New("workspace inside Git metadata")
+			}
+		}
 		if filepath.Dir(parent) == parent {
 			return nil
 		}
@@ -175,14 +195,23 @@ func (t Tree) CodingPath(ctx context.Context, baseline string) (string, error) {
 	if t.Role != Coding {
 		return "", errors.New("expected a coding tree")
 	}
+	if t.binding != nil && validSHA(baseline) {
+		return t.location(ctx)
+	}
 	return t.path(ctx, Revision{SHA: baseline})
 }
 
 // Inspect verifies ownership, cleanliness and the exact current revision without
 // modifying a tree. Detached HEAD has an empty branch.
 func (t Tree) Inspect(ctx context.Context, baseline string) (Revision, error) {
-	path, err := t.CodingPath(ctx, baseline)
+	if t.Role != Coding {
+		return Revision{}, errors.New("expected a coding tree")
+	}
+	path, err := t.path(ctx, Revision{SHA: baseline})
 	if err != nil {
+		return Revision{}, err
+	}
+	if _, err := t.adminDir(ctx, path); err != nil {
 		return Revision{}, err
 	}
 	head, err := git(ctx, path, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD")
@@ -222,6 +251,9 @@ func (t Tree) Verify(ctx context.Context, path string, rev Revision) error {
 // A rewind or force-pushed unrelated branch must not count as a repair.
 func (t Tree) Advances(ctx context.Context, previous, next string) bool {
 	if t.Role != Coding || !validSHA(previous) || !validSHA(next) || previous == next {
+		return false
+	}
+	if _, err := t.path(ctx, Revision{SHA: previous}); err != nil {
 		return false
 	}
 	_, err := git(ctx, t.Repository, "merge-base", "--is-ancestor", previous, next)

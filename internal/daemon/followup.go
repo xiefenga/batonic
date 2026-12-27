@@ -126,6 +126,8 @@ func (f followup) prepare(ctx context.Context, t store.Task) bool {
 
 func stopReason(err error) string {
 	switch {
+	case errors.Is(err, errWorkspace):
+		return "workspace"
 	case errors.Is(err, agent.ErrAuthentication):
 		return "authentication"
 	case errors.Is(err, agent.ErrPermission), errors.Is(err, agent.ErrOptions):

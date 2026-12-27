@@ -3,6 +3,8 @@ package daemon
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,7 +15,6 @@ import (
 	"github.com/xiefenga/batonic/internal/config"
 	"github.com/xiefenga/batonic/internal/platform/github"
 	"github.com/xiefenga/batonic/internal/store"
-	"github.com/xiefenga/batonic/internal/workspace"
 )
 
 // Only the platform and ACP peer are simulated. Polling uses a real SQLite
@@ -103,7 +104,12 @@ func (c *offlineCoder) publish() {
 
 func acceptanceGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	cmd := exec.CommandContext(t.Context(), "git", append([]string{"-c", "user.name=Fixture", "-c", "user.email=test@example.org", "-c", "core.hooksPath=/dev/null"}, args...)...)
+	return fixtureGit(t.Context(), t, dir, args...)
+}
+
+func fixtureGit(ctx context.Context, t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "user.name=Fixture", "-c", "user.email=test@example.org", "-c", "core.hooksPath=/dev/null"}, args...)...)
 	cmd.Dir = dir
 	// Preserve the managed Git wrapper environment, but isolate the fixture
 	// from inherited repository, index and attribution settings.
@@ -112,7 +118,7 @@ func acceptanceGit(t *testing.T, dir string, args ...string) string {
 			cmd.Env = append(cmd.Env, entry)
 		}
 	}
-	cmd.Env = append(cmd.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_ALLOW_PROTOCOL=")
+	cmd.Env = append(cmd.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_ALLOW_PROTOCOL=file")
 	output, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("git %s: %v", args[0], err)
@@ -160,14 +166,22 @@ func acceptanceFixture(t *testing.T, target string) (dispatcher, *offlineCoder) 
 		acceptanceGit(t, repo, "commit", "--allow-empty", "-m", "release baseline")
 		acceptanceGit(t, repo, "checkout", "main")
 	}
+	protectCheckout(t, repo)
 	src := &offlineSource{issue: issue, target: target, baseline: acceptanceGit(t, repo, "rev-parse", target)}
 	c := &offlineCoder{t: t, source: src, observer: open()}
 	d := dispatcher{db: db, p: p, home: home, cfg: cfg, github: src}
 	d.start = func(ctx context.Context, task store.Task) (coder, error) {
 		c.starts++
 		c.task = task
-		path, err := d.tree(task.Issue).Prepare(ctx, workspace.Revision{SHA: task.BaselineSHA})
-		if err != nil || path != task.Workspace || task.BaselineSHA != src.baseline {
+		path := task.Workspace
+		env, err := d.workspaceEnv(ctx, task, "implement", path, nil, func(dir, ref string) error {
+			fixtureGit(ctx, t, dir, "fetch", "--no-tags", "--no-write-fetch-head", repo, "refs/heads/"+task.Target+":"+ref)
+			return nil
+		})
+		if err == nil {
+			checkCoderRoots(ctx, t, env, path, d.tree(task.Issue).Repository)
+		}
+		if err != nil || task.BaselineSHA != src.baseline {
 			t.Fatalf("incorrect workspace reservation: %v", err)
 		}
 		return c, nil
@@ -358,8 +372,11 @@ func TestResumeInterruptedCoding(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.after = (*offlineCoder).publish
-	d.start = func(_ context.Context, active store.Task) (coder, error) {
-		c.task = active
+	start := d.start
+	d.start = func(ctx context.Context, active store.Task) (coder, error) {
+		if _, err := start(ctx, active); err != nil {
+			return nil, err
+		}
 		return resumedCoder{c}, nil
 	}
 	out, err := d.resumeCoding(ctx, 42, task.RunID, task.BaselineSHA)
@@ -369,5 +386,41 @@ func TestResumeInterruptedCoding(t *testing.T) {
 	reject(task.RunID, task.BaselineSHA)
 	if _, err := d.db.ResumeCoding(ctx, task); err == nil {
 		t.Fatal("stale writer")
+	}
+}
+
+// Compare the entire fixture metadata, including loose objects, refs, index,
+// worktree registrations and reflogs, even when the visible HEAD is unchanged.
+func protectCheckout(t *testing.T, dir string) {
+	t.Helper()
+	snapshot := func() map[string]string {
+		files := map[string]string{}
+		root := os.DirFS(filepath.Join(dir, ".git"))
+		err := fs.WalkDir(root, ".", func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			data, err := fs.ReadFile(root, path)
+			files[path] = string(data)
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return files
+	}
+	before := snapshot()
+	t.Cleanup(func() {
+		if !maps.Equal(before, snapshot()) {
+			t.Error("developer Git metadata changed")
+		}
+	})
+}
+
+func checkCoderRoots(ctx context.Context, t *testing.T, env []string, path, repo string) {
+	t.Helper()
+	admin := fixtureGit(ctx, t, path, "rev-parse", "--absolute-git-dir")
+	if len(env) != 2 || env[0] != "BATONIC_MANAGED_GIT_DIR="+repo || env[1] != "BATONIC_CODER_GIT_DIR="+admin {
+		t.Fatal("incorrect coding roots")
 	}
 }

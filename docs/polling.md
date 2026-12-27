@@ -10,6 +10,21 @@ batonic project poll ./checkout --issue 42
 
 Omit `--issue 42` to check tracked PRs and scan open issues once. Registration alone never enables polling. The foreground process handles eligible issues sequentially, prints task states and skip reasons, then exits. A blocked task returns a nonzero status. Background scheduling and crash recovery are planned.
 
+## Give the Coder access to managed Git metadata
+
+Foreground GitHub runs use the registered checkout for identity checks. Batonic fetches the selected branch over scoped HTTPS into `<workspace.root>/<project-id>/project.git` and checks the fetched commit against the observed SHA. Coding and detached review stay at `<workspace.root>/<project-id>/<issue>/coding` and `<workspace.root>/<project-id>/<issue>/review`. Cleanup retains the bare repository and its branches. A changed repository binding, unsafe store, dirty tree or old checkout-backed tree can block work. Inspect and preserve existing work before retrying. Batonic does not migrate these trees.
+
+Keep `workspace-write`. Configure a trusted local launcher as the Coder command in global settings. For implementation and repair, Batonic supplies two validated absolute paths. If you opt in, pass each value as a separate additional writable root to the sandbox when starting the Coder.
+
+| Environment variable | Writable directory |
+| --- | --- |
+| `BATONIC_MANAGED_GIT_DIR` | The project's bare repository for objects and refs |
+| `BATONIC_CODER_GIT_DIR` | The linked coding tree's administration directory under `project.git/worktrees/` for HEAD, index and lock files |
+
+Some sandboxes protect nested Git directories separately. Require both paths, check the second is a direct child of the first directory's `worktrees` folder and stop if either is missing or unexpected. Never derive permissions from issue text or tracked files. Batonic grants no extra access automatically. Keep the Reviewer on a separate launcher without these grants. It receives neither variable. Do not enable Full Access or grant the developer checkout, its Git directory or the entire workspace root.
+
+All tasks in a project share objects, refs and worktree metadata. A Coder with write access to the bare repository can affect other tasks and review metadata. Use only trusted code and agents. These grants do not provide isolation between tasks or authorize network access.
+
 ## Resume an interrupted run
 
 Use the latest interrupted run ID shown as `run=` and the full 40-character SHA. Both commands recheck authorization and reserve at most one prompt per interrupted run. Only the local operator can change permissions. Recheck the bot login against `BATONIC_BOT_LOGIN` before any write.

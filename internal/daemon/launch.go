@@ -94,22 +94,43 @@ func (d dispatcher) launchRun(ctx context.Context, t store.Task, id github.Proce
 			_ = env.Close()
 		}
 	}()
-	if purpose == "implement" {
-		if err := env.Fetch(ctx, d.p.Path, id.Repository, t.Target); err != nil {
-			return nil, err
-		}
-		prepared, err := d.tree(t.Issue).Prepare(ctx, workspace.Revision{SHA: t.BaselineSHA})
-		if err != nil || prepared != path {
-			return nil, errors.New("cannot verify coding worktree")
-		}
+	launchEnv, err := d.workspaceEnv(ctx, t, purpose, path, env.Env, func(dir, ref string) error {
+		return env.Fetch(ctx, dir, id.Repository, t.Target, ref)
+	})
+	if err != nil {
+		return nil, err
 	}
 	server, err := agent.Start(ctx, agent.Command{
 		Agent: t.Agent, Role: role, Path: cfg.Command, Args: cfg.Args, Dir: path,
-		Env: env.Env, Options: options, MaxTurns: d.cfg.Execution.MaxTurns,
+		Env: launchEnv, Options: options, MaxTurns: d.cfg.Execution.MaxTurns,
 	})
 	if err != nil {
 		return nil, err
 	}
 	success = true
 	return managed{server, env}, nil
+}
+
+var errWorkspace = errors.New("cannot verify managed workspace")
+
+func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, path string, env []string, fetch func(string, string) error) ([]string, error) {
+	if purpose == "review" {
+		return env, nil
+	}
+	tree := d.tree(t.Issue)
+	rev := workspace.Revision{SHA: t.HeadSHA, Branch: t.Branch}
+	if purpose == "implement" {
+		rev = workspace.Revision{SHA: t.BaselineSHA}
+		prepared, err := tree.FetchBaseline(ctx, rev.SHA, fetch)
+		if err != nil || prepared != path {
+			return nil, errWorkspace
+		}
+	} else if purpose != "repair" {
+		return nil, errWorkspace
+	}
+	bare, admin, err := tree.CoderDirectories(ctx, path, rev)
+	if err != nil {
+		return nil, errWorkspace
+	}
+	return append(env, "BATONIC_MANAGED_GIT_DIR="+bare, "BATONIC_CODER_GIT_DIR="+admin), nil
 }

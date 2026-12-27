@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -219,11 +220,16 @@ func (id ProcessIdentity) environment(dir, git, gh string, base []string) []stri
 
 // Fetch downloads the target objects via the isolated Git helper. The caller
 // prepares the detached tree using a separately verified full commit ID.
-func (p *ProcessEnv) Fetch(ctx context.Context, dir, repo, target string) error {
+func (p *ProcessEnv) Fetch(ctx context.Context, dir, repo, target, ref string) error {
 	if _, err := repoName(repo); err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, filepath.Join(p.dir, toolName("git")), "-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance", "https://github.com/"+repo+".git", "refs/heads/"+target)
+	if !regexp.MustCompile(`^refs/batonic/baselines/[1-9][0-9]*$`).MatchString(ref) || strings.ContainsAny(target, ":*") || target == "" {
+		return errors.New("invalid baseline refspec")
+	}
+	cmd := exec.CommandContext(ctx, filepath.Join(p.dir, toolName("git")), "-c", "core.hooksPath=/dev/null",
+		"fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance",
+		"https://github.com/"+repo+".git", "refs/heads/"+target+":"+ref)
 	cmd.Dir = dir
 	cmd.Env = p.Env
 	return cmd.Run()

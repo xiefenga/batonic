@@ -110,6 +110,9 @@ func (d dispatcher) code(ctx context.Context, i github.Issue, t *store.Task, mes
 	repo, target, baseline := d.p.Repository, t.Target, t.BaselineSHA
 	tree := d.tree(i.Number)
 	server, err := d.start(ctx, *t)
+	if errors.Is(err, errWorkspace) {
+		return blocked("workspace")
+	}
 	if err != nil {
 		return blocked("agent")
 	}
