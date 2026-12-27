@@ -18,9 +18,9 @@ Usage:
   batonic help                       Show this message
   batonic version                    Print the build version
   batonic project register <path>    Register a trusted GitHub checkout
-  batonic project poll <path>        Run one GitHub implementation pass
+  batonic project poll <path>        Run one GitHub coding or review pass
 
-Early development. Automated review is not available yet.
+Foreground polling only. A human decides when to merge.
 `
 
 var errInvalidArguments = errors.New("invalid arguments")

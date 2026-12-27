@@ -200,3 +200,30 @@ func (t Tree) Inspect(ctx context.Context, baseline string) (Revision, error) {
 	rev := Revision{SHA: sha, Branch: branch}
 	return rev, t.verify(ctx, path, rev)
 }
+
+// ReviewPath validates the intended detached review directory without creating it.
+func (t Tree) ReviewPath(ctx context.Context, head string) (string, error) {
+	if t.Role != Review {
+		return "", errors.New("expected a review tree")
+	}
+	return t.path(ctx, Revision{SHA: head})
+}
+
+// Verify checks an existing tree without recreating a missing workspace.
+func (t Tree) Verify(ctx context.Context, path string, rev Revision) error {
+	expected, err := t.path(ctx, rev)
+	if err != nil || path != expected {
+		return errors.New("unexpected workspace location")
+	}
+	return t.verify(ctx, path, rev)
+}
+
+// Advances requires a new descendant of the previously verified commit.
+// A rewind or force-pushed unrelated branch must not count as a repair.
+func (t Tree) Advances(ctx context.Context, previous, next string) bool {
+	if t.Role != Coding || !validSHA(previous) || !validSHA(next) || previous == next {
+		return false
+	}
+	_, err := git(ctx, t.Repository, "merge-base", "--is-ancestor", previous, next)
+	return err == nil
+}

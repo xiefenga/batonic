@@ -13,7 +13,7 @@ import (
 
 func pollCommand() *cobra.Command {
 	var number int64
-	cmd := &cobra.Command{Use: "poll <path>", Short: "Run one implementation pass in a registered GitHub project",
+	cmd := &cobra.Command{Use: "poll <path>", Short: "Run one coding or review pass in a registered GitHub project",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) != 1 || cmd.Flags().Changed("issue") && number <= 0 {
 				return registrationFailure("Specify a registered checkout and an optional positive --issue number.")
@@ -22,7 +22,7 @@ func pollCommand() *cobra.Command {
 		},
 		RunE: func(cmd *cobra.Command, args []string) error { return pollProject(cmd, args[0], number) },
 	}
-	cmd.SetHelpTemplate("Usage:\n  batonic project poll <path> [--issue number]\n\nRun the configured Coder for eligible issues. This can push branches and open PRs. Use only trusted projects.\n\n{{.LocalFlags.FlagUsages}}")
+	cmd.SetHelpTemplate("Usage:\n  batonic project poll <path> [--issue number]\n\nRun one pass for eligible issues and tracked PRs. This can publish reviews, push branches and open PRs. Use only trusted projects.\n\n{{.LocalFlags.FlagUsages}}")
 	cmd.SetFlagErrorFunc(func(*cobra.Command, error) error {
 		return registrationFailure("Check flags with 'batonic project poll --help'.")
 	})
@@ -65,10 +65,7 @@ func pollProject(cmd *cobra.Command, path string, number int64) error {
 	results, err := daemon.Poll(ctx, db, p, home, cfg, number)
 	failed := false
 	for _, r := range results {
-		detail := r.Reason
-		if r.PullRequest > 0 {
-			detail = fmt.Sprintf("PR #%d", r.PullRequest)
-		}
+		detail := taskDetail(r)
 		if r.Phase == "Blocked" {
 			failed = true
 		}
@@ -80,7 +77,30 @@ func pollProject(cmd *cobra.Command, path string, number int64) error {
 		return registrationFailure("Polling failed. Check the registration, keychain, network and task state.")
 	}
 	if failed {
-		return registrationFailure("Implementation blocked. Inspect the issue, workspace and GitHub before further writes.")
+		return registrationFailure("Task blocked. Inspect the issue, workspace and GitHub before further writes.")
 	}
 	return nil
+}
+
+func taskDetail(r daemon.Result) string {
+	var parts []string
+	if r.PullRequest > 0 {
+		parts = append(parts, fmt.Sprintf("PR #%d", r.PullRequest))
+	}
+	if r.Reason != "" {
+		parts = append(parts, r.Reason)
+	}
+	if r.Verdict != "" {
+		parts = append(parts, "review="+r.Verdict)
+	}
+	if r.CI != "" {
+		parts = append(parts, "ci="+r.CI)
+	}
+	if r.OpenThreads > 0 {
+		parts = append(parts, fmt.Sprintf("open_threads=%d", r.OpenThreads))
+	}
+	if r.Rounds > 0 {
+		parts = append(parts, fmt.Sprintf("repairs=%d", r.Rounds))
+	}
+	return strings.Join(parts, " ")
 }

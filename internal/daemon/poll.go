@@ -25,20 +25,33 @@ type source interface {
 
 // Result contains only safe metadata for a single observed issue.
 type Result struct {
-	Issue, PullRequest int64
-	Phase, Reason      string
+	Issue, PullRequest               int64
+	Phase, Reason                    string
+	CI, Verdict, IssueState, Cleanup string
+	OpenThreads, Rounds              int
 }
 
 // Poll runs one explicit foreground pass. A nonzero number scopes the pass to
 // one issue, without relaxing any trigger checks.
 func Poll(ctx context.Context, db *store.Store, p store.Project, home string, cfg config.Settings, number int64) ([]Result, error) {
-	id, tokens, err := identity(p)
+	id, tokens, err := identity(p, github.Coder)
 	if err != nil {
 		return nil, err
 	}
 	d := dispatcher{db: db, p: p, cfg: cfg, github: tokens, home: home}
 	d.start = func(ctx context.Context, t store.Task) (coder, error) { return d.launch(ctx, t, id, tokens) }
-	return d.poll(ctx, number)
+	d.remote = tokens
+	d.follow = func(ctx context.Context, t store.Task, purpose, path string) (coder, error) {
+		if purpose == "review" {
+			reviewer, read, err := identity(p, github.Reviewer)
+			if err != nil {
+				return nil, err
+			}
+			return d.launchRun(ctx, t, reviewer, read, purpose, path)
+		}
+		return d.launchRun(ctx, t, id, tokens, purpose, path)
+	}
+	return d.pass(ctx, number)
 }
 
 type dispatcher struct {
@@ -48,6 +61,8 @@ type dispatcher struct {
 	github source
 	home   string
 	start  func(context.Context, store.Task) (coder, error)
+	remote tracking
+	follow func(context.Context, store.Task, string, string) (coder, error)
 }
 
 func (d dispatcher) poll(ctx context.Context, number int64) ([]Result, error) {
@@ -77,7 +92,9 @@ func (d dispatcher) poll(ctx context.Context, number int64) ([]Result, error) {
 	return results, nil
 }
 
-func result(t store.Task) Result { return Result{t.Issue, t.PullRequest, t.Phase, t.Reason} }
+func result(t store.Task) Result {
+	return Result{Issue: t.Issue, PullRequest: t.PullRequest, Phase: t.Phase, Reason: t.Reason, Rounds: t.RepairRounds}
+}
 
 func (d dispatcher) dispatch(ctx context.Context, i github.Issue) (Result, error) {
 	if !i.Eligible {
@@ -152,7 +169,7 @@ func (d dispatcher) tree(issue int64) workspace.Tree {
 // Replayed polls may observe late GitHub evidence. Never call the agent or
 // change Git state here, even if the previous run has no visible PR.
 func (d dispatcher) recheck(ctx context.Context, i github.Issue, t store.Task) (Result, error) {
-	if t.Phase != "Blocked" || t.Paused || t.Cancelled || t.Turns == 0 || t.CoderID != d.p.Coder.BotID ||
+	if t.PullRequest != 0 || t.Phase != "Blocked" || t.Paused || t.Cancelled || t.Turns == 0 || t.CoderID != d.p.Coder.BotID ||
 		(t.Reason != "ambiguous" && t.Reason != "uncertain") {
 		return result(t), nil
 	}

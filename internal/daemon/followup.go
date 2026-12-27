@@ -1,0 +1,254 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/xiefenga/batonic/internal/agent"
+	"github.com/xiefenga/batonic/internal/prompt"
+	"github.com/xiefenga/batonic/internal/store"
+	"github.com/xiefenga/batonic/internal/workflow"
+	"github.com/xiefenga/batonic/internal/workspace"
+)
+
+type followup struct {
+	purpose, name, path string
+	tree                workspace.Tree
+	prior               *agent.Reference
+	messages            prompt.Coding
+	failed              bool
+}
+
+func (d dispatcher) plan(ctx context.Context, t store.Task, action workflow.Action, failed bool) (followup, string) {
+	r := prompt.Revision{Repository: d.p.Repository, Issue: t.Issue, PullRequest: t.PullRequest, Branch: t.Branch, Target: t.Target, HeadSHA: t.HeadSHA, Round: t.RepairRounds + 1, CIFailed: failed}
+	f := followup{tree: d.tree(t.Issue), failed: failed}
+	var err error
+	var role agent.Role
+	if action == workflow.Repair {
+		role = agent.Coder
+		f.name, f.purpose, f.path = d.cfg.Coding.Agent, "repair", t.Workspace
+		f.messages, err = prompt.Repair(d.home, r)
+	} else {
+		role = agent.Reviewer
+		f.name, f.purpose = d.cfg.Review.Agent, "review"
+		f.tree.Role = workspace.Review
+		f.path, err = f.tree.ReviewPath(ctx, t.HeadSHA)
+		if err != nil {
+			return f, "workspace"
+		}
+		f.messages, err = prompt.Review(d.home, r)
+	}
+	if err != nil {
+		return f, "configuration"
+	}
+	saved, err := d.db.Session(ctx, t, string(role))
+	if err != nil {
+		return f, "session"
+	}
+	if role == agent.Reviewer && d.cfg.Review.Session == "fresh" {
+		return f, ""
+	}
+	if saved.ID == "" {
+		if role == agent.Coder || t.ReviewSHA != "" {
+			return f, "session"
+		}
+		return f, ""
+	}
+	if saved.Agent != f.name || saved.Workspace != f.path {
+		return f, "session"
+	}
+	f.prior = &agent.Reference{Agent: f.name, Role: role, Workspace: f.path, ID: saved.ID, Options: saved.Options}
+	return f, ""
+}
+
+func (d dispatcher) executeFollowup(ctx context.Context, t store.Task, action workflow.Action, failed bool) (store.Task, error) {
+	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
+	defer cancel()
+	f, reason := d.plan(ctx, t, action, failed)
+	if reason != "" {
+		return d.db.Transition(ctx, t, "Blocked", reason, "")
+	}
+	active, err := d.db.BeginRun(ctx, t, f.purpose, f.name, f.path)
+	if err != nil {
+		return store.Task{}, err
+	}
+	head, reason := d.runFollowup(ctx, &active, f)
+	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer stop()
+	if ctx.Err() != nil {
+		reason = "interrupted"
+	}
+	return d.db.EndRun(finish, active, head, reason)
+}
+
+func (f followup) prepare(ctx context.Context, t store.Task) bool {
+	rev := workspace.Revision{SHA: t.HeadSHA}
+	if f.purpose == "repair" {
+		rev.Branch = t.Branch
+	} else if t.ReviewSHA != "" && t.ReviewSHA != t.HeadSHA {
+		if err := f.tree.AdvanceReview(ctx, t.ReviewSHA, t.HeadSHA); err != nil {
+			return false
+		}
+	}
+	path, err := f.tree.Prepare(ctx, rev)
+	return err == nil && path == f.path
+}
+
+func stopReason(err error) string {
+	switch {
+	case errors.Is(err, agent.ErrAuthentication):
+		return "authentication"
+	case errors.Is(err, agent.ErrPermission), errors.Is(err, agent.ErrOptions):
+		return "permission"
+	default:
+		return "agent"
+	}
+}
+
+func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup) (head, reason string) {
+	if !f.prepare(ctx, *t) {
+		return "", "workspace"
+	}
+	server, err := d.follow(ctx, *t, f.purpose, f.path)
+	if err != nil {
+		return "", stopReason(err)
+	}
+	defer func() {
+		if server.Close() != nil {
+			reason = "interrupted"
+		}
+	}()
+	save := func(ctx context.Context, ref agent.Reference) error {
+		saved, err := d.db.SaveSession(ctx, *t, ref.ID, ref.Options)
+		if err == nil {
+			*t = saved
+		}
+		return err
+	}
+	ref, err := server.Open(ctx, f.prior, save)
+	if err != nil {
+		if f.prior != nil && stopReason(err) == "agent" {
+			return "", "session"
+		}
+		return "", stopReason(err)
+	}
+	if f.prior != nil {
+		if ref.ID != f.prior.ID || save(ctx, ref) != nil {
+			return "", "session"
+		}
+	}
+	for t.Turns < d.cfg.Execution.MaxTurns {
+		if received, why := d.beforeTurn(ctx, *t, f); received {
+			return t.HeadSHA, ""
+		} else if why != "" {
+			return "", why
+		}
+		text := f.messages.Initial
+		if t.Turns > 0 {
+			text = f.messages.Continue
+		}
+		started, err := d.db.StartTurn(ctx, *t)
+		if err != nil {
+			return "", "interrupted"
+		}
+		*t = started
+		turn, err := server.Prompt(ctx, text)
+		if err != nil {
+			return "", stopReason(err)
+		}
+		if turn.StopReason != "end_turn" {
+			return "", "interrupted"
+		}
+		if f.purpose == "repair" {
+			return d.verifyRepair(ctx, *t)
+		}
+		r, err := d.revision(ctx, *t)
+		if err != nil || r.Closed || r.Merged {
+			return "", "uncertain"
+		}
+		if r.HeadSHA != t.HeadSHA {
+			return "", "head_changed"
+		}
+		if r.BaseSHA != t.BaselineSHA {
+			return "", "base_changed"
+		}
+		if !f.clean(ctx, *t) {
+			return "", "workspace"
+		}
+		switch r.Verdict {
+		case "APPROVED", "CHANGES_REQUESTED":
+			return t.HeadSHA, ""
+		case "": // The next turn is allowed only after another observation.
+		default:
+			return "", "review_conflict"
+		}
+	}
+	return "", "review_missing"
+}
+
+func (f followup) clean(ctx context.Context, t store.Task) bool {
+	rev := workspace.Revision{SHA: t.HeadSHA}
+	if f.purpose == "repair" {
+		rev.Branch = t.Branch
+	}
+	return f.tree.Verify(ctx, f.path, rev) == nil
+}
+
+// Revalidate external facts after session initialization, before any prompt
+// can publish a review or spend a repair round.
+func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f followup) (bool, string) {
+	if !d.authorized(ctx, t) {
+		return false, "authorization"
+	}
+	r, err := d.revision(ctx, t)
+	if err != nil || r.Closed || r.Merged {
+		return false, "uncertain"
+	}
+	if r.HeadSHA != t.HeadSHA {
+		return false, "head_changed"
+	}
+	if r.BaseSHA != t.BaselineSHA {
+		return false, "base_changed"
+	}
+	if f.purpose == "review" {
+		if t.Turns > 0 && (r.Verdict == "APPROVED" || r.Verdict == "CHANGES_REQUESTED") && f.clean(ctx, t) {
+			return true, ""
+		}
+		if r.Verdict != "" {
+			return false, "review_conflict"
+		}
+	} else {
+		if r.Verdict != "APPROVED" && r.Verdict != "CHANGES_REQUESTED" {
+			return false, "review_missing"
+		}
+		if d.cfg.CI.Mode != "disabled" {
+			ci, err := d.remote.ObserveCI(ctx, d.p.Repository, t.HeadSHA)
+			if err != nil || ci.HeadSHA != t.HeadSHA || ci.State != t.CIState {
+				return false, "uncertain"
+			}
+		}
+		if !f.failed && r.Verdict != "CHANGES_REQUESTED" {
+			return false, "review_conflict"
+		}
+	}
+	if !f.clean(ctx, t) {
+		return false, "workspace"
+	}
+	return false, ""
+}
+
+func (d dispatcher) verifyRepair(ctx context.Context, t store.Task) (string, string) {
+	rev, err := d.tree(t.Issue).Inspect(ctx, t.BaselineSHA)
+	if err != nil || rev.Branch != t.Branch || !d.tree(t.Issue).Advances(ctx, t.HeadSHA, rev.SHA) {
+		return "", "repair_unverified"
+	}
+	r, err := d.revision(ctx, t)
+	if err != nil || r.Merged || r.Closed || r.HeadSHA != rev.SHA || r.BaseSHA != t.BaselineSHA {
+		return "", "repair_unverified"
+	}
+	if !d.authorized(ctx, t) {
+		return "", "authorization"
+	}
+	return rev.SHA, ""
+}
