@@ -20,7 +20,7 @@ Usage:
 Early development. Workflow execution is not available yet.
 `
 
-var errInvalidArguments = errors.New(usageHint)
+var errInvalidArguments = errors.New("invalid arguments")
 
 // Execute runs a fresh command tree with the supplied build version and streams.
 func Execute(args []string, version string, out, errOut io.Writer) error {
