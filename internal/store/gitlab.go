@@ -1,0 +1,106 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
+
+	"github.com/xiefenga/batonic/internal/credential"
+	"github.com/xiefenga/batonic/internal/platform/gitlab"
+)
+
+const gitLabSchema = `
+CREATE TABLE IF NOT EXISTS gitlab_bots (
+ project_id INTEGER PRIMARY KEY REFERENCES projects(id),
+ coder_id INTEGER NOT NULL CHECK(coder_id>0),
+ coder_login TEXT NOT NULL,
+ coder_email TEXT NOT NULL,
+ reviewer_id INTEGER NOT NULL CHECK(reviewer_id>0 AND reviewer_id<>coder_id),
+ reviewer_login TEXT NOT NULL,
+ reviewer_email TEXT NOT NULL,
+ credential_version TEXT NOT NULL
+) STRICT;
+PRAGMA user_version=4;`
+
+// GitLabProject stores both roles and a shared credential generation, never tokens.
+type GitLabProject struct {
+	ID                                     int64
+	Path, AuthorName, AuthorEmail, Version string
+	gitlab.Project
+	ProjectID, OwnerID int64
+	Coder, Reviewer    gitlab.Bot
+}
+
+// Token identifies the system credential for a registered role.
+func (p GitLabProject) Token(role string) credential.GitLabToken {
+	bot := p.Coder
+	if role == "Reviewer" {
+		bot = p.Reviewer
+	}
+	return credential.GitLabToken{Host: p.Host, ProjectID: p.ProjectID, OwnerID: p.OwnerID, BotID: bot.ID, Role: role, Version: p.Version}
+}
+
+// FindGitLab loads the current identities and credential generation.
+func (s *Store) FindGitLab(ctx context.Context, path string) (GitLabProject, error) {
+	return findGitLab(ctx, s.db, path)
+}
+
+func findGitLab(ctx context.Context, r reader, path string) (GitLabProject, error) {
+	var p GitLabProject
+	err := r.QueryRowContext(ctx, `SELECT p.id,p.path,p.host,p.repository,p.repository_id,p.owner_id,p.owner_login,p.author_name,p.author_email,
+ b.coder_id,b.coder_login,b.coder_email,b.reviewer_id,b.reviewer_login,b.reviewer_email,b.credential_version
+ FROM projects p JOIN gitlab_bots b ON p.id=b.project_id WHERE p.path=?`, path).Scan(&p.ID, &p.Path, &p.Host, &p.Repository, &p.ProjectID, &p.OwnerID, &p.Owner, &p.AuthorName, &p.AuthorEmail,
+		&p.Coder.ID, &p.Coder.Username, &p.Coder.Email, &p.Reviewer.ID, &p.Reviewer.Username, &p.Reviewer.Email, &p.Version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return GitLabProject{}, ErrNotFound
+	}
+	p.Coder.Name = p.Owner + " Batonic Coder"
+	p.Reviewer.Name = p.Owner + " Batonic Reviewer"
+	if err != nil || !p.valid() {
+		return GitLabProject{}, errors.New("invalid GitLab registration")
+	}
+	return p, nil
+}
+
+func (p GitLabProject) valid() bool {
+	return filepath.IsAbs(p.Path) && filepath.Clean(p.Path) == p.Path && p.AuthorName != "" && p.AuthorEmail != "" && p.Owner != "" && p.Repository != "" &&
+		gitlab.RepositoryPath(p.Host, p.Host+"/"+p.Repository+".git") == p.Repository && p.Token("Coder").Reference() != "" && p.Token("Reviewer").Reference() != "" &&
+		p.Coder.ID != p.Reviewer.ID && p.OwnerID != p.Coder.ID && p.OwnerID != p.Reviewer.ID && p.Coder.Username != "" && p.Reviewer.Username != "" && p.Coder.Username != p.Reviewer.Username && p.Coder.Email != "" && p.Reviewer.Email != "" &&
+		p.Coder.Name == p.Owner+" Batonic Coder" && p.Reviewer.Name == p.Owner+" Batonic Reviewer"
+}
+
+// RegisterGitLab atomically selects both staged credentials if the previous
+// generation and every identity still match.
+func (s *Store) RegisterGitLab(ctx context.Context, p GitLabProject, previous string) (int64, error) {
+	if !p.valid() || p.Version == previous {
+		return 0, errors.New("invalid GitLab binding")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if previous == "" && p.ID == 0 {
+		err = tx.QueryRowContext(ctx, `INSERT INTO projects(path,host,repository,repository_id,owner_id,owner_login,author_name,author_email)
+ VALUES(?,?,?,?,?,?,?,?) RETURNING id`, p.Path, p.Host, p.Repository, p.ProjectID, p.OwnerID, p.Owner, p.AuthorName, p.AuthorEmail).Scan(&p.ID)
+		if err == nil {
+			_, err = tx.ExecContext(ctx, `INSERT INTO gitlab_bots(project_id,coder_id,coder_login,coder_email,reviewer_id,reviewer_login,reviewer_email,credential_version)
+ VALUES(?,?,?,?,?,?,?,?)`, p.ID, p.Coder.ID, p.Coder.Username, p.Coder.Email, p.Reviewer.ID, p.Reviewer.Username, p.Reviewer.Email, p.Version)
+		}
+	} else {
+		current, e := findGitLab(ctx, tx, p.Path)
+		if e != nil || current.Version != previous {
+			return 0, errors.New("GitLab registration changed")
+		}
+		current.Version = p.Version
+		if current != p {
+			return 0, errors.New("GitLab identity changed")
+		}
+		_, err = tx.ExecContext(ctx, "UPDATE gitlab_bots SET credential_version=? WHERE project_id=?", p.Version, p.ID)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return p.ID, tx.Commit()
+}

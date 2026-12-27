@@ -16,6 +16,10 @@ type checkout struct {
 }
 
 func inspectCheckout(ctx context.Context, path string) (checkout, error) {
+	return inspectRemote(ctx, path, githubRepo, "GitHub")
+}
+
+func inspectRemote(ctx context.Context, path string, parse func(string) string, provider string) (checkout, error) {
 	if _, err := exec.LookPath("git"); err != nil {
 		return checkout{}, registrationFailure("Install Git and add it to PATH.")
 	}
@@ -54,10 +58,13 @@ func inspectCheckout(ctx context.Context, path string) (checkout, error) {
 	}
 	remote := git("remote")
 	if remote == "" || strings.HasPrefix(remote, "-") {
-		return checkout{}, registrationFailure("Configure exactly one GitHub remote.")
+		return checkout{}, registrationFailure("Configure exactly one " + provider + " remote.")
 	}
-	fetch := githubRepo(git("remote", "get-url", "--all", remote))
-	push := githubRepo(git("remote", "get-url", "--push", "--all", remote))
+	fetch := parse(git("remote", "get-url", "--all", remote))
+	push := parse(git("remote", "get-url", "--push", "--all", remote))
+	if provider == "GitLab" && (fetch == "" || fetch != push) {
+		return checkout{}, registrationFailure("Use matching credential-free GitLab HTTPS fetch and push URLs on the specified host.")
+	}
 	if fetch == "" || !strings.EqualFold(fetch, push) {
 		return checkout{}, registrationFailure("Use one matching GitHub.com fetch and push repository over HTTPS or SSH, without credentials.")
 	}

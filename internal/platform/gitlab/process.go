@@ -1,0 +1,111 @@
+package gitlab
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/xiefenga/batonic/internal/credential"
+)
+
+// ProcessEnv owns the private home for one role. Never log Env.
+type ProcessEnv struct {
+	Env []string
+	dir string
+}
+
+// String redacts credentials from diagnostics.
+func (p ProcessEnv) String() string { return "managed GitLab environment (redacted)" }
+
+// GoString redacts credentials from diagnostics.
+func (p ProcessEnv) GoString() string { return p.String() }
+
+// Close removes private tool state after the process tree exits.
+func (p *ProcessEnv) Close() error {
+	clear(p.Env)
+	return os.RemoveAll(p.dir)
+}
+
+// Start loads just this role's credential and checks its identity again before
+// constructing an isolated environment for Git HTTPS and glab.
+func (b Binding) Start(ctx context.Context, key credential.GitLabToken, name, email string, base []string) (*ProcessEnv, error) {
+	if key.Host != b.Host || key.ProjectID != b.ProjectID || key.OwnerID != b.OwnerID || key.Role != b.Role || key.BotID != b.Bot.ID {
+		return nil, errors.New("GitLab credential binding mismatch")
+	}
+	token, err := key.Get()
+	if err != nil {
+		return nil, err
+	}
+	current, warnings, err := b.Verify(ctx, b.Role, token)
+	if err != nil {
+		return nil, err
+	}
+	if current != b || len(warnings) != 0 {
+		return nil, errors.New("verify GitLab identity and default branch protection before starting a run")
+	}
+	return b.environment(token, name, email, base)
+}
+
+// Git runs shell credential helpers through its own shell, including on Windows.
+// Match the complete credential context and never interpolate tokens into argv.
+const credentialHelper = `!f() {
+ [ "$1" = get ] || exit 0
+ protocol= host= path= username=
+ while IFS='=' read -r key value; do
+   case "$key" in
+     protocol) protocol=$value ;;
+     host) host=$value ;;
+     path) path=$value ;;
+     username) username=$value ;;
+   esac
+ done
+ if [ "$protocol://$host" = "$GITLAB_URI" ] &&
+    { [ "$path" = "$BATONIC_REPOSITORY" ] || [ "$path" = "$BATONIC_REPOSITORY.git" ]; } &&
+    [ "${username:-$BATONIC_BOT_LOGIN}" = "$BATONIC_BOT_LOGIN" ] && [ -n "$GITLAB_TOKEN" ]; then
+   printf 'username=%s\npassword=%s\n' "$BATONIC_BOT_LOGIN" "$GITLAB_TOKEN"
+ else
+   echo quit=true
+ fi
+}; f`
+
+func (b Binding) environment(token, name, email string, base []string) (*ProcessEnv, error) {
+	if b.Role == "Coder" {
+		for _, value := range []string{name, email, b.Bot.Name, b.Bot.Email} {
+			if strings.TrimSpace(value) == "" || strings.ContainsAny(value, "<>\x00\r\n") {
+				return nil, errors.New("verify GitLab commit identities")
+			}
+		}
+	}
+	dir, err := os.MkdirTemp("", "batonic-gitlab-")
+	if err != nil {
+		return nil, err
+	}
+	var env []string
+	for _, item := range base {
+		k, _, _ := strings.Cut(item, "=")
+		switch strings.ToUpper(k) {
+		case "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR":
+			env = append(env, item)
+		}
+	}
+	env = append(env, "HOME="+dir, "USERPROFILE="+dir, "CURL_HOME="+dir, "XDG_CONFIG_HOME="+dir,
+		"GITLAB_HOST="+strings.TrimPrefix(b.Host, "https://"), "GITLAB_URI="+b.Host, "GITLAB_TOKEN="+token, "GLAB_CONFIG_DIR="+filepath.Join(dir, "glab"), "GLAB_PROMPT_DISABLED=1",
+		"BATONIC_BOT_LOGIN="+b.Bot.Username, "BATONIC_REPOSITORY="+b.Repository,
+		"GIT_CONFIG_GLOBAL="+filepath.Join(dir, "gitconfig"), "GIT_CONFIG_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL=https", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS="+filepath.Join(dir, "disabled"))
+	settings := [][2]string{
+		{"credential.helper", ""}, {"credential.useHttpPath", "true"}, {"credential.helper", credentialHelper},
+		{"http.extraHeader", ""}, {"http.followRedirects", "false"}, {"user.name", ""}, {"user.email", ""},
+	}
+	env = append(env, "GIT_CONFIG_COUNT="+strconv.Itoa(len(settings)))
+	for i, pair := range settings {
+		env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, pair[0]), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, pair[1]))
+	}
+	if b.Role == "Coder" {
+		env = append(env, "GIT_AUTHOR_NAME="+name, "GIT_AUTHOR_EMAIL="+email, "GIT_COMMITTER_NAME="+b.Bot.Name, "GIT_COMMITTER_EMAIL="+b.Bot.Email)
+	}
+	return &ProcessEnv{Env: env, dir: dir}, nil
+}
