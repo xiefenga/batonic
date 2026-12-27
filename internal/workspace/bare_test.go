@@ -45,7 +45,7 @@ func TestConcurrentProvision(t *testing.T) {
 }
 
 func TestRejectUnsafeStore(t *testing.T) {
-	for _, name := range []string{"foreign", "empty", "marker", "config", "HEAD", "alternates", "http-alternates", "symlink", "nested link", "nested checkout", "inside bare"} {
+	for _, name := range []string{"foreign", "empty", "marker", "config", "HEAD", "alternates", "http-alternates", "symlink", "nested link", "nested checkout", "inside bare", "damaged blob", "hard-linked blob"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			root := t.TempDir()
@@ -77,6 +77,9 @@ func TestRejectUnsafeStore(t *testing.T) {
 					t.Fatal(err)
 				}
 				switch name {
+				case "damaged blob", "hard-linked blob":
+					checkUnsafeBlob(t, tree, name == "hard-linked blob")
+					return
 				case "marker":
 					write(t, dir, "batonic", "foreign")
 				case "config":
@@ -117,5 +120,64 @@ func TestLegacyTree(t *testing.T) {
 	checkFile(t, path, "tracked", "original\n")
 	if !strings.Contains(command(t, legacy.Repository, "worktree", "list"), "coding") {
 		t.Fatal("removed original registration")
+	}
+}
+
+// Make the blob reachable through a tagged tree, even though this bare
+// repository has no branch yet. Only the damaged case should fail Git fsck.
+func checkUnsafeBlob(t *testing.T, tree Tree, linked bool) {
+	t.Helper()
+	checkout, rev := fixture(t)
+	dir := tree.Repository
+	sha := command(t, checkout.Repository, "rev-parse", "HEAD:tracked")
+	source := filepath.Join(checkout.Repository, ".git", "objects", sha[:2], sha[2:])
+	dest := filepath.Join(dir, "objects", sha[:2], sha[2:])
+	if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if linked {
+		if err := os.Link(source, dest); err != nil {
+			t.Skipf("hard links unavailable: %v", err)
+		}
+	} else {
+		// Store a different valid compressed object at the expected hash path.
+		other := command(t, checkout.Repository, "rev-parse", "HEAD:.gitignore")
+		data, err := os.ReadFile(filepath.Join(checkout.Repository, ".git", "objects", other[:2], other[2:]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dest, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	command(t, dir, "update-index", "--add", "--cacheinfo", "100644,"+sha+",tracked")
+	command(t, dir, "update-ref", "refs/tags/snapshot", command(t, dir, "write-tree"))
+	if linked {
+		command(t, dir, "fsck", "--full", "--no-dangling")
+	}
+	for _, path := range []string{source, dest} {
+		before, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			after, err := os.Stat(path)
+			if err != nil || !os.SameFile(before, after) {
+				t.Errorf("object removed or replaced: %s", path)
+				return
+			}
+			checkFile(t, filepath.Dir(path), filepath.Base(path), string(data))
+		}()
+	}
+	_, err := tree.FetchBaseline(t.Context(), rev.SHA, func(string, string) error {
+		t.Fatal("fetch reached an unsafe object store")
+		return nil
+	})
+	if err == nil {
+		t.Fatal("accepted unsafe object store")
 	}
 }

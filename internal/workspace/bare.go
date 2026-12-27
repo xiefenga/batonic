@@ -118,7 +118,9 @@ func (t Tree) validateStore(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if d.Type()&os.ModeSymlink != 0 || !d.IsDir() && !d.Type().IsRegular() {
+		// A writable root must not contain another checkout's files,
+		// even when their contents pass Git's integrity checks.
+		if !d.IsDir() && (!d.Type().IsRegular() || !singleLink(path)) {
 			return errors.New("unsafe file in managed repository")
 		}
 		parent := filepath.Dir(path)
@@ -151,7 +153,7 @@ func (t Tree) validateStore(ctx context.Context) error {
 	if err != nil || bare != "true" || !sameDir(path, dir) {
 		return errors.New("invalid managed bare repository")
 	}
-	_, err = git(ctx, dir, "fsck", "--connectivity-only", "--no-dangling")
+	_, err = git(ctx, dir, "fsck", "--full", "--no-dangling")
 	return err
 }
 
