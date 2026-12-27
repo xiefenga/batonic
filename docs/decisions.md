@@ -16,7 +16,7 @@ This document records the choices for the first release, their rationale and the
 
 ### M0 engineering decisions
 
-These choices guide the [M0 work](roadmap.md). The current CLI still uses only the standard library. Apache-2.0 is the selected license. Adding the license file is a separate M0 task.
+These choices guide the [M0 work](roadmap.md). The CLI uses Cobra. Batonic is licensed under [Apache-2.0](../LICENSE).
 
 | Area | Decision and rationale |
 |---|---|
