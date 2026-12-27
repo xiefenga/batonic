@@ -1,0 +1,79 @@
+# Batonic development roadmap
+
+[Home](../README.md) · [Requirements](requirements.md) · [Architecture](architecture.md) · [Decisions and validation](decisions.md) · [简体中文](zh/roadmap.md)
+
+**Current position — M0 in progress.** The CLI provides help and version commands. M1–M8 are planned. Standalone [integration experiments](decisions.md) inform the design. A milestone passes when Batonic itself meets its exit criteria.
+
+M1 and M2 can proceed in parallel after M0. M3 needs both. Run the first GitHub workflow in the foreground for one project. Add GitLab before scaling to a global daemon. Cover macOS, Windows and Linux throughout development.
+
+Use this roadmap for scope and acceptance. Break the active milestone into GitHub Issues with reproducible tests and link implementation PRs to them. Keep ticket status in GitHub. Future milestones can be refined as results arrive.
+
+## M0 · Engineering foundation
+
+- [x] Establish the Go module, CLI entry point, help and version tests, design documents and development conventions.
+- [ ] Select CLI and logging tools, agree on licensing and configure formatting, static checks and a three-OS GitHub Actions matrix.
+
+**Exit** — Build, test and display help and version on all three systems without external credentials.
+
+## M1 · ACP runtime
+
+- [ ] Start a configured ACP server, negotiate capabilities, drain stdio, handle exits and reap the process tree on timeout or cancellation.
+- [ ] Create sessions, retain exact IDs, implement `session/resume` and `session/load` with replay, and distinguish turn completion from task completion.
+- [ ] Validate Codex first, then Claude Code, Pi and Antigravity. Record versions, file edits, terminal calls, permission inheritance, extra requests, multi-turn behavior and interruptions per agent.
+
+**Exit** — Create A, exit, create B and restore A in a third process. Continue the original task. A missing ID or permission conflict must block safely. Record unsupported capabilities explicitly.
+
+## M2 · GitHub registration, identity and workspaces
+
+- [ ] Load global settings and permitted local overrides. Detect the Git remote, verify the owner, check dependencies and persist project registration in SQLite.
+- [ ] Guide Manifest registration, installation and repository selection. Register both Apps using `{username} Batonic {role}`. Store keys securely, scope and renew tokens, isolate Git and `gh`, and diagnose missing branch protections.
+- [ ] Prepare separate coding and review worktrees, reuse stable paths and preserve dirty workspaces. Test organization approval, installation reuse and a run spanning token expiry.
+- [ ] Reproduce [sandbox PR #4](decisions.md#private-sandbox-experiment) through Batonic. Check two commits with `git log --format=fuller` and `git blame`, then compare linked accounts, repository activity and the PR author.
+
+**Exit** — Verify human Git author, Coder bot committer, push and PR identities, email mapping, signing requirements, bot IDs, repository scope and Reviewer push rejection. Confirm protected targets reject bot writes and merges in a capable sandbox. Warn on unverifiable enforcement. Leave the user’s checkout intact.
+
+## M3 · GitHub issue to PR
+
+- [ ] Implement Project, Task and Run persistence, pure workflow decisions, pending actions and per-issue deduplication.
+- [ ] Poll issues, verify owner, `batonic::implement` and actor permissions, then report skipped work with reasons.
+- [ ] Render built-in or global coding prompts. Start a real Coder, save the session before prompting and bound continuation turns. Discover one PR using closing references, author, branches and SHA.
+
+**Exit** — Ten polls of one authorized issue produce one task and one tested PR. Verify default and non-default targets. Ambiguous results pause without duplicate writes.
+
+## M4 · GitHub review and repair
+
+- [ ] Run the Reviewer at the exact SHA. Check numeric identity, formal verdicts, stale and dismissed reviews. Display remaining thread requirements independently.
+- [ ] Track Checks, statuses and Actions concurrently. Implement `auto`, `required` and `disabled`. Test delayed creation, absent CI, code failures and infrastructure errors.
+- [ ] Add review and repair prompts. Resume the original Coder, verify a new head, support `resume` and `fresh` re-reviews and cap automatic repairs at three by default.
+
+**Exit** — A real agent handles simultaneous review and CI failures in one repair. Verify re-approval, human merge, issue state and safe cleanup. Start internal GitHub trials after this gate.
+
+## M5 · GitLab integration
+
+- [ ] Use `{username} Batonic {role}` for display names. Test human authorship, bot commits, blame, push rules and the Coder bot’s push, MR and reply identities on GitLab.
+- [ ] Implement GitLab REST polling, project bot setup, credential rotation, isolated `glab` and Git HTTPS identities.
+- [ ] Map MR closing links, discussions, supported change requests, current approvals and pipelines to the same workflow. Verify stale approvals and merged results pipelines.
+
+**Exit** — Complete a real issue, MR, blocking discussion, repair, re-review and human merge. Test with and without CI. Report deployment-specific limitations and rerun GitHub scenarios.
+
+## M6 · Global daemon and scheduling
+
+- [ ] Enforce one daemon per user. Load registered projects, poll independently, serialize each task and schedule fairly within global and project limits.
+- [ ] Provide user-only local IPC, project enablement, task inspection, status and graceful shutdown. Use Unix domain sockets on macOS and Linux and named pipes on Windows.
+
+**Exit** — With limits of four global and two per project, verify both caps across three mixed-platform projects. Waiting releases slots and a failed project leaves others running.
+
+## M7 · Reliability and recovery
+
+- [ ] Reconcile live processes, worktrees, exact sessions and remote effects after crashes, sleep or network loss. Separate retries from repair rounds.
+- [ ] Define behavior for reassignment, label removal, reopening, unexpected pushes, conflicts, rate limits and expired credentials.
+- [ ] Support pause, resume, cancellation, run history, blocking diagnostics, configuration reload and redacted log retention.
+
+**Exit** — Inject crashes around claim, coding, push, PR/MR creation, review, CI, repair and merge. Recovery preserves changes, avoids duplicate work and blocks on uncertainty.
+
+## M8 · Distribution and first release
+
+- [ ] Verify background service setup, IPC, system credentials, paths with spaces, process cleanup and restart recovery on each OS.
+- [ ] Package supported architectures, test installation and upgrades, and publish setup, security, troubleshooting and agent compatibility guidance.
+
+**Exit** — Run the [acceptance scenarios](requirements.md) across both platforms on macOS, Windows and Linux. Record verified versions and any limitations before publishing.

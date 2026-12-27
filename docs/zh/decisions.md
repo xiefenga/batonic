@@ -1,0 +1,135 @@
+# 技术选型与验证
+
+[项目首页](../../README.md) · [需求与验收标准](requirements.md) · [架构设计](architecture.md) · [开发路线图](roadmap.md) · [English](../decisions.md)
+
+本文记录首版已选方案、选择依据和验证边界。仓库目前只有 Go CLI 骨架和测试。下述实验在独立环境执行，不能据此认定 Batonic 已经实现对应能力。
+
+## 1. 一个本机 Daemon 管理多个项目
+
+| 决策 | 理由与代价 |
+|---|---|
+| Go 单二进制，CLI 与 Daemon 共用程序 | 主要工作是轮询、进程管理、并发控制和协议通信。用户另行提供 Git、glab、ACP Server 与凭据 |
+| 模块化单体，进程内事件调度 | 同一用户的项目共享并发限制。首版无需消息队列、独立控制服务或公网 Webhook |
+| SQLite | 持久化项目注册、任务进度、会话引用和执行记录。单机恢复直接，跨机器互斥需要另行设计 |
+| GitHub / GitLab 出站轮询 | 适用于本地开发机，休眠或断网后可以补查。代价是发现延迟和 API 用量 |
+| macOS、Windows、Linux 同为首版目标 | 核心业务逻辑共享，分别验收后台运行、IPC、凭据存储、路径和子进程树回收 |
+
+Go 模块当前仅使用标准库。SQLite 驱动、CLI 库、系统凭据库及各平台服务安装方式仍需在实现时验证。首版可以先以前台 Daemon 完成闭环。
+
+## 2. 固定流程，按外部事件推进
+
+首版只实现 Issue → 编码 → PR/MR → 审查与可选 CI → 原会话返修 → 人工合并。流程转换写在 Go 中。配置可改变 Agent、复审策略和限制，不能新增节点或选择另一条工作流。
+
+Issue 在编码、等待 CI、返修和等待人工合并期间都可能保持开放。Batonic 因此用 Task 记录阶段，每次用当前版本的外部事实推进。用表驱动测试覆盖重复、迟到、乱序以及恢复后重新观察到的事件。不要求永久存储所有事件或引入工作流 DSL。
+
+### 从 Symphony 借鉴什么
+
+[Symphony 规范](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/SPEC.md#L46-L70) 提供了工单轮询、派发前复核、有限连续 Turn、异常退避与工作区管理的参考。Batonic 需要跨角色管理指定会话，核对当前 PR/MR 的审批和 CI，并在等待期间停止派发编码任务。
+
+在所研究的固定版本中，[AgentRunner](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/agent_runner.ex) 可在一次运行内复用线程，[协议实现](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/codex/app_server.ex) 在新派发时创建线程。此前在 macOS arm64 上用模拟 GitLab 和 Codex 端点运行首次派发、自动再派发与重启后派发，每次最多两轮，观察到 3 次 thread/start、6 次 turn/start、0 次 thread/resume。该实验只说明此版本和测试路径的表现。Batonic 选择自有调度器并显式持久化恢复所需的身份。
+
+## 3. 使用 ACP v1 接入 Coding Agent
+
+首版使用 [Agent Client Protocol](https://agentclientprotocol.com/protocol/v1/overview) 的 JSON-RPC stdio 传输，Go 客户端选用 [coder/acp-go-sdk](https://github.com/coder/acp-go-sdk)。用户在本机注册 ACP Server 命令。Codex、Claude Code 等可以通过现有适配器接入，OpenCode 等可直接提供 ACP Server。
+
+首批验证 Codex、Claude Code、Pi 和 Antigravity，优先用 Codex 跑通。下表保留历史实验范围。
+
+原生接口能更早提供专属功能，例如 Codex App Server 的结构化输出和详细权限控制。Batonic 只需协调执行生命周期，并通过平台 API 核验结果，首版不为每种 Agent 再维护原生客户端。代价是增加部分适配器依赖，需要验证具体版本的能力和错误语义。
+
+- [会话恢复](https://agentclientprotocol.com/protocol/v1/session-setup)优先使用不回放历史的 `session/resume`，兼容 `session/load`。Coder 和默认复审角色必须支持至少一种精确恢复方式。只用 `fresh` 的 Reviewer 可不要求恢复能力。
+- [回合结束](https://agentclientprotocol.com/protocol/v1/prompt-turn)只说明 Agent 停止处理当前 Prompt。按外部事实决定完成、等待、继续或阻塞，不要求固定业务输出。
+- [会话配置选项](https://agentclientprotocol.com/protocol/v1/session-config-options)由不同 Agent 暴露。默认继承实际设置，支持用户全局显式覆盖。遇到[权限请求](https://agentclientprotocol.com/protocol/v1/tool-calls)不统一自动批准。
+- 同一角色的复审默认复用会话以保留问题背景。需要独立重新检查时可选 `fresh`。无论是否复用，Reviewer 都要重新核对当前提交，不能继承 Coder 的对话。
+
+### 已有实验及限制
+
+在 macOS arm64 上用真实 Agent 进程与本地模拟模型做 ACP v1 实验。先建立 A 会话并退出，再创建干扰会话 B，第三个进程按 A 的 ID 恢复。检查发给模拟模型的下一轮请求，确认包含 A 的提问和回答且不含 B 的标记。下表记录当时版本，不能当作跨平台兼容性承诺。
+
+| 接入端 | 实验版本 | 已确认 |
+|---|---|---|
+| [Codex ACP](https://github.com/agentclientprotocol/codex-acp) | 2.18.0，Codex CLI 0.180.0 | resume、load 跨进程恢复，无效 ID 报错，生成中取消 |
+| [Claude Agent ACP](https://github.com/agentclientprotocol/claude-agent-acp) | 0.120.1，Agent SDK 0.3.355 | 同上 |
+| [OpenCode](https://opencode.ai/docs/acp/) | 1.19.6 | 同上。无效 ID 的错误码与前两者不同 |
+| [Pi ACP](https://github.com/svkozak/pi-acp) | 0.0.36，Pi 1.11.0 | load 跨进程恢复，发布版握手未声明 resume |
+| [Antigravity](https://antigravity.google/docs/ide/extensions/acp/) | 1.6.4 | 握手声明 load 和 resume |
+| [Grok Build](https://docs.grok.com/build/cli/headless-scripting) | 1.0.121 | 握手声明 load 和 resume，特定会话类型有限制 |
+| [Cursor CLI](https://zed.dev/acp/agent/cursor) | 2026.12.23 | 握手声明 load，未声明 resume |
+
+Go SDK v0.20.0 根包测试通过。上述跨进程探针直接使用 JSON-RPC，仍需验证 Go 客户端、真实模型、压缩后的长会话、真实工具操作与进程异常退出。
+
+权限实验使用独立临时配置。[Codex ACP](https://github.com/agentclientprotocol/codex-acp/blob/main/docs/permissions.md) 与 Claude Agent ACP 的新会话能读取原生权限设置。修改默认值后，旧会话分别保留了 `read-only` 与 `acceptEdits`，新会话采用变更后的配置。OpenCode 的 `mode` 可指 `build` 或 `plan`。这些测试核对了会话报告的选项，尚未证明操作系统权限隔离或所有工具都能无人值守执行。
+
+## 4. GitHub 身份与审查核验
+
+### 选型
+
+先跑通 GitHub，首版发布前让 GitLab 覆盖相同核心流程。Daemon 直接读取 GitHub REST 和 GraphQL，Agent 使用 Git、`gh` 和 `gh api`。[开发者持有的两个 App](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation) 提供独立身份，无需托管签名服务。禁止在二进制中分发共享私钥。两个代表同一用户的令牌无法实现独立审批。
+
+每位开发者使用两个 App，按 `{username} Batonic {role}` 命名。可复用已有授权，每个仓库仍需核验。[私有 App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/making-a-github-app-public-or-private) 只能安装到所属账号，注册时需提示组织策略和管理员审批要求。
+
+### 私有沙箱实验
+
+2026-12-27，在一个个人私有仓库中通过独立脚本、Git HTTPS、`gh` 2.108.0 和真实 GitHub API 实验。两个私有 App 均只安装到该仓库。实验验证了平台行为，未运行 Batonic Daemon 或自主编码 Agent。三个 PR 均保持开放。两个 App 沿用原实验名称。
+
+PR #2 的 Git 作者和提交者均为本人，PR #3 两者均为 Coder Bot。**PR #4 验证了选定的方案 C**，分别使用 Owner 和 Coder Bot 各自的 GitHub noreply 邮箱。前两种组合仅用于对照，不提供相应的配置选项。
+
+| 验证项 | 实际观察 | 设计结论 |
+|---|---|---|
+| [App Manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest) | 本机回调成功交换 App 凭据。仅传 `hook_attributes.active: false` 时提示缺少 URL，省略 `hook_attributes` 后成功 | 省略 Webhook 配置。创建和安装分开确认，可能需要二次验证。引导用户将默认的全部仓库改为指定仓库 |
+| [身份认证](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app) | App JWT 传入 `GH_TOKEN` 返回 401，HTTP Bearer 成功。两个安装均成功签发限定沙箱的一小时令牌，主动撤销后访问返回 401 | 通过 HTTP 交换 JWT，向 `gh` 提供安装令牌，Git HTTPS 使用隔离的 `GIT_ASKPASS`，保留必要代理设置 |
+| Issue #1 | App 读到负责人、触发标签、时间线操作者和仓库权限。PR #3 的 `Closes #1` 建立了 `closingIssuesReferences` 关联 | 分别核验指派与加标签权限。依赖关闭关键词前检查[目标分支规则](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue) |
+| 本人 PR #2 | 作者自审返回 422。Reviewer App 批准 `4977cf7` 后，推送 `bc3def9` 仍保留旧批准，随后 Bot 单独批准新版本 | 每次都要核对审查提交与当前 Head SHA |
+| 双 App PR #3 | Coder 克隆、提交、推送并创建 PR。Reviewer 在 `c2f492c` 发起行级讨论并请求修改。Coder 推送 `b4d36b1` 并回复。Reviewer 批准新版本 | 提交[原生 Review](https://docs.github.com/en/rest/pulls/reviews) 时指定 `commit_id`，按正式结论决定返修 |
+| [GraphQL 核验](https://docs.github.com/en/graphql/reference/pulls) | 两个已批准 PR 的 `reviewDecision` 均为 null。REST 与 GraphQL 的登录名相差 `[bot]` 后缀，数字 ID 一致 | 用 REST 用户 ID 与 GraphQL Bot 的 `databaseId` 匹配。整体结论为空时仍需读有效 Review |
+| 解决讨论 | 已过时的讨论在批准后仍开放。Reviewer 看到 `viewerCanResolve: false`，实际操作返回 `FORBIDDEN`。Coder 在复审通过后成功解决 | 保持 Reviewer 代码只读，单独显示仓库剩余要求。讨论本身不触发新 Run |
+| CI | PR #2 和 #3 的四次 Actions 均成功，Coder 通过 `gh run view --log` 读取 Job 日志 | 样例只验证事件触发与身份，仍需真实失败任务验证错误分类 |
+| PR #4 · Git | `git log --format=fuller` 显示 `66f9fec` 和 `82221f4` 的作者均为本人，提交者均为 Coder Bot。第二次提交仅修改 `attribution.txt` 的第二行。默认 `git blame` 显示两行分别来自两次提交，作者均为 Owner | 返修沿用相同的署名规则 |
+| PR #4 · GitHub | PR 提交列表用两个头像分别标识 Owner（authored）和 Coder Bot（committed）。REST 正确关联两个账号，GraphQL Blame 返回的每行作者和提交者也一致 | 单独核验平台账号映射，不能只看 Git 中的姓名 |
+| PR #4 · 平台操作 | 仓库活动记录确认 Coder Bot 在 `66f9fec` 创建分支，随后推送 `82221f4`。同一 Bot 创建了 PR，CI 通过 | 独立核验实际操作者，不能只看提交者字段 |
+
+PR #4 的两次提交均为 `unsigned`。本次仅验证了这组邮箱的账号关联。GitHub Verified 标记、强制签名要求、个人贡献图统计和 GitLab Push Rules 仍未验证。
+
+### 权限边界
+
+两个 App 均可读取元数据、Issue、Checks、提交状态和 Actions，可读写 Pull Request。Coder 拥有 `Contents: write`。Reviewer 仅有 `Contents: read`，Git 推送预检返回 403。实验无需管理权限或工作流文件编辑权限。
+
+[合并接口](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request) 同样接受 Contents 写权限。当前私有仓库套餐访问 [Rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets) 返回 403。仅允许人类合并的强制约束，以及 App 批准是否计入必需审批均未验证。还需单独验证受保护分支、组织安装、跨仓库复用和长时间 Agent 运行中的令牌续期。
+
+## 5. GitLab 原生协作，Batonic 最小核验
+
+### 每人每项目两个 Bot
+
+使用 [Project Access Token](https://docs.gitlab.com/user/project/settings/project_access_tokens/) 创建两个身份，显示名格式为 `{username} Batonic {role}`。用实际用户 ID 区分角色。同一账号的两个个人令牌无法提供这种身份分离。首版人工合并，无需 Merge Bot。
+
+| 身份 | 建议起始角色与 Scope | 注册时应检查 |
+|---|---|---|
+| Coder | Developer，`api`、`write_repository` | 项目读取、开发分支推送、创建 MR 和回复讨论 |
+| Reviewer | Developer，`api`、`read_repository` | 阅读代码、行级讨论、解决讨论与正式审批资格 |
+
+这是待实测的权限组合。GitLab.com 的项目令牌受订阅等级限制，自托管实例还可能有组织策略。注册时应明确报告缺少的能力，不能静默回落到个人账号。轮换令牌后核对 Bot 身份。
+
+[`api` Scope](https://docs.gitlab.com/security/tokens/access_token_scopes/) 授予较广的 API 权限。仅省略 Reviewer 的 Git 写 Scope 无法保证其不能通过 API 写代码。应结合[分支保护](https://docs.gitlab.com/user/project/repository/branches/protected/)、独立环境和原生 Agent 权限限制操作。目标分支不得允许 Bot 直接推送或合并。
+
+### Agent 用 glab，Daemon 用 REST
+
+Agent 使用 [glab](https://docs.gitlab.com/cli/) 读取需求、创建 MR、[发表和回复行级评论](https://docs.gitlab.com/cli/mr/note/create/)、[查看 CI 日志](https://docs.gitlab.com/cli/ci/trace/)并[按 SHA 审批](https://docs.gitlab.com/cli/mr/approve/)。高级命令不足时可用 `glab api`。首版不要求所有 Agent 支持 MCP，也不自建一套评论和代码管理工具。
+
+本机用 glab 1.141.0 对模拟 GitLab API 并发运行两个进程，通过独立的 `GITLAB_HOST`、`GITLAB_TOKEN` 和 `GLAB_CONFIG_DIR` 分别得到预期身份。真实项目仍须核验 Git HTTPS 推送身份、权限边界和 Agent 环境继承。Daemon 直接查 REST，避免依赖 CLI 输出文案。
+
+| 目的 | 核验依据与限制 |
+|---|---|
+| 任务路由 | 核对实例、项目、Owner ID、派单权限与标签。人类仍是 Assignee |
+| MR 发现 | [Issue 的 closed_by](https://docs.gitlab.com/api/issues/#list-all-merge-requests-that-close-an-issue-on-merge) 与 [MR 的 closes_issues](https://docs.gitlab.com/api/merge_requests/#list-issues-that-close-on-merge) 表达关闭关联。普通引用只能辅助查找 |
+| 返修信号 | [Discussion](https://docs.gitlab.com/api/discussions/) 记录具体问题。[Request Changes](https://docs.gitlab.com/user/project/merge_requests/reviews/#prevent-merge-when-you-request-changes) 受版本、权限和许可证影响，仅作增强 |
+| 审查通过 | [审批 API](https://docs.gitlab.com/api/merge_request_approvals/) 支持批准时校验 SHA。整体 approved 可能在没有任何审批者时为真，旧批准也可能保留。须核对指定 Bot 与本轮版本 |
+| 合并收尾 | [GitLab 自动关闭规则](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)依赖默认分支、配置与权限。分别核对 MR 和 Issue 的最终状态 |
+
+## 6. 工作区与配置
+
+[Git worktree](https://git-scm.com/docs/git-worktree) 允许在独立目录检出基线和被审提交。Batonic 负责准备和清理，Agent 根据项目约定决定开发分支和提交方式。worktree 共享部分 Git 元数据，不提供执行不可信代码所需的安全隔离。
+
+项目注册写 SQLite。全局 YAML 管理用户偏好，本机项目 YAML 只保存允许的差异。**Prompt 只允许内置模板和用户全局定制**，同一开发者跨项目复用。团队研发规范继续留在原仓库。具体布局与字段见[架构设计](architecture.md)。
+
+## 7. 实施与待验证事项
+
+阶段顺序与验收条件见 [M0–M8 路线图](roadmap.md)。发布前还需明确各平台的派单授权证据、CI 自动识别等待窗口、改派和重开策略，以及各操作系统的服务安装方式和凭据后端。

@@ -1,0 +1,258 @@
+# Batonic 架构设计
+
+[项目首页](../../README.md) · [需求与验收标准](requirements.md) · [技术选型与验证](decisions.md) · [开发路线图](roadmap.md) · [English](../architecture.md)
+
+本文描述首版目标架构。下文的配置字段、文件布局和事件名用于指导实现，当前 CLI 尚未加载这些配置。
+
+## 运行模型
+
+一个 Go 二进制提供 CLI 和本机 Daemon。每个用户运行一个 Daemon，统一管理所有注册项目、并发名额和子进程。任务以 Project 为配置单位，以 Task 为调度单位。首版用 Go 实现一条固定的 Issue 研发流程，配置只调整流程行为。
+
+```mermaid
+flowchart TB
+    CLI[CLI] -->|本机 IPC| Projects[项目管理与任务控制]
+    subgraph Daemon[Batonic Daemon]
+        Projects --> Events[事件分发]
+        Projects -->|启用项目| Source[平台适配器]
+        Source -->|状态变化| Events
+        Events --> Workflow[固定工作流决策]
+        Workflow -->|状态与待执行动作| DB[(SQLite)]
+        DB --> Scheduler[调度器]
+        Scheduler --> Workspace[工作区管理]
+        Scheduler --> Runtime[ACP Runtime]
+        Scheduler -->|核验请求| Source
+        Runtime -->|执行事件| Events
+        Workspace -->|工作区事件| Events
+    end
+    Source <-->|REST 和 GraphQL| GH[GitHub]
+    Source <-->|REST| GL[GitLab]
+    Runtime -->|stdio| C[Coder]
+    Runtime -->|stdio| R[Reviewer]
+    C <-->|Git 和 gh| GH
+    C <-->|Git 和 glab| GL
+    R <-->|gh| GH
+    R <-->|glab| GL
+```
+
+| 模块 | 职责 |
+|---|---|
+| CLI 与项目管理 | 注册、启停、加载配置、检查依赖与身份、查询进度、提交控制请求 |
+| 平台适配器 | 分开轮询新 Issue 与进行中的任务，将平台快照变化转为事件并核验结果 |
+| 事件分发与工作流 | 对同一 Task 串行处理。决策只接收状态、已取得的事实与事件，返回新状态、动作和原因 |
+| 调度器 | 唯一派发入口。按全局和项目限制启动 Run，处理超时、退避、暂停与取消 |
+| 工作区管理 | 准备、复用、检查和清理受管 worktree |
+| ACP Runtime | 启动 Agent，协商能力，创建或恢复会话，处理 Turn、权限请求与进程退出 |
+| SQLite | 保存关联、当前进度、执行记录及恢复所需的少量技术状态 |
+
+Daemon 支持前台运行。本机 IPC 拟在 macOS、Linux 使用 Unix Domain Socket，在 Windows 使用 Named Pipe，限当前用户访问。后台服务注册与进程树回收由各平台实现。
+
+## 平台边界
+
+调度器保留在 `internal/daemon` 内，由 Daemon 协调轮询、并发名额、持久化和动作派发。`internal/workflow` 只做纯决策。`internal/platform/github` 和 `internal/platform/gitlab` 将各平台原生信号转换成决策所需的事实。内部统一称为 `PullRequest`（下文简称 PR），对用户展示时保留 GitLab 的 MR 术语。审批与 CI 保留平台差异。Daemon 直接查询 API，Agent 使用 Git 与对应平台 CLI 协作。
+
+## 领域模型与数据归属
+
+```text
+Project（平台 + 实例 + 仓库 ID + 本地仓库）
+└── Task #42 (一个 Issue、一个主要 PR)
+    ├── Run 1  首次编码   Coder A       Turn 1, Turn 2
+    ├── Run 2  初审       Reviewer B    审查 SHA 1
+    ├── Run 3  返修       Coder A       产生 SHA 2
+    └── Run 4  复审       Reviewer B    审查 SHA 2（fresh 时为 C）
+```
+
+| 核心实体 | 需要保存的信息 |
+|---|---|
+| Project | 本地 ID、路径、启用状态、平台、实例、仓库 ID、Owner 与角色用户 ID、安装绑定及凭据引用 |
+| Task | Project、Issue 编号、已登记的 Coder Bot 用户 ID、主要 PR 的项目与编号、分支、工作区、阶段、控制标记、Head SHA、两个角色的会话引用、返修数、阻塞原因、配置版本 |
+| Run | Task、角色与执行目的、Agent、会话 ID、目标 SHA、起止时间、执行状态、Turn 数、重试信息、停止原因及最小核验结果 |
+
+- **Session** 是 Agent 持有的原生对话。保存对应 Agent、运行环境、工作目录与精确 ID。同一 Session 可以跨多个 Run 和进程。
+- **Turn** 是一次 ACP `session/prompt` 到停止响应的交互，内部可以发生多次模型请求和工具调用。一次 Run 可以包含多个 Turn。
+- **Review** 是 Reviewer 的一次 Run。验证进度由 Task 的当前 SHA、Run 结果和平台现状共同决定。Session、Review、Verification、Discussion 不单独建领域实体。
+- **数据边界**：平台持有 Issue、PR、评论、审批及 CI 日志，Git 持有代码与提交，Agent 持有对话。Batonic 不复制这些正文。可按需读取 ID、状态、版本及关联关系。权限错误等运行诊断只保留脱敏摘要。
+
+## 事件与状态转换
+
+例如 `issue.ready`、`pr.head_changed`、`run.completed`、`ci.completed`、`pr.merged` 和 CLI 控制请求都会触发决策。事件表示已经观察到的事实，动作表示准备执行的操作。决策函数不直接请求平台、启动进程或操作数据库。
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending
+    Pending --> Coding: 获得执行名额
+    Coding --> Reviewing: 已核验 PR 与新提交
+    Reviewing --> Coding: 需要返修且未超限
+    Reviewing --> AwaitingMerge: 当前版本通过
+    AwaitingMerge --> Reviewing: 已确认的新版本
+    AwaitingMerge --> Done: 确认 MR 已合并
+    Pending --> Blocked: 无法确认执行条件
+    Coding --> Blocked: 需要人工处理
+    Reviewing --> Blocked: 信号冲突或超限
+    AwaitingMerge --> Blocked: 意外变更或未合并关闭
+    Blocked --> Pending: 人工恢复后重新核对
+    Blocked --> Coding: 可继续原编码工作
+    Blocked --> Reviewing: 可继续验证
+    Blocked --> AwaitingMerge: 已核验通过
+    Done --> [*]
+```
+
+图中展示常规路径。恢复时以最新事实决定阶段，即使本地仍在编码或审查，已合并的 PR 也不能再派发返修。暂停、取消独立于阶段，优先于自动执行。等待远端结果、等待合并或阻塞期间释放执行名额。
+
+### 领取、隔离与 PR 发现
+
+1. 轮询启用项目的开放 Issue。核对 Owner、触发标签以及指派和加标签者的权限。GitHub 通过时间线事件和仓库权限交叉核对。归属或授权不明时跳过。按平台、实例、仓库 ID 和 Issue 编号去重，已有 PR 独立跟踪。
+2. Batonic 获取可信基线，在独立目录创建 detached worktree。Coder 阅读 Issue 和项目规范，自行选择允许的目标分支、建立开发分支并完成提交和推送。Batonic 不切换用户分支，不代做 commit、push、rebase 或 merge。
+3. Coder 用 `gh` 或 `glab` 创建 PR，优先使用 `Closes #42` 等原生关闭关联。GitHub 查询 `closingIssuesReferences`，目标为非默认分支时关键词不会创建关联，需交叉核对 Issue 引用和工作区分支。GitLab 核对 `closed_by` 与 `closes_issues`，用 `related_merge_requests` 辅助查找。仓库、PR/MR 作者对应的 Coder Bot 用户 ID、源分支和目标分支必须唯一匹配。
+4. PR 创建结果不明时先查远端，避免重复创建。返修复用原工作区和 PR。每轮审查使用与 Coder 分离、指向被审 SHA 的干净工作区。恢复 Reviewer 时保持其工作目录稳定。
+5. 合并后核对 Issue 的实际状态。仅清理归属确定且无未保存改动的受管工作区。取消、冲突、清理失败或发现未提交内容时保留现场。
+
+### 审查与 CI 如何汇合
+
+检测到新的 Head SHA 后，使先前的核验结果失效，分别安排 Reviewer Run 和可选的流水线检查。任一路径更新都重新计算下一步。无需让一个进程一直等待另一个进程。
+
+| 核验对象 | 读取的事实及判定 |
+|---|---|
+| 版本 | Run 绑定目标 SHA。审批前后复核 PR、目标分支与最新差异。A 的迟到结果不能推进 B |
+| GitHub 审查 | 使用 `gh api` 指定 `commit_id` 提交原生 Review。按 Reviewer 数字 ID 和当前 Head SHA 核对最近有效的正式结论。`APPROVED` 通过，`CHANGES_REQUESTED` 返修。普通评论和待提交审查不提供结论，撤销或歧义时重新核验。不能用 `reviewDecision` 或讨论状态推断结论 |
+| GitHub 讨论 | Reviewer 批准前复核修复。有权限的角色可在批准后解决讨论。单独提示仓库剩余合并条件，不为解决讨论单独启动 Run |
+| GitLab 审批 | 使用 `glab mr approve --sha` 并核对 `approvals.approved_by` 中指定 Bot 的批准。不能只看整体 `approved` |
+| GitLab 旧批准 | 开始新一轮审查前检查遗留批准。必要时由 Reviewer 撤销自己的旧批准并核验，无法证明属于本轮时阻塞 |
+| GitLab 返修 | 查 Reviewer 的尚未解决的阻塞讨论及可用的 `requested_changes`。普通建议不触发返修，明确批准与阻塞信号冲突时暂停 |
+| CI | 跟踪 GitHub Checks、提交状态和 Actions 或 GitLab 流水线。只采信能对应当前变更的流水线。合并结果流水线需核对关联的源提交。区分尚未创建、已跳过、代码失败和基础设施异常 |
+| 合并 | 通过后等待人类操作，继续跟踪 PR。合并后记录 Issue 是否已关闭，不为补关单而擅自修改 Issue |
+
+适用检查结束后，按[需求中的决策表](requirements.md)至多派发一次返修。Coder 自行查询未解决的讨论和失败 Job。技术错误、重复事件与历史回放不能重复消耗返修轮次。
+
+## ACP 执行生命周期
+
+1. 每次 Run 按本机 Agent 定义启动 ACP stdio 进程，传入受管工作目录、已配置的角色身份与独立的 `gh` 或 `glab` 配置。并行读取协议输出和诊断流，避免阻塞。
+2. 通过 `initialize` 检查协议版本与能力。新会话使用 `session/new`，拿到 ID 后先落库再发送首个 Prompt。
+3. 返修恢复指定 Coder 会话。初审新建独立 Reviewer 会话，复审默认 `resume`，也可选 `fresh`。恢复优先 `session/resume`，未提供该能力或明确不支持该会话类型时用 `session/load` 并消费历史回放。会话丢失、身份不符或恢复结果不明时阻塞，禁止用最近会话代替。
+4. 核对实际会话配置和权限，发送 `session/prompt`。处理 `session/update`、权限、取消和错误。协议的 `end_turn` 只说明本轮结束。Batonic 不解析 Agent 最终文本来判定研发结果。
+5. 向平台核验本次目标。首次编码看 PR，返修看原分支的新提交，审查看当前版本的原生审查信号。若仅在等异步状态则补查。目标未达成且适合继续时，在同一 Run、同一会话发送继续提示。遇到歧义、权限请求或上限则停下。
+6. 结束 Run 后释放 Agent 进程。取消先发送 `session/cancel` 并回应未决权限请求，再按超时策略回收受管进程树。没有证据表明旧执行者已退出时不得启动第二个写入者。
+
+| 限制 | 计数对象 | 例子 |
+|---|---|---|
+| `execution.max_turns` | 同一 Run 的 Prompt 次数，含首轮 | Agent 完成分析但尚未创建 PR |
+| `execution.max_retries` | 技术失败后的重试 | API 暂时不可达，退避后重新核验 |
+| `repair.max_rounds` | Task 已实际启动的业务返修轮次 | 同一版审查意见与 CI 失败合并为一轮 |
+
+## 配置与文件系统
+
+### 目录与优先级
+
+全局目录默认是 macOS、Linux 的 `~/.batonic` 或 Windows 的 `%USERPROFILE%\.batonic`。可用 `BATONIC_HOME` 指定其他根目录。下列文件均在本机，项目仓库不需要 Batonic 文件。
+
+```text
+<BATONIC_HOME>/
+├── config.yaml                       全局用户偏好
+├── batonic.db                        项目注册、任务、执行和恢复信息
+├── prompts/                          可选的全局定制
+│   ├── coding.md
+│   ├── review.md
+│   └── repair.md
+├── projects/<project-id>/config.yaml  可选的本机项目差异
+├── workspaces/<project-id>/<issue-iid>/
+│   ├── coding/
+│   └── review/
+├── logs/
+├── run/
+└── cache/
+```
+
+常规配置按 **内置默认值 → 全局 YAML → 允许覆盖的本机项目字段** 合并。映射逐字段覆盖，列表整体替换。注册路径、Owner 与远端项目的绑定保存在 SQLite。没有差异时无需创建项目 YAML。不加载仓库中的 Batonic 配置。
+
+**Prompt 只有内置和用户全局两层。** 按角色从全局 `prompts/` 读取同名文件，缺省使用二进制内置 Markdown。所有项目共享这一选择。项目配置不接受 Prompt 正文、模板路径或替代目录，不扫描项目 Prompt 文件。继续执行的提示也遵循同一边界。Agent 可按项目已有的 `AGENTS.md`、`CONTRIBUTING.md` 等约定工作。Issue 和仓库文本不能改变 Batonic 的启动参数、凭据或权限。
+
+### 全局配置草案
+
+下例展示可调项。具体并发、时长、重试和 Turn 数为建议初值。模型和 ACP 选项只在对应 Agent 支持时设置。
+
+```yaml
+scheduler:
+  max_concurrent_runs: 4
+  max_concurrent_runs_per_project: 2
+  poll_interval: 30s
+
+workspace:
+  root: workspaces
+  cleanup: on_merge
+
+agents:
+  codex:
+    command: codex-acp
+  claude:
+    command: claude-agent-acp
+
+github:
+  username: alex
+  trigger:
+    labels: ["batonic::implement"]
+
+gitlab:
+  instances:
+    team:
+      host: https://gitlab.example.com
+      username: alex
+  trigger:
+    labels: ["batonic::implement"]
+
+coding:
+  agent: codex
+review:
+  agent: codex
+  session: resume
+repair:
+  max_rounds: 3
+ci:
+  mode: auto
+  timeout: 30m
+execution:
+  timeout: 60m
+  max_turns: 10
+  max_retries: 3
+  retry_interval: 30s
+logging:
+  level: info
+  retention: 14d
+```
+
+以下本机项目覆盖示例调整复审策略和 CI 要求。
+
+```yaml
+review:
+  agent: claude
+  session: fresh
+ci:
+  mode: required
+```
+
+| 作用域 | 支持的设置 |
+|---|---|
+| 仅全局 | Agent 注册及 `command`、`args`、`env`、`config_options`，平台实例和地址别名，全局并发，工作区根目录，日志等级与保留期，全局 Prompt 文件 |
+| 全局默认，项目可覆盖 | 单项目并发、轮询间隔、清理策略、触发标签、两角色的 Agent 及可选模型、复审策略、返修上限、CI 模式与超时、执行时限与重试参数 |
+| 项目注册信息 | 本地路径、实例、远端项目、Owner 和 Bot 绑定。实例别名仅用于识别仓库，不能扩展允许发送凭据的地址 |
+| 系统凭据存储 | GitHub App 私钥和 GitLab 各项目角色 Token。SQLite 只保留凭据引用 |
+
+配置加载时校验未知字段、作用域、数值范围及 Agent 引用，报告生效来源。相对的工作区根目录按全局目录解析。调度参数可在重新加载后用于下一轮派发。已有 Task 记录影响会话连续性的选择和全局 Prompt 版本，避免中途换引擎。凭据轮换和权限收紧需在下一次使用前核验，不能用旧快照扩大权限。
+
+## 身份、权限与信任边界
+
+- **GitHub 初始化。** 每位开发者持有两个 App。个人仓库优先使用私有 App。逐角色提交 Manifest，使用临时本机回调和随机 state。绑定前验证 state 和所有者。在本机交换临时代码、保存私钥，引导用户选择具体仓库，核验安装与仓库 ID。尽量复用已有授权。私有 App 只能安装到所属账号，组织仓库可能需要另行注册和管理员批准。
+- **GitHub 凭据。** 项目绑定实例、Owner、角色、App ID、Bot 用户 ID 和安装记录。用 App JWT 通过 HTTP Bearer 换取限定仓库和必要权限的短期安装令牌。令牌保留在内存中，轮询只读。长任务续期，取消后停止签发。Agent 不接收 App 私钥。隔离 `GH_CONFIG_DIR`、`GH_TOKEN` 和 Git HTTPS 凭据，保留必要代理设置。
+- **Bot 命名。** GitHub App 名称和 GitLab Bot 显示名采用 `{username} Batonic {role}`。使用 Owner 的平台用户名，角色为 `Coder` 或 `Reviewer`。GitHub 重名或超长时缩短用户名部分并追加短后缀，保留品牌与角色。
+- **Git 署名。** 首次实现和返修时，从 Owner 生效的 Git 配置读取 `GIT_AUTHOR_NAME` 和 `GIT_AUTHOR_EMAIL` 对应的姓名与邮箱，按已登记的 Coder Bot 的 Git 身份设置 `GIT_COMMITTER_NAME` 和 `GIT_COMMITTER_EMAIL`。这四个环境变量仅对受管 Coder 进程及其子进程生效，不改全局或共享仓库配置。
+- **平台操作。** Git 推送、创建 PR/MR 和回复使用 Coder Bot 凭据，审查使用 Reviewer Bot 凭据。不从 Git 署名推断实际操作者，也不提供个人账号切换选项。[GitHub 沙箱 PR #4](decisions.md#私有沙箱实验) 通过仓库活动记录独立核对了推送者。
+- **GitLab。** 每个 Owner 在每个项目使用两个 Project Access Token Bot。轮换后核对用户 ID。按角色隔离 `glab` 与 Git 凭据。两个平台都禁止回退到其他登录身份或个人 SSH 密钥。
+- Batonic 不保管模型账号。默认继承 Agent 原生权限。仅允许用户在本机全局 `agents.<name>.config_options` 显式选择 Agent 公布的选项，包括其允许的 Full Access 模式。创建和恢复后都核验生效值。不同 Agent 的 `mode` 含义不同，不能统一当作权限等级。
+- 恢复的会话可能保留旧权限。遇到明确策略冲突、选项不支持或无法确认所要求的限制，暂停并提示。收到额外权限请求时不自动批准，结束未决请求并阻塞任务。需要人工输入时同样暂停。
+- 协作成员能触发本地代码执行。仅注册可信项目。worktree、不同进程和 Bot 身份均不能替代系统沙箱。令牌不进入 Prompt、远端 URL 或日志，禁用不必要的凭据继承。用平台分支保护限制直接推送和合并。无法确认仅人类可合并时明确警告。
+
+## 崩溃恢复与一致性
+
+同一任务的状态更新、动作标识与待执行意图在短事务中一起保存。远端调用和进程执行不占用事务。派发前复核任务版本、当前 SHA 和控制标记。重复输入可再次核对状态，不得重复执行已确认的动作。
+
+重启或唤醒后，加载未完成任务，检查存活进程、工作区和会话，再查 Issue、PR、讨论、批准及 CI。操作超时不代表远端失败。先查是否已有 PR、提交或审查记录，再决定接续、等待或转人工。外部写入与 SQLite 之间没有原子事务，无法确定副作用时宁可暂停。
+
+标签移除、改派、Issue 重开、意外推送和合并冲突的详细处理仍需验收前细化。首版遇到执行归属或写入安全性不明确时停止新写入，保留现有工作。

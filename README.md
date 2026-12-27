@@ -1,0 +1,58 @@
+# Batonic
+
+Batonic is a local, event-driven orchestrator for coding agents. It follows a GitHub or GitLab issue from implementation through independent review and repairs. A human decides when to merge.
+
+**Current status · CLI scaffold.** Only help and version are implemented. GitHub comes first, with GitLab also in scope for the first release. The [roadmap](docs/roadmap.md) tracks the work ahead.
+
+## Build and test
+
+Use Go 1.25 or later. The current CLI needs no credentials.
+
+```sh
+go test ./...
+go build -o bin/batonic ./cmd/batonic
+./bin/batonic --help
+./bin/batonic version
+```
+
+On Windows, build with `go build -o bin/batonic.exe ./cmd/batonic` and run `.\bin\batonic.exe --help`.
+
+## Planned workflow
+
+1. Register a trusted repository and enable polling. An authorized teammate assigns issue #42 to you and adds `batonic::implement`.
+2. The Coder works in a separate Git worktree, tests and pushes the change, then opens a GitHub pull request (PR) or GitLab merge request (MR). It adds `Closes #42` where supported.
+3. A separate Reviewer bot checks the exact head commit. Batonic tracks optional CI in parallel and verifies the result through the platform API. Agents can respond in their own words.
+4. When review or CI calls for changes, the original Coder session reads the threads and job logs, fixes the code and updates the same branch. The Reviewer resumes its own session by default. Each new head needs fresh checks.
+5. Batonic waits for a human merge and reports whether the issue closed. Repository approval and merge rules still apply.
+
+The workflow is fixed. Configuration controls which agent runs each role, re-review behavior, CI and execution limits.
+
+## Identities and validation
+
+| Platform | Coder | Reviewer | Agent tools |
+|---|---|---|---|
+| GitHub | Dedicated Coder App | Independent Reviewer App with read-only code access | Git and `gh` |
+| GitLab | Project access token bot | Separate project access token bot | Git and `glab` |
+
+GitHub App names and GitLab bot display names follow `{username} Batonic {role}`, for example `alex Batonic Coder` and `alex Batonic Reviewer`. GitHub setup guides users through installing both Apps on selected repositories.
+
+Both platforms use a fixed identity policy. The issue stays assigned to the human owner, who is the Git author of new changes and repairs. The Coder bot commits, pushes, opens the PR/MR and replies to findings. The independent Reviewer bot requests changes or approves. If bot authentication fails, work pauses. There is no personal-account mode.
+
+In a [private GitHub sandbox](docs/decisions.md#private-sandbox-experiment), PR #4 showed both identities on two commits. Default `git blame` attributed both lines to the owner. GitHub recorded the Coder bot as the pusher and PR author. PR #3 separately verified review, repair and approval. The Coder resolved the thread after approval because the Reviewer lacked permission. GitLab attribution, signed commits and autonomous end-to-end runs still need testing.
+
+## Local operation and trust
+
+One Go binary will provide a CLI and a per-user daemon for macOS, Windows and Linux. The daemon manages multiple projects with SQLite and launches local Agent Client Protocol (ACP) servers. The first validation cohort is Codex, Claude Code, Pi and Antigravity. Users supply Git, the relevant platform CLI, agents and credentials.
+
+Settings live under `~/.batonic/` by default. Managed repositories need no Batonic files. Only user-wide overrides can replace built-in prompts.
+
+Enable only trusted projects. Authorized teammates can trigger work on your machine. A worktree isolates file changes but provides no command sandbox. Agents inherit native permissions by default. Additional permission requests or human input pause the task. Check branch protections separately to enforce human-only merges.
+
+## Design documents
+
+| English | 简体中文 |
+|---|---|
+| [Requirements and acceptance criteria](docs/requirements.md) | [需求与验收标准](docs/zh/requirements.md) |
+| [Architecture](docs/architecture.md) | [架构设计](docs/zh/architecture.md) |
+| [Technical decisions and validation](docs/decisions.md) | [技术选型与验证](docs/zh/decisions.md) |
+| [Development roadmap](docs/roadmap.md) | [开发路线图](docs/zh/roadmap.md) |

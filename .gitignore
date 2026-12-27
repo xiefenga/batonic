@@ -1,0 +1,11 @@
+/bin/
+/batonic
+/batonic.exe
+/coverage.out
+.DS_Store
+.env
+.env.local
+.batonic/state/
+*.db
+*.db-shm
+*.db-wal

@@ -1,0 +1,258 @@
+# Batonic architecture
+
+[Home](../README.md) · [Requirements and acceptance criteria](requirements.md) · [Technical decisions and validation](decisions.md) · [Roadmap](roadmap.md) · [简体中文](zh/architecture.md)
+
+This document describes the target architecture for the first release. The configuration fields, file layout and event names guide implementation. The current CLI does not load these settings yet.
+
+## Runtime model
+
+A single Go binary provides the CLI and a local daemon. One daemon per user manages all registered projects, execution slots and child processes. Configuration applies per project. Scheduling operates on tasks. The first release implements one fixed issue workflow in Go. Settings adjust its behavior.
+
+```mermaid
+flowchart TB
+    CLI[CLI] -->|Local IPC| Projects[Project and task control]
+    subgraph Daemon[Batonic Daemon]
+        Projects --> Events[Event dispatch]
+        Projects -->|Enable project| Source[Platform adapter]
+        Source -->|State changes| Events
+        Events --> Workflow[Fixed workflow decisions]
+        Workflow -->|State and pending actions| DB[(SQLite)]
+        DB --> Scheduler[Scheduler]
+        Scheduler --> Workspace[Workspace manager]
+        Scheduler --> Runtime[ACP runtime]
+        Scheduler -->|Verification requests| Source
+        Runtime -->|Execution events| Events
+        Workspace -->|Workspace events| Events
+    end
+    Source <-->|REST and GraphQL| GH[GitHub]
+    Source <-->|REST| GL[GitLab]
+    Runtime -->|stdio| C[Coder]
+    Runtime -->|stdio| R[Reviewer]
+    C <-->|Git and gh| GH
+    C <-->|Git and glab| GL
+    R <-->|gh| GH
+    R <-->|glab| GL
+```
+
+| Component | Responsibilities |
+|---|---|
+| CLI and project management | Register, start and stop projects, load settings, check dependencies and identities, report progress and submit control requests |
+| Platform adapters | Poll separately for new issues and ongoing work, translate native snapshots into events and verify results |
+| Event dispatch and workflow | Process events serially for each task. Given state, observed facts and an event, return the next state, actions and reasons |
+| Scheduler | Dispatch all runs, enforce global and project limits and handle timeouts, backoff, pauses and cancellation |
+| Workspace manager | Prepare, reuse, inspect and clean up managed worktrees |
+| ACP runtime | Start agents, negotiate capabilities, create or restore sessions and handle turns, permission requests and process exits |
+| SQLite | Store associations, progress, execution records and the minimum technical state needed for recovery |
+
+The daemon can run in the foreground. The proposed local IPC transports are Unix domain sockets on macOS and Linux and named pipes on Windows. Only the current user may connect. Each platform handles background service registration and process tree cleanup separately.
+
+## Platform boundary
+
+Keep scheduling in `internal/daemon`. It owns polling, execution slots, persistence and dispatch. `internal/workflow` makes pure decisions. `internal/platform/github` and `internal/platform/gitlab` translate native evidence into the facts those decisions need. Use `PullRequest` (PR) internally for both platforms. Display GitLab merge requests as MRs. Preserve platform-specific rules for approvals and CI. The daemon queries APIs directly. Agents use Git and the appropriate CLI for collaboration.
+
+## Domain model and data ownership
+
+```text
+Project (platform + host + repository ID + local repository)
+└── Task #42 (one issue, one primary PR)
+    ├── Run 1  Implementation  Coder A       Turn 1, Turn 2
+    ├── Run 2  Initial review  Reviewer B    Reviews SHA 1
+    ├── Run 3  Repair          Coder A       Produces SHA 2
+    └── Run 4  Re-review       Reviewer B    Reviews SHA 2 (C if fresh)
+```
+
+| Entity | Persisted information |
+|---|---|
+| Project | Local ID, path, enabled flag, platform, host, repository ID, owner and role user IDs, installation bindings and credential references |
+| Task | Project, issue number, registered Coder bot ID, primary PR repository and number, branch, workspace, phase, control flags, head SHA, session references for both roles, repair count, blocking reason and configuration version |
+| Run | Task, role, purpose, agent, session ID, target SHA, start and end times, execution status, turn count, retry details, stop reason and minimal verification result |
+
+- A **session** is a conversation managed by an agent. Batonic records the agent, runtime environment, working directory and exact session ID. A session can span runs and processes.
+- A **turn** starts with ACP `session/prompt` and ends with its stop response. It may involve multiple model requests and tool calls. One run can span several turns.
+- A **review** is a reviewer run. The task’s current SHA, run results and live platform state determine verification progress. The model has no separate entities for sessions, reviews, verification or discussions.
+- **Data ownership** stays with the source. The platform stores issues, PRs, comments, approvals and CI logs. Git stores code and commits. Agents store conversations. Batonic reads IDs, statuses, versions and relationships on demand without copying the underlying content. It retains only redacted summaries of runtime diagnostics such as permission failures.
+
+## Events and state transitions
+
+Events such as `issue.ready`, `pr.head_changed`, `run.completed`, `ci.completed`, `pr.merged` and CLI control requests trigger decisions. Events describe observations. Actions describe work to perform. The decision function has no direct access to platform APIs, processes or the database.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending
+    Pending --> Coding: Execution slot available
+    Coding --> Reviewing: PR and new commit verified
+    Reviewing --> Coding: Repair needed and within budget
+    Reviewing --> AwaitingMerge: Current revision passes
+    AwaitingMerge --> Reviewing: New revision confirmed
+    AwaitingMerge --> Done: Merge confirmed
+    Pending --> Blocked: Preconditions uncertain
+    Coding --> Blocked: Human intervention needed
+    Reviewing --> Blocked: Conflicting signals or limit reached
+    AwaitingMerge --> Blocked: Unexpected change or closed without merge
+    Blocked --> Pending: Recheck after manual resume
+    Blocked --> Coding: Original coding work can resume
+    Blocked --> Reviewing: Verification can resume
+    Blocked --> AwaitingMerge: Checks passed
+    Done --> [*]
+```
+
+The diagram shows the usual paths. Recovery determines the phase from current facts. A merged PR rules out further repairs even if the local phase still says Coding or Reviewing. Pause and cancellation are independent controls that take precedence over automatic execution. Waiting for remote results or a merge and entering a blocked state all release execution slots.
+
+### Claiming work, isolating changes and finding the PR
+
+1. Poll enabled projects for open issues. Verify the owner, all trigger labels and the actors who assigned the issue and applied the labels. On GitHub, cross-check timeline events against repository permissions. Skip ambiguous or unverifiable assignments. Deduplicate by platform, host, repository ID and issue number. Track existing PRs separately.
+2. Batonic fetches a trusted baseline and creates a detached worktree in a separate directory. The coder reads the issue and project conventions, selects an allowed target branch, creates a development branch, commits and pushes. Batonic leaves the user’s checkout alone and never commits, pushes, rebases or merges on the coder’s behalf.
+3. The Coder opens the PR with `gh` or `glab`. Prefer native closing links such as `Closes #42`. On GitHub check `closingIssuesReferences`. For a non-default target, cross-check the issue reference and workspace branch because keywords alone create no link. On GitLab check `closed_by` and `closes_issues`, using `related_merge_requests` for discovery. Require a unique match on repository, registered Coder bot ID as PR/MR author and both branches.
+4. If PR creation has an uncertain outcome, check the platform before trying again. Repairs reuse the original workspace and PR. Each review uses a clean workspace separate from the coder’s, checked out at the target SHA. Keep the reviewer’s working directory stable across session restores.
+5. After merge, check the actual issue state. Clean up only managed workspaces with verified ownership and no unsaved changes. Preserve the workspace on cancellation, conflicts, cleanup failure or uncommitted changes.
+
+### Combining review and CI results
+
+A new head SHA invalidates previous results. Schedule the reviewer run and optional pipeline checks independently. Recompute the next step whenever either changes. Neither process needs to stay alive waiting for the other.
+
+| Check | Evidence and decision |
+|---|---|
+| Revision | Bind each run to its target SHA. Recheck the PR, target branch and latest diff before and after approval. A late result for A cannot advance B |
+| GitHub review | Submit a native review for `commit_id` via `gh api`. Match numeric Reviewer ID and current head. Use the latest effective formal verdict. `APPROVED` passes and `CHANGES_REQUESTED` requires repair. Comments and pending reviews supply no verdict. Recheck dismissals and ambiguous evidence. Never infer a verdict from `reviewDecision` or thread status |
+| GitHub threads | The Reviewer verifies fixes before approving. A permitted actor can resolve threads afterwards. Report outstanding repository rules separately. Never start a run solely to resolve threads |
+| GitLab approval | Use `glab mr approve --sha` and verify the designated bot in `approvals.approved_by`. Aggregate `approved` is insufficient |
+| GitLab stale approval | Check for retained approvals before each new review. When necessary, have the reviewer withdraw its own prior approval and verify removal. Block if the approval cannot be attributed to the current round |
+| GitLab repair | Check the reviewer’s unresolved, resolvable threads and `requested_changes` where available. Suggestions alone do not trigger repairs. Pause if explicit approval conflicts with a blocking signal |
+| CI | Track GitHub Checks, commit statuses and Actions or GitLab pipelines. Accept only results that correspond to the current change. For merged results pipelines, verify the associated source commit. Distinguish pending pipeline creation, skipped checks, code failures and infrastructure problems |
+| Merge | Once checks pass, keep tracking the PR while a human decides whether to merge. After merge, record whether the issue closed. Batonic never closes it on its own |
+
+Once applicable checks finish, dispatch at most one repair according to the [requirements decision table](requirements.md). The coder reads unresolved threads and failed jobs directly. Technical errors, duplicate events and history replay must never consume extra repair rounds.
+
+## ACP execution lifecycle
+
+1. For each run, start the locally configured ACP server over stdio with the managed working directory, the configured role identity and isolated `gh` or `glab` settings. Drain protocol output and diagnostics concurrently to prevent blocking.
+2. Check protocol version and capabilities with `initialize`. For a new session, call `session/new` and persist the returned ID before sending the first prompt.
+3. Restore the exact coder session for repairs. Start a separate reviewer session for the initial review. Re-reviews default to `resume` and can use `fresh`. Prefer `session/resume`. If unavailable or explicitly unsupported for that session type, use `session/load` and consume the replay. Block on missing sessions, identity mismatch or uncertain restoration. Never substitute the most recent session.
+4. Verify effective session settings and permissions, then send `session/prompt`. Handle `session/update`, permissions, cancellation and errors. The `end_turn` response only ends the current turn. Batonic never infers the engineering outcome from the agent’s final text.
+5. Verify the goal on the platform. Check for a matching PR after implementation, a new commit on the original branch after repair and native signals for the current revision after review. Recheck pending asynchronous updates. If the goal remains unmet and continuation is appropriate, send a follow-up prompt within the same run and session. Stop on ambiguity, permission requests or limits.
+6. Release the agent process after the run. On cancellation, send `session/cancel` and answer pending permission requests before terminating the managed process tree according to the timeout policy. Confirm that the previous writer exited before starting another.
+
+| Limit | What counts | Example |
+|---|---|---|
+| `execution.max_turns` | Prompts in one run, including the first | The agent finished its analysis but has yet to create the PR |
+| `execution.max_retries` | Retries after technical failures | Recheck after backoff when the API is temporarily unreachable |
+| `repair.max_rounds` | Repair rounds actually started for the task | Review findings and a CI failure on the same revision count as one round |
+
+## Configuration and filesystem
+
+### Layout and precedence
+
+The default home is `~/.batonic` on macOS and Linux and `%USERPROFILE%\.batonic` on Windows. Set `BATONIC_HOME` to use another root. All files below are local. Registered repositories need no Batonic files.
+
+```text
+<BATONIC_HOME>/
+├── config.yaml                       Global user preferences
+├── batonic.db                        Registrations, tasks, runs and recovery data
+├── prompts/                          Optional global customizations
+│   ├── coding.md
+│   ├── review.md
+│   └── repair.md
+├── projects/<project-id>/config.yaml  Optional local project overrides
+├── workspaces/<project-id>/<issue-iid>/
+│   ├── coding/
+│   └── review/
+├── logs/
+├── run/
+└── cache/
+```
+
+Apply general settings in order from **built-in defaults → global YAML → permitted local project overrides**. Merge maps by field and replace lists as a whole. SQLite stores the registration path, owner and remote project binding. Projects that use the defaults need no YAML file. Batonic ignores repository-local Batonic configuration.
+
+**Prompts have exactly two sources, built-in templates and user-wide overrides.** For each role, use the matching file in the global `prompts/` directory if present, otherwise use the Markdown embedded in the binary. All projects share this choice. Project settings cannot supply prompt text, template paths or alternate directories. Batonic never scans projects for prompt files. Continuation prompts follow the same rules. Agents can follow existing project conventions in `AGENTS.md`, `CONTRIBUTING.md` and similar files. Issue and repository content cannot change Batonic launch arguments, credentials or permissions.
+
+### Draft global configuration
+
+The example shows configurable settings. Concurrency, durations, retry counts and turn limits are proposed starting values. Set models and ACP options only when the selected agent supports them.
+
+```yaml
+scheduler:
+  max_concurrent_runs: 4
+  max_concurrent_runs_per_project: 2
+  poll_interval: 30s
+
+workspace:
+  root: workspaces
+  cleanup: on_merge
+
+agents:
+  codex:
+    command: codex-acp
+  claude:
+    command: claude-agent-acp
+
+github:
+  username: alex
+  trigger:
+    labels: ["batonic::implement"]
+
+gitlab:
+  instances:
+    team:
+      host: https://gitlab.example.com
+      username: alex
+  trigger:
+    labels: ["batonic::implement"]
+
+coding:
+  agent: codex
+review:
+  agent: codex
+  session: resume
+repair:
+  max_rounds: 3
+ci:
+  mode: auto
+  timeout: 30m
+execution:
+  timeout: 60m
+  max_turns: 10
+  max_retries: 3
+  retry_interval: 30s
+logging:
+  level: info
+  retention: 14d
+```
+
+Example local project overrides for re-review and CI
+
+```yaml
+review:
+  agent: claude
+  session: fresh
+ci:
+  mode: required
+```
+
+| Scope | Supported settings |
+|---|---|
+| Global only | Agent registration, `command`, `args`, `env`, `config_options`, platform instances and host aliases, global concurrency, workspace root, log level and retention, global prompt files |
+| Global defaults with project overrides | Per-project concurrency, polling interval, cleanup policy, trigger labels, agents and optional models for both roles, re-review strategy, repair limit, CI mode and timeout, execution limits and retry parameters |
+| Project registration | Local path, instance, remote project, owner and bot bindings. Instance aliases identify repositories only. They cannot authorize new credential destinations |
+| System credential store | GitHub App keys and GitLab tokens per project and role. SQLite stores references only |
+
+Validate unknown fields, scopes, ranges and agent references on load. Report the source of effective settings. Resolve relative workspace roots against the global home. Reloaded scheduling settings can take effect at the next dispatch. Existing tasks record choices affecting session continuity and the global prompt version to avoid switching engines mid-task. Recheck rotated credentials and tighter permissions before the next use. Stale snapshots cannot grant additional access.
+
+## Identity, permissions and trust boundaries
+
+- **GitHub setup.** Each developer owns two Apps. For personal repositories, offer private Apps. Submit a Manifest per role with a short-lived loopback callback and random state. Verify state and owner before binding. Exchange the temporary code locally, store the key and guide the user to select specific repositories. Verify the installation and repository IDs. Reuse authorized installations. A private App can only be installed on its owning account. Organization repositories may require a different registration and administrator approval.
+- **GitHub credentials.** Bind host, owner, role, App ID, bot user ID and installation to the project. Exchange an App JWT over HTTP Bearer for short-lived installation tokens limited to the repository and needed permissions. Keep tokens in memory. Use read-only access for polling. Renew credentials for long runs and stop issuing them on cancellation. Agents receive no App private keys. Isolate `GH_CONFIG_DIR`, `GH_TOKEN` and Git HTTPS credentials while preserving necessary proxy settings.
+- **Bot names.** Use `{username} Batonic {role}` for GitHub App names and GitLab bot display names. Use the owner’s platform username and `Coder` or `Reviewer`. For GitHub name collisions or length limits, shorten the username as needed and add a short suffix while retaining brand and role.
+- **Git attribution.** For initial changes and repairs, set `GIT_AUTHOR_NAME` and `GIT_AUTHOR_EMAIL` from the owner’s effective Git settings and `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL` from the registered Coder bot’s Git identity. Scope these values to the managed Coder process and its children. Leave global and shared repository settings untouched.
+- **Platform actions.** Authenticate Git pushes, PR/MR creation and replies as the Coder bot. Authenticate reviews as the Reviewer bot. Never infer these actors from Git metadata or offer a personal-account switch. In [GitHub sandbox PR #4](decisions.md#private-sandbox-experiment), repository activity identified the pusher independently of the commit fields.
+- **GitLab.** Use two project access token bots per owner and project. Verify user IDs after rotation. Isolate `glab` and Git credentials by role. On both platforms prevent fallback to unrelated logins or personal SSH keys.
+- Batonic leaves model accounts with the agent and inherits native permissions by default. Only the local user’s global `agents.<name>.config_options` can explicitly select options advertised by that agent, including Full Access where supported. Verify effective values after creation and restoration. The meaning of `mode` varies across agents and cannot serve as a universal permission level.
+- Restored sessions may retain old permissions. Pause and notify the user on policy conflicts, unsupported options or unverifiable restrictions. Answer outstanding requests without automatically granting extra permissions and block the task. Pause when human input is required.
+- Collaborators can trigger local code execution. Register only trusted projects. Worktrees, separate processes and bot identities provide no OS sandbox. Keep tokens out of prompts, remote URLs and logs. Disable unnecessary credential inheritance. Use platform branch protection to restrict direct pushes and merges. Warn when human-only merges cannot be enforced or verified.
+
+## Crash recovery and consistency
+
+Persist task state changes, action IDs and pending work together in a short transaction. Keep remote calls and process execution outside transactions. Recheck the task version, current SHA and control flags before dispatch. Repeated input can trigger another check but must never repeat a confirmed action.
+
+After restart or wake, load unfinished tasks, inspect surviving processes, workspaces and sessions, then refresh issues, PRs, discussions, approvals and CI. A timeout leaves the remote outcome uncertain. Check for existing PRs, commits or reviews before deciding to continue, wait or request human intervention. External writes cannot be committed atomically with SQLite. Pause if side effects remain uncertain.
+
+Detailed policies for label removal, reassignment, reopened issues, unexpected pushes and merge conflicts remain open before acceptance. In the first release, stop new writes and preserve existing work whenever ownership or write safety is unclear.
