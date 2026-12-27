@@ -1,0 +1,171 @@
+// Package workspace manages isolated Git worktrees for coding and review.
+package workspace
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// Role selects the managed directory within an issue.
+type Role string
+
+const (
+	// Coding starts detached and lets the coder choose the development branch.
+	Coding Role = "coding"
+	// Review always stays detached at a specific pull request revision.
+	Review Role = "review"
+)
+
+// Tree identifies one worktree. Root and Repository must be absolute paths.
+// The dispatcher serializes operations for the same task and stops writers
+// before moving or removing their worktrees.
+type Tree struct {
+	Root       string
+	Repository string
+	ProjectID  int64
+	Issue      int64
+	Role       Role
+}
+
+// Revision identifies a full commit ID and an optional local branch name.
+// An empty Branch requires a detached HEAD.
+type Revision struct {
+	SHA    string
+	Branch string
+}
+
+// Prepare returns a clean tree at rev. The commit must already be available
+// locally. A repair requires the original coding tree and its exact branch.
+func (t Tree) Prepare(ctx context.Context, rev Revision) (string, error) {
+	path, err := t.path(ctx, rev)
+	if err != nil {
+		return "", err
+	}
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		if rev.Branch != "" {
+			return "", errors.New("original coding worktree missing; restore it before repair")
+		}
+		if err := t.add(ctx, path, rev.SHA); err != nil {
+			return "", err
+		}
+	} else if err != nil {
+		return "", err
+	}
+	if err := t.verify(ctx, path, rev); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// AdvanceReview moves a clean, previously verified review tree in place.
+// A different detached commit could contain unsaved work and must be preserved.
+func (t Tree) AdvanceReview(ctx context.Context, from, to string) error {
+	if t.Role != Review || !validSHA(to) {
+		return errors.New("expected a review tree and full target commit ID")
+	}
+	rev := Revision{SHA: from}
+	path, err := t.path(ctx, rev)
+	if err != nil {
+		return err
+	}
+	if err := t.verify(ctx, path, rev); err != nil {
+		return err
+	}
+	if err := checkCommit(ctx, path, to); err != nil {
+		return err
+	}
+	if _, err := git(ctx, path, "checkout", "--detach", "--no-overwrite-ignore", to, "--"); err != nil {
+		return err
+	}
+	return t.verify(ctx, path, Revision{SHA: to})
+}
+
+// Remove deletes only a verified, clean worktree. Local branches are retained.
+func (t Tree) Remove(ctx context.Context, rev Revision) error {
+	path, err := t.path(ctx, rev)
+	if err != nil {
+		return err
+	}
+	if err := t.verify(ctx, path, rev); err != nil {
+		return err
+	}
+	_, err = git(ctx, t.Repository, "worktree", "remove", "--", path)
+	return err
+}
+
+func validSHA(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil && strings.ToLower(s) == s
+}
+
+func (t Tree) path(ctx context.Context, rev Revision) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(t.Root) || !filepath.IsAbs(t.Repository) || t.ProjectID <= 0 || t.Issue <= 0 || (t.Role != Coding && t.Role != Review) {
+		return "", errors.New("expected absolute workspace and repository paths, positive IDs and a valid role")
+	}
+	if !validSHA(rev.SHA) || (t.Role == Review && rev.Branch != "") {
+		return "", errors.New("expected a full commit ID and detached reviews")
+	}
+	root := filepath.Clean(t.Root)
+	project := filepath.Join(root, strconv.FormatInt(t.ProjectID, 10))
+	issue := filepath.Join(project, strconv.FormatInt(t.Issue, 10))
+	path := filepath.Join(issue, string(t.Role))
+	for _, dir := range []string{root, project, issue, path} {
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("unsafe managed workspace path: %s", dir)
+		}
+	}
+	if err := outsideCheckout(issue); err != nil {
+		return "", err
+	}
+	top, err := git(ctx, t.Repository, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", err
+	}
+	if !sameDir(top, t.Repository) {
+		return "", errors.New("expected the root of the registered checkout")
+	}
+	return path, nil
+}
+
+// Walk from the nearest existing ancestor so we catch checkout paths reached
+// through aliases such as /var on macOS before creating any directories.
+func outsideCheckout(parent string) error {
+	for {
+		resolved, err := filepath.EvalSymlinks(parent)
+		if err == nil {
+			parent = resolved
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) || filepath.Dir(parent) == parent {
+			return err
+		}
+		parent = filepath.Dir(parent)
+	}
+	for ; ; parent = filepath.Dir(parent) {
+		if _, err := os.Lstat(filepath.Join(parent, ".git")); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("managed worktrees must be outside Git checkouts")
+		}
+		if filepath.Dir(parent) == parent {
+			return nil
+		}
+	}
+}
