@@ -1,0 +1,319 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"maps"
+	"path/filepath"
+	"strings"
+)
+
+// A project already uniquely identifies a host and repository. Keep the
+// Coder binding in the claim and never deduplicate by issue number alone.
+const taskSchema = `
+CREATE TABLE tasks (
+ id INTEGER PRIMARY KEY,
+ project_id INTEGER NOT NULL REFERENCES projects(id),
+ issue INTEGER NOT NULL CHECK(issue > 0),
+ coder_id INTEGER NOT NULL,
+ version INTEGER NOT NULL DEFAULT 1,
+ phase TEXT NOT NULL DEFAULT 'Pending' CHECK(phase IN ('Pending','Coding','Reviewing','Blocked')),
+ paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)),
+ cancelled INTEGER NOT NULL DEFAULT 0 CHECK(cancelled IN (0,1)),
+ workspace TEXT NOT NULL DEFAULT '',
+ target TEXT NOT NULL DEFAULT '',
+ branch TEXT NOT NULL DEFAULT '',
+ head_sha TEXT NOT NULL DEFAULT '',
+ pull_request INTEGER NOT NULL DEFAULT 0 CHECK(pull_request >= 0),
+ reason TEXT NOT NULL DEFAULT '',
+ UNIQUE(project_id,issue),
+ FOREIGN KEY(project_id,coder_id) REFERENCES project_apps(project_id,bot_id)
+) STRICT;
+CREATE TABLE pending_actions (
+ task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
+ kind TEXT NOT NULL CHECK(kind='implement')
+) STRICT;
+CREATE TABLE runs (
+ id INTEGER PRIMARY KEY,
+ task_id INTEGER NOT NULL REFERENCES tasks(id),
+ writer TEXT NOT NULL,
+ role TEXT NOT NULL,
+ purpose TEXT NOT NULL,
+ agent TEXT NOT NULL,
+ baseline_sha TEXT NOT NULL,
+ session_id TEXT NOT NULL DEFAULT '',
+ options TEXT NOT NULL DEFAULT '{}',
+ turns INTEGER NOT NULL DEFAULT 0 CHECK(turns >= 0),
+ started_at INTEGER NOT NULL DEFAULT (unixepoch()),
+ ended_at INTEGER,
+ status TEXT NOT NULL DEFAULT 'running' CHECK(status IN ('running','verified','blocked','cancelled')),
+ reason TEXT NOT NULL DEFAULT '',
+ head_sha TEXT NOT NULL DEFAULT '',
+ pull_request INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE INDEX task_runs ON runs(task_id,id);
+CREATE UNIQUE INDEX coding_writer ON runs(task_id) WHERE role='Coder' AND ended_at IS NULL;
+PRAGMA user_version=2;`
+
+// Task is one durable task snapshot, including its most recent run.
+// Use the newly returned version after each successful operation.
+type Task struct {
+	ID, ProjectID, Issue, CoderID                int64
+	Version, RunID, PullRequest                  int64
+	Phase, Agent, Workspace, SessionID           string
+	BaselineSHA, Target, Branch, HeadSHA, Reason string
+	Options                                      map[string]string
+	Turns                                        int
+	Pending, Paused, Cancelled                   bool
+	writer                                       string
+}
+
+// Outcome records a verified pull request or a fixed blocking reason.
+// Never pass agent responses, command output or diagnostic text.
+type Outcome struct {
+	PullRequest             int64
+	Branch, HeadSHA, Reason string
+}
+
+// ErrStale indicates another transition won or this store cannot dispatch the action.
+var ErrStale = errors.New("task changed or no longer dispatchable; check its current state")
+
+// Claim creates an implementation action once for a registered project and
+// issue. Replays return the current task without mutating it.
+func (s *Store) Claim(ctx context.Context, projectID, issue int64) (Task, bool, error) {
+	if projectID <= 0 || issue <= 0 {
+		return Task{}, false, errors.New("expected a registered project and positive issue number")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Task{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var id int64
+	err = tx.QueryRowContext(ctx, `INSERT INTO tasks(project_id,issue,coder_id)
+ SELECT project_id,?,bot_id FROM project_apps WHERE project_id=? AND role='Coder'
+ ON CONFLICT(project_id,issue) DO NOTHING RETURNING id`, issue, projectID).Scan(&id)
+	created := err == nil
+	if created {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO pending_actions(task_id,kind) VALUES(?,'implement')`, id); err != nil {
+			return Task{}, false, err
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return Task{}, false, err
+	}
+	task, err := readTask(ctx, tx, projectID, issue)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Task{}, false, ErrNotFound
+	}
+	if err != nil {
+		return Task{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Task{}, false, err
+	}
+	return task, created, nil
+}
+
+// Task loads the issue's task and latest run in one consistent read.
+// It returns sql.ErrNoRows if no claim exists.
+func (s *Store) Task(ctx context.Context, projectID, issue int64) (Task, error) {
+	return readTask(ctx, s.db, projectID, issue)
+}
+
+func readTask(ctx context.Context, r reader, projectID, issue int64) (Task, error) {
+	var task Task
+	var options string
+	err := r.QueryRowContext(ctx, `SELECT t.id,t.project_id,t.issue,t.coder_id,t.version,t.phase,t.paused,t.cancelled,
+ t.workspace,t.target,t.branch,t.head_sha,t.pull_request,t.reason,a.task_id IS NOT NULL,
+ coalesce(r.id,0),coalesce(r.writer,''),coalesce(r.agent,''),coalesce(r.baseline_sha,''),
+ coalesce(r.session_id,''),coalesce(r.options,'{}'),coalesce(r.turns,0)
+ FROM tasks t LEFT JOIN pending_actions a ON a.task_id=t.id
+ LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE task_id=t.id)
+ WHERE t.project_id=? AND t.issue=?`, projectID, issue).Scan(
+		&task.ID, &task.ProjectID, &task.Issue, &task.CoderID, &task.Version, &task.Phase, &task.Paused, &task.Cancelled,
+		&task.Workspace, &task.Target, &task.Branch, &task.HeadSHA, &task.PullRequest, &task.Reason, &task.Pending,
+		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns)
+	if err != nil {
+		return Task{}, err
+	}
+	if json.Unmarshal([]byte(options), &task.Options) != nil {
+		return Task{}, errors.New("invalid stored session settings")
+	}
+	return task, nil
+}
+
+// change uses the store's immediate SQLite transaction to compare and update
+// the task, its action and run as a unit. All callbacks perform local SQL only.
+func (s *Store) change(ctx context.Context, expected Task, apply func(*sql.Tx, *Task) error) (Task, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Task{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	task, err := readTask(ctx, tx, expected.ProjectID, expected.Issue)
+	if err != nil {
+		return Task{}, err
+	}
+	if task.ID != expected.ID || task.Version != expected.Version || task.RunID != expected.RunID ||
+		task.HeadSHA != expected.HeadSHA || task.BaselineSHA != expected.BaselineSHA || task.Cancelled {
+		return Task{}, ErrStale
+	}
+	if err := apply(tx, &task); err != nil {
+		return Task{}, err
+	}
+	err = tx.QueryRowContext(ctx, `UPDATE tasks SET version=version+1,phase=?,paused=?,cancelled=?,workspace=?,target=?,branch=?,head_sha=?,pull_request=?,reason=?
+ WHERE id=? AND version=? RETURNING version`, task.Phase, task.Paused, task.Cancelled, task.Workspace, task.Target, task.Branch, task.HeadSHA, task.PullRequest, task.Reason, task.ID, task.Version).Scan(&task.Version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Task{}, ErrStale
+	}
+	if err != nil {
+		return Task{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Task{}, err
+	}
+	return task, nil
+}
+
+func consume(ctx context.Context, tx *sql.Tx, t *Task) error {
+	if !t.Pending || t.Phase != "Pending" {
+		return ErrStale
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM pending_actions WHERE task_id=? AND kind='implement'`, t.ID)
+	t.Pending = false
+	return err
+}
+
+func fullSHA(sha string) bool {
+	if len(sha) != 40 && len(sha) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(sha)
+	return err == nil
+}
+
+// The platform verifies refs. Also reject credential-bearing URLs and raw
+// diagnostics accidentally passed as ref metadata at the storage boundary.
+func branchName(s string) bool {
+	return s != "" && !strings.ContainsAny(s, " :\\~^?*[\t\r\n\x00") && !strings.Contains(s, "..")
+}
+
+// Begin consumes the pending action and reserves the writer before preparing
+// the workspace. Opening the database again never transfers a running writer.
+func (s *Store) Begin(ctx context.Context, t Task, agent, workspace, baselineSHA, target string) (Task, error) {
+	if strings.TrimSpace(agent) == "" || !filepath.IsAbs(workspace) || !fullSHA(baselineSHA) || !branchName(target) {
+		return Task{}, errors.New("expected an agent, absolute workspace, baseline commit and target branch")
+	}
+	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
+		if current.Paused {
+			return ErrStale
+		}
+		if err := consume(ctx, tx, current); err != nil {
+			return err
+		}
+		current.Phase, current.Agent, current.Workspace = "Coding", agent, workspace
+		current.BaselineSHA, current.Target, current.writer = baselineSHA, target, s.writer
+		return tx.QueryRowContext(ctx, `INSERT INTO runs(task_id,writer,role,purpose,agent,baseline_sha)
+ VALUES(?,?,'Coder','implementation',?,?) RETURNING id`, current.ID, s.writer, agent, baselineSHA).Scan(&current.RunID)
+	})
+}
+
+func (s *Store) owns(t *Task) bool {
+	return t.Phase == "Coding" && !t.Paused && t.writer == s.writer
+}
+
+// SaveSession binds the exact opaque ACP ID and effective options once,
+// before a prompt can be reserved.
+func (s *Store) SaveSession(ctx context.Context, t Task, sessionID string, options map[string]string) (Task, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return Task{}, errors.New("expected a nonempty session ID")
+	}
+	data, err := json.Marshal(options)
+	if err != nil {
+		return Task{}, err
+	}
+	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
+		if !s.owns(current) || current.SessionID != "" {
+			return ErrStale
+		}
+		current.SessionID, current.Options = sessionID, maps.Clone(options)
+		_, err := tx.ExecContext(ctx, `UPDATE runs SET session_id=?,options=? WHERE id=?`, sessionID, string(data), current.RunID)
+		return err
+	})
+}
+
+// StartTurn counts a single authorized prompt before dispatch.
+func (s *Store) StartTurn(ctx context.Context, t Task) (Task, error) {
+	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
+		if !s.owns(current) || current.SessionID == "" {
+			return ErrStale
+		}
+		return tx.QueryRowContext(ctx, `UPDATE runs SET turns=turns+1 WHERE id=? RETURNING turns`, current.RunID).Scan(&current.Turns)
+	})
+}
+
+// SetControls persists independent pause and cancellation flags and
+// invalidates earlier snapshots. A cancellation cannot be undone.
+func (s *Store) SetControls(ctx context.Context, t Task, paused, cancelled bool) (Task, error) {
+	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
+		current.Paused, current.Cancelled = paused, cancelled
+		if cancelled && current.Pending {
+			return consume(ctx, tx, current)
+		}
+		if cancelled && current.Phase == "Coding" {
+			_, err := tx.ExecContext(ctx, `UPDATE runs SET status='cancelled',ended_at=unixepoch() WHERE id=?`, current.RunID)
+			return err
+		}
+		return nil
+	})
+}
+
+// Finish records only a verified revision or a redacted blocking outcome.
+// Pending work may block before there is a run or workspace.
+func (s *Store) Finish(ctx context.Context, t Task, result Outcome) (Task, error) {
+	if result.Branch != "" && !branchName(result.Branch) {
+		return Task{}, errors.New("invalid branch name")
+	}
+	switch result.Reason {
+	case "":
+		if result.PullRequest <= 0 || result.Branch == "" || !fullSHA(result.HeadSHA) {
+			return Task{}, errors.New("expected a verified pull request, branch and head SHA")
+		}
+	case "authorization", "workspace", "ambiguous", "agent", "turn_limit", "uncertain", "interrupted", "configuration":
+		if result.PullRequest != 0 || result.HeadSHA != "" && !fullSHA(result.HeadSHA) {
+			return Task{}, errors.New("invalid blocked outcome")
+		}
+	default:
+		return Task{}, errors.New("unsupported blocking reason")
+	}
+	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
+		if current.Paused {
+			return ErrStale
+		}
+		pending := current.Pending
+		if pending {
+			if err := consume(ctx, tx, current); err != nil {
+				return err
+			}
+		} else if !s.owns(current) {
+			return ErrStale
+		}
+		current.Phase, current.Reason = "Blocked", result.Reason
+		current.PullRequest, current.Branch, current.HeadSHA = result.PullRequest, result.Branch, result.HeadSHA
+		status := "blocked"
+		if result.Reason == "" {
+			if current.Turns == 0 || strings.EqualFold(current.BaselineSHA, result.HeadSHA) {
+				return ErrStale
+			}
+			current.Phase, status = "Reviewing", "verified"
+		}
+		if pending {
+			return nil
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE runs SET status=?,reason=?,head_sha=?,pull_request=?,ended_at=unixepoch() WHERE id=?`, status, result.Reason, result.HeadSHA, result.PullRequest, current.RunID)
+		return err
+	})
+}
