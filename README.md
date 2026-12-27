@@ -17,6 +17,27 @@ go build -o bin/batonic ./cmd/batonic
 
 On Windows, build with `go build -o bin/batonic.exe ./cmd/batonic` and run `.\bin\batonic.exe --help`.
 
+## Local checks
+
+Install the tools with the current stable Go release and put the Go binary directory on your `PATH`.
+
+```sh
+go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+```
+
+Run these checks from the repository root. The lint pass checks both `gofmt` and `goimports` without rewriting files. Use `golangci-lint fmt --diff` to preview formatting changes. Run the race detector on supported platforms with a C compiler.
+
+```sh
+go build ./...
+go vet ./...
+go test ./...
+golangci-lint config verify
+golangci-lint run
+go test -race ./...
+govulncheck ./...
+```
+
 ## Planned workflow
 
 1. Register a trusted repository and enable polling. An authorized teammate assigns issue #42 to you and adds `batonic::implement`.

@@ -17,7 +17,7 @@ Use English for GitHub collaboration. Each [issue](https://github.com/xiefenga/b
 - [x] [M0-1](https://github.com/xiefenga/batonic/issues/1) · P0 · Add the Apache-2.0 license and link it from the README.
 - [x] [M0-2](https://github.com/xiefenga/batonic/issues/2) · P0 · Introduce Cobra while preserving help, version and exit behavior.
 - [x] [M0-3](https://github.com/xiefenga/batonic/issues/3) · P1 · Adopt structured logging with `log/slog` and test output separation and redaction.
-- [ ] [M0-4](https://github.com/xiefenga/batonic/issues/4) · P0 · Configure formatting, vet and golangci-lint v2.
+- [x] [M0-4](https://github.com/xiefenga/batonic/issues/4) · P0 · Configure formatting, vet and golangci-lint v2.
 - [ ] [M0-5](https://github.com/xiefenga/batonic/issues/5) · P0 · Add cross-platform GitHub Actions, race and vulnerability checks, and Dependabot.
 
 M0-1 is independent. M0-3 and M0-4 follow M0-2. M0-5 follows M0-4.
