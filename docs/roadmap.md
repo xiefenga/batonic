@@ -2,9 +2,9 @@
 
 [Home](../README.md) · [Requirements](requirements.md) · [Architecture](architecture.md) · [Decisions and validation](decisions.md) · [简体中文](zh/roadmap.md)
 
-**Current position — M0 and M1 complete. M2 in progress.** M3–M8 are planned. Standalone [integration experiments](decisions.md) inform the design. A milestone passes when Batonic itself meets its exit criteria.
+**Current position — M0, M1 and M3 complete.** M2 still needs [#23](https://github.com/xiefenga/batonic/issues/23). M4–M8 are planned. Standalone [integration experiments](decisions.md) inform the design. A milestone passes when Batonic itself meets its exit criteria.
 
-M1 and M2 can proceed in parallel after M0. M3 needs both. Run the first GitHub workflow in the foreground for one project. Add GitLab before scaling to a global daemon. Cover macOS, Windows and Linux throughout development.
+M1 and M2 can proceed in parallel after M0. M3 uses both implementations. Its sandbox results do not establish M2 branch protection or organization approval. Run the first GitHub workflow in the foreground for one project. Add GitLab before scaling to a global daemon. Cover macOS, Windows and Linux throughout development.
 
 Use this roadmap for scope and acceptance. Break the active milestone into GitHub Issues with reproducible tests and link implementation PRs to them. Keep ticket status in GitHub. Future milestones can be refined as results arrive.
 
@@ -47,9 +47,11 @@ M0-1 is independent. M0-3 and M0-4 follow M0-2. M0-5 follows M0-4.
 
 ## M3 · GitHub issue to PR
 
-- [ ] Implement Project, Task and Run persistence, pure workflow decisions, pending actions and per-issue deduplication.
-- [ ] Poll issues, verify owner, `batonic::implement` and actor permissions, then report skipped work with reasons.
-- [ ] Render built-in or global coding prompts. Start a real Coder, save the session before prompting and bound continuation turns. Discover one PR using closing references, author, branches and SHA.
+[Foreground polling](polling.md) · [Sandbox acceptance](issue-validation.md)
+
+- [#39](https://github.com/xiefenga/batonic/issues/39) · [#42](https://github.com/xiefenga/batonic/issues/42) · Implement Project, Task and Run persistence, pure workflow decisions, pending actions and per-issue deduplication.
+- [#40](https://github.com/xiefenga/batonic/issues/40) · Poll issues, verify owner, `batonic::implement` and actor permissions, then report skipped work with reasons.
+- [#41](https://github.com/xiefenga/batonic/issues/41) · [#43](https://github.com/xiefenga/batonic/issues/43) · [#44](https://github.com/xiefenga/batonic/issues/44) · Render built-in or global coding prompts. Start a real Coder, save the session before prompting and bound continuation turns. Discover one PR using closing references, author, branches and SHA.
 
 **Exit** — Ten polls of one authorized issue produce one task and one tested PR. Verify default and non-default targets. Ambiguous results pause without duplicate writes.
 

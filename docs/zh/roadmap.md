@@ -2,9 +2,9 @@
 
 [项目首页](../../README.md) · [需求与验收标准](requirements.md) · [架构设计](architecture.md) · [技术选型与验证](decisions.md) · [English](../roadmap.md)
 
-**M0 和 M1 已完成，M2 进行中。** M3–M8 待开发。独立[技术实验](decisions.md)为设计提供依据。每个阶段都要用 Batonic 自身完成相应验收。
+**M0、M1 和 M3 已完成。** M2 仍有 [#23](https://github.com/xiefenga/batonic/issues/23) 待验收，M4–M8 待开发。独立[技术实验](decisions.md)为设计提供依据。每个阶段都要用 Batonic 自身完成相应验收。
 
-M0 后可并行推进 M1 和 M2，M3 依赖两者。先以前台单项目方式跑通 GitHub，再接入 GitLab，随后扩展为全局 Daemon。开发全过程覆盖 macOS、Windows 和 Linux。
+M0 后可并行推进 M1 和 M2，M3 使用两者的实现，其沙箱结果不能证明 M2 的分支保护或组织审批生效。先以前台单项目方式跑通 GitHub，再接入 GitLab，随后扩展为全局 Daemon。开发全过程覆盖 macOS、Windows 和 Linux。
 
 路线图维护范围和验收条件。当前阶段按可复现的测试场景拆分 GitHub Issues，关联实现 PR。具体任务状态由 GitHub 维护，后续阶段根据验证结果再细化。
 
@@ -47,9 +47,11 @@ M0-1 可独立推进。M0-3 和 M0-4 依赖 M0-2，M0-5 依赖 M0-4。
 
 ## M3 · GitHub Issue 到 PR
 
-- [ ] 实现 Project、Task 和 Run 持久化、工作流纯决策、待执行动作和 Issue 去重。
-- [ ] 轮询 Issue，核验 Owner、`batonic::implement` 和操作者权限，展示跳过原因。
-- [ ] 渲染内置或全局编码 Prompt。启动真实 Coder，提示前保存会话，限制连续 Turn。根据关闭关联、作者、分支和 SHA 识别唯一 PR。
+[前台轮询](polling.md) · [沙箱验收](issue-validation.md)
+
+- [#39](https://github.com/xiefenga/batonic/issues/39) · [#42](https://github.com/xiefenga/batonic/issues/42) · 实现 Project、Task 和 Run 持久化、工作流纯决策、待执行动作和 Issue 去重。
+- [#40](https://github.com/xiefenga/batonic/issues/40) · 轮询 Issue，核验 Owner、`batonic::implement` 和操作者权限，展示跳过原因。
+- [#41](https://github.com/xiefenga/batonic/issues/41) · [#43](https://github.com/xiefenga/batonic/issues/43) · [#44](https://github.com/xiefenga/batonic/issues/44) · 渲染内置或全局编码 Prompt。启动真实 Coder，提示前保存会话，限制连续 Turn。根据关闭关联、作者、分支和 SHA 识别唯一 PR。
 
 **验收** — 对一条已授权 Issue 轮询十次，只产生一个任务和一个经过测试的 PR。覆盖默认及非默认目标分支。结果有歧义时暂停，避免重复写入。
 
