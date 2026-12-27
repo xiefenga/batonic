@@ -25,15 +25,23 @@ type source interface {
 
 // Result contains only safe metadata for a single observed issue.
 type Result struct {
-	Issue, PullRequest               int64
-	Phase, Reason                    string
-	CI, Verdict, IssueState, Cleanup string
-	OpenThreads, Rounds              int
+	Issue, PullRequest, InterruptedRun int64
+	Phase, Reason                      string
+	CI, Verdict, IssueState, Cleanup   string
+	OpenThreads, Rounds                int
+}
+
+// Resume identifies one interrupted run and its expected revision.
+type Resume struct {
+	Run    int64
+	SHA    string
+	Coding bool
 }
 
 // Poll runs one explicit foreground pass. A nonzero number scopes the pass to
-// one issue, without relaxing any trigger checks.
-func Poll(ctx context.Context, db *store.Store, p store.Project, home string, cfg config.Settings, number int64) ([]Result, error) {
+// one issue, without relaxing any trigger checks. A resume SHA restricts the pass
+// to an explicitly requested interrupted run.
+func Poll(ctx context.Context, db *store.Store, p store.Project, home string, cfg config.Settings, number int64, resume Resume) ([]Result, error) {
 	id, tokens, err := identity(p, github.Coder)
 	if err != nil {
 		return nil, err
@@ -50,6 +58,18 @@ func Poll(ctx context.Context, db *store.Store, p store.Project, home string, cf
 			return d.launchRun(ctx, t, reviewer, read, purpose, path)
 		}
 		return d.launchRun(ctx, t, id, tokens, purpose, path)
+	}
+	if resume != (Resume{}) {
+		var result Result
+		if resume.Coding {
+			result, err = d.resumeCoding(ctx, number, resume.Run, resume.SHA)
+		} else {
+			result, err = d.resumeReview(ctx, number, resume.Run, resume.SHA)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return []Result{result}, nil
 	}
 	return d.pass(ctx, number)
 }
@@ -93,7 +113,11 @@ func (d dispatcher) poll(ctx context.Context, number int64) ([]Result, error) {
 }
 
 func result(t store.Task) Result {
-	return Result{Issue: t.Issue, PullRequest: t.PullRequest, Phase: t.Phase, Reason: t.Reason, Rounds: t.RepairRounds}
+	var interrupted int64
+	if t.Phase == "Blocked" && t.Reason == "interrupted" && (t.Reviewed && t.RunWorkspace != t.Workspace || t.PullRequest == 0 && t.SessionID != "") {
+		interrupted = t.RunID
+	}
+	return Result{InterruptedRun: interrupted, Issue: t.Issue, PullRequest: t.PullRequest, Phase: t.Phase, Reason: t.Reason, Rounds: t.RepairRounds}
 }
 
 func (d dispatcher) dispatch(ctx context.Context, i github.Issue) (Result, error) {

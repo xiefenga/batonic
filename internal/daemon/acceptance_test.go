@@ -105,7 +105,14 @@ func acceptanceGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), "git", append([]string{"-c", "user.name=Fixture", "-c", "user.email=test@example.org", "-c", "core.hooksPath=/dev/null"}, args...)...)
 	cmd.Dir = dir
-	cmd.Env = append(environment(nil), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_ALLOW_PROTOCOL=")
+	// Preserve the managed Git wrapper environment, but isolate the fixture
+	// from inherited repository, index and attribution settings.
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(strings.ToUpper(entry), "GIT_") {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	cmd.Env = append(cmd.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_ALLOW_PROTOCOL=")
 	output, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("git %s: %v", args[0], err)
@@ -292,5 +299,75 @@ func TestOfflineRejectChangedEvidence(t *testing.T) {
 				t.Fatal("restarted writer on conflicting evidence")
 			}
 		})
+	}
+}
+
+type resumedCoder struct{ *offlineCoder }
+
+func (c resumedCoder) Open(_ context.Context, prior *agent.Reference, _ func(context.Context, agent.Reference) error) (agent.Reference, error) {
+	if prior == nil || prior.ID != "session-A" || prior.Workspace != c.task.Workspace || prior.Role != agent.Coder || prior.Options["mode"] != "native" {
+		c.t.Fatal("wrong restored Coder")
+	}
+	return *prior, nil
+}
+
+func (c resumedCoder) Prompt(ctx context.Context, text string) (agent.Turn, error) {
+	t, err := c.observer.Task(ctx, c.task.ProjectID, c.task.Issue)
+	if err != nil || t.RunID != c.task.RunID || t.SessionID != "session-A" || t.Turns != 1 || !strings.Contains(text, "Continue the same task") {
+		c.t.Fatal("missing continuation reservation")
+	}
+	c.after(c.offlineCoder)
+	return agent.Turn{StopReason: "end_turn"}, nil
+}
+
+func TestResumeInterruptedCoding(t *testing.T) {
+	d, c := acceptanceFixture(t, "main")
+	ctx := t.Context()
+	interrupted, cancel := context.WithCancel(ctx)
+	c.after = func(*offlineCoder) { cancel() }
+	if _, err := d.dispatch(interrupted, c.source.issue); err != nil {
+		t.Fatal(err)
+	}
+	task, err := d.db.Task(ctx, d.p.ID, 42)
+	if err != nil || task.Reason != "interrupted" {
+		t.Fatal(task, err)
+	}
+	reject := func(id int64, sha string) {
+		t.Helper()
+		if _, err := d.resumeCoding(ctx, 42, id, sha); err == nil {
+			t.Fatal("unsafe resume")
+		}
+	}
+	reject(task.RunID+1, task.BaselineSHA)
+	reject(task.RunID, strings.Repeat("0", 40))
+	c.source.revoked = true
+	reject(task.RunID, task.BaselineSHA)
+	c.source.revoked = false
+	c.source.baseline = strings.Repeat("0", 40)
+	reject(task.RunID, task.BaselineSHA)
+	c.source.baseline = task.BaselineSHA
+	c.source.pr = &github.PullRequest{Number: 7}
+	reject(task.RunID, task.BaselineSHA)
+	c.source.pr = nil
+	dirty := filepath.Join(task.Workspace, "extra")
+	if err := os.WriteFile(dirty, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reject(task.RunID, task.BaselineSHA)
+	if err := os.Remove(dirty); err != nil {
+		t.Fatal(err)
+	}
+	c.after = (*offlineCoder).publish
+	d.start = func(_ context.Context, active store.Task) (coder, error) {
+		c.task = active
+		return resumedCoder{c}, nil
+	}
+	out, err := d.resumeCoding(ctx, 42, task.RunID, task.BaselineSHA)
+	if err != nil || out.Phase != "Reviewing" || out.PullRequest != 7 || c.writes != 1 {
+		t.Fatal(out, err)
+	}
+	reject(task.RunID, task.BaselineSHA)
+	if _, err := d.db.ResumeCoding(ctx, task); err == nil {
+		t.Fatal("stale writer")
 	}
 }

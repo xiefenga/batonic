@@ -366,3 +366,26 @@ func (s *Store) Confirm(ctx context.Context, t Task, pr int64, branch, sha strin
 		return tx.QueryRowContext(ctx, `UPDATE runs SET status='verified',reason='',head_sha=?,pull_request=? WHERE id=? AND status='blocked' RETURNING id`, sha, pr, current.RunID).Scan(&id)
 	})
 }
+
+// ResumeCoding reserves one continuation of an interrupted implementation.
+// Copy the exact session binding and retain the prior run as immutable history.
+func (s *Store) ResumeCoding(ctx context.Context, t Task) (Task, error) {
+	return s.change(ctx, t, func(tx *sql.Tx, c *Task) error {
+		if c.Phase != "Blocked" || c.Reason != "interrupted" || c.Paused || c.Pending || c.PullRequest != 0 || c.HeadSHA != "" || c.Branch != "" || c.SessionID == "" || c.SessionID != t.SessionID || c.Workspace != c.RunWorkspace || !fullSHA(c.BaselineSHA) {
+			return ErrStale
+		}
+		err := tx.QueryRowContext(ctx, `INSERT INTO runs(task_id,writer,role,purpose,agent,baseline_sha,workspace,session_id,options)
+ SELECT task_id,?,role,'resume_coding',agent,baseline_sha,workspace,session_id,options FROM runs
+ WHERE id=? AND task_id=? AND role='Coder' AND purpose IN ('implementation','resume_coding')
+ AND status='blocked' AND reason='interrupted' AND ended_at IS NOT NULL AND turns>0
+ AND baseline_sha=? AND pull_request=0 ON CONFLICT DO NOTHING RETURNING id`, s.writer, c.RunID, c.ID, c.BaselineSHA).Scan(&c.RunID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrStale
+		}
+		if err != nil {
+			return err
+		}
+		c.Phase, c.Reason, c.Turns, c.writer = "Coding", "", 0, s.writer
+		return nil
+	})
+}

@@ -10,6 +10,16 @@ batonic project poll ./checkout --issue 42
 
 Omit `--issue 42` to check tracked PRs and scan open issues once. Registration alone never enables polling. The foreground process handles eligible issues sequentially, prints task states and skip reasons, then exits. A blocked task returns a nonzero status. Background scheduling and crash recovery are planned.
 
+## Resume an interrupted run
+
+Use the latest interrupted run ID shown as `run=` and the full 40-character SHA. Both commands recheck authorization and reserve at most one prompt per interrupted run. Only the local operator can change permissions. Recheck the bot login against `BATONIC_BOT_LOGIN` before any write.
+
+For an interrupted implementation, first confirm the original writer has exited and no remote write is outstanding. Use `batonic project poll ./checkout --issue 42 --resume-coding <run-id>@<baseline-sha>` with the original full target SHA. This requires the original session, an unchanged target, a clean detached baseline and no matching PR. Inspect any existing branch or edits manually. Recovery does not grant network or Git metadata access.
+
+After confirming the old Reviewer has stopped and checking remote writes, run `batonic project poll ./checkout --issue 42 --resume-review <run-id>@<full-head-sha>` once. Only an interrupted review with a saved session, unchanged base and head, valid triggers, clean review tree and no registered verdict qualifies. This requires `review.session: resume`. The next ordinary poll checks both gates. Other blocked runs require inspection.
+
+Use the Git and gh executables under `BATONIC_TOOLS` in global prompt overrides too. Login shells can reorder PATH. An invalid default `GH_TOKEN` prevents an unmanaged gh inheriting that value from using the keyring. Only the managed gh substitutes the App token. This does not isolate a process that replaces its environment or uses a separate connector.
+
 ## Eligibility and destination
 
 The sole assignee must be the registered owner. The default trigger is `batonic::implement`. All configured labels must be present. The current assignment and every required label need timeline evidence from actors with verified write, maintain or admin access. Unverifiable triggers are skipped. Batonic rechecks eligibility and the target revision before prompting.
