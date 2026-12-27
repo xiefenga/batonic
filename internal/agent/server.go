@@ -3,7 +3,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
@@ -17,17 +16,20 @@ import (
 // Command specifies a server executable, its arguments, the managed working
 // directory and the complete child environment. A nil Env means no inheritance.
 type Command struct {
-	Path string
-	Args []string
-	Dir  string
-	Env  []string
+	Agent string // Local registration name used for session continuity.
+	Role  Role
+	Path  string
+	Args  []string
+	Dir   string
+	Env   []string
 }
 
 // Server owns one process tree and ACP connection. Call Close before replacing it.
 type Server struct {
 	conn       *acp.Connection
 	caps       acp.AgentCapabilities
-	dir        string
+	binding    Reference
+	session    sessionState
 	stop       context.CancelFunc
 	done       chan struct{}
 	cleanupErr error
@@ -63,7 +65,7 @@ func Start(ctx context.Context, command Command) (*Server, error) {
 
 	// Install the discard logger before starting the process. SDK parse
 	// diagnostics may include entire frames, including invalid first lines.
-	s := &Server{dir: command.Dir, done: make(chan struct{})}
+	s := &Server{binding: Reference{Agent: command.Agent, Role: command.Role, Workspace: command.Dir}, done: make(chan struct{})}
 	s.conn = acp.NewConnection(s.handle, writer, reader)
 	s.conn.SetLogger(slog.New(slog.DiscardHandler))
 	tree, err := startTree(cmd)
@@ -141,8 +143,4 @@ func (s *Server) supervise(ctx context.Context, cmd *exec.Cmd, tree processTree,
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-}
-
-func (s *Server) handle(_ context.Context, method string, _ json.RawMessage) (any, *acp.RequestError) {
-	return nil, acp.NewMethodNotFound(method)
 }
