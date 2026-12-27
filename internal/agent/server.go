@@ -130,11 +130,13 @@ func (s *Server) supervise(ctx context.Context, cmd *exec.Cmd, tree processTree,
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		empty, err := tree.empty()
-		if err != nil || time.Now().After(deadline) {
-			s.cleanupErr = errors.New("cannot confirm ACP process tree termination")
+		// A terminating process group can briefly report an error while
+		// descendants are being reaped. Only positive confirmation is safe.
+		if err == nil && empty {
 			return
 		}
-		if empty {
+		if time.Now().After(deadline) {
+			s.cleanupErr = errors.New("cannot confirm ACP process tree termination")
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
