@@ -169,3 +169,34 @@ func outsideCheckout(parent string) error {
 		}
 	}
 }
+
+// CodingPath validates the intended detached workspace before reserving a writer.
+func (t Tree) CodingPath(ctx context.Context, baseline string) (string, error) {
+	if t.Role != Coding {
+		return "", errors.New("expected a coding tree")
+	}
+	return t.path(ctx, Revision{SHA: baseline})
+}
+
+// Inspect verifies ownership, cleanliness and the exact current revision without
+// modifying a tree. Detached HEAD has an empty branch.
+func (t Tree) Inspect(ctx context.Context, baseline string) (Revision, error) {
+	path, err := t.CodingPath(ctx, baseline)
+	if err != nil {
+		return Revision{}, err
+	}
+	head, err := git(ctx, path, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD")
+	if err != nil {
+		return Revision{}, err
+	}
+	sha, ref, ok := strings.Cut(head, "\n")
+	branch := strings.TrimPrefix(ref, "refs/heads/")
+	if ref == "HEAD" {
+		branch = ""
+	}
+	if !ok || !validSHA(sha) {
+		return Revision{}, errors.New("cannot verify coding head")
+	}
+	rev := Revision{SHA: sha, Branch: branch}
+	return rev, t.verify(ctx, path, rev)
+}

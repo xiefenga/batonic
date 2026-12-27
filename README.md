@@ -2,7 +2,7 @@
 
 Batonic is a local, event-driven orchestrator for coding agents. It follows a GitHub or GitLab issue from implementation through independent review and repairs. A human decides when to merge.
 
-**Current status · GitHub registration.** Run `batonic project register --help` or follow the [setup guide](docs/registration.md). Polling and autonomous workflows are still planned. GitHub comes first, with GitLab also in scope for the first release. The [roadmap](docs/roadmap.md) tracks the work ahead.
+**Current status · GitHub issue to PR.** [Register a trusted checkout](docs/registration.md), then [run one foreground poll](docs/polling.md) with `batonic project poll ./checkout --issue 42`. This can run local tools, push code and open a PR. Background scheduling and automated review are still planned. GitHub comes first, with GitLab also in scope for the first release. The [roadmap](docs/roadmap.md) tracks the work ahead.
 
 ## Build and test
 
@@ -76,6 +76,7 @@ Enable only trusted projects. Authorized teammates can trigger work on your mach
 | English | 简体中文 |
 |---|---|
 | [GitHub registration](docs/registration.md) | [GitHub 项目注册](docs/zh/registration.md) |
+| [Foreground polling](docs/polling.md) | [前台轮询](docs/zh/polling.md) |
 | [Requirements and acceptance criteria](docs/requirements.md) | [需求与验收标准](docs/zh/requirements.md) |
 | [Architecture](docs/architecture.md) | [架构设计](docs/zh/architecture.md) |
 | [Technical decisions and validation](docs/decisions.md) | [技术选型与验证](docs/zh/decisions.md) |
