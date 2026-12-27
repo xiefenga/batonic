@@ -90,6 +90,16 @@ Ship GitHub first and bring GitLab to the same core workflow before the first re
 
 Use separate Coder and Reviewer Apps named `{username} Batonic {role}`. Reuse authorized installations and verify each repository. A [private App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/making-a-github-app-public-or-private) can only be installed on its owning account. Surface organization policy and administrator approval requirements during registration.
 
+### GitHub App key storage
+
+The credential package uses [go-keyring](https://github.com/zalando/go-keyring/tree/v0.2.9) with the current user's system credential store. Each entry uses service `Batonic` and account `github.com/<owner-id>/<app-id>/<role>`. Only this reference belongs in SQLite. An unavailable or locked store blocks key access. Batonic never falls back to plaintext files.
+
+- On macOS, unlock the login Keychain and allow access through `/usr/bin/security`.
+- On Windows, use Credential Manager in the same user session. The key must fit in a 2,560-byte generic credential.
+- On Linux, run a Secret Service provider with an unlocked login collection on the user's D-Bus session.
+
+Default tests use an in-memory substitute. To check the native store, set `BATONIC_TEST_KEYRING=1` in the test process environment and run `go test -count=1 -run '^TestNativeKeyring$' ./internal/credential`. This writes a synthetic multiline value to a fresh random account, reads it back and removes it. The native round trip passed on macOS arm64. Windows and Linux still need native checks.
+
 ### Private sandbox experiment
 
 On 2026-12-27, standalone scripts used Git HTTPS, `gh` 2.108.0 and real GitHub APIs in one private personal repository. The sandbox had two private Apps, each installed on that repository alone. These results cover platform behavior. No Batonic daemon or autonomous coding agent ran. All three PRs remained open. The Apps retained their original lab names.
