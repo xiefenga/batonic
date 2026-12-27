@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -48,6 +49,22 @@ func serveSessions(scanner *bufio.Scanner, mode string, id int) {
 		}
 		_, _ = fmt.Fprintln(f, msg.Method, params.SessionID)
 		_ = f.Close()
+		switch msg.Method {
+		case "session/prompt":
+			servePrompt(scanner, mode, msg.ID, params.SessionID)
+			continue
+		case "session/set_config_option":
+			if mode == "session-unconfirmed" {
+				reply(msg.ID, optionResult("read"))
+			} else {
+				reply(msg.ID, optionResult("edit"))
+			}
+			continue
+		case "session/cancel":
+			os.Exit(0)
+		case "$/cancel_request":
+			continue
+		}
 		if params.Cwd != os.Getenv("EXPECTED_DIR") {
 			os.Exit(1)
 		}
@@ -57,7 +74,11 @@ func serveSessions(scanner *bufio.Scanner, mode string, id int) {
 			if err := os.WriteFile("saved-"+sid, nil, 0600); err != nil {
 				os.Exit(1)
 			}
-			reply(msg.ID, fmt.Sprintf(`{"sessionId":%q}`, sid))
+			if mode == "session-options" || mode == "session-unconfirmed" {
+				reply(msg.ID, optionResult("read"))
+			} else {
+				reply(msg.ID, fmt.Sprintf(`{"sessionId":%q}`, sid))
+			}
 		case "session/resume", "session/load":
 			if msg.Method == "session/resume" && mode == "session-fallback" {
 				rpcError(msg.ID, -32601)
@@ -77,6 +98,10 @@ func serveSessions(scanner *bufio.Scanner, mode string, id int) {
 			switch mode {
 			case "session-wrong-id":
 				reply(msg.ID, `{"sessionId":"wrong"}`)
+			case "session-conflict":
+				reply(msg.ID, optionResult("edit"))
+			case "session-options":
+				reply(msg.ID, optionResult("read"))
 			case "session-ambiguous":
 				reply(msg.ID, `null`)
 			default:
@@ -88,7 +113,7 @@ func serveSessions(scanner *bufio.Scanner, mode string, id int) {
 	}
 }
 
-func startSessionServer(t *testing.T, dir, mode, newID string, role Role) *Server {
+func startSessionServer(t *testing.T, dir, mode, newID string, role Role, configure ...func(*Command)) *Server {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	t.Cleanup(cancel)
@@ -97,6 +122,9 @@ func startSessionServer(t *testing.T, dir, mode, newID string, role Role) *Serve
 	cmd.Role = role
 	cmd.Agent = "test-agent"
 	cmd.Env = append(cmd.Env, "EXPECTED_DIR="+dir, "NEW_ID="+newID)
+	for _, f := range configure {
+		f(&cmd)
+	}
 	s, err := Start(ctx, cmd)
 	if err != nil {
 		t.Fatal(err)
@@ -114,7 +142,7 @@ func newConversation(t *testing.T, dir, id string, role Role) Reference {
 	s := startSessionServer(t, dir, "resume", id, role)
 	var saved Reference
 	ref, err := s.Open(t.Context(), nil, func(_ context.Context, r Reference) error { saved = r; return nil })
-	if err != nil || saved != ref || saved.ID != id {
+	if err != nil || !reflect.DeepEqual(saved, ref) || saved.ID != id {
 		t.Fatalf("new session %v, %v", ref, err)
 	}
 	if err := s.Close(); err != nil {
@@ -138,17 +166,20 @@ func TestRestoreExactSession(t *testing.T) {
 			newConversation(t, dir, "B", Coder)
 			s := startSessionServer(t, dir, tc.mode, "", Coder)
 			ref, err := s.Open(t.Context(), &a, nil)
-			if err != nil || ref != a {
+			if err != nil || !reflect.DeepEqual(ref, a) {
 				t.Fatalf("restore %v %v", ref, err)
 			}
 			s.session.mu.Lock()
 			replay := s.session.updates
 			s.session.mu.Unlock()
+			if turn, err := s.Prompt(t.Context(), "continue"); err != nil || turn.Updates != 1 {
+				t.Fatalf("continuation %v %v", turn, err)
+			}
 			if replay != tc.replay {
 				t.Errorf("consumed %d replay updates", replay)
 			}
 			data, err := os.ReadFile(filepath.Join(dir, "trace"))
-			if err != nil || strings.TrimSpace(string(data)) != "session/new \nsession/new \n"+tc.trace {
+			if err != nil || strings.TrimSpace(string(data)) != "session/new \nsession/new \n"+tc.trace+"\nsession/prompt A" {
 				t.Fatalf("trace %q %v", data, err)
 			}
 		})
@@ -193,14 +224,14 @@ func TestIndependentReviews(t *testing.T) {
 	if _, err := s.Open(t.Context(), &c, nil); err == nil {
 		t.Fatal("accepted coder session")
 	}
-	if ref, err := s.Open(t.Context(), &r, nil); err != nil || ref != r {
+	if ref, err := s.Open(t.Context(), &r, nil); err != nil || !reflect.DeepEqual(ref, r) {
 		t.Fatal("review did not resume")
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
 	fresh := newConversation(t, dir, "second", Reviewer)
-	if fresh == r {
+	if fresh.ID == r.ID {
 		t.Fatal("review did not start fresh")
 	}
 }
