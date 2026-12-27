@@ -8,12 +8,21 @@ M0 后可并行推进 M1 和 M2，M3 依赖两者。先以前台单项目方式�
 
 路线图维护范围和验收条件。当前阶段按可复现的测试场景拆分 GitHub Issues，关联实现 PR。具体任务状态由 GitHub 维护，后续阶段根据验证结果再细化。
 
+GitHub 协作统一使用英文。每个 [Issue](https://github.com/xiefenga/batonic/issues) 归入对应的 [Milestone](https://github.com/xiefenga/batonic/milestones)，添加 `type:*` 和 `priority:*` 标签。仅在明确派发自动编码任务时添加 `batonic::implement`。
+
 ## M0 · 工程基础
 
 - [x] 建立 Go Module、CLI 入口、帮助与版本测试、设计文档和开发规范。
-- [ ] 确定 CLI 与日志方案、许可证，配置格式检查、静态检查和 GitHub Actions 三平台矩阵。
+- [x] 确定 [M0 工具与许可证](decisions.md#m0-工程选型)。
+- [ ] [M0-1](https://github.com/xiefenga/batonic/issues/1) · P0 · 添加 Apache-2.0 许可证并在 README 中链接。
+- [ ] [M0-2](https://github.com/xiefenga/batonic/issues/2) · P0 · 引入 Cobra，保留帮助、版本与退出行为。
+- [ ] [M0-3](https://github.com/xiefenga/batonic/issues/3) · P1 · 使用 `log/slog` 记录结构化日志，测试输出隔离与脱敏。
+- [ ] [M0-4](https://github.com/xiefenga/batonic/issues/4) · P0 · 配置格式检查、vet 和 golangci-lint v2。
+- [ ] [M0-5](https://github.com/xiefenga/batonic/issues/5) · P0 · 配置三平台 GitHub Actions、数据竞争和漏洞检查，以及 Dependabot。
 
-**验收** — 三个平台无需外部账号即可构建、测试、查看帮助与版本。
+M0-1 可独立推进。M0-3 和 M0-4 依赖 M0-2，M0-5 依赖 M0-4。
+
+**验收** — 三个平台无需外部账号即可构建、测试、查看帮助与版本。完成五项任务并通过自动化检查。
 
 ## M1 · ACP 执行环境
 

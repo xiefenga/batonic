@@ -14,7 +14,28 @@
 | GitHub / GitLab 出站轮询 | 适用于本地开发机，休眠或断网后可以补查。代价是发现延迟和 API 用量 |
 | macOS、Windows、Linux 同为首版目标 | 核心业务逻辑共享，分别验收后台运行、IPC、凭据存储、路径和子进程树回收 |
 
-Go 模块当前仅使用标准库。SQLite 驱动、CLI 库、系统凭据库及各平台服务安装方式仍需在实现时验证。首版可以先以前台 Daemon 完成闭环。
+### M0 工程选型
+
+以下决策指导 [M0 开发](roadmap.md)。当前 CLI 仍仅使用标准库。已选定 Apache-2.0，添加许可证文件是独立的 M0 任务。
+
+| 领域 | 方案与理由 |
+|---|---|
+| 命令行 | Cobra 支持多级命令与共享参数。参数解析和输出放在 `internal/cli`。用显式 Go 结构体定义配置，便于检查允许覆盖的字段。M2 再选解析库，不引入 Viper。 |
+| 运行诊断 | 使用标准库 `log/slog`，支持 DEBUG、INFO（默认）、WARN、ERROR。正常结果写入 stdout，前台诊断以可读文本写入 stderr。Daemon 将 JSON Lines 写入 `~/.batonic/logs/`。M6 实现轮转，初始限制为单文件 20 MiB、最多五份备份、保留七天。 |
+| 数据边界 | 记录事件名及项目、任务、运行 ID 等标识。即使在 DEBUG 下也不记录凭据、带凭据的 URL、环境变量、Prompt、Agent 回复、ACP 原始消息、子进程原始输出及 Issue、审查或 CI 正文。任务历史保存在 SQLite。 |
+| 许可证 | [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) 支持商业集成，包含明确的专利授权。 |
+| 构建与测试 | 使用 Go 原生命令和 `testing`，暂不增加任务运行器或测试框架。M8 引入 GoReleaser。 |
+| 依赖维护 | 使用 Dependabot 更新 Go Modules 和 GitHub Actions。将 Action 固定到完整提交 SHA。 |
+
+### M0 自动化检查
+
+在 PR、推送到 `main` 和手动触发时运行 GitHub Actions。同一 PR 有新提交时取消过时的运行。设置超时，仅授予仓库内容读取权限。常规检查无需真实账号、密钥或付费模型，真实集成实验单独运行。
+
+- 在 Linux、macOS 和 Windows 上构建、执行 vet 和测试，并验证帮助与版本命令。使用 `go.mod` 指定的最低 Go 系列（当前 1.25）的最新补丁版本，Linux 额外检查 Go 稳定版。矩阵中单个平台失败时，其余平台继续执行。
+- 在 Linux 上检查 `gofmt` 和 `goimports`，运行 golangci-lint v2，单独执行数据竞争检测和 `govulncheck`。初期不设覆盖率门槛。
+- 启用 `errcheck`、`staticcheck`、`ineffassign`、`unused`、`bodyclose`、`contextcheck`、`errorlint`、`nilerr`、`noctx`、`durationcheck` 和 `nolintlint`。各平台独立执行 `go vet`，lint 中省略重复的 `govet`。
+
+SQLite 驱动、系统凭据库及各平台服务安装方式仍需验证。首版可以先以前台 Daemon 完成闭环。
 
 ## 2. 固定流程，按外部事件推进
 

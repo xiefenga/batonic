@@ -8,12 +8,21 @@ M1 and M2 can proceed in parallel after M0. M3 needs both. Run the first GitHub 
 
 Use this roadmap for scope and acceptance. Break the active milestone into GitHub Issues with reproducible tests and link implementation PRs to them. Keep ticket status in GitHub. Future milestones can be refined as results arrive.
 
+Use English for GitHub collaboration. Each [issue](https://github.com/xiefenga/batonic/issues) belongs to a [milestone](https://github.com/xiefenga/batonic/milestones) and carries a `type:*` and a `priority:*` label. Reserve `batonic::implement` for explicit dispatch.
+
 ## M0 · Engineering foundation
 
 - [x] Establish the Go module, CLI entry point, help and version tests, design documents and development conventions.
-- [ ] Select CLI and logging tools, agree on licensing and configure formatting, static checks and a three-OS GitHub Actions matrix.
+- [x] Select the [M0 tools and license](decisions.md#m0-engineering-decisions).
+- [ ] [M0-1](https://github.com/xiefenga/batonic/issues/1) · P0 · Add the Apache-2.0 license and link it from the README.
+- [ ] [M0-2](https://github.com/xiefenga/batonic/issues/2) · P0 · Introduce Cobra while preserving help, version and exit behavior.
+- [ ] [M0-3](https://github.com/xiefenga/batonic/issues/3) · P1 · Adopt structured logging with `log/slog` and test output separation and redaction.
+- [ ] [M0-4](https://github.com/xiefenga/batonic/issues/4) · P0 · Configure formatting, vet and golangci-lint v2.
+- [ ] [M0-5](https://github.com/xiefenga/batonic/issues/5) · P0 · Add cross-platform GitHub Actions, race and vulnerability checks, and Dependabot.
 
-**Exit** — Build, test and display help and version on all three systems without external credentials.
+M0-1 is independent. M0-3 and M0-4 follow M0-2. M0-5 follows M0-4.
+
+**Exit** — Build, test and display help and version on all three systems without external credentials. Complete all five tasks and pass the automated checks.
 
 ## M1 · ACP runtime
 

@@ -14,7 +14,28 @@ This document records the choices for the first release, their rationale and the
 | Outbound GitHub / GitLab polling | Works on developer machines and catches up after sleep or network outages. Costs include discovery latency and API traffic |
 | macOS, Windows and Linux in the first release | Share core logic and verify background execution, IPC, credential storage, paths and process tree cleanup on each platform |
 
-The Go module currently uses only the standard library. Implementation still needs to validate the SQLite driver, CLI and system credential libraries and platform-specific service installation. A foreground daemon is sufficient for the first end-to-end run.
+### M0 engineering decisions
+
+These choices guide the [M0 work](roadmap.md). The current CLI still uses only the standard library. Apache-2.0 is the selected license. Adding the license file is a separate M0 task.
+
+| Area | Decision and rationale |
+|---|---|
+| Commands | Cobra provides nested commands and shared flags. Keep parsing and output in `internal/cli`. Use explicit Go structs for configuration so allowed overrides remain visible. Defer parser selection to M2 and omit Viper. |
+| Diagnostics | Use standard `log/slog` with DEBUG, INFO (default), WARN and ERROR. Keep results on stdout and human-readable diagnostics on stderr. The daemon will write JSON Lines under `~/.batonic/logs/`. In M6, implement rotation with initial limits of 20 MiB per file, five backups and seven days. |
+| Data boundaries | Log event names and identifiers such as project, task and run IDs. Exclude credentials, raw URLs with credentials, environments, prompts, agent responses, ACP payloads, subprocess output and issue, review or CI bodies, even at DEBUG. Keep task history in SQLite. |
+| Licensing | [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) supports commercial integration and includes an explicit patent grant. |
+| Build and test | Use native Go commands and `testing`. Avoid extra task runners and test frameworks. Introduce GoReleaser in M8. |
+| Maintenance | Use Dependabot for Go modules and GitHub Actions. Pin actions to full commit SHAs. |
+
+### M0 checks
+
+Run GitHub Actions on pull requests, pushes to `main` and manual dispatch. Cancel superseded runs on the same PR. Set timeouts, grant only read access to repository contents and keep ordinary checks independent of live accounts, secrets and paid models. Keep real integration probes separate.
+
+- Build, vet, test and smoke-test help and version on Linux, macOS and Windows. Use the latest patch of the minimum Go series in `go.mod` (currently 1.25) and also check stable Go on Linux. Let every platform finish after a matrix failure.
+- On Linux, check `gofmt` and `goimports`, run golangci-lint v2, and run separate race and `govulncheck` checks. Start without a coverage threshold.
+- Enable `errcheck`, `staticcheck`, `ineffassign`, `unused`, `bodyclose`, `contextcheck`, `errorlint`, `nilerr`, `noctx`, `durationcheck` and `nolintlint`. Run `go vet` on each OS and omit the duplicate `govet` pass in lint.
+
+SQLite driver selection, system credential libraries and platform-specific service installation still need validation. A foreground daemon is sufficient for the first end-to-end run.
 
 ## 2. A fixed workflow driven by external events
 

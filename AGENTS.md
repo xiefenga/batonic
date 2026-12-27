@@ -58,7 +58,10 @@ Use native platform evidence for the current head SHA to determine outcomes. An 
 - Use short lowercase package names, `snake_case.go` filenames and Go naming conventions for identifiers. Keep symbols private by default and document exported APIs with Go doc comments.
 - Prefer the standard library and concrete types. Pass dependencies explicitly through constructors. Define small interfaces in the consuming package when needed for substitution or testing.
 - Keep helpers with their callers. Avoid catch-all utility packages, mutable global state, dependency injection frameworks and speculative provider abstractions.
-- Use English for code, comments, CLI defaults, logs, errors, built-in prompts and the README. Keep corresponding files in `docs/` and `docs/zh/` synchronized in the same change. Preserve the language of user issues and project instructions.
+- Use English for code, comments, CLI defaults, logs, errors, built-in prompts and the README. Keep corresponding files in `docs/` and `docs/zh/` synchronized in the same change. Use English for Batonic's GitHub issues, PRs, reviews, commits, milestones and label descriptions. Respect the language of issues and instructions in projects managed by Batonic.
+- Track work in the active [milestone](https://github.com/xiefenga/batonic/milestones). Give issues a type, a priority and testable acceptance criteria. Link implementation PRs to their issues. Apply `batonic::implement` only when intentionally requesting automated work.
+- Keep Cobra in `internal/cli`. Construct fresh commands with injected streams and dependencies. Use `RunE`, return errors and leave exit handling to `main`. Avoid global commands, `init()` registration and Viper.
+- Use `log/slog` for diagnostics. Reserve stdout for command results. Send foreground diagnostics to stderr. Log only approved metadata, even at debug level. Follow the [M0 decisions](docs/decisions.md#m0-engineering-decisions) for limits and tooling.
 
 ## Concurrency, errors and recovery
 
@@ -72,6 +75,6 @@ Use native platform evidence for the current head SHA to determine outcomes. An 
 
 - Place `*_test.go` files beside the implementation. Use table-driven tests for transitions, optional CI, conflicting signals, stale SHAs, duplicate events, out-of-order delivery and recovery.
 - Keep default tests independent of external accounts. Use temporary databases, worktrees, mock servers and test processes for integration tests. Run real end-to-end scenarios separately in dedicated GitHub and GitLab sandboxes. Validate Codex, Claude Code, Pi and Antigravity first.
-- After Go changes, format changed files with `gofmt`, then run `go vet ./...` and `go test ./...`. Run `go test -race ./...` where supported and `golangci-lint run` when configured. Report failures and any checks skipped.
+- Use native Go commands and the standard `testing` package. After Go changes, format with `gofmt` and `goimports`, then run `go build ./...`, `go vet ./...` and `go test ./...`. Run `go test -race ./...` where supported. Once configured, run `golangci-lint run` (v2) and `govulncheck ./...`. Explain any targeted `nolint` exceptions. Report failures and skipped checks.
 - Use [sandbox PR #4](docs/decisions.md#private-sandbox-experiment) as the GitHub attribution test case. Check `git log --format=fuller`, default `git blame`, both linked accounts and platform actors. The probe used unsigned commits and did not exercise Batonic or GitLab.
 - For documentation-only changes, check local links, bilingual consistency and shared examples. Keep planned behavior distinct from implemented features.
