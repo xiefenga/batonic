@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 	"io/fs"
-	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/config"
@@ -126,6 +126,20 @@ func fixtureGit(ctx context.Context, t *testing.T, dir string, args ...string) s
 	return strings.TrimSpace(string(output))
 }
 
+// Serve fetches from a separate repository with its own history. The
+// registered checkout must never run upload-pack or supply the baseline.
+func offlineRemote(t *testing.T, target string) (remote, baseline string) {
+	t.Helper()
+	remote = t.TempDir()
+	acceptanceGit(t, remote, "init", "-b", "main")
+	acceptanceGit(t, remote, "commit", "--allow-empty", "-m", "remote baseline")
+	if target != "main" {
+		acceptanceGit(t, remote, "checkout", "-b", target)
+		acceptanceGit(t, remote, "commit", "--allow-empty", "-m", "release baseline")
+	}
+	return remote, acceptanceGit(t, remote, "rev-parse", target)
+}
+
 func acceptanceFixture(t *testing.T, target string) (dispatcher, *offlineCoder) {
 	t.Helper()
 	ctx := t.Context()
@@ -158,16 +172,14 @@ func acceptanceFixture(t *testing.T, target string) (dispatcher, *offlineCoder) 
 	}
 	cfg.Execution.MaxTurns = 2
 	acceptanceGit(t, repo, "init", "-b", "main")
-	acceptanceGit(t, repo, "commit", "--allow-empty", "-m", "baseline")
+	acceptanceGit(t, repo, "commit", "--allow-empty", "-m", "developer checkout")
+	remote, baseline := offlineRemote(t, target)
 	issue := github.Issue{ID: 100, Number: 42, Eligible: true, Title: "Implement change"}
 	if target != "main" {
 		issue.Body = "Target branch: " + target
-		acceptanceGit(t, repo, "checkout", "-b", target)
-		acceptanceGit(t, repo, "commit", "--allow-empty", "-m", "release baseline")
-		acceptanceGit(t, repo, "checkout", "main")
 	}
 	protectCheckout(t, repo)
-	src := &offlineSource{issue: issue, target: target, baseline: acceptanceGit(t, repo, "rev-parse", target)}
+	src := &offlineSource{issue: issue, target: target, baseline: baseline}
 	c := &offlineCoder{t: t, source: src, observer: open()}
 	d := dispatcher{db: db, p: p, home: home, cfg: cfg, github: src}
 	d.start = func(ctx context.Context, task store.Task) (coder, error) {
@@ -175,7 +187,7 @@ func acceptanceFixture(t *testing.T, target string) (dispatcher, *offlineCoder) 
 		c.task = task
 		path := task.Workspace
 		env, err := d.workspaceEnv(ctx, task, "implement", path, nil, func(dir, ref string) error {
-			fixtureGit(ctx, t, dir, "fetch", "--no-tags", "--no-write-fetch-head", repo, "refs/heads/"+task.Target+":"+ref)
+			fixtureGit(ctx, t, dir, "fetch", "--no-tags", "--no-write-fetch-head", remote, "refs/heads/"+task.Target+":"+ref)
 			return nil
 		})
 		if err == nil {
@@ -218,7 +230,7 @@ func TestOfflineIssueToPullRequest(t *testing.T) {
 			if c.starts != 1 || c.closes != 1 || c.writes != 1 || c.turns != first.Turns {
 				t.Fatal("duplicate dispatch, writes or missed shutdown")
 			}
-			if acceptanceGit(t, d.p.Path, "status", "--porcelain") != "" || acceptanceGit(t, d.p.Path, "branch", "--show-current") != "main" {
+			if acceptanceGit(t, d.p.Path, "--no-optional-locks", "status", "--porcelain") != "" || acceptanceGit(t, d.p.Path, "branch", "--show-current") != "main" {
 				t.Fatal("developer checkout changed")
 			}
 		})
@@ -393,15 +405,24 @@ func TestResumeInterruptedCoding(t *testing.T) {
 // worktree registrations and reflogs, even when the visible HEAD is unchanged.
 func protectCheckout(t *testing.T, dir string) {
 	t.Helper()
-	snapshot := func() map[string]string {
-		files := map[string]string{}
+	type metadata struct {
+		contents string
+		modified time.Time
+		mode     fs.FileMode
+	}
+	snapshot := func() map[string]metadata {
+		files := map[string]metadata{}
 		root := os.DirFS(filepath.Join(dir, ".git"))
 		err := fs.WalkDir(root, ".", func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() {
 				return err
 			}
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
 			data, err := fs.ReadFile(root, path)
-			files[path] = string(data)
+			files[path] = metadata{string(data), info.ModTime(), info.Mode()}
 			return err
 		})
 		if err != nil {
@@ -411,8 +432,22 @@ func protectCheckout(t *testing.T, dir string) {
 	}
 	before := snapshot()
 	t.Cleanup(func() {
-		if !maps.Equal(before, snapshot()) {
-			t.Error("developer Git metadata changed")
+		after := snapshot()
+		for path, want := range before {
+			got, ok := after[path]
+			switch {
+			case !ok:
+				t.Errorf("developer Git metadata removed: %q", path)
+			case got.contents != want.contents:
+				t.Errorf("developer Git metadata contents changed: %q", path)
+			case got.mode != want.mode || got.modified != want.modified:
+				t.Errorf("developer Git metadata mode or mtime changed: %q", path)
+			}
+		}
+		for path := range after {
+			if _, ok := before[path]; !ok {
+				t.Errorf("developer Git metadata added: %q", path)
+			}
 		}
 	})
 }

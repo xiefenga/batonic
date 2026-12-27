@@ -321,22 +321,25 @@ func TestScopedBaselineFetch(t *testing.T) {
 	ctx := t.Context()
 	id := testIdentity()
 	env, _ := startProcess(t, ctx, id)
-	repo := t.TempDir()
-	run := func(args ...string) string {
-		out, err := tool(t, env, repo, "", "git", args...)
+	remote, checkout := t.TempDir(), t.TempDir()
+	run := func(dir string, args ...string) string {
+		out, err := tool(t, env, dir, "", "git", args...)
 		if err != nil {
 			t.Fatal(args[0], err)
 		}
 		return out
 	}
-	run("init", "-b", "main")
-	run("commit", "--allow-empty", "-m", "first")
-	base := run("rev-parse", "HEAD")
+	run(checkout, "init", "-b", "main")
+	run(checkout, "commit", "--allow-empty", "-m", "developer checkout")
+	original := run(checkout, "show-ref")
+	run(remote, "init", "-b", "main")
+	run(remote, "commit", "--allow-empty", "-m", "first")
+	base := run(remote, "rev-parse", "HEAD")
 	// Redirect just the fixture URL to a local upload-pack. The real Fetch
 	// invocation must select the registered HTTPS URL and exact branch.
 	fixture := &ProcessEnv{dir: env.dir, Env: append(slices.Clone(env.Env),
 		"GIT_ALLOW_PROTOCOL=file", "GIT_CONFIG_COUNT=7",
-		"GIT_CONFIG_KEY_6=url."+filepath.ToSlash(repo)+".insteadOf",
+		"GIT_CONFIG_KEY_6=url."+filepath.ToSlash(remote)+".insteadOf",
 		"GIT_CONFIG_VALUE_6=https://github.com/"+id.Repository+".git")}
 	if dir := os.Getenv("BATONIC_TOOLS"); dir != "" && os.Getenv("BATONIC_GIT") != "" {
 		fixture.dir = dir
@@ -352,15 +355,15 @@ func TestScopedBaselineFetch(t *testing.T) {
 	if _, err := tree.FetchBaseline(ctx, base, fetch); err != nil {
 		t.Fatal(err)
 	}
-	run("commit", "--allow-empty", "-m", "second")
+	run(remote, "commit", "--allow-empty", "-m", "second")
 	tree.Issue++
 	if _, err := tree.FetchBaseline(ctx, base, fetch); err == nil {
 		t.Fatal("accepted cached stale baseline")
 	}
-	if _, err := tree.FetchBaseline(ctx, run("rev-parse", "HEAD"), fetch); err != nil {
+	if _, err := tree.FetchBaseline(ctx, run(remote, "rev-parse", "HEAD"), fetch); err != nil {
 		t.Fatal(err)
 	}
-	if run("branch", "--list") != "* main" {
+	if run(checkout, "show-ref") != original || run(checkout, "branch", "--list") != "* main" || run(remote, "branch", "--list") != "* main" {
 		t.Fatal("changed developer refs")
 	}
 }
