@@ -82,6 +82,10 @@ func TestACPHelper(t *testing.T) {
 		_, _ = fmt.Fprint(os.Stderr, strings.Repeat("private-token", 1<<18))
 		fmt.Println("private-token")
 	}
+	if strings.HasPrefix(mode, "session-") {
+		serveSessions(scanner, mode, msg.ID)
+		os.Exit(0)
+	}
 	if mode != "error" {
 		fmt.Printf(`{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":%d,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}}}}}`+"\n", msg.ID, init.ProtocolVersion)
 	}
