@@ -14,19 +14,23 @@ import (
 	"github.com/xiefenga/batonic/internal/workspace"
 )
 
-func identity(p store.Project) (github.ProcessIdentity, *github.TokenSource, error) {
-	binding := github.Binding{
-		Host: p.Host, OwnerID: p.OwnerID, AppID: p.Coder.AppID,
-		BotID: p.Coder.BotID, RepositoryID: p.RepositoryID, InstallationID: p.Coder.InstallationID, Role: github.Coder,
+func identity(p store.Project, role github.Role) (github.ProcessIdentity, *github.TokenSource, error) {
+	app := p.Coder
+	if role == github.Reviewer {
+		app = p.Reviewer
 	}
-	key := credential.Key{Host: p.Host, OwnerID: p.OwnerID, AppID: p.Coder.AppID, Role: string(github.Coder)}
+	binding := github.Binding{
+		Host: p.Host, OwnerID: p.OwnerID, AppID: app.AppID,
+		BotID: app.BotID, RepositoryID: p.RepositoryID, InstallationID: app.InstallationID, Role: role,
+	}
+	key := credential.Key{Host: p.Host, OwnerID: p.OwnerID, AppID: app.AppID, Role: string(role)}
 	pem, err := key.Get()
 	if err != nil {
 		return github.ProcessIdentity{}, nil, err
 	}
 	defer clear(pem)
 	tokens, err := github.NewTokenSource(binding, pem)
-	return github.ProcessIdentity{Binding: binding, Repository: p.Repository, BotLogin: p.Coder.BotLogin, OwnerName: p.AuthorName, OwnerEmail: p.AuthorEmail}, tokens, err
+	return github.ProcessIdentity{Binding: binding, Repository: p.Repository, BotLogin: app.BotLogin, OwnerName: p.AuthorName, OwnerEmail: p.AuthorEmail}, tokens, err
 }
 
 type managed struct {
@@ -57,13 +61,21 @@ func environment(extra map[string]string) []string {
 }
 
 func (d dispatcher) launch(ctx context.Context, t store.Task, id github.ProcessIdentity, tokens *github.TokenSource) (coder, error) {
+	return d.launchRun(ctx, t, id, tokens, "implement", t.Workspace)
+}
+
+func (d dispatcher) launchRun(ctx context.Context, t store.Task, id github.ProcessIdentity, tokens *github.TokenSource, purpose, path string) (coder, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, err
 	}
 	cfg := d.cfg.Agents[t.Agent]
 	options := maps.Clone(cfg.Options)
-	if model := d.cfg.Coding.Model; model != "" {
+	role, model := agent.Coder, d.cfg.Coding.Model
+	if purpose == "review" {
+		role, model = agent.Reviewer, d.cfg.Review.Model
+	}
+	if model != "" {
 		if options == nil {
 			options = map[string]string{}
 		}
@@ -82,15 +94,17 @@ func (d dispatcher) launch(ctx context.Context, t store.Task, id github.ProcessI
 			_ = env.Close()
 		}
 	}()
-	if err := env.Fetch(ctx, d.p.Path, id.Repository, t.Target); err != nil {
-		return nil, err
-	}
-	path, err := d.tree(t.Issue).Prepare(ctx, workspace.Revision{SHA: t.BaselineSHA})
-	if err != nil || path != t.Workspace {
-		return nil, errors.New("cannot verify coding worktree")
+	if purpose == "implement" {
+		if err := env.Fetch(ctx, d.p.Path, id.Repository, t.Target); err != nil {
+			return nil, err
+		}
+		prepared, err := d.tree(t.Issue).Prepare(ctx, workspace.Revision{SHA: t.BaselineSHA})
+		if err != nil || prepared != path {
+			return nil, errors.New("cannot verify coding worktree")
+		}
 	}
 	server, err := agent.Start(ctx, agent.Command{
-		Agent: t.Agent, Role: agent.Coder, Path: cfg.Command, Args: cfg.Args, Dir: path,
+		Agent: t.Agent, Role: role, Path: cfg.Command, Args: cfg.Args, Dir: path,
 		Env: env.Env, Options: options, MaxTurns: d.cfg.Execution.MaxTurns,
 	})
 	if err != nil {

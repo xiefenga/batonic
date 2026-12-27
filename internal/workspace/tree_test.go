@@ -250,7 +250,7 @@ func TestInspectCoding(t *testing.T) {
 	}
 	command(t, path, "commit", "-am", "test")
 	rev, err := tree.Inspect(t.Context(), base.SHA)
-	if err != nil || rev.Branch != "feature/1" || rev.SHA == base.SHA {
+	if err != nil || rev.Branch != "feature/1" || !tree.Advances(t.Context(), base.SHA, rev.SHA) || tree.Advances(t.Context(), rev.SHA, base.SHA) || tree.Advances(t.Context(), base.SHA, base.SHA) {
 		t.Fatal(rev, err)
 	}
 }

@@ -1,14 +1,14 @@
-# Run one GitHub implementation pass
+# Run one GitHub workflow pass
 
 [Registration](registration.md) · [Roadmap](roadmap.md) · [简体中文](zh/polling.md)
 
-Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch and open a PR. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. The task migration preserves registrations but older builds cannot open schema version 2.
+Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. The task migration preserves registrations but older builds cannot open schema version 3.
 
 ```sh
 batonic project poll ./checkout --issue 42
 ```
 
-Omit `--issue 42` to scan all open issues once. Registration alone never enables polling. The foreground process handles eligible issues sequentially, prints task states and skip reasons, then exits. A blocked implementation returns a nonzero status. Background scheduling, automatic review and crash recovery are planned.
+Omit `--issue 42` to check tracked PRs and scan open issues once. Registration alone never enables polling. The foreground process handles eligible issues sequentially, prints task states and skip reasons, then exits. A blocked task returns a nonzero status. Background scheduling and crash recovery are planned.
 
 ## Eligibility and destination
 
@@ -26,4 +26,14 @@ Use a simple branch name with ASCII letters, digits, underscores, dots, slashes 
 
 The [embedded template](../internal/prompt/templates/coding.md) can be replaced by `prompts/coding.md` under the global Batonic home. The Go template receives `.Repository`, `.Issue`, `.Target` and `.Continuation`. Both renderings must be nonempty. Agent options and explicit environment values belong in the global configuration. Keep secrets out of templates. The managed Git and gh helpers use scoped App credentials.
 
-A session is saved before the first prompt. Continuation is limited by `execution.max_turns` and requires a clean, unchanged detached baseline with no matching PR. Uncertain writes stop the writer. A subsequent poll can confirm a late PR for the recorded branch and SHA without starting another writer. Preserve blocked worktrees for inspection. `Reviewing` means the PR is verified and awaits review. Batonic never merges it.
+A session is saved before the first prompt. Implementation continuation is limited by `execution.max_turns` and requires a clean, unchanged detached baseline with no matching PR. Uncertain writes stop the writer. A subsequent poll can confirm a late PR for the recorded branch and SHA without starting another writer. Preserve blocked worktrees for inspection. `Reviewing` means the PR is being tracked for review and CI. Batonic never merges it.
+
+## Review and repair
+
+Repeat the poll command for each step. Each pass starts at most one agent run per issue. The Reviewer uses a separate detached worktree and its own GitHub App. Only the registered Reviewer's effective formal review for the exact head counts. A dismissed review blocks progress. Open threads are reported separately. Batonic never resolves them automatically.
+
+CI and review are observed concurrently. The default `ci.mode: auto` requires two observations without signals or active workflows separated by at least 30 seconds or half the CI timeout, whichever is shorter. An external service could still start later. Choose `required` to require success or `disabled` to skip CI observation. Job and step names help distinguish failed tests and builds from runner failures. Unknown failures need human attention. A new revision resets CI and invalidates previous approval.
+
+After both gates settle, the original Coder resumes by exact session ID and handles both causes in one repair. The default `repair.max_rounds` is three. Re-reviews resume the Reviewer unless `review.session` is `fresh`. Missing sessions, revoked authorization, unexpected heads, base changes and uncertain writes block work. `AwaitingMerge` means both applicable gates passed on the last observation. Continue polling to detect changes.
+
+Global `prompts/review.md` and `prompts/repair.md` can override the embedded templates. In addition to the coding fields, use `.PullRequest`, `.Branch`, `.HeadSHA`, `.Round` and `.CIFailed`. The agents read findings and job logs directly with scoped credentials.
