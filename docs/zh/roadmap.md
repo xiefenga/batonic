@@ -34,6 +34,8 @@ M0-1 可独立推进。M0-3 和 M0-4 依赖 M0-2，M0-5 依赖 M0-4。
 
 ## M2 · GitHub 接入、身份与工作区
 
+[注册指南](registration.md) · [沙箱验收记录](github-validation.md)
+
 - [#17](https://github.com/xiefenga/batonic/issues/17) · [#18](https://github.com/xiefenga/batonic/issues/18) · [#22](https://github.com/xiefenga/batonic/issues/22) · 加载全局设置和允许的本机项目差异。识别 Git Remote、核对 Owner、检查依赖，并通过 SQLite 保存注册信息。
 - [#13](https://github.com/xiefenga/batonic/issues/13) · [#19](https://github.com/xiefenga/batonic/issues/19) · [#20](https://github.com/xiefenga/batonic/issues/20) · [#21](https://github.com/xiefenga/batonic/issues/21) · 引导 Manifest 注册、安装和仓库选择。按 `{username} Batonic {role}` 注册两个 App。安全保存密钥、限制令牌范围并续期、隔离 Git 和 `gh`，诊断分支保护缺失。
 - [#12](https://github.com/xiefenga/batonic/issues/12) · [#23](https://github.com/xiefenga/batonic/issues/23) · 准备独立编码和审查 worktree，复用稳定路径并保留未提交内容。验证组织审批、安装复用和跨令牌有效期的执行。

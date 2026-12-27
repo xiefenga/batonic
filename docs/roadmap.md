@@ -34,6 +34,8 @@ M0-1 is independent. M0-3 and M0-4 follow M0-2. M0-5 follows M0-4.
 
 ## M2 · GitHub registration, identity and workspaces
 
+[Registration guide](registration.md) · [Sandbox evidence](github-validation.md)
+
 - [#17](https://github.com/xiefenga/batonic/issues/17) · [#18](https://github.com/xiefenga/batonic/issues/18) · [#22](https://github.com/xiefenga/batonic/issues/22) · Load global settings and permitted local overrides. Detect the Git remote, verify the owner, check dependencies and persist project registration in SQLite.
 - [#13](https://github.com/xiefenga/batonic/issues/13) · [#19](https://github.com/xiefenga/batonic/issues/19) · [#20](https://github.com/xiefenga/batonic/issues/20) · [#21](https://github.com/xiefenga/batonic/issues/21) · Guide Manifest registration, installation and repository selection. Register both Apps using `{username} Batonic {role}`. Store keys securely, scope and renew tokens, isolate Git and `gh`, and diagnose missing branch protections.
 - [#12](https://github.com/xiefenga/batonic/issues/12) · [#23](https://github.com/xiefenga/batonic/issues/23) · Prepare separate coding and review worktrees, reuse stable paths and preserve dirty workspaces. Test organization approval, installation reuse and a run spanning token expiry.
