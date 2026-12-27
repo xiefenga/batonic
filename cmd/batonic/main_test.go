@@ -40,11 +40,14 @@ func TestRun(t *testing.T) {
 		t.Run(tc.input, func(t *testing.T) {
 			var out, errOut bytes.Buffer
 			code := run(strings.Fields(tc.input), &out, &errOut)
-			var wantErr string
 			if tc.code != 0 {
-				wantErr = "Invalid arguments. Run 'batonic help' for usage.\n"
+				for _, field := range []string{"level=ERROR", "event=cli.invalid_arguments", "Run 'batonic help'"} {
+					if !strings.Contains(errOut.String(), field) {
+						t.Errorf("missing %q in %q", field, errOut.String())
+					}
+				}
 			}
-			if code != tc.code || out.String() != tc.want || errOut.String() != wantErr {
+			if code != tc.code || out.String() != tc.want || (tc.code == 0 && errOut.Len() != 0) {
 				t.Fatalf("code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
 			}
 		})

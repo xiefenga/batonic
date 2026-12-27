@@ -2,7 +2,6 @@
 package main
 
 import (
-	"fmt"
 	"io"
 	"os"
 
@@ -13,7 +12,6 @@ var version = "dev"
 
 func run(args []string, out, errOut io.Writer) int {
 	if err := cli.Execute(args, version, out, errOut); err != nil {
-		fmt.Fprintln(errOut, err)
 		return 2
 	}
 	return 0

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -19,32 +20,46 @@ Usage:
 Early development. Workflow execution is not available yet.
 `
 
+var errInvalidArguments = errors.New(usageHint)
+
 // Execute runs a fresh command tree with the supplied build version and streams.
 func Execute(args []string, version string, out, errOut io.Writer) error {
+	return execute(args, version, out, diagnostics(errOut, slog.LevelInfo))
+}
+
+func execute(args []string, version string, out io.Writer, log *slog.Logger) error {
+	log.Debug("cli.execute")
+	err := run(args, version, out)
+	switch {
+	case errors.Is(err, errInvalidArguments):
+		log.Error("cli.invalid_arguments", "hint", usageHint)
+	case err != nil:
+		log.Error("cli.output_failed")
+	}
+	return err
+}
+
+func run(args []string, version string, out io.Writer) error {
 	// The scaffold accepts only standalone flags. Cobra also accepts combined
 	// flags, boolean assignments and help after a subcommand by default.
 	if len(args) > 1 {
-		return invalidArguments()
+		return errInvalidArguments
 	}
 	if len(args) == 1 {
 		switch args[0] {
 		case cobra.ShellCompRequestCmd, cobra.ShellCompNoDescRequestCmd:
-			return invalidArguments()
+			return errInvalidArguments
 		case "-h", "--help", "--version":
 		default:
 			if strings.HasPrefix(args[0], "-") {
-				return invalidArguments()
+				return errInvalidArguments
 			}
 		}
 	}
-	root := newRoot(version, out, errOut)
+	root := newRoot(version, out, io.Discard)
 	// A nil argument slice makes Cobra read the process arguments.
 	root.SetArgs(append([]string{}, args...))
 	return root.Execute()
-}
-
-func invalidArguments() error {
-	return errors.New("Invalid arguments. Run 'batonic help' for usage.")
 }
 
 func newRoot(version string, out, errOut io.Writer) *cobra.Command {
@@ -59,7 +74,7 @@ func newRoot(version string, out, errOut io.Writer) *cobra.Command {
 		Use: "batonic",
 		Args: func(_ *cobra.Command, args []string) error {
 			if len(args) != 0 {
-				return invalidArguments()
+				return errInvalidArguments
 			}
 			return nil
 		},
