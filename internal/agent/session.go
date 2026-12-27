@@ -2,8 +2,8 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"maps"
 	"strings"
 	"sync"
 
@@ -27,14 +27,19 @@ type Reference struct {
 	Role      Role
 	Workspace string
 	ID        string
+	Options   map[string]string
 }
 
 type sessionState struct {
-	mu      sync.Mutex
-	claimed bool
-	id      string
-	updates int
-	blocked error
+	mu        sync.Mutex
+	claimed   bool
+	id        string
+	updates   int
+	blocked   error
+	ready     bool
+	busy      bool
+	turns     int
+	effective map[string]string
 }
 
 var errSession = errors.New("cannot verify the ACP session identity")
@@ -50,7 +55,7 @@ func (s *Server) Open(ctx context.Context, saved *Reference, save func(context.C
 	}
 	if saved != nil {
 		ref.ID = saved.ID
-		if ref != *saved || strings.TrimSpace(ref.ID) == "" {
+		if ref.Workspace != saved.Workspace || ref.Role != saved.Role || ref.Agent != saved.Agent || strings.TrimSpace(ref.ID) == "" {
 			return Reference{}, errSession
 		}
 	} else if save == nil {
@@ -69,24 +74,52 @@ func (s *Server) Open(ctx context.Context, saved *Reference, save func(context.C
 	state.id = ref.ID
 	state.mu.Unlock()
 
+	stop := context.AfterFunc(ctx, s.stop)
+	defer stop()
+	var result *sessionResponse
+	var err error
 	if saved == nil {
-		response, err := acp.SendRequest[acp.NewSessionResponse](s.conn, ctx, acp.AgentMethodSessionNew, acp.NewSessionRequest{Cwd: ref.Workspace})
+		result, err = acp.SendRequest[*sessionResponse](s.conn, ctx, acp.AgentMethodSessionNew, acp.NewSessionRequest{Cwd: ref.Workspace})
 		if err != nil {
 			return Reference{}, sessionError(ctx)
 		}
-		ref.ID = string(response.SessionId)
-	} else if err := s.restore(ctx, ref); err != nil {
-		return Reference{}, err
+		if result == nil || result.ID == nil {
+			return Reference{}, errSession
+		}
+		ref.ID = *result.ID
+	} else {
+		result, err = s.restore(ctx, ref)
+		if err != nil {
+			return Reference{}, err
+		}
+		if result == nil || result.ID != nil && *result.ID != ref.ID {
+			return Reference{}, errSession
+		}
 	}
-
 	if err := state.confirm(ref.ID); err != nil {
 		return Reference{}, err
 	}
+	ref.Options, err = s.configure(ctx, ref.ID, result.settings, saved)
+	if err != nil {
+		return Reference{}, err
+	}
+	state.mu.Lock()
+	state.effective = maps.Clone(ref.Options)
+	state.mu.Unlock()
 	if saved == nil {
 		if err := save(ctx, ref); err != nil {
 			return Reference{}, errors.New("cannot record ACP session")
 		}
 	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.blocked != nil {
+		return Reference{}, state.blocked
+	}
+	if err := ctx.Err(); err != nil {
+		return Reference{}, err
+	}
+	state.ready = true
 	return ref, nil
 }
 
@@ -105,39 +138,33 @@ func (state *sessionState) confirm(id string) error {
 
 // ACP normally returns the ID only on creation. If a peer also returns
 // one on resume or load, it must agree with the requested ID.
-type restoredSession struct {
+type sessionResponse struct {
+	settings
 	ID *string `json:"sessionId"`
 }
 
-func (s *Server) restore(ctx context.Context, ref Reference) error {
+func (s *Server) restore(ctx context.Context, ref Reference) (*sessionResponse, error) {
 	id := acp.SessionId(ref.ID)
 	if s.caps.SessionCapabilities.Resume != nil {
-		result, err := acp.SendRequest[*restoredSession](s.conn, ctx, acp.AgentMethodSessionResume, acp.ResumeSessionRequest{SessionId: id, Cwd: ref.Workspace})
+		result, err := acp.SendRequest[*sessionResponse](s.conn, ctx, acp.AgentMethodSessionResume, acp.ResumeSessionRequest{SessionId: id, Cwd: ref.Workspace})
 		if err == nil {
-			return result.check(ref.ID)
+			return result, nil
 		}
 		var rpc *acp.RequestError
 		// Only JSON-RPC method-not-found is unambiguous. Never retry a
 		// missing session, transport failure or permission failure as load.
 		if !errors.As(err, &rpc) || rpc.Code != -32601 {
-			return sessionError(ctx)
+			return nil, sessionError(ctx)
 		}
 	}
 	if !s.caps.LoadSession {
-		return errors.New("server cannot restore this ACP session")
+		return nil, errors.New("server cannot restore this ACP session")
 	}
-	result, err := acp.SendRequest[*restoredSession](s.conn, ctx, acp.AgentMethodSessionLoad, acp.LoadSessionRequest{SessionId: id, Cwd: ref.Workspace})
+	result, err := acp.SendRequest[*sessionResponse](s.conn, ctx, acp.AgentMethodSessionLoad, acp.LoadSessionRequest{SessionId: id, Cwd: ref.Workspace})
 	if err != nil {
-		return sessionError(ctx)
+		return nil, sessionError(ctx)
 	}
-	return result.check(ref.ID)
-}
-
-func (result *restoredSession) check(id string) error {
-	if result == nil || result.ID != nil && *result.ID != id {
-		return errSession
-	}
-	return nil
+	return result, nil
 }
 
 func sessionError(ctx context.Context) error {
@@ -145,25 +172,4 @@ func sessionError(ctx context.Context) error {
 		return err
 	}
 	return errors.New("ACP session request failed; verify the saved session and agent access")
-}
-
-// SendRequest waits for notifications preceding the response. Consume replay
-// here without forwarding historical content or treating it as current work.
-func (s *Server) handle(_ context.Context, method string, params json.RawMessage) (any, *acp.RequestError) {
-	if method != acp.ClientMethodSessionUpdate {
-		return nil, acp.NewMethodNotFound(method)
-	}
-	var n struct {
-		ID string `json:"sessionId"`
-	}
-	state := &s.session
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if json.Unmarshal(params, &n) != nil || !state.claimed || n.ID == "" || state.id != "" && n.ID != state.id {
-		state.blocked = errSession
-		return nil, acp.NewInvalidParams(nil)
-	}
-	state.id = n.ID
-	state.updates++
-	return nil, nil
 }
