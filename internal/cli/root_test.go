@@ -26,7 +26,7 @@ func TestBuildVersion(t *testing.T) {
 	for _, arg := range []string{"version", "--version"} {
 		t.Run(arg, func(t *testing.T) {
 			var out, errOut bytes.Buffer
-			if err := Execute([]string{arg}, "v1.2.3", &out, &errOut); err != nil {
+			if err := Execute(t.Context(), []string{arg}, "v1.2.3", &out, &errOut); err != nil {
 				t.Fatal(err)
 			}
 			if out.String() != "batonic v1.2.3\n" || errOut.Len() != 0 {

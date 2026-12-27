@@ -33,7 +33,7 @@ func TestSensitiveDiagnostics(t *testing.T) {
 	for _, value := range []string{"synthetic-token", "https://user:secret@example.org", "private prompt", "agent response", "job output", "issue body"} {
 		var out, stderr bytes.Buffer
 		log := diagnostics(&stderr, slog.LevelDebug)
-		if err := execute([]string{value}, "dev", &out, log); err == nil {
+		if err := execute(t.Context(), []string{value}, "dev", &out, &stderr, log); err == nil {
 			t.Fatal("expected invalid arguments")
 		}
 		log.Debug(value, "token", value, "url", value, "payload", value, "task_id", value, "hint", value, slog.Group(value, "run_id", uint64(1)))
@@ -56,7 +56,7 @@ func (failedOutput) Write([]byte) (int, error) {
 
 func TestOutputFailure(t *testing.T) {
 	var stderr bytes.Buffer
-	err := Execute([]string{"version"}, "dev", failedOutput{}, &stderr)
+	err := Execute(t.Context(), []string{"version"}, "dev", failedOutput{}, &stderr)
 	if err == nil || !strings.Contains(stderr.String(), "event=cli.output_failed") || strings.Contains(stderr.String(), "synthetic-secret") {
 		t.Fatalf("err=%v stderr=%q", err, stderr.String())
 	}

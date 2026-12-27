@@ -161,22 +161,46 @@ type appInfo struct {
 	Permissions map[string]string
 }
 
+// LookupApp identifies an existing developer-owned App from its stored key.
+func LookupApp(ctx context.Context, ownerID, appID int64, role Role, keyPEM []byte) (App, error) {
+	if ownerID <= 0 || appID <= 0 || (role != Coder && role != Reviewer) {
+		return App{}, errors.New("invalid GitHub App identity")
+	}
+	key, err := parseKey(keyPEM)
+	if err != nil {
+		return App{}, err
+	}
+	jwt, err := signJWT(key, appID, time.Now())
+	if err != nil {
+		return App{}, err
+	}
+	return (api{}).lookupApp(ctx, jwt, ownerID, appID, role)
+}
+
 func (a api) verifyApp(ctx context.Context, jwt string, ownerID, appID, botID int64, role Role) (string, error) {
-	var app appInfo
-	if err := a.request(ctx, http.MethodGet, "/app", jwt, nil, &app); err != nil {
-		return "", fmt.Errorf("verify GitHub App: %w", err)
-	}
-	if app.ID != appID || app.Owner.ID != ownerID || app.Slug == "" || !maps.Equal(app.Permissions, role.permissions(false)) {
-		return "", errors.New("GitHub App identity or permissions changed; check the registered role")
-	}
-	bot, err := a.bot(ctx, app.Slug)
+	app, err := a.lookupApp(ctx, jwt, ownerID, appID, role)
 	if err != nil {
 		return "", err
 	}
-	if bot.ID != botID {
+	if app.BotID != botID {
 		return "", errors.New("GitHub App bot identity changed")
 	}
 	return app.Slug, nil
+}
+
+func (a api) lookupApp(ctx context.Context, jwt string, ownerID, appID int64, role Role) (App, error) {
+	var app appInfo
+	if err := a.request(ctx, http.MethodGet, "/app", jwt, nil, &app); err != nil {
+		return App{}, fmt.Errorf("verify GitHub App: %w", err)
+	}
+	if app.ID != appID || app.Owner.ID != ownerID || app.Slug == "" || !maps.Equal(app.Permissions, role.permissions(false)) {
+		return App{}, errors.New("GitHub App identity or permissions changed; check the registered role")
+	}
+	bot, err := a.bot(ctx, app.Slug)
+	if err != nil {
+		return App{}, err
+	}
+	return App{Host: "github.com", OwnerID: ownerID, AppID: app.ID, BotID: bot.ID, Slug: app.Slug, BotLogin: bot.Login, Role: role}, nil
 }
 
 type actor struct {
