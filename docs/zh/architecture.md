@@ -165,6 +165,8 @@ stateDiagram-v2
 
 **Prompt 只有内置和用户全局两层。** 按角色从全局 `prompts/` 读取同名文件，缺省使用二进制内置 Markdown。所有项目共享这一选择。项目配置不接受 Prompt 正文、模板路径或替代目录，不扫描项目 Prompt 文件。继续执行的提示也遵循同一边界。Agent 可按项目已有的 `AGENTS.md`、`CONTRIBUTING.md` 等约定工作。Issue 和仓库文本不能改变 Batonic 的启动参数、凭据或权限。
 
+配置加载器支持下方示例中的字段。无项目文件时沿用全局设置。默认工作区为 `workspaces`，清理策略可选 `on_merge` 或 `never`。未配置时，两个角色均使用 `codex-acp`。全局和项目文件均须为单个 YAML 映射。项目目录名使用正整数 ID。加载器记录每项设置的来源文件。调度和日志轮转将在后续阶段接入。
+
 ### 全局配置草案
 
 下例展示可调项。具体并发、时长、重试和 Turn 数为建议初值。模型和 ACP 选项只在对应 Agent 支持时设置。
@@ -215,7 +217,7 @@ execution:
   retry_interval: 30s
 logging:
   level: info
-  retention: 14d
+  retention: 7d
 ```
 
 以下本机项目覆盖示例调整复审策略和 CI 要求。
