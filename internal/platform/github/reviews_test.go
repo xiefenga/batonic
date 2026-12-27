@@ -1,0 +1,207 @@
+package github
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	reviewBaseSHA    = "1234567890abcdef1234567890abcdef12345678"
+	unresolvedThread = `{"id":"thread","isResolved":false}`
+	resolvedThread   = `{"id":"resolved","isResolved":true}`
+)
+
+func reviewJSON(id, state string, second int) string {
+	return fmt.Sprintf(`{"id":%q,"state":%q,"author":{"__typename":"Bot","databaseId":8},
+		"submittedAt":"2026-12-27T00:00:%02dZ","commit":{"oid":"%s"}}`, id, state, second, workspaceSHA)
+}
+
+func revisionJSON(reviews, threads string) string {
+	return fmt.Sprintf(`{"data":{"repository":{"databaseId":5,"nameWithOwner":"test/project",
+		"issue":{"number":42,"state":"OPEN"},
+		"pullRequest":{"number":7,"state":"OPEN","updatedAt":"2026-12-27T01:00:00Z",
+		"reviewDecision":"APPROVED","mergedBy":null,
+		"author":{"__typename":"Bot","databaseId":3},
+		"baseRefName":"main","headRefName":"work",
+		"baseRefOid":"%[1]s","baseRef":{"target":{"oid":"%[1]s"}},"baseRepository":{"databaseId":5},
+		"headRefOid":"%[2]s","headRef":{"target":{"oid":"%[2]s"}},"headRepository":{"databaseId":5},
+		"reviews":{"nodes":[%[3]s],"pageInfo":{"hasNextPage":false,"endCursor":"r"}},
+		"reviewThreads":{"nodes":[%[4]s],"pageInfo":{"hasNextPage":false,"endCursor":"t"}}
+	}}}}`, reviewBaseSHA, workspaceSHA, reviews, threads)
+}
+
+type reviewStep struct {
+	// "-" marks a completed connection omitted from later requests.
+	reviewCursor, threadCursor string
+	response                   string
+}
+
+func reviewSource(t *testing.T, steps ...reviewStep) *TokenSource {
+	t.Helper()
+	s := &TokenSource{binding: testBinding(Coder), gate: make(chan struct{}, 1), now: time.Now,
+		poller: credential{token: "polling-only", expires: time.Now().Add(time.Hour)}}
+	s.api = mockAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer polling-only" || r.Method != http.MethodPost || r.URL.Path != "/graphql" {
+			t.Fatal("expected a read-only GraphQL request")
+		}
+		var req struct {
+			Query     string
+			Variables struct {
+				Owner, Name, ReviewCursor, ThreadCursor string
+				Issue, Number                           int64
+				ReadReviews, ReadThreads                bool
+			}
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		v := req.Variables
+		if req.Query != reviewQuery || v.Owner != "test" || v.Name != "project" || v.Issue != 42 || v.Number != 7 || len(steps) == 0 {
+			t.Fatal("unexpected review query")
+		}
+		step := steps[0]
+		steps = steps[1:]
+		if v.ReadReviews != (step.reviewCursor != "-") || v.ReadReviews && v.ReviewCursor != step.reviewCursor ||
+			v.ReadThreads != (step.threadCursor != "-") || v.ReadThreads && v.ThreadCursor != step.threadCursor {
+			t.Fatalf("unexpected connection cursor or selection: %+v", v)
+		}
+		_, _ = fmt.Fprint(w, step.response)
+	})
+	t.Cleanup(func() {
+		if len(steps) != 0 {
+			t.Errorf("%d unconsumed GraphQL pages", len(steps))
+		}
+	})
+	return s
+}
+
+func observe(t *testing.T, steps ...reviewStep) (Revision, error) {
+	t.Helper()
+	return reviewSource(t, steps...).ObservePullRequest(t.Context(), "test/project", 42, 7, 8, "main", "work")
+}
+
+func TestReviewVerdicts(t *testing.T) {
+	pass := reviewJSON("approved", "APPROVED", 2)
+	change := reviewJSON("changes", "CHANGES_REQUESTED", 1)
+	dismissed := reviewJSON("dismissed", "DISMISSED", 3)
+	for _, tc := range []struct{ name, reviews, want string }{
+		{"no evidence", "", ""},
+		{"comments", reviewJSON("c", "COMMENTED", 5) + "," + reviewJSON("p", "PENDING", 4), ""},
+		{"change request", change, "CHANGES_REQUESTED"},
+		{"out of order", pass + "," + change + "," + reviewJSON("c", "COMMENTED", 3), "APPROVED"},
+		{"dismissal", change + "," + dismissed + "," + pass, "DISMISSED"},
+		{"new verdict", dismissed + "," + reviewJSON("later", "APPROVED", 5), "APPROVED"},
+		{"other bot", strings.Replace(pass, "databaseId\":8", "databaseId\":9", 1), ""},
+		{"user", strings.Replace(pass, "Bot", "User", 1), ""},
+		{"stale approval", strings.Replace(pass, workspaceSHA, reviewBaseSHA, 1), ""},
+		{"stale dismissal", pass + "," + strings.Replace(dismissed, workspaceSHA, reviewBaseSHA, 1), "APPROVED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := observe(t, reviewStep{response: revisionJSON(tc.reviews, unresolvedThread+","+resolvedThread)})
+			want := Revision{HeadSHA: workspaceSHA, BaseSHA: reviewBaseSHA, Verdict: tc.want, IssueState: "OPEN", OpenThreads: 1}
+			if err != nil || got != want {
+				t.Fatalf("result %+v, error %v", got, err)
+			}
+		})
+	}
+}
+
+func TestIndependentReviewCursors(t *testing.T) {
+	first := strings.ReplaceAll(revisionJSON(reviewJSON("a", "APPROVED", 1), unresolvedThread), `"hasNextPage":false`, `"hasNextPage":true`)
+	second := strings.Replace(revisionJSON(reviewJSON("b", "CHANGES_REQUESTED", 2), unresolvedThread), `"hasNextPage":false,"endCursor":"t"`, `"hasNextPage":true,"endCursor":"t2"`, 1)
+	last := revisionJSON("", `{"id":"outdated","isResolved":false}`)
+	got, err := observe(t, reviewStep{"", "", first}, reviewStep{"r", "t", second}, reviewStep{"-", "t2", last})
+	if err != nil || got.OpenThreads != 2 || got.Verdict != "CHANGES_REQUESTED" {
+		t.Fatalf("result %+v, error %v", got, err)
+	}
+}
+
+func TestReviewUncertainty(t *testing.T) {
+	ok := revisionJSON(reviewJSON("approved", "APPROVED", 1), "")
+	for _, tc := range []struct{ name, from, to string }{
+		{"fork", `"headRepository":{"databaseId":5}`, `"headRepository":{"databaseId":6}`},
+		{"wrong target", `"main"`, `"release"`},
+		{"wrong branch", `"work"`, `"other"`},
+		{"wrong Coder", `"databaseId":3`, `"databaseId":4`},
+		{"wrong pull", `"number":7`, `"number":8`},
+		{"wrong issue", `"number":42`, `"number":43`},
+		{"wrong repository", `"databaseId":5`, `"databaseId":7`},
+		{"stale head", workspaceSHA, reviewBaseSHA},
+		{"moving target", reviewBaseSHA, workspaceSHA},
+		{"unknown reviewer bot", `"databaseId":8`, `"databaseId":null`},
+		{"missing review commit", `"commit"`, `"missing"`},
+		{"no threads", `"reviewThreads"`, `"missing"`},
+		{"no reviews", `"reviews"`, `"missing"`},
+		{"GraphQL error", `"data":`, `"errors":[{"message":"private-token"}],"data":`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := observe(t, reviewStep{response: strings.Replace(ok, tc.from, tc.to, 1)})
+			if !errors.Is(err, ErrReviewUncertain) || got != (Revision{}) || strings.Contains(err.Error(), "private-token") {
+				t.Fatalf("result %+v, error %v", got, err)
+			}
+		})
+	}
+}
+
+func TestConflictingReviewPages(t *testing.T) {
+	first := strings.Replace(revisionJSON(reviewJSON("a", "APPROVED", 1), ""), `"hasNextPage":false`, `"hasNextPage":true`, 1)
+	for _, second := range []string{
+		revisionJSON(reviewJSON("b", "CHANGES_REQUESTED", 1), ""),
+		revisionJSON(reviewJSON("a", "DISMISSED", 2), ""),
+		strings.ReplaceAll(revisionJSON("", ""), workspaceSHA, reviewBaseSHA),
+		strings.ReplaceAll(revisionJSON("", ""), reviewBaseSHA, workspaceSHA),
+		first,
+	} {
+		if got, err := observe(t, reviewStep{"", "", first}, reviewStep{"r", "-", second}); !errors.Is(err, ErrReviewUncertain) || got != (Revision{}) {
+			t.Fatalf("unexpected result %+v %v", got, err)
+		}
+	}
+}
+
+func TestFinalPullState(t *testing.T) {
+	for _, tc := range []struct{ state, issueState, actor string }{
+		{"MERGED", "OPEN", "User"}, {"MERGED", "CLOSED", "Bot"}, {"CLOSED", "OPEN", ""},
+	} {
+		response := strings.NewReplacer(`"number":7,"state":"OPEN"`, `"number":7,"state":"`+tc.state+`"`,
+			`"number":42,"state":"OPEN"`, `"number":42,"state":"`+tc.issueState+`"`,
+			`"mergedBy":null`, `"mergedBy":{"__typename":"`+tc.actor+`"}`,
+			`"headRef"`, `"deleted"`).Replace(revisionJSON("", ""))
+		got, err := observe(t, reviewStep{response: response})
+		if err != nil || got.Merged != (tc.state == "MERGED") || got.Closed != (tc.state == "CLOSED") || got.MergedByType != tc.actor || got.IssueState != tc.issueState {
+			t.Fatalf("result %+v, error %v", got, err)
+		}
+	}
+}
+
+func TestReviewBinding(t *testing.T) {
+	s := reviewSource(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := s.ObservePullRequest(ctx, "test/project", 42, 7, 8, "main", "work"); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if _, err := s.ObservePullRequest(t.Context(), "test/project", 42, 7, s.binding.BotID, "main", "work"); err == nil {
+		t.Fatal("accepted self-review")
+	}
+	s.binding.Role = Reviewer
+	if _, err := s.ObservePullRequest(t.Context(), "test/project", 42, 7, 8, "main", "work"); err == nil {
+		t.Fatal("accepted Reviewer binding")
+	}
+}
+
+func TestObservedRepairHead(t *testing.T) {
+	// The reviewer approved the previous head. The adapter must expose the
+	// replacement SHA and cannot carry that approval across the repair.
+	newHead := strings.Repeat("f", 40)
+	body := strings.Replace(revisionJSON(reviewJSON("approved", "APPROVED", 1), ""), workspaceSHA, newHead, 2)
+	got, err := observe(t, reviewStep{response: body})
+	if err != nil || got.HeadSHA != newHead || got.Verdict != "" {
+		t.Fatalf("result %+v, error %v", got, err)
+	}
+}
