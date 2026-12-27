@@ -253,3 +253,17 @@ func TestVerifyProcessIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestHelperCleanupWhileParentRuns(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := linkHelper(exe, filepath.Join(dir, toolName("batonic-askpass"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+}

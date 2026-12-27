@@ -158,7 +158,9 @@ func toolName(name string) string {
 }
 
 func linkHelper(executable, dest string) error {
-	if os.Link(executable, dest) == nil {
+	// Windows keeps links to a running image locked, including links to
+	// the parent binary that is still responsible for cleanup.
+	if runtime.GOOS != "windows" && os.Link(executable, dest) == nil {
 		return nil
 	}
 	// Temporary files may be on a different volume from the installation.
