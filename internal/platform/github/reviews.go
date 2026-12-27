@@ -1,0 +1,187 @@
+package github
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"math"
+	"strings"
+	"time"
+)
+
+// Revision is one observed GitHub revision. IssueState is OPEN or CLOSED,
+// independent of the PR. Closed means closed without merge. MergedByType is
+// the actor type reported by GitHub, if available.
+type Revision struct {
+	HeadSHA, BaseSHA    string
+	Verdict, IssueState string
+	MergedByType        string
+	Merged, Closed      bool
+	OpenThreads         int
+}
+
+// ErrReviewUncertain means the observation is incomplete or contradictory.
+var ErrReviewUncertain = errors.New("cannot verify GitHub pull request revision and review evidence")
+
+// ObservePullRequest reads the current head, not the last locally recorded
+// one. The caller can therefore verify the result of a repair. An empty
+// verdict means no formal review by the designated Reviewer on this head.
+func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue, number, reviewerID int64, target, branch string) (Revision, error) {
+	name, err := repoName(repo)
+	if err != nil {
+		return Revision{}, err
+	}
+	if s.binding.Role != Coder || reviewerID <= 0 || reviewerID == s.binding.BotID ||
+		issue <= 0 || issue > math.MaxInt32 || number <= 0 || number > math.MaxInt32 ||
+		issue == number || target == "" || branch == "" || target == branch {
+		return Revision{}, errors.New("specify the registered GitHub Coder, independent Reviewer, issue, pull request and branches")
+	}
+	owner, _, _ := strings.Cut(repo, "/")
+	var snapshot reviewSnapshot
+	var issueState string
+	var reviewPages, threadPages pullPages
+	reviews := make(map[string]formalReview)
+	threads := make(map[string]bool)
+	readReviews, readThreads := true, true
+	for readReviews || readThreads {
+		page, err := s.readReviewPage(ctx, map[string]any{
+			"owner": owner, "name": name, "issue": issue, "number": number,
+			"readReviews": readReviews, "readThreads": readThreads,
+			"reviewCursor": reviewPages.cursor, "threadCursor": threadPages.cursor,
+		})
+		if err != nil {
+			return Revision{}, err
+		}
+		pr := page.PullRequest
+		if page.DatabaseID != s.binding.RepositoryID || !strings.EqualFold(page.NameWithOwner, repo) ||
+			page.Issue.Number != issue || (page.Issue.State != "OPEN" && page.Issue.State != "CLOSED") ||
+			pr.Number != number || !pr.valid(s.binding, target, branch) {
+			return Revision{}, ErrReviewUncertain
+		}
+		// Never combine pages from different heads or a concurrent merge.
+		if snapshot.Number != 0 && (snapshot != pr.reviewSnapshot || issueState != page.Issue.State) {
+			return Revision{}, ErrReviewUncertain
+		}
+		snapshot = pr.reviewSnapshot
+		issueState = page.Issue.State
+		if readReviews {
+			readReviews, err = pr.Reviews.advance(&reviewPages)
+			if err != nil {
+				return Revision{}, ErrReviewUncertain
+			}
+			for _, review := range pr.Reviews.Nodes {
+				if prev, ok := reviews[review.ID]; review.ID == "" || ok && prev != review {
+					return Revision{}, ErrReviewUncertain
+				}
+				reviews[review.ID] = review
+			}
+		}
+		if readThreads {
+			readThreads, err = pr.ReviewThreads.advance(&threadPages)
+			if err != nil {
+				return Revision{}, ErrReviewUncertain
+			}
+			for _, thread := range pr.ReviewThreads.Nodes {
+				if prev, ok := threads[thread.ID]; thread.ID == "" || thread.IsResolved == nil || ok && prev != *thread.IsResolved {
+					return Revision{}, ErrReviewUncertain
+				}
+				threads[thread.ID] = *thread.IsResolved
+			}
+		}
+	}
+	verdict, err := effectiveVerdict(reviews, reviewerID, snapshot.HeadRefOID)
+	if err != nil {
+		return Revision{}, err
+	}
+	result := Revision{
+		HeadSHA: snapshot.HeadRefOID, BaseSHA: snapshot.BaseRefOID, Verdict: verdict, IssueState: issueState,
+		Merged: snapshot.State == "MERGED", Closed: snapshot.State == "CLOSED", MergedByType: snapshot.MergedBy.Kind,
+	}
+	for _, resolved := range threads {
+		if !resolved {
+			result.OpenThreads++
+		}
+	}
+	return result, nil
+}
+
+type reviewSnapshot struct {
+	pullIdentity
+	BaseRefOID string
+	BaseRef    struct{ Target struct{ OID string } }
+	MergedBy   struct {
+		Kind string `json:"__typename"`
+	}
+	UpdatedAt time.Time
+}
+
+func (pr reviewSnapshot) valid(b Binding, target, branch string) bool {
+	if pr.Author.Kind != "Bot" || pr.Author.DatabaseID != b.BotID || pr.HeadRepository.DatabaseID != b.RepositoryID ||
+		pr.BaseRepository.DatabaseID != b.RepositoryID || pr.BaseRefName != target || pr.HeadRefName != branch || pr.UpdatedAt.IsZero() {
+		return false
+	}
+	if !reviewOID(pr.HeadRefOID) || !reviewOID(pr.BaseRefOID) {
+		return false
+	}
+	switch pr.State {
+	case "OPEN":
+		return pr.HeadRef.Target.OID == pr.HeadRefOID && pr.BaseRef.Target.OID == pr.BaseRefOID
+	case "CLOSED", "MERGED":
+		// GitHub retains the final OIDs even after a branch is deleted.
+		return true
+	default:
+		return false
+	}
+}
+
+func reviewOID(sha string) bool {
+	raw, err := hex.DecodeString(sha)
+	return err == nil && len(raw) == 20
+}
+
+type formalReview struct {
+	ID, State   string
+	SubmittedAt time.Time
+	Author      struct {
+		Kind       string `json:"__typename"`
+		DatabaseID int64
+	}
+	Commit struct{ OID string }
+}
+
+// Submission time, not creation time or response order, determines the
+// effective formal review. A dismissal must not resurrect an older approval.
+func effectiveVerdict(reviews map[string]formalReview, reviewerID int64, sha string) (string, error) {
+	var latest formalReview
+	conflict := false
+	for _, r := range reviews {
+		if r.Author.Kind != "Bot" || r.State == "COMMENTED" || r.State == "PENDING" {
+			continue
+		}
+		if r.Author.DatabaseID <= 0 {
+			return "", ErrReviewUncertain
+		}
+		if r.Author.DatabaseID != reviewerID {
+			continue
+		}
+		if !reviewOID(r.Commit.OID) {
+			return "", ErrReviewUncertain
+		}
+		if r.Commit.OID != sha {
+			continue
+		}
+		if r.SubmittedAt.IsZero() || (r.State != "APPROVED" && r.State != "CHANGES_REQUESTED" && r.State != "DISMISSED") {
+			return "", ErrReviewUncertain
+		}
+		if r.SubmittedAt.After(latest.SubmittedAt) {
+			latest = r
+			conflict = false
+		} else if r.SubmittedAt.Equal(latest.SubmittedAt) && r.State != latest.State {
+			conflict = true
+		}
+	}
+	if conflict {
+		return "", ErrReviewUncertain
+	}
+	return latest.State, nil
+}
