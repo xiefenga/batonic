@@ -90,6 +90,16 @@ Go SDK v0.20.0 根包测试通过。上述跨进程探针直接使用 JSON-RPC�
 
 每位开发者使用两个 App，按 `{username} Batonic {role}` 命名。可复用已有授权，每个仓库仍需核验。[私有 App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/making-a-github-app-public-or-private) 只能安装到所属账号，注册时需提示组织策略和管理员审批要求。
 
+### GitHub App 密钥存储
+
+凭据包通过 [go-keyring](https://github.com/zalando/go-keyring/tree/v0.2.9) 访问当前用户的系统凭据库。每条记录的服务名为 `Batonic`，账号为 `github.com/<owner-id>/<app-id>/<role>`。SQLite 仅保存此引用。凭据库不可用或已锁定时，Batonic 会阻止密钥访问，绝不改用明文文件。
+
+- macOS 需要解锁登录钥匙串，并允许通过 `/usr/bin/security` 访问。
+- Windows 需要在同一用户会话中使用凭据管理器。单条通用凭据可存储的密钥不超过 2,560 字节。
+- Linux 需要在用户的 D-Bus 会话中运行 Secret Service，并解锁登录集合。
+
+默认测试使用内存替身。验证原生凭据库时，在测试进程环境中设置 `BATONIC_TEST_KEYRING=1`，运行 `go test -count=1 -run '^TestNativeKeyring$' ./internal/credential`。测试会使用全新的随机账号写入模拟多行数据，读回后删除。macOS arm64 已通过原生读写测试，Windows 和 Linux 仍待验证。
+
 ### 私有沙箱实验
 
 2026-12-27，在一个个人私有仓库中通过独立脚本、Git HTTPS、`gh` 2.108.0 和真实 GitHub API 实验。两个私有 App 均只安装到该仓库。实验验证了平台行为，未运行 Batonic Daemon 或自主编码 Agent。三个 PR 均保持开放。两个 App 沿用原实验名称。

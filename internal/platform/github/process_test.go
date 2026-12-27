@@ -1,0 +1,269 @@
+package github
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/xiefenga/batonic/internal/workspace"
+)
+
+// Use the test executable as both Batonic's helpers and a stand-in gh.
+func TestMain(m *testing.M) {
+	if handled, code := RunHelper(); handled {
+		os.Exit(code)
+	}
+	if os.Getenv("BATONIC_TEST_GH") == "1" {
+		token := os.Getenv("GH_TOKEN")
+		if token == "" || strings.Contains(strings.Join(os.Args, " "), token) {
+			os.Exit(1)
+		}
+		fmt.Println(os.Getenv("GH_HOST"), os.Getenv("GH_REPO"), token)
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+type rotatingCredentials struct {
+	role  string
+	count atomic.Int32
+	fail  atomic.Bool
+}
+
+func (r *rotatingCredentials) Token(ctx context.Context) (string, error) {
+	if r.fail.Load() {
+		return "", errors.New("synthetic-secret")
+	}
+	return fmt.Sprintf("synthetic-%s-%d", r.role, r.count.Add(1)), ctx.Err()
+}
+
+func testIdentity() ProcessIdentity {
+	return ProcessIdentity{
+		Binding: testBinding(Coder), Repository: "sample/fixture",
+		OwnerName: "Test Owner", OwnerEmail: "owner@example.org",
+		BotLogin: "test-coder[bot]",
+	}
+}
+
+func startProcess(t *testing.T, ctx context.Context, id ProcessIdentity) (*ProcessEnv, *rotatingCredentials) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := append(os.Environ(), "GH_TOKEN=personal-secret", "GH_HOST=example.org", "GITHUB_TOKEN=personal-secret", "GIT_AUTHOR_NAME=personal-secret", "GIT_CONFIG_COUNT=9", "SSH_AUTH_SOCK=personal-secret", "HTTPS_PROXY=http://proxy.invalid", "GORACE=atexit_sleep_ms=0")
+	source := &rotatingCredentials{role: string(id.Binding.Role)}
+	env, err := id.start(ctx, exe, git, exe, base, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := env.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	for _, item := range env.Env {
+		if strings.Contains(item, "personal-secret") || strings.HasPrefix(item, "GH_TOKEN=") {
+			t.Fatal("personal credentials leaked")
+		}
+	}
+	if !strings.Contains(strings.Join(env.Env, "\n"), "HTTPS_PROXY=http://proxy.invalid") {
+		t.Fatal("proxy lost")
+	}
+	return env, source
+}
+
+func tool(t *testing.T, env *ProcessEnv, dir, input, name string, args ...string) (string, error) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), filepath.Join(env.dir, toolName(name)), args...)
+	cmd.Dir = dir
+	cmd.Env = append(env.Env, "BATONIC_TEST_GH=1")
+	cmd.Stdin = strings.NewReader(input)
+	b, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(b)), err
+}
+
+func TestCredentialIsolation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	id := testIdentity()
+	env, source := startProcess(t, ctx, id)
+	dir := t.TempDir()
+	if _, err := tool(t, env, dir, "", "git", "init", "-b", "main"); err != nil {
+		t.Fatal(err)
+	}
+	// A developer's repository-local helper must not supply a fallback.
+	if _, err := tool(t, env, dir, "", "git", "config", "--local", "credential.helper", "!echo username=personal; echo password=personal"); err != nil {
+		t.Fatal(err)
+	}
+	credential := "url=https://github.com/sample/fixture.git\n\n"
+	out, err := tool(t, env, dir, credential, "git", "credential", "fill")
+	if err != nil || !strings.Contains(out, "username=x-access-token") || !strings.Contains(out, "password=synthetic-Coder-1") {
+		t.Fatalf("Git credential: %q %v", out, err)
+	}
+	for i := 2; i <= 3; i++ {
+		out, err := tool(t, env, dir, "", "gh", "pr", "view")
+		if err != nil || out != fmt.Sprintf("github.com sample/fixture synthetic-Coder-%d", i) {
+			t.Fatalf("gh credential: %q %v", out, err)
+		}
+	}
+	id.Binding = testBinding(Reviewer)
+	reviewer, _ := startProcess(t, t.Context(), id)
+	if env.dir == reviewer.dir || strings.Contains(strings.Join(reviewer.Env, "\n"), "GIT_AUTHOR_NAME=") {
+		t.Fatal("shared identity")
+	}
+	out, err = tool(t, reviewer, dir, "", "gh", "api", "repos/sample/fixture/pulls")
+	if err != nil || out != "github.com sample/fixture synthetic-Reviewer-1" {
+		t.Fatalf("review: %q %v", out, err)
+	}
+
+	for _, url := range []string{"https://other.example/sample/fixture.git", "https://github.com/sample/other", "https://github.com/sample/fixture.git/other", "http://github.com/sample/fixture.git"} {
+		out, err := tool(t, env, dir, "url="+url+"\n\n", "git", "credential", "fill")
+		if err == nil || strings.Contains(out, "synthetic-") {
+			t.Fatalf("accepted wrong URL: %s", url)
+		}
+	}
+	for _, args := range [][]string{
+		{"auth", "token"}, {"pr", "merge"}, {"pr", "view", "-R", "sample/other"},
+		{"api", "repos/sample/other"}, {"api", "repos/sample/fixture/../other"},
+		{"api", "graphql", "--hostname", "other.example"},
+	} {
+		if _, err := tool(t, env, dir, "", "gh", args...); err == nil {
+			t.Fatalf("accepted %v", args)
+		}
+	}
+	for _, item := range []string{"GH_HOST=other.example", "GH_REPO=sample/other", "BATONIC_AUTH_KEY=wrong"} {
+		bad := &ProcessEnv{Env: append(env.Env, item), dir: env.dir}
+		if _, err := tool(t, bad, dir, "", "gh", "pr", "view"); err == nil {
+			t.Fatal("accepted mismatched credential request")
+		}
+	}
+	if source.count.Load() != 3 {
+		t.Fatal("requested token for a different host or repository")
+	}
+	source.fail.Store(true)
+	if out, err := tool(t, env, dir, "", "gh", "pr", "view"); err == nil || strings.Contains(out, "synthetic-secret") {
+		t.Fatalf("unredacted error or fallback: %q", out)
+	}
+	source.fail.Store(false)
+	cancel()
+	if _, err := tool(t, env, dir, credential, "git", "credential", "fill"); err == nil {
+		t.Fatal("Git obtained token after cancellation")
+	}
+	if _, err := tool(t, env, dir, "", "gh", "pr", "view"); err == nil {
+		t.Fatal("gh obtained token after cancellation")
+	}
+	if source.count.Load() != 3 {
+		t.Fatal("renewed after cancellation")
+	}
+}
+
+func TestManagedAttribution(t *testing.T) {
+	id := testIdentity()
+	env, _ := startProcess(t, t.Context(), id)
+	dir := t.TempDir()
+	git := func(path string, args ...string) string {
+		t.Helper()
+		out, err := tool(t, env, path, "", "git", args...)
+		if err != nil {
+			t.Fatalf("git %v: %q %v", args, out, err)
+		}
+		return out
+	}
+	git(dir, "init", "-b", "main")
+	git(dir, "remote", "add", "origin", "https://github.com/sample/fixture.git")
+	git(dir, "commit", "--allow-empty", "-m", "base")
+	before := git(dir, "config", "--local", "--list")
+	rev := workspace.Revision{SHA: git(dir, "rev-parse", "HEAD")}
+	tree := workspace.Tree{Root: t.TempDir(), Repository: dir, ProjectID: 1, Issue: 42, Role: workspace.Coding}
+	path, err := tree.Prepare(t.Context(), rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(path, "checkout", "-b", "topic")
+	for i, contents := range []string{"first\nsecond\n", "first\nrepaired\n"} {
+		if err := os.WriteFile(filepath.Join(path, "attribution.txt"), []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		git(path, "add", "attribution.txt")
+		git(path, "commit", "-m", fmt.Sprintf("revision %d", i))
+	}
+	log := git(path, "log", "--format=fuller", "-2")
+	if strings.Count(log, "Author:     "+id.OwnerName+" <"+id.OwnerEmail+">") != 2 ||
+		strings.Count(log, "Commit:     test-coder[bot] <3+test-coder[bot]@users.noreply.github.com>") != 2 {
+		t.Fatalf("unexpected identities: %s", log)
+	}
+	blame := git(path, "blame", "attribution.txt")
+	lines := strings.Split(blame, "\n")
+	if len(lines) != 2 || strings.Count(blame, id.OwnerName) != 2 || strings.Fields(lines[0])[0] == strings.Fields(lines[1])[0] {
+		t.Fatalf("unexpected blame: %s", blame)
+	}
+	if git(dir, "config", "--local", "--list") != before || git(dir, "rev-parse", "HEAD") != rev.SHA || git(dir, "status", "--porcelain") != "" {
+		t.Fatal("user checkout or shared Git settings changed")
+	}
+}
+
+func TestVerifyProcessIdentity(t *testing.T) {
+	id := testIdentity()
+	tokens, err := NewTokenSource(id.Binding, testKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens.poller = credential{token: "read-only", expires: time.Now().Add(time.Hour)}
+	tokens.api = mockAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/sample/fixture":
+			_, _ = fmt.Fprint(w, `{"id":5,"full_name":"sample/fixture","default_branch":"main"}`)
+		case "/repos/sample/other":
+			_, _ = fmt.Fprint(w, `{"id":5,"full_name":"sample/fixture","default_branch":"main"}`)
+		case "/users/test-coder[bot]":
+			_, _ = fmt.Fprint(w, `{"id":3,"type":"Bot","login":"test-coder[bot]"}`)
+		case "/users/other[bot]":
+			_, _ = fmt.Fprint(w, `{"id":9,"type":"Bot","login":"other[bot]"}`)
+		default:
+			t.Fatalf("unexpected API path %s", r.URL.Path)
+		}
+	})
+	if err := id.verify(t.Context(), tokens); err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []func(*ProcessIdentity){
+		func(p *ProcessIdentity) { p.Binding.Host = "other.example" },
+		func(p *ProcessIdentity) { p.Binding.Role = Reviewer },
+		func(p *ProcessIdentity) { p.Binding.RepositoryID++ },
+		func(p *ProcessIdentity) { p.Repository = "sample/other" },
+		func(p *ProcessIdentity) { p.BotLogin = "other[bot]" },
+	} {
+		bad := id
+		change(&bad)
+		if err := bad.verify(t.Context(), tokens); err == nil {
+			t.Fatalf("accepted mismatch %+v", bad)
+		}
+	}
+}
+
+func TestHelperCleanupWhileParentRuns(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := linkHelper(exe, filepath.Join(dir, toolName("batonic-askpass"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+}
