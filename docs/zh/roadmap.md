@@ -14,8 +14,8 @@ GitHub 协作统一使用英文。每个 [Issue](https://github.com/xiefenga/bat
 
 - [x] 建立 Go Module、CLI 入口、帮助与版本测试、设计文档和开发规范。
 - [x] 确定 [M0 工具与许可证](decisions.md#m0-工程选型)。
-- [ ] [M0-1](https://github.com/xiefenga/batonic/issues/1) · P0 · 添加 Apache-2.0 许可证并在 README 中链接。
-- [ ] [M0-2](https://github.com/xiefenga/batonic/issues/2) · P0 · 引入 Cobra，保留帮助、版本与退出行为。
+- [x] [M0-1](https://github.com/xiefenga/batonic/issues/1) · P0 · 添加 Apache-2.0 许可证并在 README 中链接。
+- [x] [M0-2](https://github.com/xiefenga/batonic/issues/2) · P0 · 引入 Cobra，保留帮助、版本与退出行为。
 - [ ] [M0-3](https://github.com/xiefenga/batonic/issues/3) · P1 · 使用 `log/slog` 记录结构化日志，测试输出隔离与脱敏。
 - [ ] [M0-4](https://github.com/xiefenga/batonic/issues/4) · P0 · 配置格式检查、vet 和 golangci-lint v2。
 - [ ] [M0-5](https://github.com/xiefenga/batonic/issues/5) · P0 · 配置三平台 GitHub Actions、数据竞争和漏洞检查，以及 Dependabot。
