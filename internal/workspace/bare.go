@@ -1,0 +1,203 @@
+package workspace
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ManagedTree binds a GitHub task to its project's private object and ref store.
+func ManagedTree(root string, project, issue, repositoryID int64, host, repository string) Tree {
+	dir := filepath.Join(root, strconv.FormatInt(project, 10), "project.git")
+	return Tree{Root: root, ProjectID: project, Issue: issue, Role: Coding, Repository: dir,
+		binding: &binding{repositoryID, host, repository}}
+}
+
+type binding struct {
+	id         int64
+	host, repo string
+}
+
+func (t Tree) checkBinding(root, project string) error {
+	b := t.binding
+	validName, _ := regexp.MatchString(`^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$`, b.repo)
+	if t.Repository != filepath.Join(project, "project.git") || b.id <= 0 || b.host != "github.com" ||
+		!validName || strings.HasSuffix(b.repo, "/.") || strings.HasSuffix(b.repo, "/..") {
+		return errors.New("invalid managed repository binding")
+	}
+	for ancestor := filepath.Dir(root); filepath.Dir(ancestor) != ancestor; ancestor = filepath.Dir(ancestor) {
+		// macOS uses system aliases for its temporary directories.
+		if runtime.GOOS == "darwin" && (ancestor == "/var" || ancestor == "/tmp") {
+			continue
+		}
+		info, err := os.Lstat(ancestor)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("symlink in workspace root")
+		}
+	}
+	return nil
+}
+
+func (t Tree) marker() ([]byte, error) {
+	config, err := os.ReadFile(filepath.Join(t.Repository, "config"))
+	if err != nil {
+		return nil, err
+	}
+	return fmt.Appendf(nil, "batonic-v1\n%d\n%d\n%s\n%s\n%q\n%x\n", t.ProjectID, t.binding.id, t.binding.host, t.binding.repo, t.Repository, sha256.Sum256(config)), nil
+}
+
+// Provision creates only an absent repository. An interrupted initialization
+// leaves evidence for inspection and is never resumed by running init again.
+func (t Tree) Provision(ctx context.Context) error {
+	if t.binding == nil || t.Role != Coding {
+		return errors.New("expected managed coding tree")
+	}
+	if _, err := t.location(ctx); err != nil {
+		return err
+	}
+	parent := filepath.Dir(t.Repository)
+	if err := os.MkdirAll(parent, 0700); err != nil {
+		return err
+	}
+	lock := t.Repository + ".init"
+	for attempt := 0; ; attempt++ {
+		err := os.Mkdir(lock, 0700)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, fs.ErrExist) || attempt >= 100 {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	defer func() { _ = os.Remove(lock) }()
+	if err := os.Mkdir(t.Repository, 0700); err == nil {
+		if _, err := git(ctx, t.Repository, "init", "--bare", "--template=", "-b", "batonic-unborn"); err != nil {
+			return err
+		}
+		data, err := t.marker()
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(t.Repository, "batonic"), data, 0600); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	return t.validateStore(ctx)
+}
+
+func (t Tree) validateStore(ctx context.Context) error {
+	dir := t.Repository
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() || runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
+		return errors.New("expected private bare repository")
+	}
+	// Check redirects before invoking Git, including loose refs and pack paths.
+	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		// A writable root must not contain another checkout's files,
+		// even when their contents pass Git's integrity checks.
+		if !d.IsDir() && (!d.Type().IsRegular() || !singleLink(path)) {
+			return errors.New("unsafe file in managed repository")
+		}
+		parent := filepath.Dir(path)
+		if strings.EqualFold(d.Name(), "commondir") && filepath.Dir(parent) == filepath.Join(dir, "worktrees") {
+			data, err := os.ReadFile(path)
+			if err != nil || strings.TrimRight(string(data), "\r\n") != "../.." {
+				return errors.New("unexpected Git common directory")
+			}
+		}
+		return ctx.Err()
+	})
+	if err != nil {
+		return err
+	}
+	for _, name := range []string{".git", "gitdir", "commondir", "refs/replace", "config.worktree", "objects/info/alternates", "objects/info/http-alternates", "info/grafts", "shallow"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, fs.ErrNotExist) {
+			return errors.New("unexpected repository layout")
+		}
+	}
+	expected, err := t.marker()
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "batonic"))
+	if err != nil || string(data) != string(expected) {
+		return errors.New("cannot verify managed repository ownership or configuration")
+	}
+	meta, err := git(ctx, dir, "rev-parse", "--is-bare-repository", "--absolute-git-dir")
+	bare, path, _ := strings.Cut(meta, "\n")
+	if err != nil || bare != "true" || !sameDir(path, dir) {
+		return errors.New("invalid managed bare repository")
+	}
+	_, err = git(ctx, dir, "fsck", "--full", "--no-dangling")
+	return err
+}
+
+// FetchBaseline pins the fetched target in a task-specific ref. Checking for
+// object existence alone could accept a stale commit from an earlier fetch.
+func (t Tree) FetchBaseline(ctx context.Context, sha string, fetch func(dir, ref string) error) (string, error) {
+	path, err := t.CodingPath(ctx, sha)
+	if err != nil {
+		return "", err
+	}
+	if err := t.Provision(ctx); err != nil {
+		return "", err
+	}
+	if _, err := os.Lstat(path); err == nil {
+		if err := t.verify(ctx, path, Revision{SHA: sha}); err != nil {
+			return "", err
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	ref := "refs/batonic/baselines/" + strconv.FormatInt(t.Issue, 10)
+	// A symbolic destination could redirect the fetch to a coding branch.
+	if data, err := os.ReadFile(filepath.Join(t.Repository, ref)); err == nil {
+		if !validSHA(strings.TrimRight(string(data), "\r\n")) {
+			return "", errors.New("invalid baseline ref")
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	if err := fetch(t.Repository, ref); err != nil {
+		return "", err
+	}
+	got, err := git(ctx, t.Repository, "rev-parse", "--verify", ref)
+	if err != nil || got != sha {
+		return "", errors.New("fetched target differs from observed baseline")
+	}
+	return t.Prepare(ctx, Revision{SHA: sha})
+}
+
+// CoderDirectories returns the verified writable roots for an opt-in launcher.
+func (t Tree) CoderDirectories(ctx context.Context, path string, rev Revision) (string, string, error) {
+	if t.binding == nil || t.Role != Coding || t.Verify(ctx, path, rev) != nil {
+		return "", "", errors.New("cannot verify managed coding workspace")
+	}
+	admin, err := t.adminDir(ctx, path)
+	return t.Repository, admin, err
+}

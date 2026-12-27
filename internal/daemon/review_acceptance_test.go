@@ -167,7 +167,14 @@ func TestOfflineCombinedRepair(t *testing.T) {
 				peers = append(peers, p)
 				return p
 			}
-			d.follow = func(_ context.Context, run store.Task, purpose, path string) (coder, error) {
+			d.follow = func(ctx context.Context, run store.Task, purpose, path string) (coder, error) {
+				env, err := d.workspaceEnv(ctx, run, purpose, path, nil, nil)
+				if err != nil || purpose == "review" && len(env) != 0 {
+					t.Fatal("wrong role-specific Git environment", err)
+				}
+				if purpose == "repair" {
+					checkCoderRoots(ctx, t, env, path, d.tree(run.Issue).Repository)
+				}
 				return newPeer(run, purpose, path), nil
 			}
 			reviewPass(t, d, "Reviewing")

@@ -22,7 +22,7 @@ func git(ctx context.Context, dir string, args ...string) (string, error) {
 			cmd.Env = append(cmd.Env, entry)
 		}
 	}
-	cmd.Env = append(cmd.Env, "GIT_ALLOW_PROTOCOL=", "GIT_NO_LAZY_FETCH=1", "GIT_NO_REPLACE_OBJECTS=1", "GIT_OPTIONAL_LOCKS=0")
+	cmd.Env = append(cmd.Env, "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL=", "GIT_NO_LAZY_FETCH=1", "GIT_NO_REPLACE_OBJECTS=1", "GIT_OPTIONAL_LOCKS=0")
 	out, err := cmd.Output()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -65,6 +65,19 @@ func (t Tree) add(ctx context.Context, path, sha string) error {
 }
 
 func (t Tree) adminDir(ctx context.Context, path string) (string, error) {
+	if t.binding != nil {
+		file := filepath.Join(path, ".git")
+		info, err := os.Lstat(file)
+		if err != nil || !info.Mode().IsRegular() {
+			return "", errors.New("expected linked worktree file")
+		}
+		data, err := os.ReadFile(file)
+		target, ok := strings.CutPrefix(strings.TrimRight(string(data), "\r\n"), "gitdir: ")
+		if err != nil || !ok || !filepath.IsAbs(target) || filepath.FromSlash(target) != filepath.Clean(target) ||
+			!sameDir(filepath.Dir(target), filepath.Join(t.Repository, "worktrees")) {
+			return "", errors.New("unexpected worktree administration directory")
+		}
+	}
 	common, err := git(ctx, t.Repository, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
 		return "", err
