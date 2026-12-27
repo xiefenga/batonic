@@ -27,6 +27,7 @@ const (
 
 // modelFixture retains only observations. Never log requests or agent output.
 type modelFixture struct {
+	requests                atomic.Int64
 	dir                     string
 	edit, shell, permission atomic.Bool
 	restored                atomic.Bool
@@ -35,6 +36,7 @@ type modelFixture struct {
 }
 
 func (m *modelFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	m.requests.Add(1)
 	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
 	if err != nil || !json.Valid(body) {
 		w.WriteHeader(http.StatusBadRequest)

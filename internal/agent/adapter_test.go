@@ -69,7 +69,13 @@ func TestAdapters(t *testing.T) {
 			first := start(t)
 			t.Logf("ACP v1 resume=%t load=%t", first.caps.SessionCapabilities.Resume != nil, first.caps.LoadSession)
 			if name == "agy" {
-				t.Log("initialization only: no configured local model endpoint")
+				if _, err := first.Open(t.Context(), nil, record); !errors.Is(err, ErrAuthentication) {
+					t.Fatalf("expected authentication to block session/new, got %v", err)
+				}
+				if mock.requests.Load() != 0 {
+					t.Fatal("unexpected request before authentication")
+				}
+				t.Log("session/new requires authentication before contacting the local endpoint")
 				return
 			}
 			a := run(t, first, nil, markerA, markerNext)
@@ -121,24 +127,25 @@ func TestAdapters(t *testing.T) {
 					}
 				})
 			}
-			if name == "codex-acp" || name == "claude-agent-acp" {
-				t.Run("approval", func(t *testing.T) {
-					mode := "read-only"
-					if name == "claude-agent-acp" {
-						mode = "default"
-					}
-					s := start(t, map[string]string{"mode": mode})
-					if _, err := s.Open(t.Context(), nil, record); err != nil {
-						t.Fatal(err)
-					}
-					if _, err := s.Prompt(t.Context(), markerPermission); !errors.Is(err, ErrPermission) {
-						t.Fatalf("expected permission block, got %v", err)
-					}
-					if _, err := os.Stat(filepath.Join(cmd.Dir, "permission.txt")); !os.IsNotExist(err) {
-						t.Fatal("unexpected permission-test file")
-					}
-				})
-			}
+			t.Run("approval", func(t *testing.T) {
+				var options map[string]string
+				switch name {
+				case "codex-acp":
+					options = map[string]string{"mode": "read-only"}
+				case "claude-agent-acp":
+					options = map[string]string{"mode": "default"}
+				}
+				s := start(t, options)
+				if _, err := s.Open(t.Context(), nil, record); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.Prompt(t.Context(), markerPermission); !errors.Is(err, ErrPermission) {
+					t.Fatalf("expected permission block, got %v", err)
+				}
+				if _, err := os.Stat(filepath.Join(cmd.Dir, "permission.txt")); !os.IsNotExist(err) {
+					t.Fatal("unexpected permission-test file")
+				}
+			})
 			t.Run("interrupt", func(t *testing.T) {
 				s := start(t)
 				if _, err := s.Open(t.Context(), nil, record); err != nil {
@@ -202,8 +209,15 @@ env_key="OPENAI_API_KEY"
 		cmd.Env = append(cmd.Env, "PI_SKIP_VERSION_CHECK=1")
 		write(".pi/agent/models.json", fmt.Sprintf(`{"providers":{"localtest":{"baseUrl":"%s/v1","api":"openai-completions","apiKey":"mock","models":[{"id":"testmock","name":"testmock","contextWindow":64000,"maxTokens":8192}]}}}`, url))
 		write(".pi/agent/settings.json", `{"defaultProvider":"localtest","defaultModel":"testmock"}`)
+		// Pi maps extension confirmation dialogs to session/request_permission.
+		write(".pi/agent/extensions/confirm.ts", fmt.Sprintf(`export default function(pi) {
+  pi.on("before_agent_start", async (event, ctx) => {
+    if (event.prompt === %q) await ctx.ui.confirm("Test", "Allow this action?")
+  })
+}`, markerPermission))
 	case "agy":
-		cmd.Args = []string{"acp", "--process-per-session", "--disable-telemetry"}
+		// Antigravity requires app and Gemini directories relative to HOME.
+		cmd.Args = []string{"acp", "--process-per-session", "--disable-telemetry", "--app-data-dir", "app", "--gemini-dir", "gemini", "--cloud_code_endpoint", url}
 	}
 	return cmd
 }
