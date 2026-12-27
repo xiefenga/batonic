@@ -1,0 +1,182 @@
+package github
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+)
+
+const workspaceSHA = "0123456789abcdef0123456789abcdef01234567"
+
+const pullFixture = `{
+  "number":7,"state":"OPEN","body":"Closes #42",
+  "headRefName":"work","baseRefName":"main",
+  "headRefOid":"` + workspaceSHA + `","headRef":{"target":{"oid":"` + workspaceSHA + `"}},
+  "headRepository":{"databaseId":5},"baseRepository":{"databaseId":5},
+  "author":{"__typename":"Bot","databaseId":3},
+  "closingIssuesReferences":{"nodes":[{"number":42,"repository":{"databaseId":5}}],"pageInfo":{"hasNextPage":false}}
+}`
+
+func pullPage(nodes, cursor string) string {
+	return fmt.Sprintf(`{"data":{"repository":{"databaseId":5,"nameWithOwner":"test/project","defaultBranchRef":{"name":"main"},
+	"pullRequests":{"nodes":[%s],"pageInfo":{"hasNextPage":%t,"endCursor":%q}}}}}`, nodes, cursor != "", cursor)
+}
+
+func pullSource(t *testing.T, responses ...string) *TokenSource {
+	t.Helper()
+	s := &TokenSource{binding: testBinding(Coder), gate: make(chan struct{}, 1), now: time.Now,
+		poller: credential{token: "polling-only", expires: time.Now().Add(time.Hour)}}
+	s.api = mockAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer polling-only" || r.Method != http.MethodPost || r.URL.Path != "/graphql" {
+			t.Fatal("expected a read-only GraphQL request")
+		}
+		var req struct {
+			Query     string
+			Variables struct {
+				Owner, Name, Cursor, After string
+				Number                     int
+			}
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		v := req.Variables
+		if v.Owner != "test" || v.Name != "project" {
+			t.Fatal("wrong repository")
+		}
+		switch req.Query {
+		case listPulls:
+			if v.After != "" && v.After != "next-pulls" {
+				t.Fatal("wrong PR cursor")
+			}
+		case moreLinks:
+			if v.Number != 7 || v.Cursor != "next-links" || v.After != "" {
+				t.Fatal("wrong issue link pagination")
+			}
+		default:
+			t.Fatal("unexpected GraphQL operation")
+		}
+		if len(responses) == 0 {
+			t.Fatal("unexpected request")
+		}
+		_, _ = fmt.Fprint(w, responses[0])
+		responses = responses[1:]
+	})
+	t.Cleanup(func() {
+		if len(responses) > 0 {
+			t.Errorf("missed %d responses", len(responses))
+		}
+	})
+	return s
+}
+
+func TestDiscoverPullRequest(t *testing.T) {
+	other := strings.NewReplacer(`"number":7`, `"number":8`, `"work"`, `"other"`, `#42`, `#420`, `"number":42`, `"number":420`).Replace(pullFixture)
+	noLink := strings.Replace(pullFixture, `"number":42`, `"number":99`, 1)
+	release := strings.Replace(noLink, `"baseRefName":"main"`, `"baseRefName":"release"`, 1)
+	for _, tc := range []struct {
+		name, nodes, target         string
+		preflight, found, uncertain bool
+	}{
+		{"default", strings.Replace(pullFixture, "Closes #42", "", 1), "main", false, true, false},
+		{"other target", release, "release", false, true, false},
+		{"none", "", "main", false, false, false},
+		{"unrelated", other, "main", false, false, false},
+		{"unrelated fork with same branch", strings.NewReplacer(`"headRepository":{"databaseId":5}`, `"headRepository":{"databaseId":6}`, `"other"`, `"work"`).Replace(other), "main", false, false, false},
+		{"preflight clear", other, "main", true, false, false},
+		{"preflight linked", pullFixture, "main", true, false, true},
+		{"preflight body", release, "release", true, false, true},
+		{"same evidence twice", pullFixture + "," + pullFixture, "main", false, true, false},
+		{"two candidates", pullFixture + "," + strings.Replace(pullFixture, `"number":7`, `"number":8`, 1), "main", false, false, true},
+		{"missing link and repository", strings.NewReplacer(`"headRepository"`, `"deletedRepo"`, `"Closes #42"`, `""`).Replace(noLink), "main", false, false, true},
+		{"missing closing link", noLink, "main", false, false, true},
+		{"wrong issue repository", strings.Replace(pullFixture, `"repository":{"databaseId":5}`, `"repository":{"databaseId":9}`, 1), "main", false, false, true},
+		{"missing explicit reference", strings.Replace(release, "Closes #42", "", 1), "release", false, false, true},
+		{"fork", strings.Replace(pullFixture, `"headRepository":{"databaseId":5}`, `"headRepository":{"databaseId":6}`, 1), "main", false, false, true},
+		{"wrong base repository", strings.Replace(pullFixture, `"baseRepository":{"databaseId":5}`, `"baseRepository":{"databaseId":6}`, 1), "main", false, false, true},
+		{"different Coder", strings.Replace(pullFixture, `"databaseId":3`, `"databaseId":9`, 1), "main", false, false, true},
+		{"human", strings.Replace(pullFixture, "Bot", "User", 1), "main", false, false, true},
+		{"target mismatch", pullFixture, "release", false, false, true},
+		{"different branch", strings.Replace(pullFixture, `"work"`, `"other"`, 1), "main", false, false, true},
+		{"stale SHA", strings.Replace(pullFixture, workspaceSHA, strings.Repeat("a", 40), 1), "main", false, false, true},
+		{"deleted head", strings.Replace(pullFixture, `"headRef"`, `"deletedHead"`, 1), "main", false, false, true},
+		{"missing links", strings.Replace(pullFixture, "closingIssuesReferences", "unavailable", 1), "main", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := pullSource(t, pullPage(tc.nodes, ""))
+			branch, sha := "work", workspaceSHA
+			if tc.preflight {
+				branch, sha = "", ""
+			}
+			p, err := s.DiscoverPullRequest(t.Context(), "test/project", 42, tc.target, branch, sha)
+			if (p != nil) != tc.found || (err != nil) != tc.uncertain || errors.Is(err, ErrPullRequestUncertain) != tc.uncertain {
+				t.Fatalf("PR=%v, err=%v", p, err)
+			}
+			if p != nil && *p != (PullRequest{Number: 7, Branch: "work", Target: tc.target, HeadSHA: workspaceSHA}) {
+				t.Fatalf("wrong evidence: %v", p)
+			}
+		})
+	}
+}
+
+func TestPullPagination(t *testing.T) {
+	first := strings.NewReplacer(`"number":42`, `"number":9`, `"hasNextPage":false`, `"hasNextPage":true,"endCursor":"next-links"`).Replace(pullFixture)
+	next := `{"data":{"repository":{"databaseId":5,"nameWithOwner":"test/project","defaultBranchRef":{"name":"main"},"pullRequest":` + pullFixture + `}}}`
+	for _, tc := range []struct {
+		name  string
+		pages []string
+		ok    bool
+	}{
+		{"both cursors", []string{pullPage(first, "next-pulls"), next, pullPage(pullFixture, "")}, true},
+		{"changing head", []string{pullPage(first, ""), strings.Replace(next, workspaceSHA, "stale", 1)}, false},
+		{"repeated cursor", []string{pullPage(pullFixture, "next-pulls"), pullPage(pullFixture, "next-pulls")}, false},
+		{"second candidate", []string{pullPage(pullFixture, "next-pulls"), pullPage(strings.Replace(pullFixture, `"number":7`, `"number":9`, 1), "")}, false},
+		{"incomplete page", []string{pullPage(pullFixture, "next-pulls"), `{"data":{}}`}, false},
+		{"partial errors", []string{strings.Replace(pullPage(pullFixture, ""), `"data":`, `"errors":[{"message":"private-token"}],"data":`, 1)}, false},
+		{"changed repo", []string{strings.Replace(pullPage("", ""), `"databaseId":5`, `"databaseId":6`, 1)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := pullSource(t, tc.pages...).DiscoverPullRequest(t.Context(), "test/project", 42, "main", "work", workspaceSHA)
+			if (p != nil) != tc.ok || (err == nil) != tc.ok || err != nil && strings.Contains(err.Error(), "private-token") {
+				t.Fatalf("PR=%v, err=%v", p, err)
+			}
+		})
+	}
+}
+
+func TestIssueReference(t *testing.T) {
+	re := issueReference("test/project", 42)
+	for _, s := range []string{"修复：#42。", "Closes #42", "Refs test/PROJECT#42.", "[issue](https://github.com/test/project/issues/42)"} {
+		if !re.MatchString(s) {
+			t.Errorf("missed reference %q", s)
+		}
+	}
+	for _, s := range []string{"#420", "foreign/project#42", "test/other#42", "https://github.com/foreign/project/issues/42", "#42a", "https://other.example/#42"} {
+		if re.MatchString(s) {
+			t.Errorf("unexpected reference %q", s)
+		}
+	}
+}
+
+func TestPullQueryRejection(t *testing.T) {
+	s := pullSource(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := s.DiscoverPullRequest(ctx, "test/project", 42, "main", "work", workspaceSHA); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	for _, input := range []struct{ branch, sha string }{{"work", ""}, {"", workspaceSHA}, {"work", "abcd"}, {"main", workspaceSHA}} {
+		if _, err := s.DiscoverPullRequest(t.Context(), "test/project", 42, "main", input.branch, input.sha); err == nil {
+			t.Fatal("accepted invalid workspace")
+		}
+	}
+	s.binding.Role = Reviewer
+	if _, err := s.DiscoverPullRequest(t.Context(), "test/project", 42, "main", "work", workspaceSHA); err == nil {
+		t.Fatal("accepted Reviewer binding")
+	}
+}
