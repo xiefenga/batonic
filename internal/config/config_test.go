@@ -90,7 +90,7 @@ func TestArchitectureExamples(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		examples := strings.Split(string(doc), "```yaml\n")
+		examples := strings.Split(strings.ReplaceAll(string(doc), "\r\n", "\n"), "```yaml\n")
 		if len(examples) != 3 {
 			t.Fatal("expected global and local examples")
 		}
