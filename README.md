@@ -61,7 +61,7 @@ GitHub App names and GitLab bot display names follow `{username} Batonic {role}`
 
 Both platforms use a fixed identity policy. The issue stays assigned to the human owner, who is the Git author of new changes and repairs. The Coder bot commits, pushes, opens the PR/MR and replies to findings. The independent Reviewer bot requests changes or approves. If bot authentication fails, work pauses. There is no personal-account mode.
 
-In a [private GitHub sandbox](docs/decisions.md#private-sandbox-experiment), PR #4 showed both identities on two commits. Default `git blame` attributed both lines to the owner. GitHub recorded the Coder bot as the pusher and PR author. PR #3 separately verified review, repair and approval. The Coder resolved the thread after approval because the Reviewer lacked permission. GitLab attribution, signed commits and autonomous end-to-end runs still need testing.
+In a [private GitHub sandbox](docs/decisions.md#private-sandbox-experiment), PR #4 showed both identities on two commits. Default `git blame` attributed both lines to the owner. GitHub recorded the Coder bot as the pusher and PR author. PR #3 separately verified review, repair and approval. The Coder resolved the thread after approval because the Reviewer lacked permission. Batonic repeated the attribution checks in [sandbox PR #5](docs/github-validation.md) using the GitHub adapter and a managed worktree. GitLab attribution, signed commits and autonomous end-to-end runs still need testing.
 
 ## Local operation and trust
 
@@ -79,6 +79,8 @@ Enable only trusted projects. Authorized teammates can trigger work on your mach
 | [Requirements and acceptance criteria](docs/requirements.md) | [需求与验收标准](docs/zh/requirements.md) |
 | [Architecture](docs/architecture.md) | [架构设计](docs/zh/architecture.md) |
 | [Technical decisions and validation](docs/decisions.md) | [技术选型与验证](docs/zh/decisions.md) |
+| [ACP adapter validation](docs/agent-validation.md) | [ACP 适配器验证](docs/zh/agent-validation.md) |
+| [GitHub sandbox validation](docs/github-validation.md) | [GitHub 沙箱验证](docs/zh/github-validation.md) |
 | [Development roadmap](docs/roadmap.md) | [开发路线图](docs/zh/roadmap.md) |
 
 ## License
