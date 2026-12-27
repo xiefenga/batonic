@@ -2,7 +2,7 @@
 
 [项目首页](../../README.md) · [需求与验收标准](requirements.md) · [架构设计](architecture.md) · [技术选型与验证](decisions.md) · [English](../roadmap.md)
 
-**当前进度为 M0 进行中。** CLI 已提供帮助和版本命令，M1–M8 待开发。独立[技术实验](decisions.md)为设计提供依据。每个阶段都要用 Batonic 自身完成相应验收。
+**M0 已完成。** CLI 已提供帮助和版本命令，M1–M8 待开发。独立[技术实验](decisions.md)为设计提供依据。每个阶段都要用 Batonic 自身完成相应验收。
 
 M0 后可并行推进 M1 和 M2，M3 依赖两者。先以前台单项目方式跑通 GitHub，再接入 GitLab，随后扩展为全局 Daemon。开发全过程覆盖 macOS、Windows 和 Linux。
 
@@ -18,7 +18,7 @@ GitHub 协作统一使用英文。每个 [Issue](https://github.com/xiefenga/bat
 - [x] [M0-2](https://github.com/xiefenga/batonic/issues/2) · P0 · 引入 Cobra，保留帮助、版本与退出行为。
 - [x] [M0-3](https://github.com/xiefenga/batonic/issues/3) · P1 · 使用 `log/slog` 记录结构化日志，测试输出隔离与脱敏。
 - [x] [M0-4](https://github.com/xiefenga/batonic/issues/4) · P0 · 配置格式检查、vet 和 golangci-lint v2。
-- [ ] [M0-5](https://github.com/xiefenga/batonic/issues/5) · P0 · 配置三平台 GitHub Actions、数据竞争和漏洞检查，以及 Dependabot。
+- [x] [M0-5](https://github.com/xiefenga/batonic/issues/5) · P0 · 配置三平台 GitHub Actions、数据竞争和漏洞检查，以及 Dependabot。
 
 M0-1 可独立推进。M0-3 和 M0-4 依赖 M0-2，M0-5 依赖 M0-4。
 
