@@ -2,7 +2,7 @@
 
 [项目首页](../../README.md) · [需求与验收标准](requirements.md) · [技术选型与验证](decisions.md) · [开发路线图](roadmap.md) · [English](../architecture.md)
 
-本文描述首版目标架构。下文的配置字段、文件布局和事件名用于指导实现，当前 CLI 尚未加载这些配置。
+本文描述首版目标架构。下文的配置字段、文件布局和事件名用于指导实现，[GitHub 项目注册](registration.md)已能加载本机设置并保存核验后的绑定。Daemon 尚未实现。
 
 ## 运行模型
 

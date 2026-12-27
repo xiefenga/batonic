@@ -9,8 +9,9 @@ import (
 const help = `Batonic — local-first orchestration for coding agents
 
 Usage:
-  batonic help       Show this message
-  batonic version    Print the build version
+  batonic help                       Show this message
+  batonic version                    Print the build version
+  batonic project register <path>    Register a trusted GitHub checkout
 
 Early development. Workflow execution is not available yet.
 `
@@ -51,5 +52,27 @@ func TestRun(t *testing.T) {
 				t.Fatalf("code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
 			}
 		})
+	}
+}
+
+func TestRegistrationEntryPoint(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		code int
+		want string
+	}{
+		{[]string{"project", "register", "--help"}, 0, "--reviewer-app"},
+		{[]string{"project", "register"}, 2, "trusted checkout"},
+		{[]string{"project", "register", "--coder-app", "synthetic-secret"}, 2, "registration flags"},
+	} {
+		var out, stderr bytes.Buffer
+		code := run(tc.args, &out, &stderr)
+		answer, other := out.String(), stderr.String()
+		if tc.code != 0 {
+			answer, other = other, answer
+		}
+		if code != tc.code || other != "" || !strings.Contains(answer, tc.want) || strings.Contains(answer, "synthetic-secret") {
+			t.Fatalf("code=%d stdout=%q stderr=%q", code, out.String(), stderr.String())
+		}
 	}
 }

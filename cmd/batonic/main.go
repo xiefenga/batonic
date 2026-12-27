@@ -2,8 +2,10 @@
 package main
 
 import (
+	"context"
 	"io"
 	"os"
+	"os/signal"
 
 	"github.com/xiefenga/batonic/internal/cli"
 	"github.com/xiefenga/batonic/internal/platform/github"
@@ -12,7 +14,9 @@ import (
 var version = "dev"
 
 func run(args []string, out, errOut io.Writer) int {
-	if err := cli.Execute(args, version, out, errOut); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	if err := cli.Execute(ctx, args, version, out, errOut); err != nil {
 		return 2
 	}
 	return 0

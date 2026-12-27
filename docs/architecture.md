@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [Requirements and acceptance criteria](requirements.md) · [Technical decisions and validation](decisions.md) · [Roadmap](roadmap.md) · [简体中文](zh/architecture.md)
 
-This document describes the target architecture for the first release. The configuration fields, file layout and event names guide implementation. The current CLI does not load these settings yet.
+This document describes the target architecture for the first release. The configuration fields, file layout and event names guide implementation. [GitHub registration](registration.md) loads local settings and saves verified bindings. The daemon is planned.
 
 ## Runtime model
 

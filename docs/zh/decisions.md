@@ -2,7 +2,7 @@
 
 [项目首页](../../README.md) · [需求与验收标准](requirements.md) · [架构设计](architecture.md) · [开发路线图](roadmap.md) · [English](../decisions.md)
 
-本文记录首版已选方案、选择依据和验证边界。仓库目前只有 Go CLI 骨架和测试。下述实验在独立环境执行，不能据此认定 Batonic 已经实现对应能力。
+本文记录首版已选方案、选择依据和验证边界。下述实验在独立环境执行，不能据此认定 Batonic 已经实现对应能力。
 
 ## 1. 一个本机 Daemon 管理多个项目
 

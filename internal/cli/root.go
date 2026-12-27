@@ -2,6 +2,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -14,8 +15,9 @@ import (
 const help = `Batonic — local-first orchestration for coding agents
 
 Usage:
-  batonic help       Show this message
-  batonic version    Print the build version
+  batonic help                       Show this message
+  batonic version                    Print the build version
+  batonic project register <path>    Register a trusted GitHub checkout
 
 Early development. Workflow execution is not available yet.
 `
@@ -23,26 +25,30 @@ Early development. Workflow execution is not available yet.
 var errInvalidArguments = errors.New("invalid arguments")
 
 // Execute runs a fresh command tree with the supplied build version and streams.
-func Execute(args []string, version string, out, errOut io.Writer) error {
-	return execute(args, version, out, diagnostics(errOut, slog.LevelInfo))
+func Execute(ctx context.Context, args []string, version string, out, errOut io.Writer) error {
+	return execute(ctx, args, version, out, errOut, diagnostics(errOut, slog.LevelInfo))
 }
 
-func execute(args []string, version string, out io.Writer, log *slog.Logger) error {
+func execute(ctx context.Context, args []string, version string, out, errOut io.Writer, log *slog.Logger) error {
 	log.Debug("cli.execute")
-	err := run(args, version, out)
+	err := run(ctx, args, version, out, errOut)
+	var guidance *registrationError
 	switch {
 	case errors.Is(err, errInvalidArguments):
 		log.Error("cli.invalid_arguments", "hint", usageHint)
+	case errors.As(err, &guidance):
+		if _, writeErr := fmt.Fprintln(errOut, guidance.Error()); writeErr != nil {
+			return errors.Join(err, errors.New("cannot write registration guidance"))
+		}
 	case err != nil:
 		log.Error("cli.output_failed")
 	}
 	return err
 }
 
-func run(args []string, version string, out io.Writer) error {
-	// The scaffold accepts only standalone flags. Cobra also accepts combined
-	// flags, boolean assignments and help after a subcommand by default.
-	if len(args) > 1 {
+func run(ctx context.Context, args []string, version string, out, errOut io.Writer) error {
+	// Preserve the standalone help and version forms outside the project tree.
+	if len(args) > 1 && args[0] != "project" {
 		return errInvalidArguments
 	}
 	if len(args) == 1 {
@@ -56,10 +62,10 @@ func run(args []string, version string, out io.Writer) error {
 			}
 		}
 	}
-	root := newRoot(version, out, io.Discard)
+	root := newRoot(version, out, errOut) //nolint:contextcheck // ExecuteContext supplies ctx to RunE via cmd.Context().
 	// A nil argument slice makes Cobra read the process arguments.
 	root.SetArgs(append([]string{}, args...))
-	return root.Execute()
+	return root.ExecuteContext(ctx)
 }
 
 func newRoot(version string, out, errOut io.Writer) *cobra.Command {
@@ -81,6 +87,7 @@ func newRoot(version string, out, errOut io.Writer) *cobra.Command {
 		SilenceErrors: true,
 		SilenceUsage:  true,
 	}
+	root.AddCommand(newProjectCommand())
 	root.SetOut(out)
 	root.SetErr(errOut)
 	root.SetHelpTemplate(help)

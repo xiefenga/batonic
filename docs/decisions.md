@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [Requirements and acceptance criteria](requirements.md) · [Architecture](architecture.md) · [Roadmap](roadmap.md) · [简体中文](zh/decisions.md)
 
-This document records the choices for the first release, their rationale and the limits of current evidence. The repository contains only a Go CLI skeleton and tests. The experiments below ran in separate environments. Their results do not imply that Batonic already implements these capabilities.
+This document records the choices for the first release, their rationale and the limits of current evidence. The experiments below ran in separate environments. Their results do not imply that Batonic already implements these capabilities.
 
 ## 1. One local daemon for multiple projects
 
