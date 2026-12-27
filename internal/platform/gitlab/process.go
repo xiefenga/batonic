@@ -100,6 +100,12 @@ func (b Binding) environment(token, name, email string, base []string) (*Process
 		{"credential.helper", ""}, {"credential.useHttpPath", "true"}, {"credential.helper", credentialHelper},
 		{"http.extraHeader", ""}, {"http.followRedirects", "false"}, {"user.name", ""}, {"user.email", ""},
 	}
+	// Git prefers a longer matching URL over a later generic HTTP setting.
+	// Match every accepted spelling, including Git's trailing slash.
+	for _, suffix := range []string{"", "/", ".git", ".git/"} {
+		prefix := "http." + b.Host + "/" + b.Repository + suffix + "."
+		settings = append(settings, [2]string{prefix + "extraHeader", ""}, [2]string{prefix + "followRedirects", "false"})
+	}
 	env = append(env, "GIT_CONFIG_COUNT="+strconv.Itoa(len(settings)))
 	for i, pair := range settings {
 		env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, pair[0]), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, pair[1]))

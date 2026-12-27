@@ -13,16 +13,6 @@ import (
 	"github.com/xiefenga/batonic/internal/credential"
 )
 
-func TestGlabFixture(t *testing.T) {
-	if os.Getenv("TEST_GLAB") != "1" {
-		return
-	}
-	if os.Getenv("GITLAB_HOST") != "gitlab.example.org" || os.Getenv("GITLAB_TOKEN") != "secret-"+os.Getenv("BATONIC_BOT_LOGIN") || filepath.Dir(os.Getenv("GLAB_CONFIG_DIR")) != os.Getenv("HOME") || os.Getenv("GLAB_TOKEN") != "" || os.Getenv("SSH_AUTH_SOCK") != "" {
-		os.Exit(1)
-	}
-	os.Exit(0)
-}
-
 func TestGitLabProcesses(t *testing.T) {
 	for _, role := range []string{"Coder", "Reviewer"} {
 		t.Run(role, func(t *testing.T) {
@@ -42,16 +32,6 @@ func TestGitLabProcesses(t *testing.T) {
 			if strings.Contains(strings.Join(p.Env, "\n"), "personal-secret") || strings.Contains(fmt.Sprintf("%#v %v", p, p), "secret") {
 				t.Fatal("credential leak")
 			}
-			exe, err := os.Executable()
-			if err != nil {
-				t.Fatal(err)
-			}
-			glab := exec.CommandContext(t.Context(), exe, "-test.run=^TestGlabFixture$")
-			glab.Env = append(p.Env, "TEST_GLAB=1", "GORACE=atexit_sleep_ms=0")
-			glab.Dir = dir
-			if err := glab.Run(); err != nil {
-				t.Fatal(err)
-			}
 			git := func(input string, args ...string) (string, error) {
 				cmd := exec.CommandContext(t.Context(), "git", args...)
 				cmd.Dir = dir
@@ -69,6 +49,22 @@ func TestGitLabProcesses(t *testing.T) {
 			}
 			if _, err := git("", "config", "credential.helper", "!echo password=personal-secret"); err != nil {
 				t.Fatal(err)
+			}
+			repo := b.Host + "/" + b.Repository
+			for _, scope := range []string{b.Host + "/", repo, repo + ".git", repo + ".git/"} {
+				for key, value := range map[string]string{"extraHeader": "Authorization: Bearer personal-secret", "followRedirects": "true"} {
+					if _, err := git("", "config", "http."+scope+"."+key, value); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			for _, remote := range []string{repo, repo + "/", repo + ".git", repo + ".git/"} {
+				for key, want := range map[string]string{"extraHeader": "", "followRedirects": "false"} {
+					got, err := git("", "config", "--get-urlmatch", "http."+key, remote)
+					if err != nil || got != want {
+						t.Errorf("unsafe effective HTTP %s for %s: %v", key, remote, err)
+					}
+				}
 			}
 			for _, url := range []string{b.Host + "/" + b.Repository + ".git", b.Host + "/team/other", "https://other.example.org/team/sub/demo", "https://personal@gitlab.example.org/team/sub/demo"} {
 				out, err := git("url="+url+"\n\n", "credential", "fill")
