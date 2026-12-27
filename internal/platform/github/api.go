@@ -25,6 +25,10 @@ func (s statusError) Error() string {
 // Keep credentials on the GitHub API origin. HTTP errors may contain
 // authorization headers, callback codes or response bodies.
 func (a api) request(ctx context.Context, method, path, bearer string, body, result any) error {
+	return a.requestWithHeaders(ctx, method, path, bearer, body, result, nil)
+}
+
+func (a api) requestWithHeaders(ctx context.Context, method, path, bearer string, body, result any, headers *http.Header) error {
 	var payload []byte
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -60,12 +64,17 @@ func (a api) request(ctx context.Context, method, path, bearer string, body, res
 		return errors.New("GitHub API request failed")
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || headers != nil && resp.StatusCode != http.StatusOK {
 		return statusError(resp.StatusCode)
 	}
-	const limit = 1 << 20
+	limit := int64(1 << 20)
+	if headers != nil {
+		// A page can include the full body of every issue or comment.
+		limit = 16 << 20
+		*headers = resp.Header
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil || len(data) > limit || json.Unmarshal(data, result) != nil {
+	if err != nil || int64(len(data)) > limit || json.Unmarshal(data, result) != nil {
 		return errors.New("invalid GitHub API response")
 	}
 	return nil
