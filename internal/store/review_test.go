@@ -1,0 +1,246 @@
+package store
+
+import (
+	"errors"
+	"maps"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func mustTask(t *testing.T) func(Task, error) Task {
+	t.Helper()
+	return func(task Task, err error) Task {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return task
+	}
+}
+
+func trackedPR(t *testing.T, s *Store) Task {
+	t.Helper()
+	ctx, ok := t.Context(), mustTask(t)
+	task := claim(t, s, register(t, s), 42)
+	task = ok(s.Begin(ctx, task, "codex", t.TempDir(), baseline, "main"))
+	task = ok(s.SaveSession(ctx, task, "original", map[string]string{"mode": "local"}))
+	task = ok(s.StartTurn(ctx, task))
+	return ok(s.Finish(ctx, task, Outcome{PullRequest: 7, Branch: "topic", HeadSHA: head}))
+}
+
+func checkTracked(t *testing.T, s *Store, project int64, want ...Task) {
+	t.Helper()
+	got, err := s.ListTracked(t.Context(), project)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("tracked %v, %v; expected %v", got, err, want)
+	}
+}
+
+func TestMigrateVersion2(t *testing.T) {
+	home, workspace := t.TempDir(), t.TempDir()
+	ctx := t.Context()
+	s := openStore(t, home)
+	projectID := register(t, s)
+	// Recreate the exact pre-review schema, including the old phase constraint.
+	if _, err := s.db.ExecContext(ctx, "DROP TABLE pending_actions; DROP TABLE runs; DROP TABLE tasks;"+taskSchema); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO tasks(id,project_id,issue,coder_id,version,phase,workspace,branch,target,head_sha,pull_request)
+ VALUES(1,?,42,13,5,'Reviewing',?,'topic','main',?,7)`, projectID, workspace, head); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO runs(task_id,writer,role,purpose,agent,baseline_sha,session_id,options,turns,ended_at,status,head_sha,pull_request)
+ VALUES(1,'old','Coder','implementation','codex',?,'session-A','{"mode":"local"}',1,123,'verified',?,7)`, baseline, head); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO tasks(id,project_id,issue,coder_id) VALUES(2,?,43,13);
+ INSERT INTO pending_actions VALUES(2,'implement');`, projectID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = openStore(t, home)
+	ok := mustTask(t)
+	task := ok(s.Task(ctx, projectID, 42))
+	if task.Version != 5 || task.Phase != "Reviewing" || task.Workspace != workspace || task.BaselineSHA != baseline || task.HeadSHA != head || task.CIStarted != 0 || task.Reviewed {
+		t.Fatal("migration changed the task or started its clock")
+	}
+	checkTracked(t, s, projectID, task)
+	if !ok(s.Task(ctx, projectID, 43)).Pending {
+		t.Fatal("lost pending implementation")
+	}
+	ref, err := s.Session(ctx, task, "coder")
+	if err != nil || ref.ID != "session-A" || ref.Agent != "codex" || ref.Workspace != workspace || ref.Options["mode"] != "local" {
+		t.Fatalf("lost migrated session: %v %v", ref, err)
+	}
+	if ref, err := s.Session(ctx, task, "reviewer"); err != nil || ref.ID != "" {
+		t.Fatal("unexpected migrated Reviewer")
+	}
+	task = ok(s.Transition(ctx, task, "AwaitingMerge", "", ""))
+	checkTracked(t, s, projectID, task)
+}
+
+func TestReviewAndRepair(t *testing.T) {
+	home, review := t.TempDir(), t.TempDir()
+	ctx, ok := t.Context(), mustTask(t)
+	s := openStore(t, home)
+	initial := trackedPR(t, s)
+	current := ok(s.ObserveCI(ctx, initial, "failed"))
+	if _, err := s.BeginRun(ctx, current, "review", "codex", initial.Workspace); !errors.Is(err, ErrStale) {
+		t.Fatal("shared coding and review tree")
+	}
+	current = ok(s.BeginRun(ctx, current, "review", "codex", review))
+	if current.Phase != "RunningReview" || current.Turns != 0 || current.SessionID != "" || current.RunWorkspace != review || current.Workspace != initial.Workspace {
+		t.Fatal("invalid review reservation")
+	}
+	checkTracked(t, s, current.ProjectID)
+	if _, err := s.SaveSession(ctx, current, "original", initial.Options); !errors.Is(err, ErrStale) {
+		t.Fatal("Reviewer inherited Coder session")
+	}
+	reviewerOptions := map[string]string{"mode": "reader"}
+	current = ok(s.SaveSession(ctx, current, "review-A", reviewerOptions))
+	current = ok(s.StartTurn(ctx, current))
+	current = ok(s.EndRun(ctx, current, head, ""))
+	if !current.Reviewed || current.ReviewSHA != head || current.RepairRounds != 0 {
+		t.Fatal("review did not bind exact head")
+	}
+	checkTracked(t, s, current.ProjectID, current)
+	if _, err := s.BeginRun(ctx, current, "review", "codex", review); !errors.Is(err, ErrStale) {
+		t.Fatal("duplicate review")
+	}
+	if _, err := s.BeginRun(ctx, current, "repair", "different-agent", initial.Workspace); !errors.Is(err, ErrStale) {
+		t.Fatal("changed coder")
+	}
+	current = ok(s.BeginRun(ctx, current, "repair", "codex", initial.Workspace))
+	if current.RepairRounds != 0 || current.Phase != "Repairing" {
+		t.Fatal("charged at reservation")
+	}
+	if _, err := s.SaveSession(ctx, current, "replacement", initial.Options); !errors.Is(err, ErrStale) {
+		t.Fatal("replaced coder")
+	}
+	if _, err := s.SaveSession(ctx, current, "original", reviewerOptions); !errors.Is(err, ErrStale) {
+		t.Fatal("changed coder options")
+	}
+	resumed := ok(s.SaveSession(ctx, current, "original", initial.Options))
+	current = ok(s.StartTurn(ctx, resumed))
+	if _, err := s.StartTurn(ctx, resumed); !errors.Is(err, ErrStale) {
+		t.Fatal("replayed repair dispatch")
+	}
+	current = ok(s.StartTurn(ctx, current))
+	if current.RepairRounds != 1 || current.Turns != 2 {
+		t.Fatal("double-charged a continuation")
+	}
+	if _, err := s.EndRun(ctx, current, head, ""); !errors.Is(err, ErrStale) {
+		t.Fatal("old head completed repair")
+	}
+	next := strings.Repeat("b", 40)
+	current = ok(s.EndRun(ctx, current, next, ""))
+	if current.HeadSHA != next || current.Reviewed || current.ReviewSHA != head || current.CIStarted != 0 || current.CIState != "" || current.BaselineSHA != baseline || current.Workspace != initial.Workspace {
+		t.Fatal("repair lost baseline or retained old evidence")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = openStore(t, home)
+	checkTracked(t, s, current.ProjectID, current)
+	if ref, err := s.Session(ctx, current, "Reviewer"); err != nil || ref.ID != "review-A" || !maps.Equal(ref.Options, reviewerOptions) || ref.Workspace != review {
+		t.Fatal("review session lost")
+	}
+	current = ok(s.BeginRun(ctx, current, "review", "codex", review))
+	if _, err := s.SaveSession(ctx, current, "review-A", initial.Options); !errors.Is(err, ErrStale) {
+		t.Fatal("changed settings on resume")
+	}
+	current = ok(s.SaveSession(ctx, current, "review-B", nil))
+	current = ok(s.StartTurn(ctx, current))
+	current = ok(s.EndRun(ctx, current, "", ""))
+	if ref, err := s.Session(ctx, current, "Reviewer"); err != nil || ref.ID != "review-B" {
+		t.Fatal("fresh review not saved")
+	}
+	if ref, err := s.Session(ctx, current, "Coder"); err != nil || ref.ID != "original" || !maps.Equal(ref.Options, initial.Options) {
+		t.Fatal("fresh review affected Coder")
+	}
+}
+
+func TestCIAndCompletion(t *testing.T) {
+	ctx, ok := t.Context(), mustTask(t)
+	s := openStore(t, t.TempDir())
+	current := trackedPR(t, s)
+	current = ok(s.ObserveCI(ctx, current, "absent"))
+	if current.CIStarted == 0 || current.CIState != "absent" {
+		t.Fatal("missing first observation")
+	}
+	started := current.CIStarted
+	for _, state := range []string{"absent", "pending", "absent", "absent"} {
+		current = ok(s.ObserveCI(ctx, current, state))
+	}
+	if current.CIStarted != started || current.CIState != "empty" {
+		t.Fatal("forgot an observed check or reset CI clock")
+	}
+	stale := current
+	stale.HeadSHA = baseline
+	if _, err := s.ObserveCI(ctx, stale, "passed"); !errors.Is(err, ErrStale) {
+		t.Fatal("stale CI accepted")
+	}
+	if _, err := s.Transition(ctx, stale, "Done", "", "closed"); !errors.Is(err, ErrStale) {
+		t.Fatal("stale completion")
+	}
+	current = ok(s.Transition(ctx, current, "AwaitingMerge", "", ""))
+	current = ok(s.Transition(ctx, current, "Reviewing", "", ""))
+	current = ok(s.BeginRun(ctx, current, "repair", "codex", current.Workspace))
+	if _, err := s.EndRun(ctx, current, "", "synthetic-secret"); err == nil {
+		t.Fatal("accepted raw diagnostic")
+	}
+	current = ok(s.EndRun(ctx, current, "", "session"))
+	if current.RepairRounds != 0 || current.Phase != "Blocked" {
+		t.Fatal("charged failed restoration")
+	}
+	checkTracked(t, s, current.ProjectID, current)
+	if _, err := s.BeginRun(ctx, current, "repair", "codex", current.Workspace); !errors.Is(err, ErrStale) {
+		t.Fatal("replayed blocked repair")
+	}
+	current = ok(s.Transition(ctx, current, "Done", "merged", "open"))
+	if current.IssueState != "open" || current.Phase != "Done" {
+		t.Fatal("merge incorrectly implied issue closure")
+	}
+	checkTask(t, s, current)
+	checkTracked(t, s, current.ProjectID)
+}
+
+func TestConcurrentRunAndCancellation(t *testing.T) {
+	ctx, ok := t.Context(), mustTask(t)
+	home, review := t.TempDir(), t.TempDir()
+	s := openStore(t, home)
+	other := openStore(t, home)
+	task := trackedPR(t, s)
+	type reservation struct {
+		task Task
+		err  error
+	}
+	done := make(chan reservation, 2)
+	for _, db := range []*Store{s, other} {
+		go func() { task, err := db.BeginRun(ctx, task, "review", "codex", review); done <- reservation{task, err} }()
+	}
+	started, duplicate := <-done, <-done
+	if started.err != nil {
+		started, duplicate = duplicate, started
+	}
+	if started.err != nil || !errors.Is(duplicate.err, ErrStale) {
+		t.Fatalf("reservations: %v %v", started.err, duplicate.err)
+	}
+	cancelled := ok(s.SetControls(ctx, started.task, false, true))
+	for _, db := range []*Store{s, other} {
+		if _, err := db.SaveSession(ctx, started.task, "review", nil); !errors.Is(err, ErrStale) {
+			t.Fatal("cancelled session persisted")
+		}
+		if _, err := db.EndRun(ctx, cancelled, "", "interrupted"); !errors.Is(err, ErrStale) {
+			t.Fatal("cancelled run overwritten")
+		}
+	}
+	checkTracked(t, s, task.ProjectID)
+	var status string
+	if err := s.db.QueryRowContext(ctx, "SELECT status FROM runs WHERE id=?", cancelled.RunID).Scan(&status); err != nil || status != "cancelled" {
+		t.Fatal("cancelled review still active")
+	}
+}
