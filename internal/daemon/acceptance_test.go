@@ -1,0 +1,296 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/xiefenga/batonic/internal/agent"
+	"github.com/xiefenga/batonic/internal/config"
+	"github.com/xiefenga/batonic/internal/platform/github"
+	"github.com/xiefenga/batonic/internal/store"
+	"github.com/xiefenga/batonic/internal/workspace"
+)
+
+// Only the platform and ACP peer are simulated. Polling uses a real SQLite
+// registration, prompt renderer, managed Git worktree and workflow decisions.
+type offlineSource struct {
+	issue              github.Issue
+	baseline, target   string
+	revoked, ambiguous bool
+	pr                 *github.PullRequest
+}
+
+func (s *offlineSource) DefaultBranch(context.Context, string) (string, error) { return "main", nil }
+
+func (s *offlineSource) BranchSHA(_ context.Context, _, target string) (string, error) {
+	if target != s.target {
+		return "", errors.New("unexpected target")
+	}
+	return s.baseline, nil
+}
+
+func (s *offlineSource) PollIssues(context.Context, string, []string) ([]github.Issue, error) {
+	// Repeat the original snapshot even after revocation to exercise rechecks.
+	return []github.Issue{s.issue}, nil
+}
+
+func (s *offlineSource) RecheckIssue(context.Context, string, int64, []string) (github.Issue, error) {
+	i := s.issue
+	i.Eligible = !s.revoked
+	return i, nil
+}
+
+func (s *offlineSource) DiscoverPullRequest(_ context.Context, _ string, issue int64, target, branch, sha string) (*github.PullRequest, error) {
+	if s.ambiguous || issue != s.issue.Number || target != s.target || s.pr != nil && (s.pr.Branch != branch || s.pr.HeadSHA != sha) {
+		return nil, github.ErrPullRequestUncertain
+	}
+	return s.pr, nil
+}
+
+type offlineCoder struct {
+	t                             *testing.T
+	source                        *offlineSource
+	observer                      *store.Store
+	task                          store.Task
+	starts, closes, turns, writes int
+	after                         func(*offlineCoder)
+}
+
+func (c *offlineCoder) Open(ctx context.Context, prior *agent.Reference, save func(context.Context, agent.Reference) error) (agent.Reference, error) {
+	if prior != nil {
+		c.t.Fatal("expected a new implementation session")
+	}
+	ref := agent.Reference{Agent: c.task.Agent, Role: agent.Coder, Workspace: c.task.Workspace, ID: "session-A", Options: map[string]string{"mode": "native"}}
+	return ref, save(ctx, ref)
+}
+
+func (c *offlineCoder) Prompt(ctx context.Context, text string) (agent.Turn, error) {
+	c.turns++
+	// An independent connection must already see the session and prompt
+	// reservation when ACP receives the request, including continuations.
+	stored, err := c.observer.Task(ctx, c.task.ProjectID, c.task.Issue)
+	if err != nil || stored.RunID != c.task.RunID || stored.Workspace != c.task.Workspace ||
+		stored.Phase != "Coding" || stored.Turns != c.turns || stored.SessionID != "session-A" || stored.Options["mode"] != "native" {
+		c.t.Fatalf("prompt %d preceded durable session or turn: %+v %v", c.turns, stored, err)
+	}
+	if !strings.Contains(text, c.source.target) || !strings.Contains(text, "Closes #42") || strings.Contains(text, "Continue the same task") != (c.turns > 1) {
+		c.t.Fatal("wrong issue, target or continuation prompt")
+	}
+	if c.after != nil {
+		c.after(c)
+	}
+	return agent.Turn{StopReason: "end_turn"}, nil
+}
+
+func (c *offlineCoder) Close() error { c.closes++; return nil }
+
+func (c *offlineCoder) publish() {
+	c.writes++
+	path := c.task.Workspace
+	acceptanceGit(c.t, path, "checkout", "-b", "topic")
+	if err := os.WriteFile(filepath.Join(path, "change.txt"), []byte("implemented\n"), 0o600); err != nil {
+		c.t.Fatal(err)
+	}
+	acceptanceGit(c.t, path, "add", "change.txt")
+	acceptanceGit(c.t, path, "commit", "-m", "implement issue")
+	c.source.pr = &github.PullRequest{Number: 7, Branch: "topic", Target: c.source.target, HeadSHA: acceptanceGit(c.t, path, "rev-parse", "HEAD")}
+}
+
+func acceptanceGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "git", append([]string{"-c", "user.name=Fixture", "-c", "user.email=test@example.org", "-c", "core.hooksPath=/dev/null"}, args...)...)
+	cmd.Dir = dir
+	cmd.Env = append(environment(nil), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_ALLOW_PROTOCOL=")
+	output, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git %s: %v", args[0], err)
+	}
+	return strings.TrimSpace(string(output))
+}
+
+func acceptanceFixture(t *testing.T, target string) (dispatcher, *offlineCoder) {
+	t.Helper()
+	ctx := t.Context()
+	home, repo := t.TempDir(), t.TempDir()
+	open := func() *store.Store {
+		db, err := store.Open(ctx, home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := db.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		return db
+	}
+	db := open()
+	p := store.Project{Path: repo, Host: "github.com", Repository: "org/project", RepositoryID: 1, OwnerID: 2, OwnerLogin: "owner", AuthorName: "Fixture", AuthorEmail: "test@example.org",
+		Coder:    store.App{AppID: 3, BotID: 4, InstallationID: 5, Slug: "coder", BotLogin: "coder[bot]", KeyRef: "github.com/2/3/Coder"},
+		Reviewer: store.App{AppID: 6, BotID: 7, InstallationID: 8, Slug: "reviewer", BotLogin: "reviewer[bot]", KeyRef: "github.com/2/6/Reviewer"},
+	}
+	var err error
+	p.ID, err = db.Register(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(home, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Execution.MaxTurns = 2
+	acceptanceGit(t, repo, "init", "-b", "main")
+	acceptanceGit(t, repo, "commit", "--allow-empty", "-m", "baseline")
+	issue := github.Issue{ID: 100, Number: 42, Eligible: true, Title: "Implement change"}
+	if target != "main" {
+		issue.Body = "Target branch: " + target
+		acceptanceGit(t, repo, "checkout", "-b", target)
+		acceptanceGit(t, repo, "commit", "--allow-empty", "-m", "release baseline")
+		acceptanceGit(t, repo, "checkout", "main")
+	}
+	src := &offlineSource{issue: issue, target: target, baseline: acceptanceGit(t, repo, "rev-parse", target)}
+	c := &offlineCoder{t: t, source: src, observer: open()}
+	d := dispatcher{db: db, p: p, home: home, cfg: cfg, github: src}
+	d.start = func(ctx context.Context, task store.Task) (coder, error) {
+		c.starts++
+		c.task = task
+		path, err := d.tree(task.Issue).Prepare(ctx, workspace.Revision{SHA: task.BaselineSHA})
+		if err != nil || path != task.Workspace || task.BaselineSHA != src.baseline {
+			t.Fatalf("incorrect workspace reservation: %v", err)
+		}
+		return c, nil
+	}
+	return d, c
+}
+
+func TestOfflineIssueToPullRequest(t *testing.T) {
+	for _, target := range []string{"main", "release/1.5"} {
+		t.Run(target, func(t *testing.T) {
+			d, c := acceptanceFixture(t, target)
+			c.after = func(c *offlineCoder) {
+				if target == "main" || c.turns == 2 {
+					c.publish()
+				}
+			}
+			var first store.Task
+			for poll := range 10 {
+				results, err := d.poll(t.Context(), 0)
+				if err != nil || len(results) != 1 || results[0] != (Result{Issue: 42, Phase: "Reviewing", PullRequest: 7}) {
+					t.Fatalf("poll %d: %+v %v", poll, results, err)
+				}
+				task, err := c.observer.Task(t.Context(), d.p.ID, 42)
+				if err != nil || task.Pending || task.HeadSHA != c.source.pr.HeadSHA || task.Branch != "topic" || task.Target != target || task.PullRequest != 7 {
+					t.Fatalf("missing verified revision %+v %v", task, err)
+				}
+				if poll == 0 {
+					first = task
+				}
+				if task.ID != first.ID || task.RunID != first.RunID || task.Version != first.Version {
+					t.Fatal("replayed issue changed task or run")
+				}
+			}
+			if c.starts != 1 || c.closes != 1 || c.writes != 1 || c.turns != first.Turns {
+				t.Fatal("duplicate dispatch, writes or missed shutdown")
+			}
+			if acceptanceGit(t, d.p.Path, "status", "--porcelain") != "" || acceptanceGit(t, d.p.Path, "branch", "--show-current") != "main" {
+				t.Fatal("developer checkout changed")
+			}
+		})
+	}
+}
+
+func TestOfflineStopConditions(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason          string
+		before                func(*offlineSource)
+		after                 func(*offlineCoder)
+		starts, turns, writes int
+	}{
+		{"revoked before launch", "authorization", func(s *offlineSource) { s.revoked = true }, nil, 0, 0, 0},
+		{"revoked after turn", "authorization", nil, func(c *offlineCoder) { c.source.revoked = true }, 1, 1, 0},
+		{"ambiguous before launch", "ambiguous", func(s *offlineSource) { s.ambiguous = true }, nil, 0, 0, 0},
+		{"ambiguous after push", "ambiguous", nil, func(c *offlineCoder) { c.publish(); c.source.ambiguous = true }, 1, 1, 1},
+		{"write not yet visible", "uncertain", nil, func(c *offlineCoder) { c.publish(); c.source.pr = nil }, 1, 1, 1},
+		{"continuation limit", "turn_limit", nil, nil, 1, 2, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, c := acceptanceFixture(t, "main")
+			if tc.before != nil {
+				tc.before(c.source)
+			}
+			c.after = tc.after
+			for range 2 {
+				results, err := d.poll(t.Context(), 0)
+				if err != nil || len(results) != 1 || results[0] != (Result{Issue: 42, Phase: "Blocked", Reason: tc.reason}) {
+					t.Fatalf("unexpected result %+v %v", results, err)
+				}
+			}
+			if c.starts != tc.starts || c.closes != tc.starts || c.turns != tc.turns || c.writes != tc.writes {
+				t.Fatalf("starts=%d closes=%d turns=%d writes=%d", c.starts, c.closes, c.turns, c.writes)
+			}
+		})
+	}
+}
+
+func TestOfflineLateEvidence(t *testing.T) {
+	d, c := acceptanceFixture(t, "main")
+	c.after = func(c *offlineCoder) { c.publish(); c.source.ambiguous = true }
+	r, err := d.poll(t.Context(), 42)
+	if err != nil || len(r) != 1 || r[0].Reason != "ambiguous" {
+		t.Fatal(r, err)
+	}
+	c.source.ambiguous = false
+	for range 9 {
+		r, err = d.poll(t.Context(), 42)
+		if err != nil || len(r) != 1 || r[0].Phase != "Reviewing" || r[0].PullRequest != 7 {
+			t.Fatal(r, err)
+		}
+	}
+	if c.starts != 1 || c.turns != 1 || c.writes != 1 {
+		t.Fatal("restarted writer on late evidence")
+	}
+}
+
+func TestOfflineRejectChangedEvidence(t *testing.T) {
+	for _, scenario := range []string{"moved", "paused", "cancelled", "revoked", "updated target"} {
+		t.Run(scenario, func(t *testing.T) {
+			d, c := acceptanceFixture(t, "main")
+			ctx := t.Context()
+			c.after = func(c *offlineCoder) { c.publish(); c.source.ambiguous = true }
+			r, err := d.poll(ctx, 42)
+			if err != nil || len(r) != 1 || r[0].Reason != "ambiguous" {
+				t.Fatal(r, err)
+			}
+			task, err := c.observer.Task(ctx, d.p.ID, 42)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.source.ambiguous = false
+			switch scenario {
+			case "moved":
+				acceptanceGit(t, task.Workspace, "commit", "--allow-empty", "-m", "different head")
+				c.source.pr.HeadSHA = acceptanceGit(t, task.Workspace, "rev-parse", "HEAD")
+			case "paused", "cancelled":
+				if _, err := c.observer.SetControls(ctx, task, scenario == "paused", scenario == "cancelled"); err != nil {
+					t.Fatal(err)
+				}
+			case "revoked":
+				c.source.revoked = true
+			case "updated target":
+				c.source.issue.Body = "Target branch: other"
+			}
+			r, err = d.poll(ctx, 0)
+			if err != nil || len(r) != 1 || r[0].Phase != "Blocked" || r[0].PullRequest != 0 {
+				t.Fatal(r, err)
+			}
+			if c.starts != 1 || c.turns != 1 || c.writes != 1 {
+				t.Fatal("restarted writer on conflicting evidence")
+			}
+		})
+	}
+}
