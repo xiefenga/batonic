@@ -1,8 +1,9 @@
-// Package store persists Batonic's local registrations in SQLite.
+// Package store persists Batonic's registrations and task progress in SQLite.
 package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -16,7 +17,10 @@ import (
 )
 
 // Store owns the user's SQLite connection.
-type Store struct{ db *sql.DB }
+type Store struct {
+	db     *sql.DB
+	writer string
+}
 
 // Open creates or migrates the database inside an absolute Batonic home.
 func Open(ctx context.Context, home string) (*Store, error) {
@@ -48,7 +52,7 @@ func Open(ctx context.Context, home string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, writer: rand.Text()}, nil
 }
 
 // Close releases the database.
@@ -95,7 +99,12 @@ PRAGMA user_version=1;`)
 		if err != nil {
 			return fmt.Errorf("create registration tables: %w", err)
 		}
+		fallthrough
 	case 1:
+		if _, err := tx.ExecContext(ctx, taskSchema); err != nil {
+			return fmt.Errorf("create task tables: %w", err)
+		}
+	case 2:
 	default:
 		return errors.New("unsupported batonic.db version; use a compatible Batonic release")
 	}
