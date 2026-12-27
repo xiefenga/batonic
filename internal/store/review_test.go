@@ -244,3 +244,34 @@ func TestConcurrentRunAndCancellation(t *testing.T) {
 		t.Fatal("cancelled review still active")
 	}
 }
+
+func TestConcurrentReviewContinuation(t *testing.T) {
+	ctx, ok := t.Context(), mustTask(t)
+	home := t.TempDir()
+	s, other := openStore(t, home), openStore(t, home)
+	active := ok(s.BeginRun(ctx, trackedPR(t, s), "review", "codex", t.TempDir()))
+	active = ok(s.SaveSession(ctx, active, "review-A", nil))
+	active = ok(s.StartTurn(ctx, active))
+	blocked := ok(s.EndRun(ctx, active, "", "interrupted"))
+
+	done := make(chan error, 2)
+	for _, db := range []*Store{s, other} {
+		go func() {
+			_, err := db.ResumeReview(ctx, blocked)
+			done <- err
+		}()
+	}
+	first, second := <-done, <-done
+	if first != nil {
+		first, second = second, first
+	}
+	if first != nil || !errors.Is(second, ErrStale) {
+		t.Fatalf("expected one reservation and one stale request, got %v and %v", first, second)
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM runs WHERE task_id=? AND role='Reviewer' AND
+		((id=? AND status='blocked' AND reason='interrupted' AND session_id='review-A' AND turns=1)
+		OR (id>? AND purpose='resume_review' AND turns=0))`, blocked.ID, blocked.RunID, blocked.RunID).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("review history: %d rows, %v", count, err)
+	}
+}

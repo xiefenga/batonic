@@ -12,6 +12,7 @@ import (
 	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/platform/github"
 	"github.com/xiefenga/batonic/internal/store"
+	"github.com/xiefenga/batonic/internal/workspace"
 )
 
 type offlineTracking struct {
@@ -228,5 +229,81 @@ func TestOfflineCIBlocks(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestResumeInterruptedReview(t *testing.T) {
+	d, r := reviewFixture(t)
+	ctx := t.Context()
+	d.cfg.Review.Session = "resume"
+	task, err := d.db.Task(ctx, d.p.ID, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree := d.tree(42)
+	tree.Role = workspace.Review
+	path, err := tree.Prepare(ctx, workspace.Revision{SHA: task.HeadSHA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	active, err := d.db.BeginRun(ctx, task, "review", d.cfg.Review.Agent, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := agent.Reference{Agent: d.cfg.Review.Agent, Role: agent.Reviewer, Workspace: path, ID: "review-A", Options: map[string]string{"mode": "native"}}
+	active, err = d.db.SaveSession(ctx, active, ref.ID, ref.Options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active, err = d.db.StartTurn(ctx, active)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked, err := d.db.EndRun(ctx, active, "", "interrupted")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reject := func(head string) {
+		t.Helper()
+		if _, err := d.resumeReview(ctx, 42, blocked.RunID, head); err == nil {
+			t.Fatal("unexpected resume")
+		}
+	}
+	if _, err := d.resumeReview(ctx, 42, blocked.RunID-1, task.HeadSHA); err == nil {
+		t.Fatal("wrong run accepted")
+	}
+	reject(task.BaselineSHA)
+	r.source.revoked = true
+	reject(task.HeadSHA)
+	r.source.revoked = false
+	r.revision.BaseSHA = task.HeadSHA
+	reject(task.HeadSHA)
+	r.revision.BaseSHA = task.BaselineSHA
+	for _, verdict := range []string{"APPROVED", "CHANGES_REQUESTED", "CONFLICT"} {
+		r.revision.Verdict = verdict
+		reject(task.HeadSHA)
+	}
+	r.revision.Verdict = ""
+	r.revision.HeadSHA = task.BaselineSHA
+	reject(task.HeadSHA)
+	r.revision.HeadSHA = task.HeadSHA
+	d.cfg.Review.Session = "fresh"
+	reject(task.HeadSHA)
+	d.cfg.Review.Session = "resume"
+	var calls int
+	d.follow = func(_ context.Context, run store.Task, purpose, dir string) (coder, error) {
+		calls++
+		if purpose != "review" || dir != path {
+			t.Fatal("wrong run")
+		}
+		return &offlineFollowup{offlineTracking: r, run: run, ref: ref, restore: true}, nil
+	}
+	out, err := d.resumeReview(ctx, 42, blocked.RunID, task.HeadSHA)
+	if err != nil || out.Phase != "Reviewing" || out.Rounds != 0 || calls != 1 {
+		t.Fatal(out, err, calls)
+	}
+	reject(task.HeadSHA)
+	if _, err := d.db.ResumeReview(ctx, blocked); err == nil {
+		t.Fatal("stale reservation accepted")
 	}
 }

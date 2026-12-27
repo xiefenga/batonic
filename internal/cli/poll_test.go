@@ -9,7 +9,16 @@ import (
 )
 
 func TestPollArguments(t *testing.T) {
-	for _, args := range [][]string{{}, {"path", "--issue", "0"}, {"path", "--issue", "-1"}, {"path", "--bad"}, {"path", "other"}} {
+	sha := strings.Repeat("a", 40)
+	for _, args := range [][]string{
+		{}, {"path", "--issue", "0"}, {"path", "--issue", "-1"}, {"path", "--bad"}, {"path", "other"},
+		{"path", "--resume-review", "1@" + sha},
+		{"path", "--resume-coding", "1@" + sha},
+		{"path", "--issue", "42", "--resume-review", "1@bad"},
+		{"path", "--issue", "42", "--resume-coding", "0@" + sha},
+		{"path", "--issue", "42", "--resume-coding", "1@" + strings.Repeat("g", 40)},
+		{"path", "--issue", "42", "--resume-review", "1@" + sha, "--resume-coding", "1@" + sha},
+	} {
 		var out, diag bytes.Buffer
 		if Execute(t.Context(), append([]string{"project", "poll"}, args...), "test", &out, &diag) == nil || diag.Len() == 0 || out.Len() != 0 {
 			t.Fatal(args)

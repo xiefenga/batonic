@@ -3,6 +3,8 @@ package daemon
 import (
 	"context"
 	"errors"
+	"maps"
+	"time"
 
 	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/platform/github"
@@ -56,6 +58,57 @@ func (d dispatcher) implement(ctx context.Context, i github.Issue, t *store.Task
 	if pr, err := d.github.DiscoverPullRequest(ctx, repo, i.Number, target, "", ""); err != nil || pr != nil {
 		return blocked("ambiguous")
 	}
+	return d.code(ctx, i, t, messages, nil)
+}
+
+func (d dispatcher) resumeCoding(ctx context.Context, number, run int64, baseline string) (Result, error) {
+	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
+	defer cancel()
+	t, err := d.db.Task(ctx, d.p.ID, number)
+	if err != nil || t.RunID != run || t.BaselineSHA != baseline || t.CoderID != d.p.Coder.BotID || t.Agent != d.cfg.Coding.Agent || t.Phase != "Blocked" || t.Reason != "interrupted" || t.PullRequest != 0 || t.Paused || t.Cancelled {
+		return Result{}, store.ErrStale
+	}
+	tree := d.tree(number)
+	path, err := tree.CodingPath(ctx, baseline)
+	if err != nil || path != t.Workspace {
+		return Result{}, store.ErrStale
+	}
+	rev, err := tree.Inspect(ctx, baseline)
+	if err != nil || rev.Branch != "" || rev.SHA != baseline {
+		return Result{}, store.ErrStale
+	}
+	i, err := d.github.RecheckIssue(ctx, d.p.Repository, number, d.cfg.GitHub.Trigger.Labels)
+	if err != nil || i.Number != number || !i.Eligible || !d.current(ctx, i, t) {
+		return Result{}, store.ErrStale
+	}
+	pr, err := d.github.DiscoverPullRequest(ctx, d.p.Repository, number, t.Target, "", "")
+	if err != nil || pr != nil {
+		return Result{}, store.ErrStale
+	}
+	messages, err := prompt.Load(d.home, d.p.Repository, number, t.Target)
+	if err != nil {
+		return Result{}, err
+	}
+	ref := agent.Reference{Agent: t.Agent, Role: agent.Coder, Workspace: path, ID: t.SessionID, Options: t.Options}
+	active, err := d.db.ResumeCoding(ctx, t)
+	if err != nil {
+		return Result{}, err
+	}
+	d.cfg.Execution.MaxTurns = 1
+	messages.Initial = messages.Continue
+	outcome := d.code(ctx, i, &active, messages, &ref)
+	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer stop()
+	if ctx.Err() != nil {
+		outcome = blocked("interrupted")
+	}
+	final, err := d.db.Finish(finish, active, outcome)
+	return result(final), err
+}
+
+func (d dispatcher) code(ctx context.Context, i github.Issue, t *store.Task, messages prompt.Coding, prior *agent.Reference) (out store.Outcome) {
+	repo, target, baseline := d.p.Repository, t.Target, t.BaselineSHA
+	tree := d.tree(i.Number)
 	server, err := d.start(ctx, *t)
 	if err != nil {
 		return blocked("agent")
@@ -65,7 +118,7 @@ func (d dispatcher) implement(ctx context.Context, i github.Issue, t *store.Task
 			out = blocked("interrupted")
 		}
 	}()
-	_, err = server.Open(ctx, nil, func(ctx context.Context, ref agent.Reference) error {
+	ref, err := server.Open(ctx, prior, func(ctx context.Context, ref agent.Reference) error {
 		saved, err := d.db.SaveSession(ctx, *t, ref.ID, ref.Options)
 		if err == nil {
 			*t = saved
@@ -73,6 +126,9 @@ func (d dispatcher) implement(ctx context.Context, i github.Issue, t *store.Task
 		return err
 	})
 	if err != nil {
+		return blocked("agent")
+	}
+	if prior != nil && !sameSession(ref, *prior) {
 		return blocked("agent")
 	}
 	var turnErr error
@@ -127,4 +183,9 @@ func (d dispatcher) implement(ctx context.Context, i github.Issue, t *store.Task
 			return store.Outcome{Reason: decision.Reason, Branch: branch, HeadSHA: sha}
 		}
 	}
+}
+
+func sameSession(a, b agent.Reference) bool {
+	return a.ID == b.ID && a.Workspace == b.Workspace && a.Agent == b.Agent &&
+		a.Role == b.Role && maps.Equal(a.Options, b.Options)
 }

@@ -197,6 +197,9 @@ func (id ProcessIdentity) environment(dir, git, gh string, base []string) []stri
 		path = string(os.PathListSeparator) + path
 	}
 	env = append(env,
+		// A login shell can reorder PATH. A bare gh must fail authentication
+		// instead of looking up the user's account in the system keyring.
+		"GH_TOKEN=batonic-disabled", "BATONIC_TOOLS="+dir, "BATONIC_BOT_LOGIN="+id.BotLogin,
 		"PATH="+dir+path, "BATONIC_GIT="+git, "BATONIC_GH="+gh,
 		"GH_HOST="+id.Binding.Host, "GH_REPO="+id.Repository, "GH_PROMPT_DISABLED=1", "GH_CONFIG_DIR="+filepath.Join(dir, "gh-config"),
 		"GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=https", "GIT_CONFIG_NOSYSTEM=1",

@@ -48,6 +48,19 @@ func TestRevisionPrompts(t *testing.T) {
 	if err != nil || !strings.Contains(repair.Initial, "failed checks") || !strings.Contains(repair.Initial, "round 2") || repair.Initial == repair.Continue {
 		t.Fatal(repair, err)
 	}
+	coding, err := Load(home, r.Repository, r.Issue, r.Target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, messages := range []Coding{coding, review, repair} {
+		for _, text := range []string{messages.Initial, messages.Continue} {
+			for _, required := range []string{`"$BATONIC_TOOLS/git"`, `"$BATONIC_TOOLS/gh"`, "{ viewer { login } }", "BATONIC_BOT_LOGIN", "Before writing"} {
+				if !strings.Contains(text, required) {
+					t.Errorf("missing managed identity instruction %q", required)
+				}
+			}
+		}
+	}
 	if err := os.Mkdir(filepath.Join(home, "prompts"), 0700); err != nil {
 		t.Fatal(err)
 	}

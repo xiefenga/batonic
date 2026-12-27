@@ -147,19 +147,48 @@ func verifySession(ctx context.Context, tx *sql.Tx, t Task, id string, options m
 // BeginRun reserves a review or repair on the expected head. The workspace
 // and baseline of the original implementation remain on the task.
 func (s *Store) BeginRun(ctx context.Context, t Task, purpose, agent, workspace string) (Task, error) {
+	return s.beginRun(ctx, t, purpose, agent, workspace, false)
+}
+
+// ResumeReview reserves a new run for the last interrupted Reviewer session.
+// Keep the old run and review SHA intact for audit and cleanup.
+func (s *Store) ResumeReview(ctx context.Context, t Task) (Task, error) {
+	return s.beginRun(ctx, t, "review", t.Agent, t.RunWorkspace, true)
+}
+
+func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace string, resume bool) (Task, error) {
 	if strings.TrimSpace(agent) == "" || !filepath.IsAbs(workspace) || filepath.Clean(workspace) != workspace {
 		return Task{}, errors.New("expected an agent and absolute workspace")
 	}
 	role, phase := "Reviewer", "RunningReview"
 	switch purpose {
 	case "review":
+		// The original review keeps its unique revision reservation. Each
+		// interrupted run can authorize one audited continuation.
+		if resume {
+			purpose = "resume_review"
+		}
 	case "repair":
 		role, phase = "Coder", "Repairing"
 	default:
 		return Task{}, errors.New("expected review or repair")
 	}
 	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
-		if current.Phase != "Reviewing" || current.Paused || current.PullRequest <= 0 || !fullSHA(current.HeadSHA) {
+		if resume {
+			if current.Phase != "Blocked" || current.Reason != "interrupted" || !current.Reviewed || current.SessionID == "" || current.Agent != agent || current.RunWorkspace != workspace {
+				return ErrStale
+			}
+			var ok bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND task_id=? AND purpose IN ('review','resume_review') AND role='Reviewer' AND status='blocked' AND reason='interrupted' AND ended_at IS NOT NULL AND baseline_sha=? AND pull_request=? AND turns>0)`, current.RunID, current.ID, current.HeadSHA, current.PullRequest).Scan(&ok); err != nil {
+				return err
+			}
+			if !ok {
+				return ErrStale
+			}
+		} else if current.Phase != "Reviewing" {
+			return ErrStale
+		}
+		if current.Paused || current.PullRequest <= 0 || !fullSHA(current.HeadSHA) {
 			return ErrStale
 		}
 		prior, err := session(ctx, tx, *current, role)
@@ -173,7 +202,7 @@ func (s *Store) BeginRun(ctx context.Context, t Task, purpose, agent, workspace 
 			if prior.ID == "" || prior.Agent != agent || current.Workspace != workspace {
 				return ErrStale
 			}
-		} else if strings.EqualFold(current.Workspace, workspace) || current.Reviewed {
+		} else if strings.EqualFold(current.Workspace, workspace) || current.Reviewed && !resume {
 			return ErrStale
 		}
 		err = tx.QueryRowContext(ctx, `INSERT INTO runs(task_id,writer,role,purpose,agent,workspace,baseline_sha,pull_request)

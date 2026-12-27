@@ -18,6 +18,14 @@ import (
 
 // Use the test executable as both Batonic's helpers and a stand-in gh.
 func TestMain(m *testing.M) {
+	if os.Getenv("BATONIC_TEST_UNMANAGED_GH") == "1" {
+		// A missing token would let gh select the personal keyring.
+		if os.Getenv("GH_TOKEN") != "batonic-disabled" {
+			os.Exit(1)
+		}
+		fmt.Println("disabled")
+		os.Exit(0)
+	}
 	if handled, code := RunHelper(); handled {
 		os.Exit(code)
 	}
@@ -75,7 +83,7 @@ func startProcess(t *testing.T, ctx context.Context, id ProcessIdentity) (*Proce
 		}
 	})
 	for _, item := range env.Env {
-		if strings.Contains(item, "personal-secret") || strings.HasPrefix(item, "GH_TOKEN=") {
+		if strings.Contains(item, "personal-secret") || strings.HasPrefix(item, "GH_TOKEN=") && item != "GH_TOKEN=batonic-disabled" {
 			t.Fatal("personal credentials leaked")
 		}
 	}
@@ -90,6 +98,15 @@ func tool(t *testing.T, env *ProcessEnv, dir, input, name string, args ...string
 	cmd := exec.CommandContext(t.Context(), filepath.Join(env.dir, toolName(name)), args...)
 	cmd.Dir = dir
 	cmd.Env = append(env.Env, "BATONIC_TEST_GH=1")
+	// When tests run under Batonic, the Git found on PATH is itself a
+	// helper. Use that helper once with the fixture's isolated settings.
+	if dir := os.Getenv("BATONIC_TOOLS"); name == "git" && dir != "" && os.Getenv("BATONIC_GIT") != "" {
+		managed := filepath.Join(dir, toolName("git"))
+		if found, err := exec.LookPath("git"); err == nil && found == managed {
+			cmd.Path = managed
+			cmd.Env = append(cmd.Env, "BATONIC_GIT="+os.Getenv("BATONIC_GIT"))
+		}
+	}
 	cmd.Stdin = strings.NewReader(input)
 	b, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(b)), err
@@ -265,5 +282,36 @@ func TestHelperCleanupWhileParentRuns(t *testing.T) {
 	}
 	if err := os.RemoveAll(dir); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestUnwrappedGHCannotSelectPersonalKeyring(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	standin := filepath.Join(bin, toolName("gh"))
+	if err := linkHelper(exe, standin); err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range []Role{Coder, Reviewer} {
+		id := testIdentity()
+		id.Binding = testBinding(role)
+		id.BotLogin = "test-" + strings.ToLower(string(role)) + "[bot]"
+		env, source := startProcess(t, t.Context(), id)
+		// Model a login shell putting the unmanaged gh first.
+		path := bin + string(os.PathListSeparator) + env.dir
+		t.Setenv("PATH", path)
+		cmd := exec.CommandContext(t.Context(), "gh", "api", "graphql")
+		cmd.Env = append(env.Env, "PATH="+path, "BATONIC_TEST_UNMANAGED_GH=1")
+		out, err := cmd.Output()
+		if err != nil || cmd.Path != standin || strings.TrimSpace(string(out)) != "disabled" || source.count.Load() != 0 {
+			t.Fatalf("%s: unwrapped gh did not fail closed: %v", role, err)
+		}
+		got, err := tool(t, env, bin, "", "gh", "api", "graphql")
+		if err != nil || got != "github.com sample/fixture synthetic-"+string(role)+"-1" {
+			t.Fatalf("%s: wrong managed credential: %v", role, err)
+		}
 	}
 }

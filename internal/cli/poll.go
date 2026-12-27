@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"encoding/hex"
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -13,24 +15,42 @@ import (
 
 func pollCommand() *cobra.Command {
 	var number int64
+	var review, coding string
+	var resume daemon.Resume
 	cmd := &cobra.Command{Use: "poll <path>", Short: "Run one coding or review pass in a registered GitHub project",
 		Args: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("resume-review") || cmd.Flags().Changed("resume-coding") {
+				value := review
+				if cmd.Flags().Changed("resume-coding") {
+					value = coding
+					resume.Coding = true
+				}
+				id, sha, _ := strings.Cut(value, "@")
+				n, err := strconv.ParseInt(id, 10, 64)
+				if _, bad := hex.DecodeString(sha); bad != nil || len(sha) != 40 || number <= 0 || err != nil || n <= 0 {
+					return registrationFailure("Specify --issue and a resume flag with RUN_ID@FULL_SHA.")
+				}
+				resume.Run, resume.SHA = n, sha
+			}
 			if len(args) != 1 || cmd.Flags().Changed("issue") && number <= 0 {
 				return registrationFailure("Specify a registered checkout and an optional positive --issue number.")
 			}
 			return nil
 		},
-		RunE: func(cmd *cobra.Command, args []string) error { return pollProject(cmd, args[0], number) },
+		RunE: func(cmd *cobra.Command, args []string) error { return pollProject(cmd, args[0], number, resume) },
 	}
-	cmd.SetHelpTemplate("Usage:\n  batonic project poll <path> [--issue number]\n\nRun one pass for eligible issues and tracked PRs. This can publish reviews, push branches and open PRs. Use only trusted projects.\n\n{{.LocalFlags.FlagUsages}}")
+	cmd.SetHelpTemplate("Usage:\n  batonic project poll <path> [--issue number [--resume-review RUN_ID@SHA | --resume-coding RUN_ID@SHA]]\n\nRun one pass for eligible issues and tracked PRs. This can publish reviews, push branches and open PRs. Use only trusted projects.\n\n{{.LocalFlags.FlagUsages}}")
 	cmd.SetFlagErrorFunc(func(*cobra.Command, error) error {
 		return registrationFailure("Check flags with 'batonic project poll --help'.")
 	})
 	cmd.Flags().Int64Var(&number, "issue", 0, "Limit polling to one issue and verify all triggers")
+	cmd.Flags().StringVar(&review, "resume-review", "", "Resume only an interrupted review at this exact head")
+	cmd.Flags().StringVar(&coding, "resume-coding", "", "Resume an interrupted implementation at a clean detached baseline")
+	cmd.MarkFlagsMutuallyExclusive("resume-review", "resume-coding")
 	return cmd
 }
 
-func pollProject(cmd *cobra.Command, path string, number int64) error {
+func pollProject(cmd *cobra.Command, path string, number int64, resume daemon.Resume) error {
 	ctx := cmd.Context()
 	checkout, err := inspectCheckout(ctx, path)
 	if err != nil {
@@ -62,7 +82,7 @@ func pollProject(cmd *cobra.Command, path string, number int64) error {
 	if _, err := fmt.Fprintln(cmd.ErrOrStderr(), "Check target branch protections separately. Human-only merging is unverified."); err != nil {
 		return err
 	}
-	results, err := daemon.Poll(ctx, db, p, home, cfg, number)
+	results, err := daemon.Poll(ctx, db, p, home, cfg, number, resume)
 	failed := false
 	for _, r := range results {
 		detail := taskDetail(r)
@@ -84,6 +104,9 @@ func pollProject(cmd *cobra.Command, path string, number int64) error {
 
 func taskDetail(r daemon.Result) string {
 	var parts []string
+	if r.InterruptedRun > 0 {
+		parts = append(parts, fmt.Sprintf("run=%d", r.InterruptedRun))
+	}
 	if r.PullRequest > 0 {
 		parts = append(parts, fmt.Sprintf("PR #%d", r.PullRequest))
 	}

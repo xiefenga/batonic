@@ -73,6 +73,35 @@ func (d dispatcher) executeFollowup(ctx context.Context, t store.Task, action wo
 	if err != nil {
 		return store.Task{}, err
 	}
+	return d.finishFollowup(ctx, active, f)
+}
+
+func (d dispatcher) resumeReview(ctx context.Context, number, run int64, head string) (Result, error) {
+	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
+	defer cancel()
+	t, err := d.db.Task(ctx, d.p.ID, number)
+	if err != nil || t.RunID != run || t.Phase != "Blocked" || t.Reason != "interrupted" || t.Paused || t.Cancelled || t.HeadSHA != head || !t.Reviewed || t.PullRequest <= 0 || d.cfg.Review.Session != "resume" {
+		return Result{}, store.ErrStale
+	}
+	f, why := d.plan(ctx, t, workflow.Review, false)
+	if why != "" || f.prior == nil || f.prior.ID != t.SessionID || f.path != t.RunWorkspace || !f.clean(ctx, t) || !d.authorized(ctx, t) {
+		return Result{}, store.ErrStale
+	}
+	r, err := d.revision(ctx, t)
+	if err != nil || r.Merged || r.Closed || r.BaseSHA != t.BaselineSHA || r.HeadSHA != head || r.Verdict != "" {
+		return Result{}, store.ErrStale
+	}
+	active, err := d.db.ResumeReview(ctx, t)
+	if err != nil {
+		return Result{}, err
+	}
+	d.cfg.Execution.MaxTurns = 1
+	f.messages.Initial = f.messages.Continue
+	next, err := d.finishFollowup(ctx, active, f)
+	return result(next), err
+}
+
+func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f followup) (store.Task, error) {
 	head, reason := d.runFollowup(ctx, &active, f)
 	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer stop()
@@ -134,7 +163,7 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup) 
 		return "", stopReason(err)
 	}
 	if f.prior != nil {
-		if ref.ID != f.prior.ID || save(ctx, ref) != nil {
+		if !sameSession(ref, *f.prior) || save(ctx, ref) != nil {
 			return "", "session"
 		}
 	}
