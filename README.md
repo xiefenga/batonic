@@ -56,3 +56,7 @@ Enable only trusted projects. Authorized teammates can trigger work on your mach
 | [Architecture](docs/architecture.md) | [架构设计](docs/zh/architecture.md) |
 | [Technical decisions and validation](docs/decisions.md) | [技术选型与验证](docs/zh/decisions.md) |
 | [Development roadmap](docs/roadmap.md) | [开发路线图](docs/zh/roadmap.md) |
+
+## License
+
+Batonic is licensed under the [Apache License 2.0 (Apache-2.0)](LICENSE).
