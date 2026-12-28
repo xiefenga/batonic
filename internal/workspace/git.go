@@ -33,7 +33,29 @@ func git(ctx context.Context, dir string, args ...string) (string, error) {
 	return strings.TrimSuffix(string(out), "\n"), nil
 }
 
-// CheckRemoteProxies rejects remote-specific routing before a role can use
+// ExternalFile checks that neither a selected path nor its resolved target
+// belongs to the checkout. Reject hard links and compare directory identities
+// so case-insensitive aliases cannot bypass the check.
+func ExternalFile(checkout, path, resolved string) bool {
+	root, err := os.Stat(checkout)
+	if err != nil || !root.IsDir() || !singleLink(resolved) {
+		return false
+	}
+	for _, name := range []string{path, resolved} {
+		for dir := filepath.Dir(name); ; dir = filepath.Dir(dir) {
+			parent, err := os.Stat(dir)
+			if err != nil || os.SameFile(parent, root) {
+				return false
+			}
+			if filepath.Dir(dir) == dir {
+				break
+			}
+		}
+	}
+	return true
+}
+
+// CheckRemoteProxies rejects TLS overrides and remote-specific routing before a role can use
 // the repository. Git gives remote.<name>.proxy precedence over http.proxy.
 // Read only names, including worktree config and conditional includes.
 func CheckRemoteProxies(ctx context.Context, dir string) error {
@@ -48,6 +70,12 @@ func CheckRemoteProxies(ctx context.Context, dir string) error {
 		return errors.New("cannot verify Git remote proxy settings")
 	}
 	for key := range strings.SplitSeq(names, "\x00") {
+		if strings.HasPrefix(key, "http.") {
+			switch key[strings.LastIndexByte(key, '.')+1:] {
+			case "sslcainfo", "sslcapath", "sslverify", "sslbackend", "schannelusesslcainfo", "schannelcheckrevoke":
+				return errors.New("remove repository HTTP TLS overrides before using GitLab")
+			}
+		}
 		if strings.HasPrefix(key, "remote.") && strings.HasSuffix(key, ".proxy") {
 			return errors.New("remove remote.<name>.proxy settings from the Git worktree before using GitLab")
 		}

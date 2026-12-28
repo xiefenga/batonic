@@ -18,7 +18,7 @@ import (
 )
 
 func gitLabCommand() *cobra.Command {
-	var host, owner string
+	var host, owner, caFile string
 	var allowMismatch, allowHTTP bool
 	cmd := &cobra.Command{
 		Use:   "register-gitlab <path> --host <origin> --owner <username>",
@@ -29,7 +29,10 @@ func gitLabCommand() *cobra.Command {
 			}
 			project := gitlab.Project{Host: host, Owner: owner, AllowHTTP: allowHTTP, AllowAdvertisedOriginMismatch: allowMismatch}
 			if !project.ValidOrigin() {
-				return registrationFailure("Use an HTTPS origin or explicitly specify --allow-http only with an HTTP origin. Use a DNS name or IPv4 and optional port.")
+				return registrationFailure("Use an HTTPS origin or explicitly specify --allow-http only with an HTTP origin. Use a DNS name, IPv4 or bracketed canonical IPv6 and optional port.")
+			}
+			if allowHTTP && cmd.Flags().Changed("ca-file") {
+				return registrationFailure("Use --ca-file only with HTTPS. Remove --allow-http.")
 			}
 			ctx := cmd.Context()
 			checkout, err := inspectRemote(ctx, args[0], project.RepositoryPath, "GitLab")
@@ -38,6 +41,12 @@ func gitLabCommand() *cobra.Command {
 			}
 			if err := workspace.CheckRemoteProxies(ctx, checkout.path); err != nil {
 				return registrationFailure(err.Error())
+			}
+			if cmd.Flags().Changed("ca-file") {
+				project.CAPEM, err = gitlab.LoadCA(caFile, checkout.path)
+				if err != nil {
+					return registrationFailure("Use --ca-file only with HTTPS and an absolute path to a trusted, valid PEM certificate file outside the checkout.")
+				}
 			}
 			home, err := config.Home()
 			if err != nil {
@@ -57,6 +66,7 @@ func gitLabCommand() *cobra.Command {
 			return err
 		},
 	}
+	cmd.Flags().StringVar(&caFile, "ca-file", "", "Absolute path to trusted PEM roots outside the checkout (HTTPS only)")
 	cmd.Flags().BoolVar(&allowHTTP, "allow-http", false, "Accept cleartext HTTP exposure of tokens and code for this project")
 	cmd.Flags().BoolVar(&allowMismatch, "allow-advertised-origin-mismatch", false, "Allow only the advertised clone origin to differ behind a reverse proxy")
 	cmd.Flags().StringVar(&host, "host", "", "Trusted GitLab origin (HTTPS by default)")
@@ -74,8 +84,11 @@ func registerGitLab(ctx context.Context, db *store.Store, c checkout, project gi
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return 0, registrationFailure("Check the saved GitLab registration.")
 	}
-	changed := registrationFailure("GitLab project, owner, author or bot identity changed. Verify the existing registration.")
+	changed := registrationFailure("GitLab project, trust settings, owner, author or bot identity changed. Verify the existing registration.")
 	// Rotation inherits the registered policy and cannot broaden it.
+	if project.CAPEM == "" {
+		project.CAPEM = old.CAPEM
+	}
 	if old.ID != 0 && old.AllowAdvertisedOriginMismatch {
 		project.AllowAdvertisedOriginMismatch = true
 	}

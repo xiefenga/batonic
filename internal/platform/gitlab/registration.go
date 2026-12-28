@@ -2,6 +2,7 @@ package gitlab
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,9 +18,9 @@ import (
 
 // Project identifies the expected GitLab origin, namespace path and human owner.
 type Project struct {
-	Host, Repository, Owner       string
-	AllowAdvertisedOriginMismatch bool
-	AllowHTTP                     bool
+	Host, Repository, Owner, CAPEM string
+	AllowAdvertisedOriginMismatch  bool
+	AllowHTTP                      bool
 }
 
 // ValidOrigin requires a canonical origin. Reject legacy numeric addresses
@@ -27,13 +28,27 @@ type Project struct {
 func (p Project) ValidOrigin() bool {
 	scheme := "https"
 	if p.AllowHTTP {
+		if p.CAPEM != "" {
+			return false
+		}
 		scheme = "http"
 	}
 	authority, ok := strings.CutPrefix(p.Host, scheme+"://")
-	host, port, explicit := strings.Cut(authority, ":")
 	if !ok {
 		return false
 	}
+	if strings.HasPrefix(authority, "[") {
+		// Compare the canonical spelling so Git and REST bind the same
+		// address. A missing port stays distinct from an explicit default.
+		endpoint := authority
+		if strings.HasSuffix(endpoint, "]") {
+			endpoint += ":443"
+		}
+		ap, err := netip.ParseAddrPort(endpoint)
+		ip := ap.Addr()
+		return err == nil && ip.Is6() && !ip.Is4In6() && ip.Zone() == "" && ap.Port() != 0 && ap.String() == endpoint
+	}
+	host, port, explicit := strings.Cut(authority, ":")
 	if explicit {
 		n, err := strconv.ParseUint(port, 10, 16)
 		if err != nil || n == 0 || strconv.FormatUint(n, 10) != port {
@@ -86,7 +101,8 @@ func (p Project) RepositoryPath(remote string) string {
 
 // ValidRepository checks the stored project path and its transport policy.
 func (p Project) ValidRepository() bool {
-	return p.Repository != "" && p.RepositoryPath(p.Host+"/"+p.Repository+".git") == p.Repository
+	_, err := p.roots()
+	return err == nil && p.Repository != "" && p.RepositoryPath(p.Host+"/"+p.Repository+".git") == p.Repository
 }
 
 // matchesCloneURL treats the advertised address as metadata only. Compare
@@ -98,6 +114,10 @@ func (p Project) matchesCloneURL(raw string) bool {
 	}
 	if !p.AllowAdvertisedOriginMismatch {
 		return false
+	}
+	if origin, ok := strings.CutSuffix(raw, suffix); ok && strings.Contains(origin, "[") {
+		advertised := Project{Host: origin, AllowHTTP: strings.HasPrefix(origin, "http://")}
+		return advertised.ValidOrigin()
 	}
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" ||
@@ -155,16 +175,27 @@ func failure(message string) error { return &VerificationError{message} }
 // Verify checks a role without performing remote writes. Errors never include
 // response bodies, request URLs or transport errors.
 func (p Project) Verify(ctx context.Context, role, token string) (Binding, []string, error) {
-	return p.verify(ctx, p.client(), role, token)
+	client, err := p.client()
+	if err != nil {
+		return Binding{}, nil, err
+	}
+	return p.verify(ctx, client, role, token)
 }
 
-func (p Project) client() *http.Client {
+func (p Project) client() (*http.Client, error) {
+	roots, err := p.roots()
+	if err != nil {
+		return nil, err
+	}
 	c := &http.Client{Timeout: 15 * time.Second, CheckRedirect: refuseRedirect}
 	// Never send cleartext credentials through an ambient HTTP proxy.
 	if p.AllowHTTP {
 		c.Transport = &http.Transport{DisableKeepAlives: true}
 	}
-	return c
+	if roots != nil {
+		c.Transport = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}, DisableKeepAlives: true}
+	}
+	return c, nil
 }
 
 func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

@@ -55,9 +55,9 @@ func (s *Store) FindGitLab(ctx context.Context, path string) (GitLabProject, err
 func findGitLab(ctx context.Context, r reader, path string) (GitLabProject, error) {
 	var p GitLabProject
 	err := r.QueryRowContext(ctx, `SELECT p.id,p.path,p.host,p.repository,p.repository_id,p.owner_id,p.owner_login,p.author_name,p.author_email,
- b.coder_id,b.coder_login,b.coder_email,b.reviewer_id,b.reviewer_login,b.reviewer_email,b.credential_version,b.allow_advertised_origin_mismatch,b.allow_http
+ b.coder_id,b.coder_login,b.coder_email,b.reviewer_id,b.reviewer_login,b.reviewer_email,b.credential_version,b.allow_advertised_origin_mismatch,b.allow_http,b.ca_pem
  FROM projects p JOIN gitlab_bots b ON p.id=b.project_id WHERE p.path=?`, path).Scan(&p.ID, &p.Path, &p.Host, &p.Repository, &p.ProjectID, &p.OwnerID, &p.Owner, &p.AuthorName, &p.AuthorEmail,
-		&p.Coder.ID, &p.Coder.Username, &p.Coder.Email, &p.Reviewer.ID, &p.Reviewer.Username, &p.Reviewer.Email, &p.Version, &p.AllowAdvertisedOriginMismatch, &p.AllowHTTP)
+		&p.Coder.ID, &p.Coder.Username, &p.Coder.Email, &p.Reviewer.ID, &p.Reviewer.Username, &p.Reviewer.Email, &p.Version, &p.AllowAdvertisedOriginMismatch, &p.AllowHTTP, &p.CAPEM)
 	if errors.Is(err, sql.ErrNoRows) {
 		return GitLabProject{}, ErrNotFound
 	}
@@ -90,8 +90,8 @@ func (s *Store) RegisterGitLab(ctx context.Context, p GitLabProject, previous st
 		err = tx.QueryRowContext(ctx, `INSERT INTO projects(path,host,repository,repository_id,owner_id,owner_login,author_name,author_email)
  VALUES(?,?,?,?,?,?,?,?) RETURNING id`, p.Path, p.Host, p.Repository, p.ProjectID, p.OwnerID, p.Owner, p.AuthorName, p.AuthorEmail).Scan(&p.ID)
 		if err == nil {
-			_, err = tx.ExecContext(ctx, `INSERT INTO gitlab_bots(project_id,coder_id,coder_login,coder_email,reviewer_id,reviewer_login,reviewer_email,credential_version,allow_advertised_origin_mismatch,allow_http)
- VALUES(?,?,?,?,?,?,?,?,?,?)`, p.ID, p.Coder.ID, p.Coder.Username, p.Coder.Email, p.Reviewer.ID, p.Reviewer.Username, p.Reviewer.Email, p.Version, p.AllowAdvertisedOriginMismatch, p.AllowHTTP)
+			_, err = tx.ExecContext(ctx, `INSERT INTO gitlab_bots(project_id,coder_id,coder_login,coder_email,reviewer_id,reviewer_login,reviewer_email,credential_version,allow_advertised_origin_mismatch,allow_http,ca_pem)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?)`, p.ID, p.Coder.ID, p.Coder.Username, p.Coder.Email, p.Reviewer.ID, p.Reviewer.Username, p.Reviewer.Email, p.Version, p.AllowAdvertisedOriginMismatch, p.AllowHTTP, p.CAPEM)
 		}
 	} else {
 		current, e := findGitLab(ctx, tx, p.Path)

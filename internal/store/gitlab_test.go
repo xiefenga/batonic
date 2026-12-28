@@ -32,7 +32,7 @@ func TestGitLabMigrationPreservesGitHub(t *testing.T) {
 func TestGitLabV4DefaultsToStrict(t *testing.T) {
 	ctx, home, path := t.Context(), t.TempDir(), t.TempDir()
 	s := openStore(t, home)
-	if _, err := s.db.ExecContext(ctx, `ALTER TABLE gitlab_bots DROP COLUMN allow_http; ALTER TABLE gitlab_bots DROP COLUMN allow_advertised_origin_mismatch;
+	if _, err := s.db.ExecContext(ctx, `ALTER TABLE gitlab_bots DROP COLUMN ca_pem; ALTER TABLE gitlab_bots DROP COLUMN allow_http; ALTER TABLE gitlab_bots DROP COLUMN allow_advertised_origin_mismatch;
  PRAGMA user_version=4;
  INSERT INTO projects VALUES(1,?,'https://gitlab.example','team/sub/demo',41,1,'alex','Alex','alex@example.org');
  INSERT INTO gitlab_bots VALUES(1,2,'project_41_bot_a','a@example.org',3,'project_41_bot_b','b@example.org','original');`, path); err != nil {
@@ -57,7 +57,7 @@ func TestGitLabV5AbsoluteDNSRotation(t *testing.T) {
 	ctx, home, path := t.Context(), t.TempDir(), t.TempDir()
 	const origin = "https://gitlab.example."
 	s := openStore(t, home)
-	if _, err := s.db.ExecContext(ctx, `ALTER TABLE gitlab_bots DROP COLUMN allow_http;
+	if _, err := s.db.ExecContext(ctx, `ALTER TABLE gitlab_bots DROP COLUMN ca_pem; ALTER TABLE gitlab_bots DROP COLUMN allow_http;
  PRAGMA user_version=5;
  INSERT INTO projects VALUES(1,?,?,'team/sub/demo',41,1,'alex','Alex','alex@example.org');
  INSERT INTO gitlab_bots VALUES(1,2,'project_41_bot_a','a@example.org',3,'project_41_bot_b','b@example.org','original',1);`, path, origin); err != nil {

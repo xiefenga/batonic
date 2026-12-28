@@ -3,8 +3,10 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/pem"
 	"errors"
 	"io"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,7 +18,7 @@ import (
 )
 
 func TestGitLabRotation(t *testing.T) {
-	for _, host := range []string{"https://gitlab.example.org", "https://gitlab.example.", "http://192.0.2.10:8080"} {
+	for _, host := range []string{"https://gitlab.example.org", "https://gitlab.example.", "https://gitlab.example.:8443", "https://[2001:db8::1]:8443", "http://192.0.2.10:8080"} {
 		t.Run(host, func(t *testing.T) { testGitLabRotation(t, host) })
 	}
 }
@@ -34,6 +36,11 @@ func testGitLabRotation(t *testing.T, host string) {
 	defer func() { _ = db.Close() }()
 	c := checkout{t.TempDir(), "team/sub/demo", "Alex", "alex@example.org"}
 	project := gitlab.Project{Host: host, Repository: c.repository, Owner: "alex", AllowAdvertisedOriginMismatch: true, AllowHTTP: cleartext}
+	if strings.Contains(host, "[") {
+		server := httptest.NewTLSServer(nil)
+		defer server.Close()
+		project.CAPEM = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
+	}
 	var guide bytes.Buffer
 	reviewerID := int64(3)
 	verify := func(project gitlab.Project, _ context.Context, role, token string) (gitlab.Binding, []string, error) {
@@ -74,6 +81,16 @@ func testGitLabRotation(t *testing.T, host string) {
 	old, err := db.FindGitLab(ctx, c.path)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if old.CAPEM != project.CAPEM {
+		t.Fatal("lost project roots")
+	}
+	if project.CAPEM != "" {
+		project.CAPEM += project.CAPEM
+		if register("2") == nil {
+			t.Fatal("rotation changed roots")
+		}
+		project.CAPEM = ""
 	}
 	if old.AllowHTTP != cleartext || old.Host != project.Host {
 		t.Fatal("lost origin or consent")
@@ -176,6 +193,7 @@ func TestGitLabHTTPFlags(t *testing.T) {
 		{"--host", "http://192.0.2.10:8080"},
 		{"--host", "http://gitlab", "--allow-advertised-origin-mismatch"},
 		{"--host", "https://gitlab", "--allow-http"},
+		{"--host", "http://[::1]", "--allow-http", "--ca-file", "/missing"},
 		{"--host", "http://gitlab:0", "--allow-http"},
 	} {
 		cmd := gitLabCommand()

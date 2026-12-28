@@ -25,7 +25,11 @@ func NewReader(b Binding, token string) (*Reader, error) {
 		token == "" || strings.ContainsAny(token, " \r\n\t\x00") {
 		return nil, errors.New("expected a registered GitLab Coder and project token")
 	}
-	return &Reader{binding: b, token: token, client: *b.client()}, nil
+	client, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	return &Reader{binding: b, token: token, client: *client}, nil
 }
 
 type readStatus int

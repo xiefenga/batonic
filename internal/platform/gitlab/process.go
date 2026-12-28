@@ -37,7 +37,11 @@ func (p *ProcessEnv) Close() error {
 // Start checks the managed worktree before loading the role credential,
 // verifying its identity and creating an isolated Git and glab environment.
 func (b Binding) Start(ctx context.Context, dir string, key credential.GitLabToken, name, email string, base []string) (*ProcessEnv, error) {
-	return b.start(ctx, b.client(), dir, key, name, email, base)
+	client, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	return b.start(ctx, client, dir, key, name, email, base)
 }
 
 func (b Binding) start(ctx context.Context, client *http.Client, dir string, key credential.GitLabToken, name, email string, base []string) (*ProcessEnv, error) {
@@ -99,11 +103,18 @@ func (b Binding) environment(ctx context.Context, token, name, email string, bas
 	if err != nil {
 		return nil, err
 	}
+	caPath := filepath.Join(dir, "roots.pem")
+	if b.CAPEM != "" {
+		if err := os.WriteFile(caPath, []byte(b.CAPEM), 0600); err != nil {
+			_ = os.RemoveAll(dir)
+			return nil, errors.New("cannot prepare private GitLab trust file")
+		}
+	}
 	var env []string
 	for _, item := range base {
 		k, _, _ := strings.Cut(item, "=")
 		switch strings.ToUpper(k) {
-		case "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR":
+		case "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL":
 			env = append(env, item)
 		}
 	}
@@ -119,6 +130,9 @@ func (b Binding) environment(ctx context.Context, token, name, email string, bas
 	// Match every accepted spelling, including Git's trailing slash.
 	for _, suffix := range []string{"", "/", ".git", ".git/"} {
 		prefix := "http." + b.Host + "/" + b.Repository + suffix + "."
+		if b.CAPEM != "" {
+			settings = append(settings, [2]string{prefix + "sslCAInfo", caPath}, [2]string{prefix + "schannelUseSSLCAInfo", "true"})
+		}
 		settings = append(settings, [2]string{prefix + "sslVerify", "true"}, [2]string{prefix + "proxy", ""}, [2]string{prefix + "extraHeader", ""}, [2]string{prefix + "followRedirects", "false"})
 	}
 	env = append(env, "GIT_CONFIG_COUNT="+strconv.Itoa(len(settings)))

@@ -52,19 +52,19 @@ After rotating a token in GitLab, rerun the command with both current tokens. Ba
 
 ### Register through an HTTPS reverse proxy
 
-By default, GitLab’s advertised clone URL must match the trusted HTTPS origin and full project path. If GitLab behind a proxy advertises an internal address such as `http://gitlab:8080/team/sub/demo.git`, use this option on first registration. Pipe the two token lines as above.
+By default, GitLab’s advertised clone URL must match the trusted origin and full project path. If GitLab behind a proxy advertises an internal address such as `http://gitlab:8080/team/sub/demo.git`, use this option on first registration. Pipe the two token lines as above.
 
 ```sh
 batonic project register-gitlab ./proxy --owner alex --host https://git.example.org --allow-advertised-origin-mismatch
 ```
 
-Only the scheme, host or port of the advertised URL may differ. Batonic never contacts that internal address or follows redirects. Both Git fetch and push must use the HTTPS origin selected by `--host` and the same full path, including all subgroups. Omit credentials, queries, fragments and encoded path separators from URLs.
+Only the scheme, host or port of the advertised URL may differ. Batonic never contacts that internal address or follows redirects. `--allow-advertised-origin-mismatch` changes only the clone URL metadata check. An HTTP `--host` independently requires `--allow-http`. Both Git fetch and push must use the origin selected by `--host` and the same full path, including all subgroups. Omit credentials, queries, fragments and encoded path separators from URLs.
 
 Batonic saves the policy per project across restarts, token rotation and role startup. You can omit the flag during rotation. Existing registrations remain strict and rotation cannot relax the policy. Project configuration cannot enable it.
 
 ### Internal hosts and HTTP consent
 
-Use a lowercase DNS name (including a single label) or dotted decimal IPv4 address. An optional port from 1 to 65535 must have no leading zeros, as in `https://gitlab:8443`. Fetch and push must match the exact scheme, host, explicit port and full project path.
+Use a lowercase DNS name (including a single label), dotted decimal IPv4 address or bracketed IPv6 address. An optional port from 1 to 65535 must have no leading zeros, as in `https://gitlab:8443`. Fetch and push must match the exact scheme, host, explicit port and full project path.
 
 If the registered HTTPS origin ends in a DNS root dot, as in `https://gitlab.example.`, keep that dot in both Git URLs and in `--host` during token rotation.
 
@@ -78,10 +78,16 @@ Consent survives restarts and applies only to the registered project and origin.
 
 At role startup, Git matches credentials by origin and path. Each role’s glab uses a private loopback endpoint that sends the project token only to the registered origin. REST, Git and glab reject redirects. These behaviors have been tested only with local fixtures and synthetic tokens.
 
-### Planned self-managed options
+### IPv6 and project certificate trust
 
-The following IPv6 and private CA example is not yet available. Private CA files apply only to HTTPS.
+Use lowercase, compressed IPv6 such as `[2001:db8::1]`. Batonic rejects alternate spellings, zone identifiers and IPv4-mapped addresses. Keep the same brackets and port in Git URLs and `--host`.
+
+HTTPS uses system trust by default. To select an enterprise CA or explicitly trust a self-signed server certificate for this project, pipe the tokens as above and run the following command.
 
 ```sh
 batonic project register-gitlab ./corp --owner alex --host 'https://[2001:db8::1]:8443' --ca-file /etc/company/gitlab.pem
 ```
+
+Use an absolute path outside the checkout to a regular PEM file of at most 1 MiB. Include only valid certificates. Private keys, symbolic links and hard links are rejected. On Unix, group and other users must have no write access. HTTP rejects `--ca-file`. Remove repository TLS overrides and remote-specific proxies.
+
+Batonic saves a copy of the certificates with the project for its REST, Git and glab traffic only. Restart and token rotation do not reread the original file. Omit `--ca-file` during rotation or supply identical contents. Rotation cannot change trust. Certificates must be current and the server certificate must match the DNS name or IP address. If verification fails, check the chain, name and validity dates and keep TLS verification enabled.
