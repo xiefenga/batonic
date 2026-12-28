@@ -406,3 +406,45 @@ func TestSchedulerSharedWorkspace(t *testing.T) {
 		}
 	}
 }
+
+// Complete a real review turn and leave both clean trees at the PR head.
+// Only shutdown fails. A later pass has the database but no process handle.
+func unreapedReview(t *testing.T) (dispatcher, *offlineTracking, store.Task) {
+	t.Helper()
+	d, r := reviewFixture(t)
+	d.cfg.Scheduler.Global = 1
+	d.follow = func(_ context.Context, run store.Task, purpose, path string) (coder, error) {
+		peer := &offlineFollowup{offlineTracking: r, run: run, ref: agent.Reference{Agent: run.Agent, Role: agent.Reviewer, Workspace: path, ID: "review-A"}}
+		return unreapedPeer{peer}, nil
+	}
+	if got := reviewPass(t, d, "Blocked"); got.Reason != terminationUnconfirmed {
+		t.Fatal(got)
+	}
+	task, err := d.db.Task(t.Context(), d.p.ID, 42)
+	if err != nil || task.Turns != 1 || task.ReviewSHA != task.HeadSHA || task.Workspace == task.RunWorkspace {
+		t.Fatal(task, err)
+	}
+	return d, r, task
+}
+
+type unreapedPeer struct{ coder }
+
+func (unreapedPeer) Close() error { return agent.ErrTerminationUnconfirmed }
+
+func TestSchedulerReplayedBlock(t *testing.T) {
+	d, _, task := unreapedReview(t)
+	ctx := t.Context()
+	if _, err := d.run(ctx, 42, Resume{Run: task.RunID, SHA: task.HeadSHA}); !errors.Is(err, store.ErrStale) {
+		t.Fatal("resumed unconfirmed run", err)
+	}
+	d.source = queueSource{&offlineSource{issue: queuedIssue(43).issue, baseline: task.BaselineSHA, target: "main"}}
+	var started int64
+	d.start = func(_ context.Context, run store.Task) (coder, error) {
+		started = run.Issue
+		return nil, errors.New("stop at launch")
+	}
+	results, err := d.run(ctx, 0, Resume{})
+	if err != nil || len(results) != 2 || results[0].Issue != 42 || results[0].Reason != terminationUnconfirmed || results[1].Issue != 43 || started != 43 {
+		t.Fatal(results, started, err)
+	}
+}

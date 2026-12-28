@@ -136,7 +136,7 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		next, err = d.db.Transition(ctx, t, "Blocked", step.Reason, r.IssueState)
 	}
 	if err != nil {
-		return Result{}, err
+		return result(next), err
 	}
 	// A completed review may already have changed the visible verdict.
 	if step.Action == workflow.Review && next.Phase == "Reviewing" {
@@ -158,6 +158,9 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 // A confirmed merge ends execution even if the issue stayed open. Only
 // the platform can report issue closure. Cleanup follows the durable update.
 func (d dispatcher) terminal(ctx context.Context, t store.Task, r platform.Revision) (Result, error) {
+	// Transition to Done clears the block. A merge confirms the remote
+	// outcome but cannot establish that local processes have exited.
+	unreaped := t.Reason == terminationUnconfirmed
 	var err error
 	switch {
 	case r.Merged:
@@ -172,7 +175,9 @@ func (d dispatcher) terminal(ctx context.Context, t store.Task, r platform.Revis
 	out.IssueState = r.IssueState
 	out.OpenThreads = r.OpenThreads
 	if r.Merged {
-		if r.MergedByType == "User" {
+		if unreaped {
+			out.Cleanup = "worktrees retained (process termination unconfirmed)"
+		} else if r.MergedByType == "User" {
 			out.Cleanup = d.cleanup(ctx, t, r)
 		} else {
 			out.Cleanup = "worktrees retained (merging user could not be verified)"

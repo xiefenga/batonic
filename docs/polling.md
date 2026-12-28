@@ -16,7 +16,7 @@ One command polls one project. Initial coding, independent review, repairs and e
 
 A shared scheduler rotates among runnable projects and deduplicates work by project and issue number. Each pass launches at most one agent per issue. Waiting for CI or a human merge releases the slot until a later poll. During retry delays the task stays reserved and other work can use the slot. On readmission, Batonic rechecks the task and revision.
 
-Cancellation removes queued work and holds active slots through agent shutdown. If Batonic cannot confirm that the process tree exited, it records `termination_unconfirmed` and disables resume for that run. The scheduler retains the task and slot for its lifetime. If no slot can become available, queued work returns an error.
+Cancellation removes queued work and holds active slots through agent shutdown. If Batonic cannot confirm that the process tree exited, it records `termination_unconfirmed` and disables resume for that run. The scheduler retains the task and slot for its lifetime. If no slot can become available, queued work returns an error. A later poll reports the saved block without reserving another slot. If a human merges the PR or MR, Batonic records the merge and keeps both worktrees because process exit remains unconfirmed.
 
 Run this offline check from the source root to exercise three mixed GitHub and GitLab projects. The multi-project foreground daemon, persistent enablement, IPC, log rotation and crash recovery remain planned.
 

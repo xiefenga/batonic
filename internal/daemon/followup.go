@@ -138,7 +138,7 @@ func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f fol
 		reason = "interrupted"
 	}
 	final, err := d.db.EndRun(finish, active, head, reason)
-	if reason == terminationUnconfirmed && err != nil {
+	if reason == terminationUnconfirmed {
 		err = errors.Join(err, agent.ErrTerminationUnconfirmed)
 	}
 	return final, err

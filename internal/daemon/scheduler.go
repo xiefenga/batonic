@@ -121,7 +121,13 @@ func (s *scheduler) execute(q *projectQueue, j *job) {
 
 func (s *scheduler) complete(q *projectQueue, j *job) {
 	s.mu.Lock()
-	if j.result.Reason == terminationUnconfirmed || errors.Is(j.err, agent.ErrTerminationUnconfirmed) {
+	// Only the current run can lose a slot. A later observation may
+	// report the same stored block without launching any process.
+	if errors.Is(j.err, agent.ErrTerminationUnconfirmed) {
+		// Report a committed block normally. Keep any persistence error.
+		if j.result.Phase == "Blocked" {
+			j.err = nil
+		}
 		s.quarantine(q, j)
 		s.mu.Unlock()
 		return

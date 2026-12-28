@@ -57,3 +57,17 @@ func TestTerminalObservation(t *testing.T) {
 		})
 	}
 }
+
+func TestMergeAfterUnconfirmedTermination(t *testing.T) {
+	d, r, task := unreapedReview(t)
+	r.revision.Merged, r.revision.MergedByType = true, "User"
+	got := reviewPass(t, d, "Done")
+	for _, path := range []string{task.Workspace, task.RunWorkspace} {
+		if _, err := os.Stat(path); err != nil {
+			t.Error(err)
+		}
+	}
+	if !strings.Contains(got.Cleanup, "retained") || !strings.Contains(got.Cleanup, "termination") {
+		t.Fatal(got)
+	}
+}
