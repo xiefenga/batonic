@@ -10,6 +10,22 @@ batonic project poll ./checkout --issue 42
 
 Omit `--issue 42` to check tracked PRs and scan open issues once. Registration alone never enables polling. The foreground process handles eligible issues sequentially, prints task states and skip reasons, then exits. A blocked task returns a nonzero status. Background scheduling and crash recovery are planned.
 
+## Check local progress
+
+Open a second terminal in any directory with the same Batonic home.
+
+```sh
+batonic status
+batonic status --all
+batonic status --issue 42
+```
+
+The default view lists unfinished tasks across registered projects, with runs marked `running` first. Each entry shows the repository and issue, phase, PR or MR when present, recorded CI state, repair count and any blocking reason. The latest run shows its ID, role, agent, recorded status and UTC start time. Tasks without runs remain visible. A dash means no value is recorded.
+
+Use `--all` to include completed and cancelled tasks. Use `--issue 42` to see every matching task, including finished work, across repositories. Check the repository before copying the workspace path or session ID. For a Codex thread, copy the exact ID beside `Coder session` or `Reviewer session`. Each role shows its latest saved ID even if a newer run has no ID yet.
+
+Each invocation reads a snapshot of the existing local database. It never creates or migrates the database, contacts a remote, requires credentials or starts an agent. A run can still say `running` after its process exits. Run the command again to refresh the snapshot.
+
 ## Give the Coder access to managed Git metadata
 
 Foreground GitHub runs use the registered checkout for identity checks. Batonic fetches the selected branch over scoped HTTPS into `<workspace.root>/<project-id>/project.git` and checks the fetched commit against the observed SHA. Coding and detached review stay at `<workspace.root>/<project-id>/<issue>/coding` and `<workspace.root>/<project-id>/<issue>/review`. Cleanup retains the bare repository and its branches. A changed repository binding, unsafe store, dirty tree or old checkout-backed tree can block work. Inspect and preserve existing work before retrying. Batonic does not migrate these trees.

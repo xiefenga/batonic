@@ -38,12 +38,8 @@ func Open(ctx context.Context, home string) (*Store, error) {
 	if err = f.Close(); err != nil {
 		return nil, err
 	}
-	path = filepath.ToSlash(path)
-	if runtime.GOOS == "windows" {
-		path = "/" + path
-	}
-	u := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_txlock=immediate"}
-	db, err := sql.Open("sqlite", u.String())
+	u := databaseURL(path, "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_txlock=immediate")
+	db, err := sql.Open("sqlite", u)
 	if err != nil {
 		return nil, errors.New("cannot initialize SQLite")
 	}
@@ -55,8 +51,19 @@ func Open(ctx context.Context, home string) (*Store, error) {
 	return &Store{db: db, writer: rand.Text()}, nil
 }
 
+func databaseURL(path, options string) string {
+	path = filepath.ToSlash(path)
+	if runtime.GOOS == "windows" {
+		path = "/" + path
+	}
+	u := url.URL{Scheme: "file", Path: path, RawQuery: options}
+	return u.String()
+}
+
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
+
+const currentSchemaVersion = 4
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
@@ -114,7 +121,7 @@ PRAGMA user_version=1;`)
 		if _, err := tx.ExecContext(ctx, gitLabSchema); err != nil {
 			return fmt.Errorf("create GitLab bindings: %w", err)
 		}
-	case 4:
+	case currentSchemaVersion:
 	default:
 		return errors.New("unsupported batonic.db version; use a compatible Batonic release")
 	}

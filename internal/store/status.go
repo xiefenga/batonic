@@ -1,0 +1,79 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+)
+
+// TaskStatus contains local progress without credentials, session options or writer metadata.
+// RunID is zero if no run has started.
+type TaskStatus struct {
+	Host, Repository, Phase, CIState, Reason string
+	Issue, PullRequest, RepairRounds         int64
+	GitLab, Paused, Cancelled                bool
+	RunID, StartedAt                         int64
+	Role, Agent, Status                      string
+	Workspace, CoderSession, ReviewerSession string
+}
+
+// ReadStatus reads an existing database without opening a writer or migrating.
+// A positive issue selects detailed matches across projects, including finished work.
+func ReadStatus(ctx context.Context, home string, all bool, issue int64) ([]TaskStatus, error) {
+	if !filepath.IsAbs(home) || issue < 0 {
+		return nil, errors.New("invalid status parameters")
+	}
+	path := filepath.Join(home, "batonic.db")
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, errors.New("cannot access batonic.db")
+	}
+	db, err := sql.Open("sqlite", databaseURL(path, "mode=ro&_pragma=busy_timeout(5000)"))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = db.Close() }()
+	var version int
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != currentSchemaVersion {
+		return nil, errors.New("cannot read current batonic.db schema")
+	}
+	rows, err := db.QueryContext(ctx, `
+ SELECT p.host,p.repository,b.project_id IS NOT NULL,t.issue,t.phase,t.pull_request,
+ t.ci_state,t.repair_rounds,t.reason,t.paused,t.cancelled,
+ coalesce(r.id,0),coalesce(r.role,''),coalesce(r.agent,''),coalesce(r.status,''),coalesce(r.started_at,0),
+ CASE WHEN ?1>0 THEN t.workspace ELSE '' END,
+ CASE WHEN ?1>0 THEN coalesce((SELECT session_id FROM runs
+ WHERE task_id=t.id AND role='Coder' AND session_id<>'' ORDER BY id DESC LIMIT 1),'') ELSE '' END,
+ CASE WHEN ?1>0 THEN coalesce((SELECT session_id FROM runs
+ WHERE task_id=t.id AND role='Reviewer' AND session_id<>'' ORDER BY id DESC LIMIT 1),'') ELSE '' END
+ FROM tasks t JOIN projects p ON p.id=t.project_id
+ LEFT JOIN gitlab_bots b ON b.project_id=p.id
+ LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE task_id=t.id)
+ WHERE (?1=0 OR t.issue=?1) AND (?2 OR t.phase!='Done' AND t.cancelled=0)
+ ORDER BY CASE WHEN r.status='running' THEN 0 ELSE 1 END,p.host,p.repository,t.issue`, issue, all || issue > 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var tasks []TaskStatus
+	for rows.Next() {
+		var t TaskStatus
+		if err := rows.Scan(&t.Host, &t.Repository, &t.GitLab, &t.Issue, &t.Phase, &t.PullRequest,
+			&t.CIState, &t.RepairRounds, &t.Reason, &t.Paused, &t.Cancelled,
+			&t.RunID, &t.Role, &t.Agent, &t.Status, &t.StartedAt, &t.Workspace, &t.CoderSession, &t.ReviewerSession); err != nil {
+			return nil, err
+		}
+		if t.Phase != "Blocked" {
+			t.Reason = ""
+		} else if !safeReason(t.Reason) {
+			t.Reason = "unknown"
+		}
+		tasks = append(tasks, t)
+	}
+	return tasks, rows.Err()
+}
