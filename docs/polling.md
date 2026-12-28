@@ -41,7 +41,7 @@ Choose `debug`, `info`, `warn` or `error`. INFO includes `daemon.started` and `d
 
 Each start creates a new `daemon-<UTC timestamp>-<random suffix>.jsonl` file. Batonic rotates before a record would exceed 20 MiB and keeps at most five backups. Files expire by creation time after the configured number of 24-hour days. Batonic checks retention at startup, on rotation and hourly while running.
 
-If stderr reports `daemon.log_failed`, polling continues with stderr alone. Check free space and ownership of the logs directory. Use a private directory (0700 with files at 0600 on macOS and Linux, an account-only ACL on Windows). Remove any link from the logs directory path and restart to retry file logging.
+If stderr reports `daemon.log_failed`, polling continues with stderr alone. Check free space and ownership of the logs directory. Use a private directory (0700 with files at 0600 on macOS and Linux, an account-only ACL on Windows). File logging stops if the logs directory or any ancestor is a link. Set `BATONIC_HOME` to the physical path of the same home directory and restart to retry file logging.
 
 ## Foreground concurrency limits
 

@@ -29,7 +29,7 @@ func (n failureNotice) Write(p []byte) (int, error) {
 func TestDaemonCommands(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	home := t.TempDir()
+	home := logTestHome(t)
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("BATONIC_HOME", home)

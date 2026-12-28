@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -71,29 +72,63 @@ func daemonDiagnostics(home string, stderr io.Writer, level slog.Level, days int
 	}
 }
 
+// Walk from the volume root. Never reopen the configured path after checking
+// it: a rename of any ancestor must not redirect creation or retention.
 func openLogs(home string) (*os.Root, error) {
-	base, err := os.Lstat(home)
-	if err != nil || !base.IsDir() {
-		return nil, os.ErrPermission
+	if !filepath.IsAbs(home) || filepath.Clean(home) != home {
+		return nil, os.ErrInvalid
 	}
-	path := filepath.Join(home, "logs")
-	if err := makeLogDir(path); err != nil && !errors.Is(err, os.ErrExist) {
-		return nil, err
-	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.IsDir() || !privateLog(path, info) {
-		return nil, os.ErrPermission
-	}
-	dir, err := os.OpenRoot(path)
+	volume := filepath.VolumeName(home)
+	parent, err := os.OpenRoot(volume + string(os.PathSeparator))
 	if err != nil {
 		return nil, err
 	}
-	actual, err := dir.Stat(".")
-	if err != nil || !os.SameFile(info, actual) {
+	for part := range strings.SplitSeq(home[len(volume):], string(os.PathSeparator)) {
+		if part == "" {
+			continue
+		}
+		child, err := logChild(parent, part)
+		_ = parent.Close()
+		if err != nil {
+			return nil, err
+		}
+		parent = child
+	}
+	defer func() { _ = parent.Close() }()
+	if _, err := parent.Lstat("logs"); errors.Is(err, os.ErrNotExist) {
+		if err := makeLogDir(parent); err != nil {
+			return nil, err
+		}
+	} else if err != nil {
+		return nil, err
+	}
+	dir, err := logChild(parent, "logs")
+	if err != nil {
+		return nil, err
+	}
+	info, err := dir.Stat(".")
+	if err != nil || !privateLog(dir, ".", info) {
 		_ = dir.Close()
 		return nil, os.ErrPermission
 	}
 	return dir, nil
+}
+
+func logChild(parent *os.Root, name string) (*os.Root, error) {
+	info, err := parent.Lstat(name)
+	if err != nil || !plainLogDir(info) {
+		return nil, os.ErrPermission
+	}
+	child, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	actual, err := child.Stat(".")
+	if err != nil || !os.SameFile(info, actual) {
+		_ = child.Close()
+		return nil, os.ErrPermission
+	}
+	return child, nil
 }
 
 const logLimit = 20 << 20
@@ -184,12 +219,12 @@ func (l *daemonLogs) rotate(now time.Time) error {
 		return err
 	}
 	name := "daemon-" + now.UTC().Format(logStamp) + "-" + rand.Text() + ".jsonl"
-	f, err := l.dir.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	f, err := createLog(l.dir, name)
 	if err != nil {
 		return err
 	}
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || !privateLog(f.Name(), info) {
+	if err != nil || !info.Mode().IsRegular() || !privateLogFile(f, info) {
 		_ = f.Close()
 		return os.ErrPermission
 	}
@@ -218,7 +253,7 @@ func (l *daemonLogs) prune(now time.Time) error {
 		if err != nil {
 			return err
 		}
-		if !info.Mode().IsRegular() || !privateLog(filepath.Join(l.dir.Name(), name), info) {
+		if !info.Mode().IsRegular() || !privateLog(l.dir, name, info) {
 			continue
 		}
 		if kept < 5 && !l.expired(now, stamp) {

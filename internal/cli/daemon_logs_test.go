@@ -24,7 +24,7 @@ func segments(t *testing.T, home string) []string {
 }
 
 func TestDaemonLogRotation(t *testing.T) {
-	home := t.TempDir()
+	home := logTestHome(t)
 	dir, err := openLogs(home)
 	if err != nil {
 		t.Fatal(err)
@@ -50,9 +50,14 @@ func TestDaemonLogRotation(t *testing.T) {
 	if len(files) != 2 {
 		t.Fatal(files)
 	}
+	check, err := openLogs(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = check.Close() }()
 	for i, path := range files {
 		info, err := os.Lstat(path)
-		if err != nil || info.Size() != []int64{20 << 20, 3}[i] || !privateLog(path, info) {
+		if err != nil || info.Size() != []int64{20 << 20, 3}[i] || !privateLog(check, filepath.Base(path), info) {
 			t.Fatal(info, err)
 		}
 	}
@@ -67,7 +72,7 @@ func TestDaemonLogRotation(t *testing.T) {
 }
 
 func TestDaemonLogAgeAndLinks(t *testing.T) {
-	home := t.TempDir()
+	home := logTestHome(t)
 	dir, err := openLogs(home)
 	if err != nil {
 		t.Fatal(err)
@@ -126,7 +131,7 @@ func TestDaemonLogAgeAndLinks(t *testing.T) {
 func TestDaemonLogFallback(t *testing.T) {
 	for _, kind := range []string{"file", "link", "public"} {
 		t.Run(kind, func(t *testing.T) {
-			home := t.TempDir()
+			home := logTestHome(t)
 			path := filepath.Join(home, "logs")
 			var err error
 			switch kind {
@@ -160,7 +165,7 @@ func TestDaemonLogFallback(t *testing.T) {
 }
 
 func TestDaemonConcurrentDiagnostics(t *testing.T) {
-	home := t.TempDir()
+	home := logTestHome(t)
 	var stderr bytes.Buffer
 	log, stop := daemonDiagnostics(home, &stderr, slog.LevelDebug, 7)
 	var workers sync.WaitGroup
@@ -197,7 +202,7 @@ func TestDaemonConcurrentDiagnostics(t *testing.T) {
 
 func TestDaemonLogWriteFailure(t *testing.T) {
 	var stderr bytes.Buffer
-	dir, err := openLogs(t.TempDir())
+	dir, err := openLogs(logTestHome(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +224,7 @@ func TestDaemonLogWriteFailure(t *testing.T) {
 }
 
 func TestDaemonQuietRestart(t *testing.T) {
-	home := t.TempDir()
+	home := logTestHome(t)
 	dir, err := openLogs(home)
 	if err != nil {
 		t.Fatal(err)
@@ -245,5 +250,110 @@ func TestDaemonQuietRestart(t *testing.T) {
 	}
 	if b, err := os.ReadFile(files[0]); err != nil || len(b) != 0 {
 		t.Fatal(string(b), err)
+	}
+}
+
+// macOS commonly places temporary directories below the /var symlink.
+// Resolve only test fixtures. Production rejects every linked component.
+func logTestHome(t *testing.T) string {
+	t.Helper()
+	path, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestDaemonLogAncestorLink(t *testing.T) {
+	base := logTestHome(t)
+	target := filepath.Join(base, "target", "home")
+	if err := os.MkdirAll(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(filepath.Dir(target), alias); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink privileges")
+		}
+		t.Fatal(err)
+	}
+	redirected := filepath.Join(alias, "home")
+	check := func() {
+		t.Helper()
+		var stderr bytes.Buffer
+		log, stop := daemonDiagnostics(redirected, &stderr, slog.LevelDebug, 1)
+		log.Info("daemon.started")
+		log.Error("daemon.poll_failed")
+		stop()
+		got := stderr.String()
+		if strings.Count(got, "daemon.log_failed") != 1 || !strings.Contains(got, "daemon.started") || !strings.Contains(got, "daemon.poll_failed") || strings.Contains(got, base) {
+			t.Fatal(got)
+		}
+	}
+	check()
+	if _, err := os.Lstat(filepath.Join(target, "logs")); !os.IsNotExist(err) {
+		t.Fatal("redirected creation", err)
+	}
+	dir, err := openLogs(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := &daemonLogs{dir: dir, days: 1}
+	if err := logs.rotate(time.Now().Add(-48 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	old := logs.file.Name()
+	if err := logs.close(); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if files := segments(t, target); len(files) != 1 || files[0] != old {
+		t.Fatal("redirected retention", files)
+	}
+}
+
+func TestDaemonLogPinnedDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("open directory handles can prevent renames")
+	}
+	base := logTestHome(t)
+	parent := filepath.Join(base, "parent")
+	home := filepath.Join(parent, "home")
+	if err := os.MkdirAll(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := openLogs(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := &daemonLogs{dir: dir, days: 1}
+	defer func() { _ = logs.close() }()
+	if err := logs.rotate(time.Now().Add(-48 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(base, "moved")
+	if err := os.Rename(parent, moved); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(base, "other")
+	redirected := filepath.Join(other, "home", "logs")
+	if err := os.MkdirAll(redirected, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(redirected, filepath.Base(logs.file.Name()))
+	if err := os.WriteFile(sentinel, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, parent); err != nil {
+		t.Fatal(err)
+	}
+	if err := logs.rotate(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if files := segments(t, filepath.Join(moved, "home")); len(files) != 1 || filepath.Base(files[0]) != filepath.Base(logs.file.Name()) {
+		t.Fatal(files)
+	}
+	if files := segments(t, home); len(files) != 1 || filepath.Base(files[0]) != filepath.Base(sentinel) {
+		t.Fatal(files)
 	}
 }
