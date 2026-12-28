@@ -2,6 +2,7 @@ package gitlab
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -42,13 +43,15 @@ type approver struct{ User account }
 
 func (s *ReviewSession) approvals(ctx context.Context) ([]int64, error) {
 	rows, err := collectPages(ctx, s.reader, fmt.Sprintf("merge_requests/%d/approvals", s.pull.Number), func(a *[]approver) any {
-		return &struct {
-			ApprovedBy *[]approver `json:"approved_by"`
-		}{a}
+		return &approvalPage{s, a}
 	})
 	if err != nil {
 		return nil, fmt.Errorf("read GitLab approvals: %w", err)
 	}
+	return approverIDs(rows)
+}
+
+func approverIDs(rows []approver) ([]int64, error) {
 	var ids []int64
 	for _, row := range rows {
 		if row.User.ID <= 0 || slices.Contains(ids, row.User.ID) {
@@ -64,6 +67,11 @@ func (s *ReviewSession) approvals(ctx context.Context) ([]int64, error) {
 // approval if necessary and checks absence before allowing a fresh review.
 // Set requests only for deployments supporting per-user change requests.
 func (r *Reader) PrepareReview(ctx context.Context, p PullRequest, round ReviewRound, b Binding, token string, requests bool) (*ReviewSession, error) {
+	return r.PrepareReviewAt(ctx, p, round, b, token, requests, 0)
+}
+
+// PrepareReviewAt additionally pins the MR ID observed before recovery.
+func (r *Reader) PrepareReviewAt(ctx context.Context, p PullRequest, round ReviewRound, b Binding, token string, requests bool, expectedMR int64) (*ReviewSession, error) {
 	if b.Project != r.binding.Project || b.ProjectID != r.binding.ProjectID || b.OwnerID != r.binding.OwnerID ||
 		b.Role != "Reviewer" || b.Bot.ID <= 0 || b.Bot.ID == b.OwnerID || b.Bot.ID == r.binding.Bot.ID ||
 		round.Number <= 0 || round.HeadSHA != p.HeadSHA || token == "" || strings.ContainsAny(token, " \r\n\t\x00") {
@@ -81,21 +89,17 @@ func (r *Reader) PrepareReview(ctx context.Context, p PullRequest, round ReviewR
 	if err != nil {
 		return nil, err
 	}
+	if expectedMR != 0 && id != expectedMR {
+		return nil, ErrPullRequestUncertain
+	}
 	s.mrID = id
 	ids, err := s.approvals(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if slices.Contains(ids, s.reviewer) {
-		if err := s.write(ctx, "unapprove"); err != nil {
+		if err := s.write(ctx, false); err != nil {
 			return nil, err
-		}
-		ids, err = s.approvals(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if slices.Contains(ids, s.reviewer) {
-			return nil, errors.New("GitLab Reviewer approval still present after withdrawal")
 		}
 	}
 	if current, err := r.openRevision(ctx, p); err != nil || current != s.mrID {
@@ -104,14 +108,25 @@ func (r *Reader) PrepareReview(ctx context.Context, p PullRequest, round ReviewR
 	return s, nil
 }
 
-func (s *ReviewSession) write(ctx context.Context, action string) error {
+func (s *ReviewSession) write(ctx context.Context, approve bool) error {
+	action := "unapprove"
+	if approve {
+		action = "approve?sha=" + s.round.HeadSHA
+	}
 	if current, err := s.reader.openRevision(ctx, s.pull); err != nil || current != s.mrID {
 		return ErrPullRequestUncertain
 	}
 	url := fmt.Sprintf("%s/api/v4/projects/%d/merge_requests/%d/%s", s.reader.binding.Host, s.reader.binding.ProjectID, s.pull.Number, action)
-	var result struct{ ID int64 }
-	if _, err := s.reader.request(ctx, http.MethodPost, url, s.token, &result); err != nil || result.ID != s.mrID {
+	var result json.RawMessage
+	if _, err := s.reader.request(ctx, http.MethodPost, url, s.token, &result); err != nil || !s.validWrite(result, approve) {
 		return errors.New("verify GitLab approval write outcome before continuing")
+	}
+	ids, err := s.approvals(ctx)
+	if err != nil || slices.Contains(ids, s.reviewer) != approve {
+		return errReview
+	}
+	if current, err := s.reader.openRevision(ctx, s.pull); err != nil || current != s.mrID {
+		return ErrPullRequestUncertain
 	}
 	return nil
 }
@@ -133,7 +148,7 @@ func (s *ReviewSession) Approve(ctx context.Context) error {
 		return errReview
 	}
 	s.attempted = true
-	if err := s.write(ctx, "approve?sha="+s.round.HeadSHA); err != nil {
+	if err := s.write(ctx, true); err != nil {
 		return err
 	}
 	s.proof = ApprovalProof{s.reviewer, s.round}

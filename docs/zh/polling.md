@@ -71,13 +71,25 @@ batonic status --issue 42
 
 同一项目的所有任务共享对象、引用和工作树元数据。具有裸仓库写权限的 Coder 可以影响其他任务和评审元数据。请仅使用可信的代码和代理。这些授权不提供任务间隔离，也不授予网络访问权限。
 
+## 恢复结果不确定的 GitLab 评审
+
+批准或撤销成功时，GitLab 可能返回不含 MR ID 的批准信息。Batonic 根据已认证 Reviewer 的操作和数字 ID 核对批准名单，再独立读取名单并确认同一 MR 仍处于打开状态且头提交未变。汇总批准状态无法证明谁批准了该版本。Batonic 不会自动重试结果不确定的 POST。
+
+如果已结束的 Reviewer 运行因 `uncertain` 受阻，请查看 `batonic status --issue 42`，确认 Reviewer 已停止并核对 MR 上的写入结果。设置 `review.session: fresh` 后，使用最近一次受阻的 Reviewer 运行编号和未变的完整 MR 头提交 SHA 执行一次以下命令。
+
+```sh
+batonic project poll ./checkout --issue 42 --resume-review <run-id>@<full-head-sha>
+```
+
+Batonic 会重新核验授权、评审工作树是否干净、目标与源提交、MR 关联、讨论和变更请求。证据冲突会阻止恢复。新运行会保留原运行记录。开启独立会话前，若指定 Reviewer 仍在批准名单中，Batonic 只撤销该机器人的批准，并确认名单中已无该机器人。再次批准必须显式提交带 SHA 校验的请求。随后正常轮询以复查评审和 CI。
+
 ## 恢复中断的运行
 
 使用 `run=` 显示的最近一次中断运行编号和完整的 40 位 SHA。两条命令都会重新核验授权，每个中断运行最多允许再发送一次提示。只有本地操作人员可以更改权限。写入前请核对机器人登录名与 `BATONIC_BOT_LOGIN` 是否一致。
 
 如果实现过程中断，先确认原写入进程已退出且没有结果未明的远端写入。使用原目标分支的完整提交 SHA 执行 `batonic project poll ./checkout --issue 42 --resume-coding <run-id>@<baseline-sha>`。必须保留原会话、目标提交未变、工作树干净且仍处于初始分离状态，并且没有匹配的 PR。已有分支或修改时请人工检查。恢复操作不会授予网络或 Git 元数据访问权限。
 
-确认原 Reviewer 已退出并核对远端写入后，运行一次 `batonic project poll ./checkout --issue 42 --resume-review <run-id>@<full-head-sha>`。仅允许恢复已保存会话、目标和源提交未变、触发条件仍满足、评审工作树干净且指定机器人尚无裁决的中断评审。需设置 `review.session: resume`。下一次普通轮询检查评审和 CI。其他受阻运行仍需人工检查。
+确认原 Reviewer 已退出并核对远端写入后，运行一次 `batonic project poll ./checkout --issue 42 --resume-review <run-id>@<full-head-sha>`。沿用原会话时，仅允许恢复已保存会话、目标和源提交未变、触发条件仍满足、评审工作树干净且指定机器人尚无裁决的中断评审。需设置 `review.session: resume`。下一次普通轮询检查评审和 CI。其他受阻运行仍需人工检查。
 
 GitHub 全局提示模板也应使用 `BATONIC_TOOLS` 目录中的 Git 和 gh。登录 shell 可能重排 PATH。默认的无效 `GH_TOKEN` 防止继承该值的系统 gh 使用钥匙串。只有托管 gh 会换用 App 令牌。这无法隔离自行替换环境或使用独立连接器的进程。
 

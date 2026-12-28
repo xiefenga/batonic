@@ -275,3 +275,36 @@ func TestConcurrentReviewContinuation(t *testing.T) {
 		t.Fatalf("review history: %d rows, %v", count, err)
 	}
 }
+
+func TestFreshGitLabReviewHistory(t *testing.T) {
+	ctx, ok := t.Context(), mustTask(t)
+	s := openStore(t, t.TempDir())
+	active := ok(s.BeginRun(ctx, trackedPR(t, s), "review", "codex", t.TempDir()))
+	active = ok(s.SaveSession(ctx, active, "old-review", nil))
+	active = ok(s.StartTurn(ctx, active))
+	blocked := ok(s.EndRun(ctx, active, "", "uncertain"))
+	if _, err := s.FreshGitLabReview(ctx, blocked); !errors.Is(err, ErrStale) {
+		t.Fatal("accepted GitHub recovery", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO gitlab_bots(project_id,coder_id,coder_login,coder_email,reviewer_id,reviewer_login,reviewer_email,credential_version)
+ VALUES(?,13,'coder','coder@example.org',14,'reviewer','reviewer@example.org','fixture')`, blocked.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	fresh := ok(s.FreshGitLabReview(ctx, blocked))
+	if _, err := s.FreshGitLabReview(ctx, blocked); !errors.Is(err, ErrStale) {
+		t.Fatal("accepted replay", err)
+	}
+	if _, err := s.SaveSession(ctx, fresh, "old-review", nil); !errors.Is(err, ErrStale) {
+		t.Fatal("reused uncertain session", err)
+	}
+	fresh = ok(s.SaveSession(ctx, fresh, "new-review", nil))
+	fresh = ok(s.StartTurn(ctx, fresh))
+	fresh = ok(s.EndRun(ctx, fresh, "", "review_missing"))
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM runs WHERE task_id=? AND role='Reviewer' AND
+ status='blocked' AND ended_at IS NOT NULL AND turns=1 AND baseline_sha=? AND head_sha=? AND
+ ((id=? AND purpose='review' AND reason='uncertain' AND session_id='old-review')
+ OR (id=? AND purpose='fresh_review' AND reason='review_missing' AND session_id='new-review'))`, blocked.ID, head, head, blocked.RunID, fresh.RunID).Scan(&count); err != nil || count != 2 {
+		t.Fatal(count, err)
+	}
+}

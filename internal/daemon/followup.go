@@ -86,11 +86,34 @@ func (d dispatcher) resumeReview(ctx context.Context, number, run int64, head st
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
 	defer cancel()
 	t, err := d.db.Task(ctx, d.p.ID, number)
-	if err != nil || t.RunID != run || t.Phase != "Blocked" || t.Reason != "interrupted" || t.Paused || t.Cancelled || t.HeadSHA != head || !t.Reviewed || t.PullRequest <= 0 || d.cfg.Review.Session != "resume" {
+	if err != nil || t.RunID != run || t.Phase != "Blocked" || t.Paused || t.Cancelled || t.HeadSHA != head || !t.Reviewed || t.PullRequest <= 0 {
+		return Result{}, store.ErrStale
+	}
+	fresh := d.lab != nil && t.Reason == "uncertain" && d.cfg.Review.Session == "fresh"
+	if !fresh && (t.Reason != "interrupted" || d.cfg.Review.Session != "resume") {
 		return Result{}, store.ErrStale
 	}
 	f, why := d.plan(ctx, t, workflow.Review, false)
-	if why != "" || f.prior == nil || f.prior.ID != t.SessionID || f.path != t.RunWorkspace || !f.clean(ctx, t) || !d.authorized(ctx, t) {
+	if why != "" || f.path != t.RunWorkspace || !f.clean(ctx, t) || !d.authorized(ctx, t) {
+		return Result{}, store.ErrStale
+	}
+	if fresh {
+		if f.prior != nil || f.name != t.Agent {
+			return Result{}, store.ErrStale
+		}
+		mr, err := d.lab.freshRevision(ctx, t)
+		if err != nil {
+			return Result{}, err
+		}
+		active, err := d.db.FreshGitLabReview(ctx, t)
+		if err != nil {
+			return Result{}, err
+		}
+		d.lab.freshRun, d.lab.freshMR = active.RunID, mr
+		next, err := d.finishFollowup(ctx, active, f)
+		return result(next), err
+	}
+	if f.prior == nil || f.prior.ID != t.SessionID {
 		return Result{}, store.ErrStale
 	}
 	r, err := d.revision(ctx, t)
