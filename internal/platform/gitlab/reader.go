@@ -36,16 +36,20 @@ func NewReader(b Binding, token string) (*Reader, error) {
 type readStatus int
 
 func (s readStatus) Error() string {
-	return fmt.Sprintf("GitLab read returned HTTP %d", int(s))
+	return fmt.Sprintf("GitLab request returned HTTP %d", int(s))
 }
 
 func (r *Reader) get(ctx context.Context, path string, out any) (http.Header, error) {
 	endpoint := fmt.Sprintf("%s/api/v4/projects/%d/%s", r.binding.Host, r.binding.ProjectID, path)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	return r.request(ctx, http.MethodGet, endpoint, r.token, out)
+}
+
+func (r *Reader) request(ctx context.Context, method, endpoint, token string, out any) (http.Header, error) {
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, nil)
 	if err != nil {
 		return nil, errors.New("invalid GitLab endpoint")
 	}
-	req.Header.Set("PRIVATE-TOKEN", r.token)
+	req.Header.Set("PRIVATE-TOKEN", token)
 	res, err := r.client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -54,7 +58,7 @@ func (r *Reader) get(ctx context.Context, path string, out any) (http.Header, er
 		return nil, errors.New("GitLab request failed")
 	}
 	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode != http.StatusOK {
+	if res.StatusCode != http.StatusOK && (method != http.MethodPost || res.StatusCode != http.StatusCreated) {
 		return nil, readStatus(res.StatusCode)
 	}
 	const limit = 16 << 20
@@ -67,6 +71,10 @@ func (r *Reader) get(ctx context.Context, path string, out any) (http.Header, er
 
 // Rebuild page URLs locally. Never send credentials to a pagination link.
 func pages[T any](ctx context.Context, r *Reader, path string) ([]T, error) {
+	return collectPages(ctx, r, path, func(rows *[]T) any { return rows })
+}
+
+func collectPages[T any](ctx context.Context, r *Reader, path string, envelope func(*[]T) any) ([]T, error) {
 	sep := "?"
 	if strings.Contains(path, "?") {
 		sep = "&"
@@ -75,7 +83,7 @@ func pages[T any](ctx context.Context, r *Reader, path string) ([]T, error) {
 	var total, count string
 	for page := 1; page <= 1000; page++ {
 		var rows []T
-		h, err := r.get(ctx, fmt.Sprintf("%s%spage=%d&per_page=100", path, sep, page), &rows)
+		h, err := r.get(ctx, fmt.Sprintf("%s%spage=%d&per_page=100", path, sep, page), envelope(&rows))
 		if err != nil {
 			return nil, err
 		}

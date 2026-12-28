@@ -43,6 +43,10 @@ func (f fixtures) reader(t *testing.T) *Reader {
 	t.Helper()
 	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key, ok := strings.CutPrefix(r.URL.Path, "/api/v4/projects/1/")
+		if r.URL.Path == "/api/v4/projects/1" {
+			key = ""
+			ok = true
+		}
 		if !ok || r.Method != "GET" || r.Header.Get("Private-Token") != "test-secret" {
 			t.Error("unexpected request")
 		}
