@@ -2,7 +2,10 @@ package cli
 
 import (
 	"context"
+	"flag"
 	"io"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -89,7 +92,31 @@ func TestDaemonCommands(t *testing.T) {
 	run(false, "project", "enable", dir)
 	run(false, "project", "poll", dir)
 	run(true, "status")
+	// Keep the database fixed but change both possible user home variables.
+	for _, args := range [][]string{{"project", "poll", dir}, {"daemon"}} {
+		other := t.TempDir()
+		child := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestPollingContender$", "--", "polling-contender"}, args...)...)
+		child.Env = append(os.Environ(), "HOME="+other, "USERPROFILE="+other, "TMPDIR="+other, "TEMP="+other, "TMP="+other)
+		if output, err := child.CombinedOutput(); err != nil {
+			t.Errorf("%s contender: %v: %s", args[0], err, output)
+		}
+	}
 	if paths, err := db.Enabled(ctx); err != nil || paths[1] != root {
 		t.Fatal(paths, err)
+	}
+}
+
+// TestPollingContender runs in a separate process while the parent daemon
+// holds the account lock. Require rejection before any checkout validation.
+func TestPollingContender(t *testing.T) {
+	if flag.Arg(0) != "polling-contender" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	var diag strings.Builder
+	err := Execute(ctx, flag.Args()[1:], "test", io.Discard, &diag)
+	if err == nil || !strings.Contains(diag.String(), "Stop the foreground daemon or poll first") {
+		t.Fatalf("expected lock contention, got %v (%s)", err, diag.String())
 	}
 }

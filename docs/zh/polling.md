@@ -21,7 +21,9 @@ batonic daemon
 
 Batonic 启动时读取已启用项目的根目录和全局并发上限。每个项目每轮都会检查注册绑定、Git 身份、远端和配置。第一轮立即开始，每轮结束后等待 `scheduler.poll_interval`（默认 `30s`，可按项目覆盖）。失败后等待时间逐次翻倍，最多为轮询间隔的 16 倍，成功后恢复。其他项目独立运行。
 
-按 Ctrl+C 取消工作并等待所有执行进程退出。macOS 和 Linux 也可发送 SIGTERM。请先停止轮询，再运行 `batonic project disable ./checkout`、启用其他项目、更改全局并发上限或手动轮询和恢复任务。即使使用不同的 `BATONIC_HOME`，每用户的 `~/.batonic.lock` 系统文件锁也会拒绝冲突的命令。请保留该文件，进程退出时系统会释放锁。手动轮询可用于未启用的项目，不改变启用状态。
+按 Ctrl+C 取消工作并等待所有执行进程退出。macOS 和 Linux 也可发送 SIGTERM。请先停止轮询，再运行 `batonic project disable ./checkout`、启用其他项目、更改全局并发上限或手动轮询和恢复任务。进程退出时系统会释放账户锁。更改 `HOME`、`USERPROFILE`、临时目录或 `BATONIC_HOME` 也无法启动第二个轮询进程。
+
+在 macOS 和 Linux 上，Batonic 根据有效用户 ID 锁定 `/tmp/batonic-<uid>.lock`。轮询期间请保留该文件。Windows 使用按账户 SID 命名的全局互斥量，覆盖该账户的所有登录会话。手动轮询可用于未启用的项目，不改变启用状态。
 
 轮询期间可运行 `batonic status`。诊断信息写入标准错误。出现 `daemon.poll_failed` 时，按项目 ID 检查配置、工作目录、凭据和网络。出现 `daemon.task_blocked` 时，先查看任务状态再重试。Daemon 仅在前台运行。系统服务注册、本机 IPC、日志轮转和崩溃恢复仍待实现。
 

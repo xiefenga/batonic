@@ -13,7 +13,7 @@ import (
 func withPollingStore(cmd *cobra.Command, run func(*store.Store, string) error) error {
 	f, err := daemon.Acquire()
 	if err != nil {
-		return registrationFailure("Stop the foreground daemon or poll first, and check user home lock permissions.")
+		return registrationFailure("Stop the foreground daemon or poll first, and check account lock permissions.")
 	}
 	defer func() { _ = f.Close() }()
 	ctx := cmd.Context()
