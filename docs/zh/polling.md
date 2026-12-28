@@ -38,7 +38,7 @@ ci:
 
 [GitLab 提示模板](../../internal/prompt/templates/gitlab.md)使用项目和 MR 数字编号。全局覆盖文件为 `prompts/gitlab-coding.md`、`prompts/gitlab-review.md` 和 `prompts/gitlab-repair.md`。可使用 `.ProjectID` 和下文字段。仅 Reviewer 能通过 `glab api -X POST 'projects/{{.ProjectID}}/merge_requests/{{.PullRequest}}/approve?sha={{.HeadSHA}}'` 明确批准。Batonic 在新评审前撤回遗留批准，通过数字 ID 核实有效批准，并在后续轮询中与已记录的运行重新核对。ACP 消息或轮次结束无法批准 MR。
 
-针对当前头提交，在可解决的行内讨论中用 `Blocking: ` 标记必改项，用 `Optional: ` 标记建议。Batonic 也会检查受支持的变更请求。信号冲突或后续分页缺失时无法确认批准。Coder 只能在初次实现时创建 MR。返修期间，代理仅允许在所跟踪的 MR 讨论中回复。Reviewer 核验之前的修复并在权限允许时解决讨论。部署权限、推送归属和 CI 仍待[真实沙箱验证](https://github.com/xiefenga/batonic/issues/72)。
+针对当前头提交，在可解决的行内讨论中用 `Blocking: ` 标记必改项，用 `Optional: ` 标记建议。Batonic 也会检查受支持的变更请求。信号冲突或后续分页缺失时无法确认批准。Coder 只能在初次实现时创建 MR。返修期间，代理仅允许在所跟踪的 MR 讨论中回复。Reviewer 核验之前的修复并在权限允许时解决讨论。推送归属、批准恢复与部署限制见[无 CI 沙箱验收记录及待验证项](gitlab-validation.md)。
 
 ## 查看本地进度
 

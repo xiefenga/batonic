@@ -36,7 +36,7 @@ Repeat the command for the same path to verify the existing registration. A chan
 
 ## Register a GitLab project
 
-Install Git, `glab` and your ACP adapters. Registration and token rotation do not launch agents. Run a [foreground pass](polling.md) explicitly after checking protections. Live validation is pending.
+Install Git, `glab` and your ACP adapters. Registration and token rotation do not launch agents. Run a [foreground pass](polling.md) explicitly after checking protections. The [GitLab sandbox run](gitlab-validation.md) verified registration and token rotation behind an HTTPS reverse proxy.
 
 1. Configure the human author's Git name and email in a trusted checkout. Use one credential-free remote (HTTPS by default) with matching fetch and push URLs. Nested groups are supported. Supply the trusted origin explicitly, without a trailing slash.
 2. Create two [project access tokens](https://docs.gitlab.com/user/project/settings/project_access_tokens/) with the Developer role. For username `alex`, name them `alex Batonic Coder` with `api` and `write_repository`, and `alex Batonic Reviewer` with `api` and `read_repository`. Omit `write_repository` from Reviewer.
@@ -76,7 +76,7 @@ batonic project register-gitlab ./lab --owner alex --host http://192.0.2.10:8080
 
 Consent survives restarts and applies only to the registered project and origin. Repeat `--allow-http` when rotating HTTP credentials. Rotation cannot change the origin. HTTPS rejects this flag. The proxy option controls advertised URL checks independently.
 
-At role startup, Git matches credentials by origin and path. Each role’s glab uses a private loopback endpoint that sends the project token only to the registered origin. REST, Git and glab reject redirects. These behaviors have been tested only with local fixtures and synthetic tokens.
+At role startup, Git matches credentials by origin and path. Each role’s glab uses a private loopback endpoint that sends the project token only to the registered origin. REST, Git and glab reject redirects. Local fixtures with synthetic tokens cover redirect rejection. The sandbox run verified that credentials stayed off the advertised HTTP origin.
 
 ### IPv6 and project certificate trust
 
