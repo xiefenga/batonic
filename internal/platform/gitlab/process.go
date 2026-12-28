@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -33,6 +34,10 @@ func (p *ProcessEnv) Close() error {
 // Start loads just this role's credential and checks its identity again before
 // constructing an isolated environment for Git HTTPS and glab.
 func (b Binding) Start(ctx context.Context, key credential.GitLabToken, name, email string, base []string) (*ProcessEnv, error) {
+	return b.start(ctx, verificationClient(), key, name, email, base)
+}
+
+func (b Binding) start(ctx context.Context, client *http.Client, key credential.GitLabToken, name, email string, base []string) (*ProcessEnv, error) {
 	if key.Host != b.Host || key.ProjectID != b.ProjectID || key.OwnerID != b.OwnerID || key.Role != b.Role || key.BotID != b.Bot.ID {
 		return nil, errors.New("GitLab credential binding mismatch")
 	}
@@ -40,7 +45,7 @@ func (b Binding) Start(ctx context.Context, key credential.GitLabToken, name, em
 	if err != nil {
 		return nil, err
 	}
-	current, warnings, err := b.Verify(ctx, b.Role, token)
+	current, warnings, err := b.verify(ctx, client, b.Role, token)
 	if err != nil {
 		return nil, err
 	}

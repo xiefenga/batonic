@@ -49,3 +49,24 @@ batonic project register-gitlab ./checkout --host https://gitlab.example.com --o
 注册时通过 GitLab REST 验证两个令牌。请查看警告，确认两个机器人都无法直接推送到目标分支或合并到该分支。另行检查推送规则和审批策略。即使没有 `write_repository`，`api` 权限仍可能允许写入代码。
 
 在 GitLab 轮换令牌后，用两个当前令牌重新运行命令。项目、所有者、机器人身份和 Git 作者必须保持一致。Batonic 在系统凭据库中分别保存新凭据，再在 SQLite 中同时切换两个引用。新建同名机器人会改变数字 ID，无法通过验证。
+
+### 通过 HTTPS 反向代理注册
+
+默认情况下，GitLab 公布的克隆地址必须与可信 HTTPS 来源和完整项目路径一致。如果代理后的 GitLab 公布内部地址（例如 `http://gitlab:8080/team/sub/demo.git`），可在首次注册时使用以下选项。仍须按上文通过管道传入两行令牌。
+
+```sh
+batonic project register-gitlab ./proxy --owner alex --host https://git.example.org --allow-advertised-origin-mismatch
+```
+
+此选项只允许公布地址的协议、主机或端口不同。Batonic 不访问该内部地址，也不跟随重定向。拉取和推送都必须使用 `--host` 指定的 HTTPS 来源和相同的完整路径（含所有子群组）。地址中不得含有凭据、查询参数、片段或编码的路径分隔符。
+
+Batonic 按项目保存此设置。重启、令牌轮换和角色启动时沿用原设置，轮换时可省略该选项。已有注册默认保持严格检查，轮换不能放宽限制。项目配置无法开启此选项。
+
+### 计划中的自托管选项
+
+以下示例尚不可用。HTTP 会明文传输令牌和代码。私有 CA 文件仅用于 HTTPS。
+
+```sh
+batonic project register-gitlab ./lab --owner alex --host http://192.0.2.10:8080 --allow-http
+batonic project register-gitlab ./corp --owner alex --host 'https://[2001:db8::1]:8443' --ca-file /etc/company/gitlab.pem
+```
