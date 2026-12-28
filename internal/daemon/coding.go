@@ -104,19 +104,36 @@ func (d dispatcher) resumeCoding(ctx context.Context, number, run int64, baselin
 	d.cfg.Execution.MaxTurns = 1
 	messages.Initial = messages.Continue
 	outcome := d.code(ctx, i, &active, messages, &ref)
+	return d.finishCoding(ctx, active, outcome)
+}
+
+const terminationUnconfirmed = "termination_unconfirmed"
+
+// Persist a non-resumable block even when cancellation triggered shutdown.
+// Preserve the cleanup signal independently of any database failure.
+func (d dispatcher) finishCoding(ctx context.Context, active store.Task, outcome store.Outcome) (Result, error) {
 	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer stop()
-	if ctx.Err() != nil {
+	if ctx.Err() != nil && outcome.Reason != terminationUnconfirmed {
 		outcome = blocked("interrupted")
 	}
 	final, err := d.db.Finish(finish, active, outcome)
+	if outcome.Reason == terminationUnconfirmed {
+		err = errors.Join(err, agent.ErrTerminationUnconfirmed)
+	}
 	return result(final), err
 }
 
 func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, messages prompt.Coding, prior *agent.Reference) (out store.Outcome) {
 	repo, target, baseline := d.p.Repository, t.Target, t.BaselineSHA
 	tree := d.tree(i.Number)
+	if !d.active(ctx, *t) {
+		return blocked("interrupted")
+	}
 	server, err := d.start(ctx, *t)
+	if errors.Is(err, agent.ErrTerminationUnconfirmed) {
+		return blocked(terminationUnconfirmed)
+	}
 	if errors.Is(err, errWorkspace) {
 		return blocked("workspace")
 	}
@@ -124,8 +141,8 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 		return blocked("agent")
 	}
 	defer func() {
-		if server.Close() != nil {
-			out = blocked("interrupted")
+		if err := server.Close(); err != nil {
+			out = blocked(closeReason(err))
 		}
 	}()
 	ref, err := server.Open(ctx, prior, func(ctx context.Context, ref agent.Reference) error {

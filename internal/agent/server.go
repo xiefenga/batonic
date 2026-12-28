@@ -14,6 +14,9 @@ import (
 	acp "github.com/coder/acp-go-sdk"
 )
 
+// ErrTerminationUnconfirmed means a descendant may still be running after cleanup.
+var ErrTerminationUnconfirmed = errors.New("cannot confirm ACP process tree termination")
+
 // Command specifies a server executable, its arguments, the managed working
 // directory and the complete child environment. A nil Env means no inheritance.
 type Command struct {
@@ -154,7 +157,7 @@ func (s *Server) supervise(ctx context.Context, cmd *exec.Cmd, tree processTree,
 			return
 		}
 		if time.Now().After(deadline) {
-			s.cleanupErr = errors.New("cannot confirm ACP process tree termination")
+			s.cleanupErr = ErrTerminationUnconfirmed
 			return
 		}
 		time.Sleep(10 * time.Millisecond)

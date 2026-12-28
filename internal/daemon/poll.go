@@ -6,7 +6,6 @@ import (
 	"errors"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/xiefenga/batonic/internal/config"
 	"github.com/xiefenga/batonic/internal/platform"
@@ -43,9 +42,17 @@ type Resume struct {
 // one issue, without relaxing any trigger checks. A resume SHA restricts the pass
 // to an explicitly requested interrupted run.
 func Poll(ctx context.Context, db *store.Store, p store.Project, home string, cfg config.Settings, number int64, resume Resume) ([]Result, error) {
-	id, tokens, err := identity(p, github.Coder)
+	d, err := githubDispatcher(db, p, home, cfg)
 	if err != nil {
 		return nil, err
+	}
+	return d.run(ctx, number, resume)
+}
+
+func githubDispatcher(db *store.Store, p store.Project, home string, cfg config.Settings) (dispatcher, error) {
+	id, tokens, err := identity(p, github.Coder)
+	if err != nil {
+		return dispatcher{}, err
 	}
 	d := dispatcher{db: db, p: githubProject(p), cfg: cfg, source: tokens, home: home}
 	d.start = func(ctx context.Context, t store.Task) (coder, error) { return d.launch(ctx, t, id, tokens) }
@@ -60,7 +67,7 @@ func Poll(ctx context.Context, db *store.Store, p store.Project, home string, cf
 		}
 		return d.launchRun(ctx, t, id, tokens, purpose, path)
 	}
-	return d.run(ctx, number, resume)
+	return d, nil
 }
 
 func (d dispatcher) labels() []string {
@@ -71,20 +78,7 @@ func (d dispatcher) labels() []string {
 }
 
 func (d dispatcher) run(ctx context.Context, number int64, resume Resume) ([]Result, error) {
-	var err error
-	if resume != (Resume{}) {
-		var result Result
-		if resume.Coding {
-			result, err = d.resumeCoding(ctx, number, resume.Run, resume.SHA)
-		} else {
-			result, err = d.resumeReview(ctx, number, resume.Run, resume.SHA)
-		}
-		if err != nil {
-			return nil, err
-		}
-		return []Result{result}, nil
-	}
-	return d.pass(ctx, number)
+	return newScheduler(d.cfg.Scheduler.Global).pass(ctx, d, number, resume)
 }
 
 // project holds only the identities needed by the shared dispatcher.
@@ -109,7 +103,63 @@ type dispatcher struct {
 	follow func(context.Context, store.Task, string, string) (coder, error)
 }
 
-func (d dispatcher) poll(ctx context.Context, number int64) ([]Result, error) {
+// A tracked revision takes precedence over a repeated issue listing.
+func (s *scheduler) pass(ctx context.Context, d dispatcher, number int64, resume Resume) ([]Result, error) {
+	if resume != (Resume{}) {
+		return s.schedule(ctx, d, []candidate{{issue: platform.Issue{Number: number}, resume: resume}})
+	}
+	tracked, err := d.db.ListTracked(ctx, d.p.ID)
+	if err != nil {
+		return nil, err
+	}
+	var items []candidate
+	for _, t := range tracked {
+		if number == 0 || number == t.Issue {
+			items = append(items, candidate{issue: platform.Issue{Number: t.Issue}, tracked: &t})
+		}
+	}
+	if number != 0 && len(items) > 0 {
+		return s.schedule(ctx, d, items)
+	}
+	return s.scan(ctx, d, number, items)
+}
+
+func (s *scheduler) scan(ctx context.Context, d dispatcher, number int64, items []candidate) ([]Result, error) {
+	issues, scanErr := d.issues(ctx, number)
+	if scanErr == nil {
+		for _, i := range issues {
+			items = append(items, candidate{issue: i})
+		}
+	}
+	results, err := s.schedule(ctx, d, items)
+	return results, errors.Join(err, scanErr)
+}
+
+func (d dispatcher) process(ctx context.Context, item candidate, attempt int) (Result, error) {
+	if d.lab != nil {
+		d = d.gitLabTask()
+	}
+	number := item.issue.Number
+	if r := item.resume; r != (Resume{}) {
+		if r.Coding {
+			return d.resumeCoding(ctx, number, r.Run, r.SHA)
+		}
+		return d.resumeReview(ctx, number, r.Run, r.SHA)
+	}
+	if expected := item.tracked; expected != nil {
+		t, err := d.db.Task(ctx, d.p.ID, number)
+		if err != nil {
+			return Result{}, err
+		}
+		if t.Version != expected.Version || t.ID != expected.ID || t.HeadSHA != expected.HeadSHA {
+			return Result{}, store.ErrStale
+		}
+		return d.track(ctx, t, attempt)
+	}
+	return d.dispatch(ctx, item.issue)
+}
+
+func (d dispatcher) issues(ctx context.Context, number int64) ([]platform.Issue, error) {
 	var issues []platform.Issue
 	var err error
 	if number > 0 {
@@ -119,21 +169,7 @@ func (d dispatcher) poll(ctx context.Context, number int64) ([]Result, error) {
 	} else {
 		issues, err = d.source.PollIssues(ctx, d.p.Repository, d.labels())
 	}
-	if err != nil {
-		return nil, err
-	}
-	var results []Result
-	for _, issue := range issues {
-		if err := ctx.Err(); err != nil {
-			return results, err
-		}
-		r, err := d.dispatch(ctx, issue)
-		if err != nil {
-			return results, err
-		}
-		results = append(results, r)
-	}
-	return results, nil
+	return issues, err
 }
 
 func result(t store.Task) Result {
@@ -158,14 +194,7 @@ func (d dispatcher) dispatch(ctx context.Context, i platform.Issue) (Result, err
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
 	defer cancel()
 	outcome := d.implement(ctx, i, &t)
-	// Persist a blocked result even if the agent exhausted its deadline.
-	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer stop()
-	if ctx.Err() != nil {
-		outcome = blocked("interrupted")
-	}
-	final, err := d.db.Finish(finish, t, outcome)
-	return result(final), err
+	return d.finishCoding(ctx, t, outcome)
 }
 
 // A standalone target directive selects an existing branch. Reject malformed
@@ -252,4 +281,10 @@ func (d dispatcher) lateEvidence(ctx context.Context, i platform.Issue, t store.
 		return nil
 	}
 	return pr
+}
+
+// Recheck the reservation after workspace and platform calls.
+func (d dispatcher) active(ctx context.Context, t store.Task) bool {
+	now, err := d.db.Task(ctx, d.p.ID, t.Issue)
+	return err == nil && ctx.Err() == nil && now.ID == t.ID && now.Version == t.Version && now.RunID == t.RunID && now.HeadSHA == t.HeadSHA && now.BaselineSHA == t.BaselineSHA && !now.Paused && !now.Cancelled
 }

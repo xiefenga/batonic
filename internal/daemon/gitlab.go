@@ -22,6 +22,7 @@ func PollGitLab(ctx context.Context, db *store.Store, p store.GitLabProject, hom
 
 type gitLabSource struct {
 	*gitlab.Reader
+	launch  func(dispatcher, context.Context, store.Task, string, string) (coder, error)
 	project store.GitLabProject
 	db      *store.Store
 	// Only the current serialized review may use in-memory approval evidence.
@@ -43,14 +44,10 @@ func gitLabDispatcher(ctx context.Context, db *store.Store, p store.GitLabProjec
 	if err != nil {
 		return dispatcher{}, err
 	}
-	lab := &gitLabSource{Reader: reader, project: p, db: db}
+	lab := &gitLabSource{launch: dispatcher.launchGitLab, Reader: reader, project: p, db: db}
 	d := dispatcher{lab: lab, db: db, home: home, cfg: cfg, source: lab, p: project{
 		ID: p.ID, Path: p.Path, Host: p.Host, Repository: p.Repository, RepositoryID: p.ProjectID,
 		CoderID: p.Coder.ID, ReviewerID: p.Reviewer.ID}}
-	d.start = func(ctx context.Context, t store.Task) (coder, error) {
-		return d.launchGitLab(ctx, t, "implement", t.Workspace)
-	}
-	d.follow = d.launchGitLab
 	return d, nil
 }
 
@@ -191,4 +188,18 @@ func (s *gitLabSource) freshRevision(ctx context.Context, t store.Task) (int64, 
 		return 0, gitlab.ErrPullRequestUncertain
 	}
 	return id, nil
+}
+
+// Bind both launch paths to the same task-local approval evidence used
+// by revision checks. Only the immutable reader and store are shared.
+func (d dispatcher) gitLabTask() dispatcher {
+	lab := *d.lab
+	d.lab = &lab
+	d.follow = func(ctx context.Context, t store.Task, purpose, path string) (coder, error) {
+		return lab.launch(d, ctx, t, purpose, path)
+	}
+	d.start = func(ctx context.Context, t store.Task) (coder, error) {
+		return d.follow(ctx, t, "implement", t.Workspace)
+	}
+	return d
 }

@@ -181,3 +181,34 @@ func checkUnsafeBlob(t *testing.T, tree Tree, linked bool) {
 		t.Fatal("accepted unsafe object store")
 	}
 }
+
+// Force the rename after WalkDir has seen the lock and before its link
+// count is read. A successful retry must have revisited earlier files.
+func TestValidateStoreDuringIndexRename(t *testing.T) {
+	tree := ManagedTree(t.TempDir(), 1, 42, 7, "github.com", "org/project")
+	if err := tree.Provision(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	lock := filepath.Join(tree.Repository, "index.lock")
+	write(t, tree.Repository, "index.lock", "temporary")
+	visits := 0
+	err := tree.validateStoreWith(t.Context(), func(path string) (bool, error) {
+		if path == filepath.Join(tree.Repository, "HEAD") {
+			visits++
+		}
+		if path == lock {
+			if err := os.Rename(lock, filepath.Join(tree.Repository, "index.saved")); err != nil {
+				return false, err
+			}
+		}
+		return singleLink(path)
+	})
+	if err != nil || visits != 2 {
+		t.Fatal(visits, err)
+	}
+	attempts := 0
+	err = tree.validateStoreWith(t.Context(), func(string) (bool, error) { attempts++; return false, os.ErrNotExist })
+	if err == nil || attempts != 4 {
+		t.Fatal(attempts, err)
+	}
+}

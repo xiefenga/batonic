@@ -406,7 +406,7 @@ func TestGitLabForeground(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				launch := func(ctx context.Context, task store.Task, purpose, path string) (coder, error) {
+				d.lab.launch = func(d dispatcher, ctx context.Context, task store.Task, purpose, path string) (coder, error) {
 					starts++
 					if purpose == "review" && mode == "missing" {
 						return d.launchGitLab(ctx, task, purpose, path)
@@ -444,10 +444,6 @@ func TestGitLabForeground(t *testing.T) {
 					}
 					return &labPeer{env, f, agent.Reference{Role: role, Agent: task.Agent, Workspace: path, ID: id}, task, purpose, mode == "disabled"}, nil
 				}
-				d.start = func(ctx context.Context, task store.Task) (coder, error) {
-					return launch(ctx, task, "implement", task.Workspace)
-				}
-				d.follow = launch
 				var issue int64
 				if resume.Run != 0 {
 					issue = 42

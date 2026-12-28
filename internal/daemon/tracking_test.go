@@ -42,7 +42,7 @@ func TestCIObservationWindow(t *testing.T) {
 	ctx := t.Context()
 	pass := func(want string) {
 		t.Helper()
-		out, err := d.track(ctx, task)
+		out, err := d.track(ctx, task, 0)
 		if err != nil || out.Phase != want {
 			t.Fatal(out, err)
 		}
@@ -66,7 +66,7 @@ func TestDisabledCI(t *testing.T) {
 	d, g, task := gatedTask(t)
 	d.cfg.CI.Mode = "disabled"
 	g.r.OpenThreads = 2
-	out, err := d.track(t.Context(), task)
+	out, err := d.track(t.Context(), task, 0)
 	if err != nil || g.calls != 0 || out.Phase != "AwaitingMerge" || out.OpenThreads != 2 {
 		t.Fatal(out, err)
 	}

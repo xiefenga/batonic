@@ -17,38 +17,6 @@ type tracking interface {
 	ObserveCI(context.Context, string, string) (platform.CI, error)
 }
 
-// A foreground pass performs at most one agent run per issue. The slot is
-// released between observations, even when review and CI finish separately.
-func (d dispatcher) pass(ctx context.Context, number int64) ([]Result, error) {
-	tracked, err := d.db.ListTracked(ctx, d.p.ID)
-	if err != nil {
-		return nil, err
-	}
-	var results []Result
-	seen := make(map[int64]bool)
-	for _, t := range tracked {
-		if number != 0 && number != t.Issue {
-			continue
-		}
-		seen[t.Issue] = true
-		r, err := d.track(ctx, t)
-		if err != nil {
-			return results, err
-		}
-		results = append(results, r)
-	}
-	if seen[number] {
-		return results, nil
-	}
-	initial, err := d.poll(ctx, number)
-	for _, r := range initial {
-		if !seen[r.Issue] {
-			results = append(results, r)
-		}
-	}
-	return results, err
-}
-
 func (d dispatcher) revision(ctx context.Context, t store.Task) (platform.Revision, error) {
 	if d.lab != nil {
 		return d.lab.revision(ctx, t)
@@ -63,48 +31,44 @@ func (d dispatcher) ci(ctx context.Context, t store.Task) (platform.CI, error) {
 	return d.remote.ObserveCI(ctx, d.p.Repository, t.HeadSHA)
 }
 
+var errRetryObservation = errors.New("retry platform observation")
+
 // Retry reads only. A failed or ambiguous remote write is never replayed.
-func (d dispatcher) observe(ctx context.Context, t store.Task) (platform.Revision, platform.CI, error) {
-	for attempt := 0; ; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return platform.Revision{}, platform.CI{}, err
-		}
-		var ci platform.CI
-		var ciErr error
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			if d.cfg.CI.Mode != "disabled" && t.Phase != "Blocked" {
-				ci, ciErr = d.ci(ctx, t)
-			}
-		}()
-		r, err := d.revision(ctx, t)
-		<-done
-		if err == nil && (r.Merged || r.Closed || r.HeadSHA != t.HeadSHA || r.BaseSHA != t.BaselineSHA) {
-			return r, ci, nil
-		}
-		// A pending review does not have to wait through CI retries.
-		if err == nil && r.Verdict == "" && !t.Reviewed {
-			if ciErr != nil {
-				ci = platform.CI{HeadSHA: t.HeadSHA, State: "infrastructure"}
-			}
-			return r, ci, nil
-		}
-		if err == nil && ciErr == nil && ci.State != "infrastructure" {
-			return r, ci, nil
-		}
-		if errors.Is(err, github.ErrReviewUncertain) || errors.Is(err, gitlab.ErrPullRequestUncertain) || attempt >= d.cfg.Execution.MaxRetries {
-			if ciErr != nil {
-				ci = platform.CI{HeadSHA: t.HeadSHA, State: "infrastructure"}
-			}
-			return r, ci, err
-		}
-		select {
-		case <-ctx.Done():
-			return platform.Revision{}, platform.CI{}, ctx.Err()
-		case <-time.After(d.cfg.Execution.RetryInterval * time.Duration(1<<min(attempt, 4))):
-		}
+func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (platform.Revision, platform.CI, error) {
+	if err := ctx.Err(); err != nil {
+		return platform.Revision{}, platform.CI{}, err
 	}
+	var ci platform.CI
+	var ciErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if d.cfg.CI.Mode != "disabled" && t.Phase != "Blocked" {
+			ci, ciErr = d.ci(ctx, t)
+		}
+	}()
+	r, err := d.revision(ctx, t)
+	<-done
+	if err == nil && (r.Merged || r.Closed || r.HeadSHA != t.HeadSHA || r.BaseSHA != t.BaselineSHA) {
+		return r, ci, nil
+	}
+	// A pending review does not have to wait through CI retries.
+	if err == nil && r.Verdict == "" && !t.Reviewed {
+		if ciErr != nil {
+			ci = platform.CI{HeadSHA: t.HeadSHA, State: "infrastructure"}
+		}
+		return r, ci, nil
+	}
+	if err == nil && ciErr == nil && ci.State != "infrastructure" {
+		return r, ci, nil
+	}
+	if errors.Is(err, github.ErrReviewUncertain) || errors.Is(err, gitlab.ErrPullRequestUncertain) || attempt >= d.cfg.Execution.MaxRetries {
+		if ciErr != nil {
+			ci = platform.CI{HeadSHA: t.HeadSHA, State: "infrastructure"}
+		}
+		return r, ci, err
+	}
+	return platform.Revision{}, platform.CI{}, errRetryObservation
 }
 
 func (d dispatcher) authorized(ctx context.Context, t store.Task) bool {
@@ -120,11 +84,14 @@ func (d dispatcher) authorized(ctx context.Context, t store.Task) bool {
 	return err == nil && target == t.Target
 }
 
-func (d dispatcher) track(ctx context.Context, t store.Task) (Result, error) {
+func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Result, error) {
 	if t.Paused || t.Cancelled {
 		return result(t), nil
 	}
-	r, ci, err := d.observe(ctx, t)
+	r, ci, err := d.observe(ctx, t, attempt)
+	if errors.Is(err, errRetryObservation) {
+		return Result{}, err
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return Result{}, ctx.Err()
@@ -169,7 +136,7 @@ func (d dispatcher) track(ctx context.Context, t store.Task) (Result, error) {
 		next, err = d.db.Transition(ctx, t, "Blocked", step.Reason, r.IssueState)
 	}
 	if err != nil {
-		return Result{}, err
+		return result(next), err
 	}
 	// A completed review may already have changed the visible verdict.
 	if step.Action == workflow.Review && next.Phase == "Reviewing" {
@@ -191,6 +158,9 @@ func (d dispatcher) track(ctx context.Context, t store.Task) (Result, error) {
 // A confirmed merge ends execution even if the issue stayed open. Only
 // the platform can report issue closure. Cleanup follows the durable update.
 func (d dispatcher) terminal(ctx context.Context, t store.Task, r platform.Revision) (Result, error) {
+	// Transition to Done clears the block. A merge confirms the remote
+	// outcome but cannot establish that local processes have exited.
+	unreaped := t.Reason == terminationUnconfirmed
 	var err error
 	switch {
 	case r.Merged:
@@ -205,7 +175,9 @@ func (d dispatcher) terminal(ctx context.Context, t store.Task, r platform.Revis
 	out.IssueState = r.IssueState
 	out.OpenThreads = r.OpenThreads
 	if r.Merged {
-		if r.MergedByType == "User" {
+		if unreaped {
+			out.Cleanup = "worktrees retained (process termination unconfirmed)"
+		} else if r.MergedByType == "User" {
 			out.Cleanup = d.cleanup(ctx, t, r)
 		} else {
 			out.Cleanup = "worktrees retained (merging user could not be verified)"

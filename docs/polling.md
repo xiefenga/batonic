@@ -8,7 +8,21 @@ Use only a trusted, registered checkout. This command can run local tools with y
 batonic project poll ./checkout --issue 42
 ```
 
-Omit `--issue 42` to check tracked PRs or MRs and scan open issues once. Registration alone never enables polling. The foreground process handles eligible issues sequentially, prints task states and skip reasons, then exits. A blocked task returns a nonzero status. Background scheduling and crash recovery are planned.
+Omit `--issue 42` to check tracked PRs or MRs and scan open issues once. Registration alone never enables polling. The foreground process prints task states and skip reasons in discovery order, then exits. A blocked task returns a nonzero status.
+
+## Foreground concurrency limits
+
+One command polls one project. Initial coding, independent review, repairs and explicit resumes share execution slots within the process. The global `scheduler.max_concurrent_runs` defaults to 4. The `scheduler.max_concurrent_runs_per_project` setting defaults to 2 and allows a project override. The lower limit applies to a single project. Separate CLI processes count slots independently.
+
+A shared scheduler rotates among runnable projects and deduplicates work by project and issue number. Each pass launches at most one agent per issue. Waiting for CI or a human merge releases the slot until a later poll. During retry delays the task stays reserved and other work can use the slot. On readmission, Batonic rechecks the task and revision.
+
+Cancellation removes queued work and holds active slots through agent shutdown. If Batonic cannot confirm that the process tree exited, it records `termination_unconfirmed` and disables resume for that run. The scheduler retains the task and slot for its lifetime. If no slot can become available, queued work returns an error. A later poll reports the saved block without reserving another slot. If a human merges the PR or MR, Batonic records the merge and keeps both worktrees because process exit remains unconfirmed.
+
+Run this offline check from the source root to exercise three mixed GitHub and GitLab projects. The multi-project foreground daemon, persistent enablement, IPC, log rotation and crash recovery remain planned.
+
+```sh
+go test -race ./internal/daemon -run '^TestScheduler' -count=1
+```
 
 ## GitLab foreground polling
 

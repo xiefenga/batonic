@@ -1,0 +1,251 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/xiefenga/batonic/internal/agent"
+	"github.com/xiefenga/batonic/internal/platform"
+	"github.com/xiefenga/batonic/internal/store"
+)
+
+// Share one scheduler across concurrent project passes. Only admitted tasks
+// get goroutines. The mutex protects admission, never storage or remote calls.
+type scheduler struct {
+	mu                         sync.Mutex
+	after                      func(time.Duration) <-chan time.Time
+	limit, active, quarantined int
+	projects                   map[int64]*projectQueue
+	ready                      []*projectQueue
+}
+
+type projectQueue struct {
+	limit, active, quarantined int
+	pending                    []*job
+	seen                       map[int64]bool // present while reserved, true when quarantined
+}
+
+type candidate struct {
+	issue   platform.Issue
+	tracked *store.Task
+	resume  Resume
+}
+
+type job struct {
+	candidate
+	attempt int
+	ctx     context.Context
+	d       dispatcher
+	done    chan struct{}
+	result  Result
+	err     error
+}
+
+func newScheduler(global int) *scheduler {
+	return &scheduler{after: time.After, limit: global, projects: make(map[int64]*projectQueue)}
+}
+
+// submit admits a batch atomically so repeated pages and overlapping polls
+// cannot enqueue another writer. The submitting pass owns the returned jobs.
+func (s *scheduler) submit(ctx context.Context, d dispatcher, items []candidate) []*job {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(items) == 0 || ctx.Err() != nil {
+		return nil
+	}
+	q := s.projects[d.p.ID]
+	if q == nil {
+		q = &projectQueue{limit: d.cfg.Scheduler.Project, seen: make(map[int64]bool)}
+		s.projects[d.p.ID] = q
+	}
+	var jobs []*job
+	for _, item := range items {
+		held, reserved := q.seen[item.issue.Number]
+		if reserved && !held {
+			continue
+		}
+		j := &job{candidate: item, ctx: ctx, d: d, done: make(chan struct{})}
+		jobs = append(jobs, j)
+		if held {
+			j.err = agent.ErrTerminationUnconfirmed
+			close(j.done)
+			continue
+		}
+		q.seen[item.issue.Number] = false
+		s.enqueue(q, j)
+	}
+	s.fill()
+	return jobs
+}
+
+func (s *scheduler) enqueue(q *projectQueue, j *job) {
+	if s.quarantined == s.limit || q.quarantined == q.limit {
+		j.err = agent.ErrTerminationUnconfirmed
+		s.finish(q, j)
+		return
+	}
+	if len(q.pending) == 0 && q.active < q.limit {
+		s.ready = append(s.ready, q)
+	}
+	q.pending = append(q.pending, j)
+}
+
+// Rotate runnable projects after each admission. Saturated projects
+// rejoin at the back when one of their workers returns.
+func (s *scheduler) fill() {
+	for s.active < s.limit && len(s.ready) > 0 {
+		q := s.ready[0]
+		s.ready[0] = nil
+		s.ready = s.ready[1:]
+		j := q.pending[0]
+		q.pending[0] = nil
+		q.pending = q.pending[1:]
+		s.active++
+		q.active++
+		if len(q.pending) > 0 && q.active < q.limit {
+			s.ready = append(s.ready, q)
+		}
+		go s.execute(q, j)
+	}
+}
+
+func (s *scheduler) execute(q *projectQueue, j *job) {
+	defer s.complete(q, j)
+	if j.err = j.ctx.Err(); j.err == nil {
+		j.result, j.err = j.d.process(j.ctx, j.candidate, j.attempt)
+	}
+}
+
+func (s *scheduler) complete(q *projectQueue, j *job) {
+	s.mu.Lock()
+	// Only the current run can lose a slot. A later observation may
+	// report the same stored block without launching any process.
+	if errors.Is(j.err, agent.ErrTerminationUnconfirmed) {
+		// Report a committed block normally. Keep any persistence error.
+		if j.result.Phase == "Blocked" {
+			j.err = nil
+		}
+		s.quarantine(q, j)
+		s.mu.Unlock()
+		return
+	}
+	if q.active == q.limit && len(q.pending) > 0 {
+		s.ready = append(s.ready, q)
+	}
+	s.active--
+	q.active--
+	if !errors.Is(j.err, errRetryObservation) {
+		s.finish(q, j)
+		s.fill()
+		s.mu.Unlock()
+		return
+	}
+
+	// Keep the task key, but let another project run throughout backoff.
+	// Re-enter through normal admission and reload the original snapshot
+	// before repeating any platform reads.
+	s.fill()
+	s.mu.Unlock()
+	s.retry(q, j)
+}
+
+func (s *scheduler) retry(q *projectQueue, j *job) {
+	delay := j.d.cfg.Execution.RetryInterval * time.Duration(1<<min(j.attempt, 4))
+	j.attempt++
+	select {
+	case <-j.ctx.Done():
+	case <-s.after(delay):
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if j.err = j.ctx.Err(); j.err != nil {
+		s.finish(q, j)
+		return
+	}
+	s.enqueue(q, j)
+	s.fill()
+}
+
+// No exit confirmation is available after a failed reap. Keep both
+// counters and the task reservation for the lifetime of this scheduler.
+// Fail queues that can never make progress instead of stranding callers.
+func (s *scheduler) quarantine(q *projectQueue, j *job) {
+	q.seen[j.issue.Number] = true
+	q.quarantined++
+	s.quarantined++
+	close(j.done)
+	for _, p := range s.projects {
+		if s.quarantined < s.limit && p.quarantined < p.limit {
+			continue
+		}
+		for _, pending := range p.pending {
+			pending.err = agent.ErrTerminationUnconfirmed
+			s.finish(p, pending)
+		}
+		p.pending = nil
+	}
+	s.ready = slices.DeleteFunc(s.ready, func(p *projectQueue) bool { return len(p.pending) == 0 })
+}
+
+func (s *scheduler) finish(q *projectQueue, j *job) {
+	delete(q.seen, j.issue.Number)
+	if len(q.seen) == 0 {
+		delete(s.projects, j.d.p.ID)
+	}
+	close(j.done)
+}
+
+func (s *scheduler) cancelPending(project int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q := s.projects[project]
+	if q == nil {
+		return
+	}
+	q.pending = slices.DeleteFunc(q.pending, func(j *job) bool {
+		if j.ctx.Err() == nil {
+			return false
+		}
+		j.err = j.ctx.Err()
+		s.finish(q, j)
+		return true
+	})
+	if len(q.pending) == 0 {
+		s.ready = slices.DeleteFunc(s.ready, func(p *projectQueue) bool { return p == q })
+	}
+}
+
+func (s *scheduler) schedule(ctx context.Context, d dispatcher, items []candidate) ([]Result, error) {
+	if s.limit < 1 || d.cfg.Scheduler.Project < 1 {
+		return nil, errors.New("scheduler limits must be positive")
+	}
+	return s.wait(ctx, d.p.ID, s.submit(ctx, d, items))
+}
+
+// Collect in discovery order and join every worker, including on cancellation.
+func (s *scheduler) wait(ctx context.Context, projectID int64, jobs []*job) ([]Result, error) {
+	var results []Result
+	var errs []error
+	cancelled := ctx.Done()
+	for _, j := range jobs {
+		select {
+		case <-j.done:
+		case <-cancelled:
+			s.cancelPending(projectID)
+			cancelled = nil
+			<-j.done
+		}
+		if j.err != nil {
+			errs = append(errs, j.err)
+		} else {
+			results = append(results, j.result)
+		}
+	}
+	if ctx.Err() != nil {
+		return results, ctx.Err()
+	}
+	return results, errors.Join(errs...)
+}

@@ -30,7 +30,7 @@ func TestTerminalObservation(t *testing.T) {
 			// no longer qualifies for new work.
 			src := d.source.(*offlineSource)
 			src.revoked = true
-			results, err := d.pass(ctx, 42)
+			results, err := d.run(ctx, 42, Resume{})
 			if err != nil || len(results) != 1 {
 				t.Fatal(err, results)
 			}
@@ -55,5 +55,19 @@ func TestTerminalObservation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestMergeAfterUnconfirmedTermination(t *testing.T) {
+	d, r, task := unreapedReview(t)
+	r.revision.Merged, r.revision.MergedByType = true, "User"
+	got := reviewPass(t, d, "Done")
+	for _, path := range []string{task.Workspace, task.RunWorkspace} {
+		if _, err := os.Stat(path); err != nil {
+			t.Error(err)
+		}
+	}
+	if !strings.Contains(got.Cleanup, "retained") || !strings.Contains(got.Cleanup, "termination") {
+		t.Fatal(got)
 	}
 }

@@ -38,7 +38,10 @@ func git(ctx context.Context, dir string, args ...string) (string, error) {
 // so case-insensitive aliases cannot bypass the check.
 func ExternalFile(checkout, path, resolved string) bool {
 	root, err := os.Stat(checkout)
-	if err != nil || !root.IsDir() || !singleLink(resolved) {
+	if err != nil || !root.IsDir() {
+		return false
+	}
+	if ok, err := singleLink(resolved); err != nil || !ok {
 		return false
 	}
 	for _, name := range []string{path, resolved} {
