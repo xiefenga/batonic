@@ -66,6 +66,8 @@ func (f fixtures) reader(t *testing.T) *Reader {
 		switch body {
 		case "timeout":
 			<-r.Context().Done()
+		case "missing":
+			http.Error(w, "test-secret", http.StatusNotFound)
 		case "limit":
 			http.Error(w, "test-secret", http.StatusTooManyRequests)
 		case "incomplete":
@@ -99,18 +101,20 @@ func TestPollIssues(t *testing.T) {
 
 func TestTriggerEvidence(t *testing.T) {
 	for name, tc := range map[string]struct{ key, from, to string }{
-		"additional owner":   {"issues/2", `[{"id":7`, `[{"id":8},{"id":7`},
-		"wrong owner":        {"issues/2", `"id":7`, `"id":8`},
-		"missing label":      {"issues/2", "ready", "other"},
-		"closed":             {"issues/2", "opened", "closed"},
-		"comment":            {"issues/2/notes", "true", "false"},
-		"ambiguous":          {"issues/2/notes", "@alex", "@alex and @bob"},
-		"guest assigner":     {"members/all/5", "30", "10"},
-		"guest labeler":      {"members/all/6", "20", "10"},
-		"blocked":            {"members/all/6", "active", "blocked"},
-		"wrong actor":        {"members/all/5", `"id":5`, `"id":6`},
-		"missing history":    {"issues/2/resource_label_events:2", "ready", "other"},
-		"conflicting replay": {"issues/2/resource_label_events:2", "add", "remove"},
+		"additional owner":      {"issues/2", `[{"id":7`, `[{"id":8},{"id":7`},
+		"wrong owner":           {"issues/2", `"id":7`, `"id":8`},
+		"missing label":         {"issues/2", "ready", "other"},
+		"closed":                {"issues/2", "opened", "closed"},
+		"comment":               {"issues/2/notes", "true", "false"},
+		"ambiguous":             {"issues/2/notes", "@alex", "@alex and @bob"},
+		"guest assigner":        {"members/all/5", "30", "10"},
+		"guest labeler":         {"members/all/6", "20", "10"},
+		"blocked":               {"members/all/6", "active", "blocked"},
+		"wrong actor":           {"members/all/5", `"id":5`, `"id":6`},
+		"missing history":       {"issues/2/resource_label_events:2", "ready", "other"},
+		"unrelated label first": {"issues/2/resource_label_events", "implement", "other"},
+		"unrelated label last":  {"issues/2/resource_label_events:2", "implement", "other"},
+		"conflicting replay":    {"issues/2/resource_label_events:2", "add", "remove"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := responses()
@@ -167,5 +171,35 @@ func TestLabelRemoval(t *testing.T) {
 	i, err := f.reader(t).RecheckIssue(t.Context(), 2, []string{"implement"})
 	if err != nil || i.Eligible || i.SkipReason == "" {
 		t.Fatalf("%+v %v", i, err)
+	}
+}
+
+func TestMissingMemberSkipsOnlyAffectedIssue(t *testing.T) {
+	for _, actor := range []string{"5", "6"} {
+		t.Run(actor, func(t *testing.T) {
+			f := responses()
+			f["members/all/"+actor] = "missing"
+			f["issues:2"] = strings.NewReplacer(`"id":42`, `"id":41`, `"iid":2`, `"iid":1`).Replace(f["issues"])
+			f["issues/1/notes"] = strings.ReplaceAll(f["issues/2/notes"], `"id":5`, `"id":8`)
+			f["issues/1/resource_label_events"] = strings.NewReplacer("42", "41", `"id":6`, `"id":8`).Replace(f["issues/2/resource_label_events"])
+			f["members/all/8"] = `{"id":8,"access_level":30,"state":"active"}`
+			issues, err := f.reader(t).PollIssues(t.Context(), []string{"implement"})
+			if err != nil || len(issues) != 2 || issues[0].Eligible || issues[0].SkipReason == "" || issues[0].Body != "" || !issues[1].Eligible || issues[1].Number != 1 {
+				t.Fatalf("%+v %v", issues, err)
+			}
+		})
+	}
+}
+
+func TestFatalPollReads(t *testing.T) {
+	for key, body := range map[string]string{"members/all/5": "limit", "members/all/6": "[", "issues/2/notes": "missing"} {
+		t.Run(key, func(t *testing.T) {
+			f := responses()
+			f[key] = body
+			issues, err := f.reader(t).PollIssues(t.Context(), []string{"implement"})
+			if err == nil || issues != nil {
+				t.Fatalf("%+v %v", issues, err)
+			}
+		})
 	}
 }

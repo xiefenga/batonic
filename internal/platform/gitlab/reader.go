@@ -33,6 +33,12 @@ func NewReader(b Binding, token string) (*Reader, error) {
 	return &Reader{binding: b, token: token, client: client}, nil
 }
 
+type readStatus int
+
+func (s readStatus) Error() string {
+	return fmt.Sprintf("GitLab read returned HTTP %d", int(s))
+}
+
 func (r *Reader) get(ctx context.Context, path string, out any) (http.Header, error) {
 	endpoint := fmt.Sprintf("%s/api/v4/projects/%d/%s", r.binding.Host, r.binding.ProjectID, path)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -49,7 +55,7 @@ func (r *Reader) get(ctx context.Context, path string, out any) (http.Header, er
 	}
 	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitLab read returned HTTP %d", res.StatusCode)
+		return nil, readStatus(res.StatusCode)
 	}
 	const limit = 16 << 20
 	data, err := io.ReadAll(io.LimitReader(res.Body, limit+1))

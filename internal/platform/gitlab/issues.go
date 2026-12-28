@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -121,6 +122,9 @@ func (r *Reader) check(ctx context.Context, row issueRow, labels []string) (Issu
 			Access int `json:"access_level"`
 		}
 		if _, err := r.get(ctx, fmt.Sprintf("members/all/%d", id), &member); err != nil {
+			if errors.Is(err, readStatus(http.StatusNotFound)) {
+				return skip("Cannot verify trigger actor membership.")
+			}
 			return Issue{}, err
 		}
 		// Planner, Reporter, Developer, Maintainer or Owner.
@@ -205,14 +209,14 @@ func applied(events []labelEvent, issueID int64, required map[string]event) bool
 		if v.ResourceID != issueID || v.ResourceType != "Issue" || name == "" || (v.Action != "add" && v.Action != "remove") {
 			return false
 		}
+		// A replay can change the label name, so record every event ID.
 		e, ok := required[name]
-		if !ok {
-			continue
-		}
 		if !e.observe(event{id: v.ID, actor: v.User.ID, at: v.Created, added: v.Action == "add", label: name}, seen) {
 			return false
 		}
-		required[name] = e
+		if ok {
+			required[name] = e
+		}
 	}
 	for _, e := range required {
 		if !e.added {
