@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [Requirements and acceptance criteria](requirements.md) · [Technical decisions and validation](decisions.md) · [Roadmap](roadmap.md) · [简体中文](zh/architecture.md)
 
-This document describes the target architecture for the first release. The configuration fields, file layout and event names guide implementation. [GitHub registration](registration.md) loads local settings and saves verified bindings. The daemon is planned.
+This document describes the target architecture for the first release. The configuration fields, file layout and event names guide implementation. [GitHub registration](registration.md) loads local settings and saves verified bindings. The [foreground daemon](polling.md#foreground-daemon) polls enabled projects.
 
 ## Runtime model
 
@@ -165,7 +165,7 @@ Apply general settings in order from **built-in defaults → global YAML → per
 
 **Prompts have exactly two sources, built-in templates and user-wide overrides.** For each role, use the matching file in the global `prompts/` directory if present, otherwise use the Markdown embedded in the binary. All projects share this choice. Project settings cannot supply prompt text, template paths or alternate directories. Batonic never scans projects for prompt files. Continuation prompts follow the same rules. Agents can follow existing project conventions in `AGENTS.md`, `CONTRIBUTING.md` and similar files. Issue and repository content cannot change Batonic launch arguments, credentials or permissions.
 
-The settings loader accepts the fields in the examples below. A missing project file inherits global values. The workspace defaults to `workspaces` and cleanup accepts `on_merge` or `never`. Both roles default to `codex-acp`. Each file must contain one YAML mapping. Project directories use positive numeric IDs. The loader tracks the source file of each setting. Foreground polling uses both concurrency limits. Periodic polling and log rotation remain planned.
+The settings loader accepts the fields in the examples below. A missing project file inherits global values. The workspace defaults to `workspaces` and cleanup accepts `on_merge` or `never`. Both roles default to `codex-acp`. Each file must contain one YAML mapping. Project directories use positive numeric IDs. The loader tracks the source file of each setting. Foreground polling uses both concurrency limits. The daemon uses the project polling interval. Log rotation remains planned.
 
 ### Draft global configuration
 

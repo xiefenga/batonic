@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [Requirements](requirements.md) · [Architecture](architecture.md) · [Decisions and validation](decisions.md) · [简体中文](zh/roadmap.md)
 
-**Current position — M0, M1, M3 and M4 complete.** M2 still needs [#23](https://github.com/xiefenga/batonic/issues/23). M5 is in progress. M6 has local status reporting and in-process scheduling. M7–M8 are planned. Standalone [integration experiments](decisions.md) inform the design. A milestone passes when Batonic itself meets its exit criteria.
+**Current position — M0, M1, M3 and M4 complete.** M2 still needs [#23](https://github.com/xiefenga/batonic/issues/23). M5 is in progress. M6 has local status reporting, in-process scheduling and a foreground daemon. M7–M8 are planned. Standalone [integration experiments](decisions.md) inform the design. A milestone passes when Batonic itself meets its exit criteria.
 
 M1 and M2 can proceed in parallel after M0. M3 uses both implementations. Its sandbox results do not establish M2 branch protection or organization approval. Run the first GitHub workflow in the foreground for one project. Add GitLab before scaling to a global daemon. Cover macOS, Windows and Linux throughout development.
 
@@ -84,11 +84,11 @@ M0-1 is independent. M0-3 and M0-4 follow M0-2. M0-5 follows M0-4.
 
 - [x] [#83](https://github.com/xiefenga/batonic/issues/83) · Inspect local task and run snapshots with `batonic status`.
 - [x] [#95](https://github.com/xiefenga/batonic/issues/95) · Foreground polling uses the in-process scheduler. It serializes each task and fairly schedules GitHub and GitLab runs within global and project limits. Verified [offline](polling.md).
+- [x] [#98](https://github.com/xiefenga/batonic/issues/98) · One [foreground daemon](polling.md#foreground-daemon) per user polls opted-in projects independently and joins workers on shutdown. Tested offline.
+- [ ] Implement daemon file logging and rotation.
+- [ ] Provide user-only local IPC, live project controls, task inspection, status and shutdown over IPC. Use Unix domain sockets on macOS and Linux and named pipes on Windows.
 
-- [ ] Run one multi-project foreground daemon per user. Load registered projects, poll independently and implement logging and rotation.
-- [ ] Provide user-only local IPC, project enablement, task inspection, status and graceful shutdown. Use Unix domain sockets on macOS and Linux and named pipes on Windows.
-
-**Exit** — Validate in the foreground daemon. With limits of four global and two per project, verify both caps across three mixed-platform projects. Waiting releases slots and a failed project leaves others running.
+**Exit** — Live and native cross-platform daemon validation remains open. With limits of four global and two per project, verify both caps across three mixed-platform projects. Waiting releases slots and a failed project leaves others running.
 
 ## M7 · Reliability and recovery
 

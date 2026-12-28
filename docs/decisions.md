@@ -27,7 +27,7 @@ These choices guide the [M0 work](roadmap.md). The CLI uses Cobra. Batonic is li
 | Build and test | Use native Go commands and `testing`. Avoid extra task runners and test frameworks. Introduce GoReleaser in M8. |
 | Maintenance | Use Dependabot for Go modules and GitHub Actions. Pin actions to full commit SHAs. |
 
-The foreground CLI defaults to INFO. Callers can enable DEBUG when constructing the handler. Events are `cli.execute` (DEBUG), `cli.invalid_arguments` and `cli.output_failed` (ERROR). Allowed fields are time, level, fixed event names, a fixed usage hint and unsigned integer IDs (`project_id`, `task_id`, `run_id`). The CLI omits raw arguments and error text and writes no log files.
+The foreground CLI defaults to INFO. Callers can enable DEBUG when constructing the handler. Events are `cli.execute` (DEBUG), `cli.invalid_arguments` and `cli.output_failed` (ERROR). The foreground daemon reports `daemon.poll_failed` (ERROR), `daemon.task_blocked` and `daemon.gitlab_http` (WARN) with the project ID. Allowed fields are time, level, fixed event names, a fixed usage hint and unsigned integer IDs (`project_id`, `task_id`, `run_id`). The CLI omits raw arguments and error text and writes no log files.
 
 ### M0 checks
 

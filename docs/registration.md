@@ -4,6 +4,8 @@
 
 Registration checks your checkout, verifies two GitHub Apps and saves a local binding. It does not start polling, run an agent or merge anything. Register only repositories you trust. Future automation can execute project instructions on your computer.
 
+New GitHub and GitLab registrations are disabled for [daemon polling](polling.md#foreground-daemon). Re-registration and token rotation preserve your choice. Stop the daemon before rotating credentials so active runs can finish using the current bindings.
+
 ## Before you start
 
 - Install Git, `gh` and the configured ACP commands on your PATH. Both roles default to `codex-acp`. The CLI checks that executables exist without starting them.

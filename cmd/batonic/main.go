@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"syscall"
 
 	"github.com/xiefenga/batonic/internal/cli"
 	"github.com/xiefenga/batonic/internal/platform/github"
@@ -14,7 +15,7 @@ import (
 var version = "dev"
 
 func run(args []string, out, errOut io.Writer) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := cli.Execute(ctx, args, version, out, errOut); err != nil {
 		return 2

@@ -46,18 +46,7 @@ func TestSchedulerMixedProjects(t *testing.T) {
 	a.cfg.Scheduler.Global, a.cfg.Scheduler.Project = 4, 2
 	a.source = queueSource{&offlineSource{target: "main", baseline: strings.Repeat("a", 40)}}
 	c := anotherProject(t, a)
-	lab := store.GitLabProject{Path: t.TempDir(), Version: "test", ProjectID: 41, OwnerID: 1, AuthorName: "Alex", AuthorEmail: "alex@example.org",
-		Project:  gitlab.Project{Host: "https://gitlab.example.org", Repository: "team/sub/demo", Owner: "alex"},
-		Coder:    gitlab.Bot{ID: 2, Username: "project_41_bot_2", Name: "alex Batonic Coder", Email: "bot2@example.org"},
-		Reviewer: gitlab.Bot{ID: 3, Username: "project_41_bot_3", Name: "alex Batonic Reviewer", Email: "bot3@example.org"}}
-	var err error
-	lab.ID, err = a.db.RegisterGitLab(ctx, lab, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	b := a
-	b.lab = &gitLabSource{project: lab, db: a.db}
-	b.p = project{ID: lab.ID, RepositoryID: lab.ProjectID, Host: lab.Host, Repository: lab.Repository, CoderID: lab.Coder.ID, ReviewerID: lab.Reviewer.ID}
+	b := schedulerLabProject(t, a)
 	type launch struct {
 		project, issue int64
 		release        chan struct{}
@@ -447,4 +436,23 @@ func TestSchedulerReplayedBlock(t *testing.T) {
 	if err != nil || len(results) != 2 || results[0].Issue != 42 || results[0].Reason != terminationUnconfirmed || results[1].Issue != 43 || started != 43 {
 		t.Fatal(results, started, err)
 	}
+}
+
+func schedulerLabProject(t *testing.T, a dispatcher) dispatcher {
+	t.Helper()
+	ctx := t.Context()
+	lab := store.GitLabProject{Path: t.TempDir(), Version: "test", ProjectID: 41, OwnerID: 1, AuthorName: "Alex", AuthorEmail: "alex@example.org",
+		Project:  gitlab.Project{Host: "https://gitlab.example.org", Repository: "team/sub/demo", Owner: "alex"},
+		Coder:    gitlab.Bot{ID: 2, Username: "project_41_bot_2", Name: "alex Batonic Coder", Email: "bot2@example.org"},
+		Reviewer: gitlab.Bot{ID: 3, Username: "project_41_bot_3", Name: "alex Batonic Reviewer", Email: "bot3@example.org"}}
+	var err error
+	lab.ID, err = a.db.RegisterGitLab(ctx, lab, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := a
+	b.lab = &gitLabSource{project: lab, db: a.db}
+	b.p = project{ID: lab.ID, RepositoryID: lab.ProjectID, Host: lab.Host, Repository: lab.Repository, CoderID: lab.Coder.ID, ReviewerID: lab.Reviewer.ID}
+	b.p.Path = lab.Path
+	return b
 }

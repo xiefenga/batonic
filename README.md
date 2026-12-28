@@ -2,7 +2,7 @@
 
 Batonic is a local, event-driven orchestrator for coding agents. It follows a GitHub or GitLab issue from implementation through independent review and repairs. A human decides when to merge.
 
-**Current status · GitHub and GitLab foreground workflows.** [Register a trusted checkout](docs/registration.md), then [run one foreground poll](docs/polling.md) with `batonic project poll ./checkout --issue 42`. Repeat the command to review the current revision, observe CI and repair failures. Each pass can run local tools, publish reviews and push code. Background scheduling is still planned. [GitLab registration and credential rotation](docs/registration.md#register-a-gitlab-project) are available. GitLab polling passed a [private sandbox run without CI](docs/gitlab-validation.md). [Live CI validation](https://github.com/xiefenga/batonic/issues/72) is pending. The [roadmap](docs/roadmap.md) tracks the work ahead.
+**Current status · GitHub and GitLab foreground workflows.** [Register a trusted checkout](docs/registration.md), then [run one foreground poll](docs/polling.md) with `batonic project poll ./checkout --issue 42`. Repeat the command to review the current revision, observe CI and repair failures. Each pass can run local tools, publish reviews and push code. For repeated passes, opt in with `batonic project enable ./checkout` and start the [foreground daemon](docs/polling.md#foreground-daemon) with `batonic daemon`. [GitLab registration and credential rotation](docs/registration.md#register-a-gitlab-project) are available. GitLab polling passed a [private sandbox run without CI](docs/gitlab-validation.md). [Live CI validation](https://github.com/xiefenga/batonic/issues/72) is pending. The [roadmap](docs/roadmap.md) tracks the work ahead.
 
 Run `batonic status` from any directory to [inspect local progress](docs/polling.md#check-local-progress) while a poll runs. Use `batonic status --all` for finished tasks or `batonic status --issue 42` for matching workspaces and native session IDs across projects. The snapshot requires no credentials and does not check process liveness.
 
@@ -67,7 +67,7 @@ In a [private GitHub sandbox](docs/decisions.md#private-sandbox-experiment), PR 
 
 ## Local operation and trust
 
-One Go binary will provide a CLI and a per-user daemon for macOS, Windows and Linux. The daemon manages multiple projects with SQLite and launches local Agent Client Protocol (ACP) servers. The first validation cohort is Codex, Claude Code, Pi and Antigravity. Users supply Git, the relevant platform CLI, agents and credentials.
+One Go binary provides a CLI and a per-user daemon for macOS, Windows and Linux. The daemon manages multiple projects with SQLite and launches local Agent Client Protocol (ACP) servers. The first validation cohort is Codex, Claude Code, Pi and Antigravity. Users supply Git, the relevant platform CLI, agents and credentials.
 
 Settings live under `~/.batonic/` by default. Managed repositories need no Batonic files. Only user-wide overrides can replace built-in prompts.
 

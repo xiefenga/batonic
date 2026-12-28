@@ -1,0 +1,70 @@
+package cli
+
+import (
+	"fmt"
+	"log/slog"
+
+	"github.com/spf13/cobra"
+	"github.com/xiefenga/batonic/internal/config"
+	"github.com/xiefenga/batonic/internal/daemon"
+	"github.com/xiefenga/batonic/internal/store"
+)
+
+func withPollingStore(cmd *cobra.Command, run func(*store.Store, string) error) error {
+	f, err := daemon.Acquire()
+	if err != nil {
+		return registrationFailure("Stop the foreground daemon or poll first, and check account lock permissions.")
+	}
+	defer func() { _ = f.Close() }()
+	ctx := cmd.Context()
+	home, err := config.Home()
+	if err != nil {
+		return registrationFailure("Set BATONIC_HOME to an absolute directory.")
+	}
+	db, err := store.Open(ctx, home)
+	if err != nil {
+		return registrationFailure("Check the Batonic home and database version.")
+	}
+	defer func() { _ = db.Close() }()
+	return run(db, home)
+}
+
+func daemonCommand() *cobra.Command {
+	cmd := &cobra.Command{Use: "daemon", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		return withPollingStore(cmd, func(db *store.Store, home string) error {
+			ctx := cmd.Context()
+			if _, err := fmt.Fprintln(cmd.ErrOrStderr(), "Check target protections separately. Human-only merging is unverified. GitLab HTTP exposes tokens and code in cleartext."); err != nil {
+				return err
+			}
+			if err := daemon.Serve(ctx, db, home, diagnostics(cmd.ErrOrStderr(), slog.LevelInfo), preparePoll); err != nil && ctx.Err() == nil {
+				return registrationFailure("Check global settings and registrations. Enable at least one trusted project with 'batonic project enable <path>'.")
+			}
+			return nil
+		})
+	}}
+	cmd.SetHelpTemplate("Usage:\n  batonic daemon\n\nPoll enabled projects in the foreground. Press Ctrl+C to stop.\n")
+	return cmd
+}
+
+func enableCommand(enabled bool) *cobra.Command {
+	action := "disable"
+	if enabled {
+		action = "enable"
+	}
+	cmd := &cobra.Command{Use: action + " <path>", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		return withPollingStore(cmd, func(db *store.Store, _ string) error {
+			ctx := cmd.Context()
+			root, _, err := checkoutRoot(ctx, args[0])
+			if err != nil {
+				return err
+			}
+			if err := db.SetEnabled(ctx, root, enabled); err != nil {
+				return registrationFailure("Specify a trusted registered checkout and check database permissions.")
+			}
+			_, err = fmt.Fprintln(cmd.OutOrStdout(), "Daemon polling "+action+"d.")
+			return err
+		})
+	}}
+	cmd.SetHelpTemplate("Usage:\n  batonic project " + action + " <path>\n\nStop polling before changing a trusted registered project.\n")
+	return cmd
+}

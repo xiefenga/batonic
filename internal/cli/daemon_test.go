@@ -1,0 +1,122 @@
+package cli
+
+import (
+	"context"
+	"flag"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/xiefenga/batonic/internal/store"
+)
+
+type failureNotice chan string
+
+func (n failureNotice) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), "daemon.poll_failed") {
+		select {
+		case n <- string(p):
+		default:
+		}
+	}
+	return len(p), nil
+}
+
+func TestDaemonCommands(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("BATONIC_HOME", home)
+	dir := testCheckout(t)
+	run := func(ok bool, args ...string) {
+		t.Helper()
+		var diag strings.Builder
+		err := Execute(t.Context(), args, "test", io.Discard, &diag)
+		if (err == nil) != ok {
+			t.Fatalf("%v: %v %s", args, err, diag.String())
+		}
+	}
+	run(true, "daemon", "--help")
+	run(false, "daemon", "extra")
+	run(false, "project", "enable")
+	run(false, "project", "enable", dir)
+	root, _, err := checkoutRoot(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(ctx, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	// Deliberately mismatched origin keeps this test entirely offline.
+	p := store.Project{Path: root, Host: "github.com", Repository: "alex/other", RepositoryID: 1, OwnerID: 2, OwnerLogin: "alex", AuthorName: "Alex Tester", AuthorEmail: "alex@example.test",
+		Coder:    store.App{AppID: 3, BotID: 4, InstallationID: 5, Slug: "coder", BotLogin: "coder[bot]", KeyRef: "github.com/2/3/Coder"},
+		Reviewer: store.App{AppID: 6, BotID: 7, InstallationID: 8, Slug: "reviewer", BotLogin: "reviewer[bot]", KeyRef: "github.com/2/6/Reviewer"}}
+	if _, err = db.Register(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	run(false, "daemon")
+	run(true, "project", "enable", dir)
+	notice := make(failureNotice, 1)
+	done := make(chan error, 1)
+	go func() { done <- Execute(ctx, []string{"daemon"}, "test", io.Discard, notice) }()
+	defer func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("shutdown stalled")
+		}
+		run(true, "project", "disable", dir)
+		run(false, "daemon")
+	}()
+	select {
+	case msg := <-notice:
+		if strings.Contains(msg, root) || !strings.Contains(msg, "project_id=1") {
+			t.Fatal(msg)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("no project diagnostic")
+	}
+	run(false, "daemon")
+	run(false, "project", "disable", dir)
+	run(false, "project", "enable", dir)
+	run(false, "project", "poll", dir)
+	run(true, "status")
+	// Keep the database fixed but change both possible user home variables.
+	for _, args := range [][]string{{"project", "poll", dir}, {"daemon"}} {
+		other := t.TempDir()
+		child := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestPollingContender$", "--", "polling-contender"}, args...)...)
+		child.Env = append(os.Environ(), "HOME="+other, "USERPROFILE="+other, "TMPDIR="+other, "TEMP="+other, "TMP="+other)
+		if output, err := child.CombinedOutput(); err != nil {
+			t.Errorf("%s contender: %v: %s", args[0], err, output)
+		}
+	}
+	if paths, err := db.Enabled(ctx); err != nil || paths[1] != root {
+		t.Fatal(paths, err)
+	}
+}
+
+// TestPollingContender runs in a separate process while the parent daemon
+// holds the account lock. Require rejection before any checkout validation.
+func TestPollingContender(t *testing.T) {
+	if flag.Arg(0) != "polling-contender" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	var diag strings.Builder
+	err := Execute(ctx, flag.Args()[1:], "test", io.Discard, &diag)
+	if err == nil || !strings.Contains(diag.String(), "Stop the foreground daemon or poll first") {
+		t.Fatalf("expected lock contention, got %v (%s)", err, diag.String())
+	}
+}

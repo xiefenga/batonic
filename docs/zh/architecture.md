@@ -2,7 +2,7 @@
 
 [项目首页](../../README.md) · [需求与验收标准](requirements.md) · [技术选型与验证](decisions.md) · [开发路线图](roadmap.md) · [English](../architecture.md)
 
-本文描述首版目标架构。下文的配置字段、文件布局和事件名用于指导实现，[GitHub 项目注册](registration.md)已能加载本机设置并保存核验后的绑定。Daemon 尚未实现。
+本文描述首版目标架构。下文的配置字段、文件布局和事件名用于指导实现，[GitHub 项目注册](registration.md)已能加载本机设置并保存核验后的绑定。[前台 Daemon](polling.md#前台-daemon) 轮询已启用项目。
 
 ## 运行模型
 
@@ -165,7 +165,7 @@ stateDiagram-v2
 
 **Prompt 只有内置和用户全局两层。** 按角色从全局 `prompts/` 读取同名文件，缺省使用二进制内置 Markdown。所有项目共享这一选择。项目配置不接受 Prompt 正文、模板路径或替代目录，不扫描项目 Prompt 文件。继续执行的提示也遵循同一边界。Agent 可按项目已有的 `AGENTS.md`、`CONTRIBUTING.md` 等约定工作。Issue 和仓库文本不能改变 Batonic 的启动参数、凭据或权限。
 
-配置加载器支持下方示例中的字段。无项目文件时沿用全局设置。默认工作区为 `workspaces`，清理策略可选 `on_merge` 或 `never`。未配置时，两个角色均使用 `codex-acp`。全局和项目文件均须为单个 YAML 映射。项目目录名使用正整数 ID。加载器记录每项设置的来源文件。前台轮询已使用两级并发限制。定时轮询与日志轮转仍待接入。
+配置加载器支持下方示例中的字段。无项目文件时沿用全局设置。默认工作区为 `workspaces`，清理策略可选 `on_merge` 或 `never`。未配置时，两个角色均使用 `codex-acp`。全局和项目文件均须为单个 YAML 映射。项目目录名使用正整数 ID。加载器记录每项设置的来源文件。前台轮询已使用两级并发限制。Daemon 按项目配置的间隔轮询。日志轮转仍待接入。
 
 ### 全局配置草案
 
