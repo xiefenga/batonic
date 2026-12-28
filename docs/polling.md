@@ -1,8 +1,8 @@
-# Run one GitHub or GitLab workflow pass
+# Poll GitHub and GitLab projects
 
 [Registration](registration.md) · [Roadmap](roadmap.md) · [简体中文](zh/polling.md)
 
-Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. The task migration preserves registrations but older builds cannot open schema version 8.
+Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. Older builds cannot open schema version 9.
 
 ```sh
 batonic project poll ./checkout --issue 42
@@ -10,18 +10,33 @@ batonic project poll ./checkout --issue 42
 
 Omit `--issue 42` to check tracked PRs or MRs and scan open issues once. Registration alone never enables polling. The foreground process prints task states and skip reasons in discovery order, then exits. A blocked task returns a nonzero status.
 
+## Foreground daemon
+
+New and upgraded registrations start disabled. After verifying each trusted checkout, enable the ones you want to poll. Start the daemon with at least one enabled project.
+
+```sh
+batonic project enable ./checkout
+batonic daemon
+```
+
+Batonic snapshots enabled roots and the global limit at startup. Each project checks its registration, Git identity, remotes and settings before each pass. The first pass starts immediately. After it finishes, the project waits for `scheduler.poll_interval` (default `30s`, overridable per project). Failures double the delay up to 16 times the interval. A successful pass resets it. Other projects continue independently.
+
+Press Ctrl+C to cancel work and wait for workers to exit. On macOS and Linux you can also send SIGTERM. Stop polling before running `batonic project disable ./checkout`, enabling another project, changing global limits or using an explicit poll or resume. A per-user OS lock on `~/.batonic.lock` rejects competing commands even across different `BATONIC_HOME` directories. Leave the file in place. The OS releases the lock on exit. Explicit polls work on disabled projects and leave the preference unchanged.
+
+Use `batonic status` during polling. Diagnostics go to stderr. For `daemon.poll_failed`, check the reported project ID, settings, checkout, credentials and network. For `daemon.task_blocked`, inspect task status before retrying. The daemon runs in the foreground only. Service registration, local IPC, rotating logs and crash recovery remain pending.
+
 ## Foreground concurrency limits
 
-One command polls one project. Initial coding, independent review, repairs and explicit resumes share execution slots within the process. The global `scheduler.max_concurrent_runs` defaults to 4. The `scheduler.max_concurrent_runs_per_project` setting defaults to 2 and allows a project override. The lower limit applies to a single project. Separate CLI processes count slots independently.
+The daemon shares one scheduler across enabled projects. Initial coding, independent review, repairs and explicit resumes share execution slots within the process. The global `scheduler.max_concurrent_runs` defaults to 4. The `scheduler.max_concurrent_runs_per_project` setting defaults to 2 and allows a project override. The lower limit applies to a single project.
 
 A shared scheduler rotates among runnable projects and deduplicates work by project and issue number. Each pass launches at most one agent per issue. Waiting for CI or a human merge releases the slot until a later poll. During retry delays the task stays reserved and other work can use the slot. On readmission, Batonic rechecks the task and revision.
 
 Cancellation removes queued work and holds active slots through agent shutdown. If Batonic cannot confirm that the process tree exited, it records `termination_unconfirmed` and disables resume for that run. The scheduler retains the task and slot for its lifetime. If no slot can become available, queued work returns an error. A later poll reports the saved block without reserving another slot. If a human merges the PR or MR, Batonic records the merge and keeps both worktrees because process exit remains unconfirmed.
 
-Run this offline check from the source root to exercise three mixed GitHub and GitLab projects. The multi-project foreground daemon, persistent enablement, IPC, log rotation and crash recovery remain planned.
+Run these offline checks from the source root to exercise the scheduler and daemon loop across three mixed GitHub and GitLab projects.
 
 ```sh
-go test -race ./internal/daemon -run '^TestScheduler' -count=1
+go test -race ./internal/daemon -run '^Test(Scheduler|Foreground)' -count=1
 ```
 
 ## GitLab foreground polling
@@ -127,7 +142,7 @@ A session is saved before the first prompt. Implementation continuation is limit
 
 ## Review and repair
 
-Repeat the poll command for each step. Each pass starts at most one agent run per issue. The Reviewer uses a separate detached worktree. On GitHub it uses its own App. Only the registered Reviewer's effective formal review for the exact head counts. A dismissed review blocks progress. Open threads are reported separately. Batonic never resolves them automatically.
+For manual polling, repeat the command for each step. Each pass starts at most one agent run per issue. The Reviewer uses a separate detached worktree. On GitHub it uses its own App. Only the registered Reviewer's effective formal review for the exact head counts. A dismissed review blocks progress. Open threads are reported separately. Batonic never resolves them automatically.
 
 CI and review are observed concurrently. On GitHub the default `ci.mode: auto` requires two observations without signals or active workflows separated by at least 30 seconds or half the CI timeout, whichever is shorter. An external service could still start later. Choose `required` to require success or `disabled` to skip CI observation. Job and step names help distinguish failed tests and builds from runner failures. Unknown failures need human attention. A new revision resets CI and invalidates previous approval.
 

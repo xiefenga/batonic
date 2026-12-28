@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/xiefenga/batonic/internal/platform/gitlab"
 	"github.com/xiefenga/batonic/internal/store"
@@ -253,6 +254,11 @@ func TestPollSelectsRegisteredGitLab(t *testing.T) {
 	t.Cleanup(keyring.MockRestore)
 	ctx, home, dir := t.Context(), t.TempDir(), testCheckout(t)
 	t.Setenv("BATONIC_HOME", home)
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	pollCtx, stop := context.WithTimeout(ctx, 10*time.Second)
+	defer stop()
+	var scanned atomic.Bool
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -275,6 +281,10 @@ func TestPollSelectsRegisteredGitLab(t *testing.T) {
 			}
 		case "/api/v4/personal_access_tokens/self":
 			body = `{"user_id":2,"active":true,"scopes":["api","write_repository"]}`
+		case "/api/v4/projects/41/issues":
+			scanned.Store(true)
+			stop()
+			body = "[]"
 		case "/api/v4/projects/41/issues/42":
 			body = `{"id":100,"iid":42,"project_id":41,"state":"closed"}`
 		default:
@@ -318,6 +328,12 @@ func TestPollSelectsRegisteredGitLab(t *testing.T) {
 	args := []string{"project", "poll", dir, "--issue", "42"}
 	if err := Execute(ctx, args, "test", &out, &diag); err != nil || !strings.Contains(out.String(), "#42 Skipped") || !strings.Contains(diag.String(), "cleartext") {
 		t.Fatal(err, out.String(), diag.String())
+	}
+	if err := Execute(ctx, []string{"project", "enable", dir}, "test", &out, &diag); err != nil {
+		t.Fatal(err)
+	}
+	if err := Execute(pollCtx, []string{"daemon"}, "test", &out, &diag); err != nil || !scanned.Load() {
+		t.Fatal(err, diag.String())
 	}
 	calls.Store(0)
 	testGit(t, dir, "remote", "set-url", "--push", "origin", server.URL+"/team/other.git")

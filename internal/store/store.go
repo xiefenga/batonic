@@ -63,7 +63,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 8
+const currentSchemaVersion = 9
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
@@ -143,6 +143,14 @@ PRAGMA user_version=1;`)
 	case 7:
 		if _, err := tx.ExecContext(ctx, foregroundSchema); err != nil {
 			return fmt.Errorf("migrate foreground tasks: %w", err)
+		}
+		fallthrough
+	case 8:
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS enabled_projects (
+ project_id INTEGER PRIMARY KEY REFERENCES projects(id)
+) STRICT;
+PRAGMA user_version=9;`); err != nil {
+			return fmt.Errorf("migrate project enablement: %w", err)
 		}
 	case currentSchemaVersion:
 	default:

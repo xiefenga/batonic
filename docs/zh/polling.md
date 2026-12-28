@@ -1,8 +1,8 @@
-# 运行一次 GitHub 或 GitLab 工作流
+# 轮询 GitHub 和 GitLab 项目
 
 [项目注册](registration.md) · [路线图](roadmap.md) · [English](../polling.md)
 
-仅对已注册的可信工作目录运行此命令。它能以代理的权限执行本地工具、推送分支、创建 PR 或 MR、提交评审和推送返修。工作树不提供操作系统级沙箱。请单独核实目标分支保护及仅允许人类合并的限制。升级前请备份已有数据库。任务迁移会保留注册信息，旧版程序无法打开版本 8 的数据库。
+仅对已注册的可信工作目录运行此命令。它能以代理的权限执行本地工具、推送分支、创建 PR 或 MR、提交评审和推送返修。工作树不提供操作系统级沙箱。请单独核实目标分支保护及仅允许人类合并的限制。升级前请备份已有数据库。迁移保留注册信息和任务。旧版程序无法打开版本 9 的数据库。
 
 ```sh
 batonic project poll ./checkout --issue 42
@@ -10,18 +10,33 @@ batonic project poll ./checkout --issue 42
 
 省略 `--issue 42` 可检查跟踪中的 PR 或 MR 并扫描所有打开的 Issue。注册本身不会启用轮询。前台进程按发现顺序输出任务状态和跳过原因后退出。任务受阻时返回非零退出码。
 
+## 前台 Daemon
+
+新注册项目和从旧版本升级的项目默认都不启用。逐一核实可信工作目录后，启用需要轮询的项目。启动 Daemon 至少需要一个已启用项目。
+
+```sh
+batonic project enable ./checkout
+batonic daemon
+```
+
+Batonic 启动时读取已启用项目的根目录和全局并发上限。每个项目每轮都会检查注册绑定、Git 身份、远端和配置。第一轮立即开始，每轮结束后等待 `scheduler.poll_interval`（默认 `30s`，可按项目覆盖）。失败后等待时间逐次翻倍，最多为轮询间隔的 16 倍，成功后恢复。其他项目独立运行。
+
+按 Ctrl+C 取消工作并等待所有执行进程退出。macOS 和 Linux 也可发送 SIGTERM。请先停止轮询，再运行 `batonic project disable ./checkout`、启用其他项目、更改全局并发上限或手动轮询和恢复任务。即使使用不同的 `BATONIC_HOME`，每用户的 `~/.batonic.lock` 系统文件锁也会拒绝冲突的命令。请保留该文件，进程退出时系统会释放锁。手动轮询可用于未启用的项目，不改变启用状态。
+
+轮询期间可运行 `batonic status`。诊断信息写入标准错误。出现 `daemon.poll_failed` 时，按项目 ID 检查配置、工作目录、凭据和网络。出现 `daemon.task_blocked` 时，先查看任务状态再重试。Daemon 仅在前台运行。系统服务注册、本机 IPC、日志轮转和崩溃恢复仍待实现。
+
 ## 前台并发限制
 
-一次命令只轮询一个项目。初次编码、独立评审、返修和显式恢复共用进程内的并发名额。全局设置 `scheduler.max_concurrent_runs` 默认为 4，`scheduler.max_concurrent_runs_per_project` 默认为 2，后者支持项目覆盖。单项目受两者中较小的值限制。不同 CLI 进程各自计数。
+Daemon 为所有已启用项目共用一个调度器。初次编码、独立评审、返修和显式恢复共用进程内的并发名额。全局设置 `scheduler.max_concurrent_runs` 默认为 4，`scheduler.max_concurrent_runs_per_project` 默认为 2，后者支持项目覆盖。单项目受两者中较小的值限制。
 
 同一调度器按轮转顺序为可运行的项目分配名额，按项目和 Issue 编号去重。每轮每个 Issue 最多运行一次代理。等待 CI 或人工合并时释放名额，后续轮询再检查。等待重试期间保留任务，其他任务可以使用释放的名额。重新调度时，Batonic 会复核任务和版本。
 
 取消时移除排队任务，运行中的代理完成清理后才释放名额。如果无法确认进程树已退出，Batonic 会记录 `termination_unconfirmed` 并禁止恢复该次运行。调度器在其生命周期内保留该任务和名额。如果已无可能释放的名额，排队任务会返回错误。后续轮询会报告已记录的阻塞原因，不再为其保留名额。如果人类合并了 PR 或 MR，Batonic 会记录合并结果。由于仍无法确认进程已退出，编码和评审工作树都会保留。
 
-可在源码根目录运行以下离线测试，验证三个 GitHub 和 GitLab 混合项目的调度。多项目前台 Daemon、持久启用、IPC、日志轮转和崩溃恢复仍待实现。
+可在源码根目录运行以下离线测试，验证三个 GitHub 和 GitLab 混合项目的调度和 Daemon 轮询循环。
 
 ```sh
-go test -race ./internal/daemon -run '^TestScheduler' -count=1
+go test -race ./internal/daemon -run '^Test(Scheduler|Foreground)' -count=1
 ```
 
 ## GitLab 前台轮询
@@ -127,7 +142,7 @@ Target branch: release/1.5
 
 ## 评审与返修
 
-每一步都需再次运行轮询命令。每次轮询对每条 Issue 最多启动一次代理运行。Reviewer 使用独立的分离工作树。在 GitHub 上使用自己的 App。只采信已注册 Reviewer 对当前精确头提交的有效正式评审。评审被撤销时会阻塞任务。未解决的讨论单独展示，Batonic 不会自动解决这些讨论。
+手动轮询时，每一步都需再次运行轮询命令。每次轮询对每条 Issue 最多启动一次代理运行。Reviewer 使用独立的分离工作树。在 GitHub 上使用自己的 App。只采信已注册 Reviewer 对当前精确头提交的有效正式评审。评审被撤销时会阻塞任务。未解决的讨论单独展示，Batonic 不会自动解决这些讨论。
 
 CI 和评审并发查询。在 GitHub 上，默认的 `ci.mode: auto` 需要两次观测均无信号且无启用的工作流，最短间隔为 30 秒与 CI 超时时间一半中的较小值。外部服务仍可能更晚启动。选择 `required` 可要求 CI 成功，选择 `disabled` 则跳过 CI 查询。通过作业和步骤名称辅助区分测试、构建失败与运行器故障。无法判断的失败需要人工处理。新提交会重置 CI 并使此前批准失效。
 

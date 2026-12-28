@@ -25,7 +25,7 @@ func diagnostics(w io.Writer, level slog.Level) *slog.Logger {
 				}
 			case slog.MessageKey:
 				switch a.Value.String() {
-				case "cli.execute", "cli.output_failed", "cli.invalid_arguments":
+				case "daemon.poll_failed", "daemon.task_blocked", "daemon.gitlab_http", "cli.execute", "cli.output_failed", "cli.invalid_arguments":
 					return slog.String("event", a.Value.String())
 				}
 			case "hint":

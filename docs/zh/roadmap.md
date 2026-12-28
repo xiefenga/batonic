@@ -2,7 +2,7 @@
 
 [项目首页](../../README.md) · [需求与验收标准](requirements.md) · [架构设计](architecture.md) · [技术选型与验证](decisions.md) · [English](../roadmap.md)
 
-**M0、M1、M3 和 M4 已完成。** M2 仍有 [#23](https://github.com/xiefenga/batonic/issues/23) 待验收，M5 正在开发，M6 已实现本机状态查询和进程内调度，M7–M8 待开发。独立[技术实验](decisions.md)为设计提供依据。每个阶段都要用 Batonic 自身完成相应验收。
+**M0、M1、M3 和 M4 已完成。** M2 仍有 [#23](https://github.com/xiefenga/batonic/issues/23) 待验收，M5 正在开发，M6 已实现本机状态查询、进程内调度和前台 Daemon，M7–M8 待开发。独立[技术实验](decisions.md)为设计提供依据。每个阶段都要用 Batonic 自身完成相应验收。
 
 M0 后可并行推进 M1 和 M2，M3 使用两者的实现，其沙箱结果不能证明 M2 的分支保护或组织审批生效。先以前台单项目方式跑通 GitHub，再接入 GitLab，随后扩展为全局 Daemon。开发全过程覆盖 macOS、Windows 和 Linux。
 
@@ -84,11 +84,11 @@ M0-1 可独立推进。M0-3 和 M0-4 依赖 M0-2，M0-5 依赖 M0-4。
 
 - [x] [#83](https://github.com/xiefenga/batonic/issues/83) · 通过 `batonic status` 查看本机任务和运行快照。
 - [x] [#95](https://github.com/xiefenga/batonic/issues/95) · 前台轮询已接入进程内调度器。按任务串行处理，在全局和项目限制内公平调度 GitHub 和 GitLab 运行。已完成[离线验证](polling.md)。
+- [x] [#98](https://github.com/xiefenga/batonic/issues/98) · 每用户一个[前台 Daemon](polling.md#前台-daemon)，独立轮询明确启用的项目，停止时等待所有工作线程退出。已完成离线测试。
+- [ ] 实现 Daemon 文件日志与轮转。
+- [ ] 提供限当前用户的本机 IPC、通过 IPC 在线启停项目、查询任务和状态及关闭 Daemon。macOS、Linux 使用 Unix Domain Socket，Windows 使用 Named Pipe。
 
-- [ ] 实现每用户一个的多项目前台 Daemon，加载注册项目并独立轮询。接入日志记录与轮转。
-- [ ] 提供限当前用户的本机 IPC、项目启停、任务查询、状态展示和优雅退出。macOS、Linux 使用 Unix Domain Socket，Windows 使用 Named Pipe。
-
-**验收** — 仍需在前台 Daemon 中验证。三个项目混用两个平台，配置全局四个、单项目两个并发名额，验证两级上限。等待时释放名额，单项目异常不影响其他项目。
+**验收** — 前台 Daemon 仍需真实环境及跨平台原生验证。三个项目混用两个平台，配置全局四个、单项目两个并发名额，验证两级上限。等待时释放名额，单项目异常不影响其他项目。
 
 ## M7 · 可靠性与恢复
 

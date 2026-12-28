@@ -77,6 +77,12 @@ func TestGitLabV5AbsoluteDNSRotation(t *testing.T) {
 		t.Fatal("migration changed the origin, transport policy or credential references")
 	}
 	p.Version = "replacement"
+	if paths, err := s.Enabled(ctx); err != nil || len(paths) != 0 {
+		t.Fatal(paths, err)
+	}
+	if err := s.SetEnabled(ctx, path, true); err != nil {
+		t.Fatal(err)
+	}
 	changed := p
 	changed.Host = "https://gitlab.example"
 	if _, err := s.RegisterGitLab(ctx, changed, "original"); err == nil {
@@ -84,6 +90,9 @@ func TestGitLabV5AbsoluteDNSRotation(t *testing.T) {
 	}
 	if _, err := s.RegisterGitLab(ctx, p, "original"); err != nil {
 		t.Fatal(err)
+	}
+	if paths, err := s.Enabled(ctx); err != nil || paths[p.ID] != path {
+		t.Fatal(paths, err)
 	}
 	if got, err := s.FindGitLab(ctx, path); err != nil || got != p {
 		t.Fatalf("rotation failed to preserve the original binding: %v", err)

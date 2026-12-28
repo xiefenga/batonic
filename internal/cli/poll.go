@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -53,88 +54,49 @@ func pollCommand() *cobra.Command {
 }
 
 func pollProject(cmd *cobra.Command, path string, number int64, resume daemon.Resume) error {
-	ctx := cmd.Context()
-	root, _, err := checkoutRoot(ctx, path)
-	if err != nil {
-		return err
-	}
-	home, err := config.Home()
-	if err != nil {
-		return registrationFailure("Set BATONIC_HOME to an absolute directory.")
-	}
-	db, err := store.Open(ctx, home)
-	if err != nil {
-		return registrationFailure("Check the Batonic home and database version.")
-	}
-	defer func() { _ = db.Close() }()
-	lab, err := db.FindGitLab(ctx, root)
-	var p store.Project
-	var checkout checkout
-	tool := "gh"
-	switch {
-	case err == nil:
-		tool = "glab"
-		checkout, err = inspectRemote(ctx, path, lab.RepositoryPath, "GitLab")
-		if err != nil || checkout.path != root || checkout.repository != lab.Repository || workspace.CheckRemoteProxies(ctx, root) != nil {
-			return registrationFailure("Check the registered GitLab origin, both remotes and local transport settings.")
-		}
-		p.ID, p.AuthorName, p.AuthorEmail = lab.ID, lab.AuthorName, lab.AuthorEmail
-	case errors.Is(err, store.ErrNotFound):
-		checkout, err = inspectCheckout(ctx, path)
+	return withPollingStore(cmd, func(db *store.Store, home string) error {
+		ctx := cmd.Context()
+		root, _, err := checkoutRoot(ctx, path)
 		if err != nil {
 			return err
 		}
-		p, err = db.Find(ctx, root)
-		if err != nil || checkout.path != root || !strings.EqualFold(p.Repository, checkout.repository) {
-			return registrationFailure("Check the registered project and Git remote before polling.")
+		target, err := preparePoll(ctx, db, home, root)
+		if err != nil {
+			return err
 		}
-	default:
-		return registrationFailure("Check the saved GitLab registration.")
-	}
-	if checkout.name != p.AuthorName || checkout.email != p.AuthorEmail {
-		return registrationFailure("Check the registered author identity before polling.")
-	}
-	cfg, err := config.Load(home, p.ID)
-	if err != nil {
-		return registrationFailure("Check global and project configuration before polling.")
-	}
-	if _, err := exec.LookPath(cfg.Agents[cfg.Coding.Agent].Command); err != nil {
-		return registrationFailure("Install the configured coding agent or check config.yaml.")
-	}
-	if _, err := exec.LookPath(tool); err != nil {
-		return registrationFailure("Install " + tool + " and add it to PATH.")
-	}
-	if _, err := fmt.Fprintln(cmd.ErrOrStderr(), "Check target branch protections separately. Human-only merging is unverified."); err != nil {
-		return err
-	}
-	var results []daemon.Result
-	if lab.ID != 0 {
-		if lab.AllowHTTP {
-			if _, err := fmt.Fprintln(cmd.ErrOrStderr(), "Warning: HTTP exposes GitLab tokens and code in cleartext."); err != nil {
-				return err
+		p, lab, cfg := target.GitHub, target.GitLab, target.Settings
+		if _, err := fmt.Fprintln(cmd.ErrOrStderr(), "Check target branch protections separately. Human-only merging is unverified."); err != nil {
+			return err
+		}
+		var results []daemon.Result
+		if lab.ID != 0 {
+			if lab.AllowHTTP {
+				if _, err := fmt.Fprintln(cmd.ErrOrStderr(), "Warning: HTTP exposes GitLab tokens and code in cleartext."); err != nil {
+					return err
+				}
+			}
+			results, err = daemon.PollGitLab(ctx, db, lab, home, cfg, number, resume)
+		} else {
+			results, err = daemon.Poll(ctx, db, p, home, cfg, number, resume)
+		}
+		failed := false
+		for _, r := range results {
+			detail := taskDetail(r, lab.ID != 0)
+			if r.Phase == "Blocked" {
+				failed = true
+			}
+			if _, writeErr := fmt.Fprintf(cmd.OutOrStdout(), "#%d %s\n", r.Issue, strings.TrimSpace(r.Phase+" "+detail)); writeErr != nil {
+				return writeErr
 			}
 		}
-		results, err = daemon.PollGitLab(ctx, db, lab, home, cfg, number, resume)
-	} else {
-		results, err = daemon.Poll(ctx, db, p, home, cfg, number, resume)
-	}
-	failed := false
-	for _, r := range results {
-		detail := taskDetail(r, lab.ID != 0)
-		if r.Phase == "Blocked" {
-			failed = true
+		if err != nil {
+			return registrationFailure("Polling failed. Check the registration, keychain, network and task state.")
 		}
-		if _, writeErr := fmt.Fprintf(cmd.OutOrStdout(), "#%d %s\n", r.Issue, strings.TrimSpace(r.Phase+" "+detail)); writeErr != nil {
-			return writeErr
+		if failed {
+			return registrationFailure("Task blocked. Inspect the issue, workspace and remote project before further writes.")
 		}
-	}
-	if err != nil {
-		return registrationFailure("Polling failed. Check the registration, keychain, network and task state.")
-	}
-	if failed {
-		return registrationFailure("Task blocked. Inspect the issue, workspace and remote project before further writes.")
-	}
-	return nil
+		return nil
+	})
 }
 
 func taskDetail(r daemon.Result, gitLab bool) string {
@@ -171,4 +133,46 @@ func taskDetail(r daemon.Result, gitLab bool) string {
 		parts = append(parts, r.Cleanup)
 	}
 	return strings.Join(parts, " ")
+}
+
+func preparePoll(ctx context.Context, db *store.Store, home, root string) (daemon.Target, error) {
+	lab, err := db.FindGitLab(ctx, root)
+	var p store.Project
+	var checkout checkout
+	tool := "gh"
+	switch {
+	case err == nil:
+		tool = "glab"
+		checkout, err = inspectRemote(ctx, root, lab.RepositoryPath, "GitLab")
+		if err != nil || checkout.path != root || checkout.repository != lab.Repository || workspace.CheckRemoteProxies(ctx, root) != nil {
+			return daemon.Target{}, registrationFailure("Check the registered GitLab origin, both remotes and local transport settings.")
+		}
+		p.ID, p.AuthorName, p.AuthorEmail = lab.ID, lab.AuthorName, lab.AuthorEmail
+	case errors.Is(err, store.ErrNotFound):
+		checkout, err = inspectCheckout(ctx, root)
+		if err != nil {
+			return daemon.Target{}, err
+		}
+		p, err = db.Find(ctx, root)
+		if err != nil || checkout.path != root || !strings.EqualFold(p.Repository, checkout.repository) {
+			return daemon.Target{}, registrationFailure("Check the registered project and Git remote before polling.")
+		}
+	default:
+		return daemon.Target{}, registrationFailure("Check the saved GitLab registration.")
+	}
+	if checkout.name != p.AuthorName || checkout.email != p.AuthorEmail {
+		return daemon.Target{}, registrationFailure("Check the registered author identity before polling.")
+	}
+	cfg, err := config.Load(home, p.ID)
+	if err != nil {
+		return daemon.Target{}, registrationFailure("Check global and project configuration before polling.")
+	}
+	if _, err := exec.LookPath(cfg.Agents[cfg.Coding.Agent].Command); err != nil {
+		return daemon.Target{}, registrationFailure("Install the configured coding agent or check config.yaml.")
+	}
+	if _, err := exec.LookPath(tool); err != nil {
+		return daemon.Target{}, registrationFailure("Install " + tool + " and add it to PATH.")
+	}
+
+	return daemon.Target{GitHub: p, GitLab: lab, Settings: cfg}, nil
 }

@@ -27,7 +27,7 @@
 | 构建与测试 | 使用 Go 原生命令和 `testing`，暂不增加任务运行器或测试框架。M8 引入 GoReleaser。 |
 | 依赖维护 | 使用 Dependabot 更新 Go Modules 和 GitHub Actions。将 Action 固定到完整提交 SHA。 |
 
-前台 CLI 默认使用 INFO。调用方可在构造日志处理器时显式启用 DEBUG。当前事件为 `cli.execute`（DEBUG）、`cli.invalid_arguments` 和 `cli.output_failed`（ERROR）。仅允许时间、级别、固定事件名、固定用法提示及无符号整数 `project_id`、`task_id`、`run_id`。CLI 不记录原始参数或错误正文，也不写日志文件。
+前台 CLI 默认使用 INFO。调用方可在构造日志处理器时显式启用 DEBUG。当前事件为 `cli.execute`（DEBUG）、`cli.invalid_arguments` 和 `cli.output_failed`（ERROR）。前台 Daemon 报告带项目 ID 的 `daemon.poll_failed`（ERROR）、`daemon.task_blocked` 和 `daemon.gitlab_http`（WARN）。仅允许时间、级别、固定事件名、固定用法提示及无符号整数 `project_id`、`task_id`、`run_id`。CLI 不记录原始参数或错误正文，也不写日志文件。
 
 ### M0 自动化检查
 

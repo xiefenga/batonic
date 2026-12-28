@@ -20,6 +20,9 @@ Usage:
   batonic status [--all] [--issue N] Show recorded local task and run progress
   batonic project register <path>    Register a trusted GitHub checkout
   batonic project register-gitlab    Register a trusted GitLab checkout
+  batonic daemon                     Poll enabled projects in the foreground
+  batonic project enable <path>      Include a registered project in daemon polling
+  batonic project disable <path>     Exclude a project from daemon polling
   batonic project poll <path>        Run one GitHub or GitLab foreground pass
 
 Foreground polling only. A human decides when to merge.
@@ -51,7 +54,7 @@ func execute(ctx context.Context, args []string, version string, out, errOut io.
 
 func run(ctx context.Context, args []string, version string, out, errOut io.Writer) error {
 	// Preserve the standalone help and version forms outside the project tree.
-	if len(args) > 1 && args[0] != "project" && args[0] != "status" {
+	if len(args) > 1 && args[0] != "project" && args[0] != "status" && args[0] != "daemon" {
 		return errInvalidArguments
 	}
 	if len(args) == 1 {
@@ -90,7 +93,7 @@ func newRoot(version string, out, errOut io.Writer) *cobra.Command {
 		SilenceErrors: true,
 		SilenceUsage:  true,
 	}
-	root.AddCommand(newProjectCommand(), statusCommand())
+	root.AddCommand(newProjectCommand(), statusCommand(), daemonCommand())
 	root.SetOut(out)
 	root.SetErr(errOut)
 	root.SetHelpTemplate(help)
