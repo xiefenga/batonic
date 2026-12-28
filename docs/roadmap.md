@@ -85,8 +85,8 @@ M0-1 is independent. M0-3 and M0-4 follow M0-2. M0-5 follows M0-4.
 - [x] [#83](https://github.com/xiefenga/batonic/issues/83) · Inspect local task and run snapshots with `batonic status`.
 - [x] [#95](https://github.com/xiefenga/batonic/issues/95) · Foreground polling uses the in-process scheduler. It serializes each task and fairly schedules GitHub and GitLab runs within global and project limits. Verified [offline](polling.md).
 - [x] [#98](https://github.com/xiefenga/batonic/issues/98) · One [foreground daemon](polling.md#foreground-daemon) per user polls opted-in projects independently and joins workers on shutdown. Tested offline.
-- [ ] Implement daemon file logging and rotation.
-- [ ] Provide user-only local IPC, live project controls, task inspection, status and shutdown over IPC. Use Unix domain sockets on macOS and Linux and named pipes on Windows.
+- [x] [#101](https://github.com/xiefenga/batonic/issues/101) · Rotate private, redacted [daemon diagnostics](polling.md#daemon-diagnostics) with age and backup limits. Tested offline.
+- [ ] [#102](https://github.com/xiefenga/batonic/issues/102) · Provide user-only local IPC, live project controls, task inspection, status and shutdown over IPC. Use Unix domain sockets on macOS and Linux and named pipes on Windows.
 
 **Exit** — Live and native cross-platform daemon validation remains open. With limits of four global and two per project, verify both caps across three mixed-platform projects. Waiting releases slots and a failed project leaves others running.
 

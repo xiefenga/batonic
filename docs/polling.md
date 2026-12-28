@@ -25,7 +25,23 @@ Press Ctrl+C to cancel work and wait for workers to exit. On macOS and Linux you
 
 On macOS and Linux, Batonic locks `/tmp/batonic-<uid>.lock` using the effective user ID. Leave this file in place while polling. Windows uses a global named mutex keyed by the account SID across login sessions. Explicit polls work on disabled projects and leave the preference unchanged.
 
-Use `batonic status` during polling. Diagnostics go to stderr. For `daemon.poll_failed`, check the reported project ID, settings, checkout, credentials and network. For `daemon.task_blocked`, inspect task status before retrying. The daemon runs in the foreground only. Service registration, local IPC, rotating logs and crash recovery remain pending.
+Use `batonic status` during polling. Diagnostics go to stderr. For `daemon.poll_failed`, check the reported project ID, settings, checkout, credentials and network. For `daemon.task_blocked`, inspect task status before retrying. The daemon runs in the foreground only. Service registration, local IPC and crash recovery remain pending.
+
+### Daemon diagnostics
+
+`batonic daemon` writes readable events to stderr and private JSON Lines files under `$BATONIC_HOME/logs/` (default `~/.batonic/logs/`). Stdout stays available for command results. Only the daemon writes log files. The global `config.yaml` settings apply to both outputs after restart.
+
+```yaml
+logging:
+  level: info
+  retention: 7d
+```
+
+Choose `debug`, `info`, `warn` or `error`. INFO includes `daemon.started` and `daemon.stopped`. DEBUG adds `daemon.poll_started` with a numeric project ID. Even at DEBUG, events omit raw errors, paths, credentials, issue content, prompts and session details.
+
+Each start creates a new `daemon-<UTC timestamp>-<random suffix>.jsonl` file. Batonic rotates before a record would exceed 20 MiB and keeps at most five backups. Files expire by creation time after the configured number of 24-hour days. Batonic checks retention at startup, on rotation and hourly while running.
+
+If stderr reports `daemon.log_failed`, polling continues with stderr alone. Check free space and ownership of the logs directory. Use a private directory (0700 with files at 0600 on macOS and Linux, an account-only ACL on Windows). File logging stops if the logs directory or any ancestor is a link. Set `BATONIC_HOME` to the physical path of the same home directory and restart to retry file logging.
 
 ## Foreground concurrency limits
 

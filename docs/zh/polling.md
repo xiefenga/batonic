@@ -25,7 +25,23 @@ Batonic 启动时读取已启用项目的根目录和全局并发上限。每个
 
 在 macOS 和 Linux 上，Batonic 根据有效用户 ID 锁定 `/tmp/batonic-<uid>.lock`。轮询期间请保留该文件。Windows 使用按账户 SID 命名的全局互斥量，覆盖该账户的所有登录会话。手动轮询可用于未启用的项目，不改变启用状态。
 
-轮询期间可运行 `batonic status`。诊断信息写入标准错误。出现 `daemon.poll_failed` 时，按项目 ID 检查配置、工作目录、凭据和网络。出现 `daemon.task_blocked` 时，先查看任务状态再重试。Daemon 仅在前台运行。系统服务注册、本机 IPC、日志轮转和崩溃恢复仍待实现。
+轮询期间可运行 `batonic status`。诊断信息写入标准错误。出现 `daemon.poll_failed` 时，按项目 ID 检查配置、工作目录、凭据和网络。出现 `daemon.task_blocked` 时，先查看任务状态再重试。Daemon 仅在前台运行。系统服务注册、本机 IPC 和崩溃恢复仍待实现。
+
+### Daemon 诊断
+
+`batonic daemon` 将可读事件写入标准错误，并将私有 JSON Lines 文件写入 `$BATONIC_HOME/logs/`（默认 `~/.batonic/logs/`）。标准输出保留给命令结果。仅 Daemon 写日志文件。重启后，全局 `config.yaml` 中的配置对两种输出同时生效。
+
+```yaml
+logging:
+  level: info
+  retention: 7d
+```
+
+可选级别为 `debug`、`info`、`warn` 和 `error`。INFO 包含 `daemon.started` 和 `daemon.stopped`。DEBUG 增加带数字项目 ID 的 `daemon.poll_started`。即使在 DEBUG 级别，事件也不包含原始错误、路径、凭据、Issue 正文、提示词或会话详情。
+
+每次启动都会新建 `daemon-<UTC 时间戳>-<随机后缀>.jsonl`。如果写入下一条记录会使文件超过 20 MiB，Batonic 会先轮转，最多保留五份备份。保留期从文件创建时算起，每天按 24 小时计算。Batonic 在启动时、轮转时和运行期间每小时检查保留期。
+
+如果标准错误出现 `daemon.log_failed`，轮询会继续，诊断仅写入标准错误。请检查剩余空间和日志目录的所有者。使用私有目录（macOS 和 Linux 上目录权限为 0700、文件为 0600，Windows 上 ACL 仅允许当前账户访问）。如果日志目录或任意上级目录是链接，Batonic 会停止写入日志文件。将 `BATONIC_HOME` 设为同一主目录的实际路径，重启后重试文件日志。
 
 ## 前台并发限制
 

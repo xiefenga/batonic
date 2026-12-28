@@ -85,8 +85,8 @@ M0-1 可独立推进。M0-3 和 M0-4 依赖 M0-2，M0-5 依赖 M0-4。
 - [x] [#83](https://github.com/xiefenga/batonic/issues/83) · 通过 `batonic status` 查看本机任务和运行快照。
 - [x] [#95](https://github.com/xiefenga/batonic/issues/95) · 前台轮询已接入进程内调度器。按任务串行处理，在全局和项目限制内公平调度 GitHub 和 GitLab 运行。已完成[离线验证](polling.md)。
 - [x] [#98](https://github.com/xiefenga/batonic/issues/98) · 每用户一个[前台 Daemon](polling.md#前台-daemon)，独立轮询明确启用的项目，停止时等待所有工作线程退出。已完成离线测试。
-- [ ] 实现 Daemon 文件日志与轮转。
-- [ ] 提供限当前用户的本机 IPC、通过 IPC 在线启停项目、查询任务和状态及关闭 Daemon。macOS、Linux 使用 Unix Domain Socket，Windows 使用 Named Pipe。
+- [x] [#101](https://github.com/xiefenga/batonic/issues/101) · 按保留期和备份数限制轮转私有、脱敏的 [Daemon 诊断日志](polling.md#daemon-诊断)。已完成离线测试。
+- [ ] [#102](https://github.com/xiefenga/batonic/issues/102) · 提供限当前用户的本机 IPC、通过 IPC 在线启停项目、查询任务和状态及关闭 Daemon。macOS、Linux 使用 Unix Domain Socket，Windows 使用 Named Pipe。
 
 **验收** — 前台 Daemon 仍需真实环境及跨平台原生验证。三个项目混用两个平台，配置全局四个、单项目两个并发名额，验证两级上限。等待时释放名额，单项目异常不影响其他项目。
 

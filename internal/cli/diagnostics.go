@@ -8,7 +8,11 @@ import (
 // Only fixed event names and numeric IDs may cross the diagnostic boundary.
 // In particular, never format an argument or a returned error as the message.
 func diagnostics(w io.Writer, level slog.Level) *slog.Logger {
-	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{
+	return slog.New(slog.NewTextHandler(w, diagnosticOptions(level)))
+}
+
+func diagnosticOptions(level slog.Level) *slog.HandlerOptions {
+	return &slog.HandlerOptions{
 		Level: level,
 		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
 			if len(groups) != 0 {
@@ -25,7 +29,8 @@ func diagnostics(w io.Writer, level slog.Level) *slog.Logger {
 				}
 			case slog.MessageKey:
 				switch a.Value.String() {
-				case "daemon.poll_failed", "daemon.task_blocked", "daemon.gitlab_http", "cli.execute", "cli.output_failed", "cli.invalid_arguments":
+				case "daemon.start_failed", "daemon.started", "daemon.stopped", "daemon.poll_started", "daemon.log_failed",
+					"daemon.poll_failed", "daemon.task_blocked", "daemon.gitlab_http", "cli.execute", "cli.output_failed", "cli.invalid_arguments":
 					return slog.String("event", a.Value.String())
 				}
 			case "hint":
@@ -39,7 +44,7 @@ func diagnostics(w io.Writer, level slog.Level) *slog.Logger {
 			}
 			return slog.Attr{}
 		},
-	}))
+	}
 }
 
 const usageHint = "Invalid arguments. Run 'batonic help' for usage."
