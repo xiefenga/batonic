@@ -33,3 +33,19 @@ batonic project register ./checkout --owner alex --coder-app 123 --reviewer-app 
 默认目录为 `~/.batonic`，可用绝对路径 `BATONIC_HOME` 覆盖。SQLite 在 `batonic.db` 中保存路径、身份信息和凭据引用。App 密钥保存在系统凭据库。代理命令只在全局目录的 `config.yaml` 中定义，项目可在 `projects/<project-id>/config.yaml` 选择已注册代理。Batonic 忽略仓库内的配置。
 
 对同一路径再次执行命令可复核原有注册。如所有者、远端、Git 作者或 App 绑定变化，需先核实原因。发生冲突时保留原有绑定。
+
+## 注册 GitLab 项目
+
+目前支持 GitLab 注册和本地凭据轮换。轮询和 Agent 调度仍仅支持 GitHub。
+
+1. 在可信的工作目录中配置人类作者的 Git 姓名和邮箱。只配置一个不含凭据的 HTTPS 远端，拉取和推送地址必须一致。支持嵌套群组。显式指定可信的主机地址，末尾不加斜杠。
+2. 创建两个 Developer 角色的[项目访问令牌](https://docs.gitlab.com/user/project/settings/project_access_tokens/)。以用户名 `alex` 为例，`alex Batonic Coder` 需要 `api` 和 `write_repository`，`alex Batonic Reviewer` 需要 `api` 和 `read_repository`。不要给 Reviewer 添加 `write_repository`。
+3. 解锁系统凭据库。从密钥管理器通过管道向以下命令传入两个令牌，每行一个，Coder 在前。避免在命令参数、配置文件和远端 URL 中写入令牌。
+
+```sh
+batonic project register-gitlab ./checkout --host https://gitlab.example.com --owner alex
+```
+
+注册时通过 GitLab REST 验证两个令牌。请查看警告，确认两个机器人都无法直接推送到目标分支或合并到该分支。另行检查推送规则和审批策略。即使没有 `write_repository`，`api` 权限仍可能允许写入代码。
+
+在 GitLab 轮换令牌后，用两个当前令牌重新运行命令。项目、所有者、机器人身份和 Git 作者必须保持一致。Batonic 在系统凭据库中分别保存新凭据，再在 SQLite 中同时切换两个引用。新建同名机器人会改变数字 ID，无法通过验证。

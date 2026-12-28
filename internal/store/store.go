@@ -109,7 +109,12 @@ PRAGMA user_version=1;`)
 		if _, err := tx.ExecContext(ctx, reviewSchema); err != nil {
 			return fmt.Errorf("migrate review and repair records: %w", err)
 		}
+		fallthrough
 	case 3:
+		if _, err := tx.ExecContext(ctx, gitLabSchema); err != nil {
+			return fmt.Errorf("create GitLab bindings: %w", err)
+		}
+	case 4:
 	default:
 		return errors.New("unsupported batonic.db version; use a compatible Batonic release")
 	}

@@ -1,0 +1,163 @@
+package gitlab
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+)
+
+// Project identifies the expected GitLab origin, namespace path and human owner.
+type Project struct {
+	Host, Repository, Owner string
+}
+
+// RepositoryPath accepts only credential-free HTTPS remotes on the explicit origin.
+func RepositoryPath(host, remote string) string {
+	u, err := url.Parse(host)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || host != "https://"+u.Host ||
+		!regexp.MustCompile(`^[a-z0-9.-]+(:[0-9]+)?$`).MatchString(u.Host) || u.Hostname() == "github.com" {
+		return ""
+	}
+	path, ok := strings.CutPrefix(remote, host+"/")
+	path = strings.TrimSuffix(strings.TrimSuffix(path, "/"), ".git")
+	if !ok || !regexp.MustCompile(`^([a-zA-Z0-9_][a-zA-Z0-9_.-]*/)+[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`).MatchString(path) {
+		return ""
+	}
+	return path
+}
+
+// Bot contains the project access token user's public identity and Git email.
+type Bot struct {
+	ID                    int64
+	Username, Name, Email string
+}
+
+// Binding pins the numeric identities observed by one role.
+type Binding struct {
+	Project
+	ProjectID, OwnerID int64
+	Role               string
+	Bot                Bot
+}
+
+type account struct {
+	ID                           int64 `json:"id"`
+	Username, Name, Email, State string
+	Bot                          *bool
+}
+
+type projectInfo struct {
+	ID          int64
+	Path        string `json:"path_with_namespace"`
+	URL         string `json:"http_url_to_repo"`
+	Branch      string `json:"default_branch"`
+	Archived    bool
+	MR          string `json:"merge_requests_access_level"`
+	Permissions struct {
+		Project struct {
+			Access int `json:"access_level"`
+		} `json:"project_access"`
+	}
+}
+
+// VerificationError contains fixed guidance safe to show during registration.
+type VerificationError struct{ message string }
+
+func (e *VerificationError) Error() string { return e.message }
+
+func failure(message string) error { return &VerificationError{message} }
+
+// Verify checks a role without performing remote writes. Errors never include
+// response bodies, request URLs or transport errors.
+func (p Project) Verify(ctx context.Context, role, token string) (Binding, []string, error) {
+	return p.verify(ctx, &http.Client{Timeout: 15 * time.Second}, role, token)
+}
+
+func (p Project) verify(ctx context.Context, client *http.Client, role, token string) (Binding, []string, error) {
+	if p.Repository == "" || RepositoryPath(p.Host, p.Host+"/"+p.Repository+".git") != p.Repository ||
+		!regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`).MatchString(p.Owner) ||
+		(role != "Coder" && role != "Reviewer") || token == "" || strings.ContainsAny(token, " \t\r\n\x00") {
+		return Binding{}, nil, failure("Check the GitLab HTTPS origin, project, username, role and token.")
+	}
+	c := *client
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	get := func(path string, out any) bool {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.Host+"/api/v4/"+path, nil)
+		if err != nil {
+			return false
+		}
+		req.Header.Set("PRIVATE-TOKEN", token)
+		res, err := c.Do(req)
+		if err != nil {
+			return false
+		}
+		defer func() { _ = res.Body.Close() }()
+		if res.StatusCode != http.StatusOK {
+			return false
+		}
+		data, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+		return err == nil && json.Unmarshal(data, out) == nil
+	}
+	var project projectInfo
+	endpoint := "projects/" + url.PathEscape(p.Repository)
+	if !get(endpoint, &project) || project.ID <= 0 || project.Path != p.Repository || project.URL != p.Host+"/"+p.Repository+".git" ||
+		project.Branch == "" || project.Archived || project.MR == "disabled" {
+		return Binding{}, nil, failure("Check the " + role + " project's HTTPS remote, default branch and merge request settings.")
+	}
+	const developer = 30
+	if project.Permissions.Project.Access != developer {
+		return Binding{}, nil, failure("Grant the " + role + " project token the Developer role.")
+	}
+	var self account
+	if !get("user", &self) || self.ID <= 0 || (self.Bot != nil && !*self.Bot) ||
+		self.State != "active" || self.Name != p.Owner+" Batonic "+role ||
+		!strings.HasPrefix(self.Username, fmt.Sprintf("project_%d_bot_", project.ID)) || !regexp.MustCompile(`^project_[0-9]+_bot_[a-zA-Z0-9]+$`).MatchString(self.Username) ||
+		strings.Contains(self.Email, token) || strings.Contains(self.Username, token) ||
+		!regexp.MustCompile(`^[^@<>[:space:]]+@[^@<>[:space:]]+$`).MatchString(self.Email) {
+		return Binding{}, nil, failure("Check the active project bot and its display name '{username} Batonic " + role + "'.")
+	}
+	// The current-user endpoint can omit the bot flag. Confirm that the
+	// project-specific login belongs to a non-human account independently.
+	var bots []account
+	if !get("users?username="+url.QueryEscape(self.Username)+"&exclude_humans=true", &bots) || len(bots) != 1 || bots[0].ID != self.ID || bots[0].Username != self.Username {
+		return Binding{}, nil, failure("Verify the " + role + " token belongs to a project bot.")
+	}
+	var info struct {
+		Active  bool
+		Revoked bool
+		UserID  int64 `json:"user_id"`
+		Scopes  []string
+	}
+	scope := "read_repository"
+	if role == "Coder" {
+		scope = "write_repository"
+	}
+	if !get("personal_access_tokens/self", &info) || !info.Active || info.Revoked || info.UserID != self.ID ||
+		!slices.Contains(info.Scopes, "api") || !slices.Contains(info.Scopes, scope) || role == "Reviewer" && slices.Contains(info.Scopes, "write_repository") {
+		return Binding{}, nil, failure("Verify the " + role + " project token is active with api and " + scope + " scopes. Remove write_repository from Reviewer.")
+	}
+	var owners []account
+	if !get("users?username="+url.QueryEscape(p.Owner)+"&humans=true", &owners) || len(owners) != 1 || owners[0].Username != p.Owner ||
+		(owners[0].Bot != nil && *owners[0].Bot) || owners[0].State != "active" || owners[0].ID <= 0 || owners[0].ID == self.ID {
+		return Binding{}, nil, failure("Verify the active human GitLab owner username.")
+	}
+	b := Binding{p, project.ID, owners[0].ID, role, Bot{self.ID, self.Username, self.Name, self.Email}}
+	var branch struct {
+		Protected bool
+		Push      *bool `json:"can_push"`
+		Merge     *bool `json:"developers_can_merge"`
+	}
+	var warnings []string
+	if !get(endpoint+"/repository/branches/"+url.PathEscape(project.Branch), &branch) || !branch.Protected ||
+		branch.Push == nil || *branch.Push || branch.Merge == nil || *branch.Merge {
+		warnings = append(warnings, role+": cannot confirm default branch protection. Deny direct pushes and merges by both bots.")
+	}
+	return b, warnings, nil
+}

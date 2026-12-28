@@ -2,7 +2,7 @@
 
 Batonic is a local, event-driven orchestrator for coding agents. It follows a GitHub or GitLab issue from implementation through independent review and repairs. A human decides when to merge.
 
-**Current status · GitHub review and repair.** [Register a trusted checkout](docs/registration.md), then [run one foreground poll](docs/polling.md) with `batonic project poll ./checkout --issue 42`. Repeat the command to review the current revision, observe CI and repair failures. Each pass can run local tools, publish reviews and push code. Background scheduling is still planned. GitHub comes first, with GitLab also in scope for the first release. The [roadmap](docs/roadmap.md) tracks the work ahead.
+**Current status · GitHub review and repair.** [Register a trusted checkout](docs/registration.md), then [run one foreground poll](docs/polling.md) with `batonic project poll ./checkout --issue 42`. Repeat the command to review the current revision, observe CI and repair failures. Each pass can run local tools, publish reviews and push code. Background scheduling is still planned. [GitLab registration and credential rotation](docs/registration.md#register-a-gitlab-project) are available. GitLab polling is planned. The [roadmap](docs/roadmap.md) tracks the work ahead.
 
 ## Build and test
 

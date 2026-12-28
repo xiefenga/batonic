@@ -33,3 +33,19 @@ The command prints the local project ID on stdout. Setup instructions and warnin
 The default home is `~/.batonic`. Override it with an absolute `BATONIC_HOME`. SQLite stores paths, identity metadata and credential references in `batonic.db`. App keys stay in the system credential store. Keep agent commands in `config.yaml` under the global home. A project can select a registered agent in `projects/<project-id>/config.yaml`. Batonic ignores repository-local settings.
 
 Repeat the command for the same path to verify the existing registration. A changed owner, remote, author or App binding requires investigation. Registration preserves the original binding on conflict.
+
+## Register a GitLab project
+
+GitLab registration and local credential rotation are available. Polling and agent dispatch remain GitHub-only.
+
+1. Configure the human author's Git name and email in a trusted checkout. Use one credential-free HTTPS remote with matching fetch and push URLs. Nested groups are supported. Supply the trusted origin explicitly, without a trailing slash.
+2. Create two [project access tokens](https://docs.gitlab.com/user/project/settings/project_access_tokens/) with the Developer role. For username `alex`, name them `alex Batonic Coder` with `api` and `write_repository`, and `alex Batonic Reviewer` with `api` and `read_repository`. Omit `write_repository` from Reviewer.
+3. Unlock the system credential store. Pipe the two tokens from a secret manager to the following command, one per line, Coder first. Keep tokens out of command arguments, configuration files and remote URLs.
+
+```sh
+batonic project register-gitlab ./checkout --host https://gitlab.example.com --owner alex
+```
+
+Registration checks both tokens against GitLab REST. Review warnings and confirm neither bot can push to or merge into the target branch. Check push rules and approval policies separately. The broad `api` scope can permit code writes even without `write_repository`.
+
+After rotating a token in GitLab, rerun the command with both current tokens. Batonic requires the same project, owner, bot identities and Git author. It stages separate system credentials and switches both references together in SQLite. Creating a replacement bot with the same name changes its numeric ID and fails verification.
