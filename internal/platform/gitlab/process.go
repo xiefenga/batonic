@@ -2,6 +2,7 @@ package gitlab
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"net/http"
@@ -37,7 +38,11 @@ func (p *ProcessEnv) Close() error {
 // Start checks the managed worktree before loading the role credential,
 // verifying its identity and creating an isolated Git and glab environment.
 func (b Binding) Start(ctx context.Context, dir string, key credential.GitLabToken, name, email string, base []string) (*ProcessEnv, error) {
-	return b.start(ctx, b.client(), dir, key, name, email, base)
+	client, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	return b.start(ctx, client, dir, key, name, email, base)
 }
 
 func (b Binding) start(ctx context.Context, client *http.Client, dir string, key credential.GitLabToken, name, email string, base []string) (*ProcessEnv, error) {
@@ -99,18 +104,29 @@ func (b Binding) environment(ctx context.Context, token, name, email string, bas
 	if err != nil {
 		return nil, err
 	}
+	protocol := origin.Scheme
+	if b.CAPEM != "" {
+		protocol = "batonic"
+		if err := os.WriteFile(filepath.Join(dir, "git-remote-batonic"), []byte(gitRemote), 0700); err != nil {
+			_ = os.RemoveAll(dir)
+			return nil, errors.New("cannot prepare private GitLab transport")
+		}
+	}
 	var env []string
 	for _, item := range base {
 		k, _, _ := strings.Cut(item, "=")
 		switch strings.ToUpper(k) {
-		case "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR":
+		case "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL":
+			if b.CAPEM != "" && strings.EqualFold(k, "PATH") {
+				item = "PATH=" + dir + string(os.PathListSeparator) + item[len("PATH="):]
+			}
 			env = append(env, item)
 		}
 	}
 	env = append(env, "HOME="+dir, "USERPROFILE="+dir, "CURL_HOME="+dir, "XDG_CONFIG_HOME="+dir,
 		"GITLAB_HOST="+origin.Host, "GITLAB_URI="+b.Host, "BATONIC_GITLAB_TOKEN="+token, "GLAB_PROMPT_DISABLED=1",
 		"BATONIC_BOT_LOGIN="+b.Bot.Username, "BATONIC_REPOSITORY="+b.Repository,
-		"GIT_CONFIG_GLOBAL="+filepath.Join(dir, "gitconfig"), "GIT_CONFIG_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL="+origin.Scheme, "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS="+filepath.Join(dir, "disabled"))
+		"GIT_CONFIG_GLOBAL="+filepath.Join(dir, "gitconfig"), "GIT_CONFIG_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL="+protocol, "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS="+filepath.Join(dir, "disabled"))
 	settings := [][2]string{
 		{"credential.helper", ""}, {"credential.useHttpPath", "true"}, {"credential.helper", credentialHelper},
 		{"http.sslVerify", "true"}, {"http.proxy", ""}, {"http.extraHeader", ""}, {"http.followRedirects", "false"}, {"user.name", ""}, {"user.email", ""},
@@ -121,6 +137,20 @@ func (b Binding) environment(ctx context.Context, token, name, email string, bas
 		prefix := "http." + b.Host + "/" + b.Repository + suffix + "."
 		settings = append(settings, [2]string{prefix + "sslVerify", "true"}, [2]string{prefix + "proxy", ""}, [2]string{prefix + "extraHeader", ""}, [2]string{prefix + "followRedirects", "false"})
 	}
+	p := &ProcessEnv{dir: dir}
+	gitSecret := rand.Text()
+	if err := p.configureProxy(ctx, origin, b, token, gitSecret, transport); err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, err
+	}
+	if b.CAPEM != "" {
+		local := "http://" + p.server.Addr + "/git"
+		env = append(env, "BATONIC_GIT_ENDPOINT="+local)
+		repo := b.Host + "/" + b.Repository
+		settings = append(settings, [2]string{"url.batonic::" + repo + ".insteadOf", repo},
+			[2]string{"http." + local + ".proxy", ""}, [2]string{"http." + local + ".followRedirects", "false"}, [2]string{"http." + local + ".extraHeader", ""},
+			[2]string{"http." + local + ".extraHeader", "X-Batonic-Git: " + gitSecret})
+	}
 	env = append(env, "GIT_CONFIG_COUNT="+strconv.Itoa(len(settings)))
 	for i, pair := range settings {
 		env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, pair[0]), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, pair[1]))
@@ -128,10 +158,19 @@ func (b Binding) environment(ctx context.Context, token, name, email string, bas
 	if b.Role == "Coder" {
 		env = append(env, "GIT_AUTHOR_NAME="+name, "GIT_AUTHOR_EMAIL="+email, "GIT_COMMITTER_NAME="+b.Bot.Name, "GIT_COMMITTER_EMAIL="+b.Bot.Email)
 	}
-	p := &ProcessEnv{Env: env, dir: dir}
-	if err := p.configureGlab(ctx, origin, token, transport); err != nil {
-		_ = os.RemoveAll(dir)
-		return nil, err
-	}
+	p.Env = append(p.Env, env...)
 	return p, nil
 }
+
+// Git normalizes default ports and matches HTTP configuration by path prefix.
+// Check the original URL in a private remote helper before giving Git access
+// to the fixed loopback endpoint. Only the proxy holds the project CA.
+const gitRemote = `#!/bin/sh
+repo="$GITLAB_URI/$BATONIC_REPOSITORY"
+case "$2" in
+  "$repo"|"$repo/"|"$repo.git"|"$repo.git/") ;;
+  *) exit 1 ;;
+esac
+export GIT_ALLOW_PROTOCOL=http
+exec git-remote-http batonic "$BATONIC_GIT_ENDPOINT"
+`

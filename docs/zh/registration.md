@@ -52,19 +52,19 @@ batonic project register-gitlab ./checkout --host https://gitlab.example.com --o
 
 ### 通过 HTTPS 反向代理注册
 
-默认情况下，GitLab 公布的克隆地址必须与可信 HTTPS 来源和完整项目路径一致。如果代理后的 GitLab 公布内部地址（例如 `http://gitlab:8080/team/sub/demo.git`），可在首次注册时使用以下选项。仍须按上文通过管道传入两行令牌。
+默认情况下，GitLab 公布的克隆地址必须与可信来源和完整项目路径一致。如果代理后的 GitLab 公布内部地址（例如 `http://gitlab:8080/team/sub/demo.git`），可在首次注册时使用以下选项。仍须按上文通过管道传入两行令牌。
 
 ```sh
 batonic project register-gitlab ./proxy --owner alex --host https://git.example.org --allow-advertised-origin-mismatch
 ```
 
-此选项只允许公布地址的协议、主机或端口不同。Batonic 不访问该内部地址，也不跟随重定向。拉取和推送都必须使用 `--host` 指定的 HTTPS 来源和相同的完整路径（含所有子群组）。地址中不得含有凭据、查询参数、片段或编码的路径分隔符。
+此选项只允许公布地址的协议、主机或端口不同。Batonic 不访问该内部地址，也不跟随重定向。`--allow-advertised-origin-mismatch` 仅调整克隆地址的元数据检查。如果 `--host` 使用 HTTP，仍须单独指定 `--allow-http`。拉取和推送都必须使用 `--host` 指定的来源和相同的完整路径（含所有子群组）。地址中不得含有凭据、查询参数、片段或编码的路径分隔符。
 
 Batonic 按项目保存此设置。重启、令牌轮换和角色启动时沿用原设置，轮换时可省略该选项。已有注册默认保持严格检查，轮换不能放宽限制。项目配置无法开启此选项。
 
 ### 内网主机与 HTTP 授权
 
-可使用小写 DNS 名称（包括单标签名称）或点分十进制 IPv4 地址，可选端口范围为 1 到 65535，例如 `https://gitlab:8443`。请勿在端口前补零。拉取和推送地址的协议、主机、显式端口和完整项目路径必须一致。
+可使用小写 DNS 名称（包括单标签名称）、点分十进制 IPv4 地址或方括号内的 IPv6 地址，可选端口范围为 1 到 65535，例如 `https://gitlab:8443`。请勿在端口前补零。拉取和推送地址的协议、主机、显式端口和完整项目路径必须一致。
 
 如果注册的 HTTPS 来源使用末尾带点的完整域名（例如 `https://gitlab.example.`），请在拉取和推送地址中保留这个点，轮换令牌时也要在 `--host` 中保留它。
 
@@ -78,10 +78,18 @@ batonic project register-gitlab ./lab --owner alex --host http://192.0.2.10:8080
 
 角色启动时，Git 按来源和路径匹配凭据。每个角色的 glab 使用独立的本机回环接口，仅向已注册来源发送项目令牌。REST、Git 和 glab 均拒绝重定向。目前仅使用本地测试服务器和模拟令牌验证了这些行为。
 
-### 计划中的自托管选项
+### IPv6 与项目证书信任
 
-以下 IPv6 和私有 CA 示例尚不可用。私有 CA 文件仅用于 HTTPS。
+IPv6 地址请使用小写压缩形式，例如 `[2001:db8::1]`。Batonic 拒绝其他等价写法、带区域标识的地址和 IPv4 映射地址。请在 Git 地址和 `--host` 中保留相同的方括号和端口。
+
+HTTPS 默认使用系统信任。若要为此项目指定企业 CA 或显式信任自签名服务器证书，请按上文通过管道传入令牌，并使用以下命令。
 
 ```sh
 batonic project register-gitlab ./corp --owner alex --host 'https://[2001:db8::1]:8443' --ca-file /etc/company/gitlab.pem
 ```
+
+请使用检出目录之外的绝对路径，指向不超过 1 MiB 的普通 PEM 文件。文件只能包含有效证书，不能包含私钥，也不能是符号链接或硬链接。在 Unix 上，组和其他用户不得有写权限。HTTP 禁止使用 `--ca-file`。请移除仓库中的 TLS 覆盖设置和远端代理设置。
+
+Batonic 将证书副本随项目保存，仅供该项目的 REST、Git 和 glab 使用。重启或轮换令牌时不会重新读取原文件。轮换时可省略 `--ca-file`，也可提供内容相同的文件，不能更改信任设置。证书必须在有效期内，且服务器证书必须匹配 DNS 名称或 IP 地址。验证失败时，请检查证书链、名称和有效期，保持 TLS 验证开启。
+
+使用 `--ca-file` 时，Git 通过专用远端助手和该角色的本机回环代理访问仓库。助手要求来源和仓库路径与注册信息完全一致，可选用 `.git` 后缀和末尾斜杠。子路径下的其他仓库或将省略的端口改为显式 `:443` 均无法通过检查。代理使用项目证书验证 Git 智能 HTTP 请求的 HTTPS 连接。注册前请移除仓库中的 `insteadOf` 和 `pushInsteadOf` 规则。

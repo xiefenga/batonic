@@ -178,7 +178,7 @@ func testProxyStart(t *testing.T, client *http.Client, b Binding, advertised str
 }
 
 func TestTransportPolicy(t *testing.T) {
-	for _, host := range []string{"gitlab", "git.internal:8443", "192.168.1.5:8080", "127.0.0.1", "lab-1.example:65535"} {
+	for _, host := range []string{"gitlab", "[::1]", "[2001:db8::1]:8443", "git.internal:8443", "192.168.1.5:8080", "127.0.0.1", "lab-1.example:65535"} {
 		for _, scheme := range []string{"http", "https"} {
 			p := Project{Host: scheme + "://" + host, AllowHTTP: scheme == "http", Repository: "team/demo", Owner: "alex"}
 			remote := p.Host + "/team/demo.git"
@@ -195,7 +195,7 @@ func TestTransportPolicy(t *testing.T) {
 			}
 		}
 	}
-	for _, host := range []string{"github.com", "a:", "a:0", "a:00080", "a:65536", "a:+80", "a:80:80", "a#", "a?", "a/", "a%2fb", "@gitlab", "a@b", "a..b", "-a", "a-", "a.", "127.1", "0x7f.1", "0177.0.0.1", "256.1.1.1", "2130706433", "[::1]", "a\\b", "a\nb"} {
+	for _, host := range []string{"github.com", "a:", "a:0", "a:00080", "a:65536", "a:+80", "a:80:80", "a#", "a?", "a/", "a%2fb", "@gitlab", "a@b", "a..b", "-a", "a-", "a.", "127.1", "0x7f.1", "0177.0.0.1", "256.1.1.1", "2130706433", "::1", "[::1]:", "[::1]:080", "[::1]x", "[::ffff:127.0.0.1]", "[fe80::1%25en0]", "[127.0.0.1]", "[2001:0db8::1]", "[2001:DB8::1]", "a\\b", "a\nb"} {
 		if (Project{Host: "http://" + host, AllowHTTP: true}).ValidOrigin() {
 			t.Errorf("ambiguous host %q", host)
 		}
@@ -213,6 +213,25 @@ func TestAbsoluteDNSOrigin(t *testing.T) {
 	for _, host := range []string{".", "github.com.", "gitlab.example..", "127.0.0.1.", "127.1.", "0x7f.1.", "0177.0.0.1.", "2130706433."} {
 		if (Project{Host: "https://" + host}).ValidOrigin() {
 			t.Errorf("accepted %q", host)
+		}
+	}
+}
+
+func TestIPv6OriginBinding(t *testing.T) {
+	p := Project{Host: "https://[2001:db8::1]:8443", Repository: "team/sub/demo"}
+	for _, bad := range []string{"https://[2001:db8:0:0:0:0:0:1]:8443", "https://[2001:db8::1]", "https://[2001:db8::1]:443", "https://[2001:db8::2]:8443", "http://[2001:db8::1]:8443"} {
+		remote := bad + "/team/sub/demo.git"
+		if p.RepositoryPath(remote) != "" || p.matchesCloneURL(remote) {
+			t.Fatal("accepted different origin")
+		}
+	}
+	p.AllowAdvertisedOriginMismatch = true
+	if !p.matchesCloneURL("http://[::1]:8080/team/sub/demo.git") {
+		t.Fatal("rejected advertised IPv6 origin")
+	}
+	for _, suffix := range []string{"/team/demo.git", "/team%2Fsub/demo.git", "/team/sub/demo.git#", "/team/../demo.git"} {
+		if p.matchesCloneURL("http://[::1]"+suffix) || p.RepositoryPath(p.Host+suffix) == p.Repository {
+			t.Fatal("accepted changed path")
 		}
 	}
 }
