@@ -121,6 +121,25 @@ func (t Tree) Provision(ctx context.Context) error {
 }
 
 func (t Tree) validateStore(ctx context.Context) error {
+	return t.validateStoreWith(ctx, singleLink)
+}
+
+// Git can rename a temporary file between directory enumeration and
+// inspection. Restart at the root on disappearance only. Never accept an
+// unchecked entry or retry a failed ownership, link or integrity check.
+func (t Tree) validateStoreWith(ctx context.Context, check func(string) (bool, error)) error {
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := t.validateStoreOnce(ctx, check)
+		if !errors.Is(err, fs.ErrNotExist) || attempt >= 3 {
+			return err
+		}
+	}
+}
+
+func (t Tree) validateStoreOnce(ctx context.Context, check func(string) (bool, error)) error {
 	dir := t.Repository
 	info, err := os.Lstat(dir)
 	if err != nil || !info.IsDir() || runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
@@ -133,13 +152,25 @@ func (t Tree) validateStore(ctx context.Context) error {
 		}
 		// A writable root must not contain another checkout's files,
 		// even when their contents pass Git's integrity checks.
-		if !d.IsDir() && (!d.Type().IsRegular() || !singleLink(path)) {
-			return errors.New("unsafe file in managed repository")
+		if !d.IsDir() {
+			if !d.Type().IsRegular() {
+				return errors.New("unsafe file in managed repository")
+			}
+			ok, err := check(path)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return errors.New("unsafe file in managed repository")
+			}
 		}
 		parent := filepath.Dir(path)
 		if strings.EqualFold(d.Name(), "commondir") && filepath.Dir(parent) == filepath.Join(dir, "worktrees") {
 			data, err := os.ReadFile(path)
-			if err != nil || strings.TrimRight(string(data), "\r\n") != "../.." {
+			if err != nil {
+				return err
+			}
+			if strings.TrimRight(string(data), "\r\n") != "../.." {
 				return errors.New("unexpected Git common directory")
 			}
 		}

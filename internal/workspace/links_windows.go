@@ -6,12 +6,12 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func singleLink(path string) bool {
+func singleLink(path string) (bool, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return false
+		return false, err
 	}
 	var info windows.ByHandleFileInformation
 	err = windows.GetFileInformationByHandle(windows.Handle(file.Fd()), &info)
-	return file.Close() == nil && err == nil && info.NumberOfLinks == 1
+	return file.Close() == nil && info.NumberOfLinks == 1, err
 }

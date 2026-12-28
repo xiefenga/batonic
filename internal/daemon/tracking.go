@@ -31,48 +31,44 @@ func (d dispatcher) ci(ctx context.Context, t store.Task) (platform.CI, error) {
 	return d.remote.ObserveCI(ctx, d.p.Repository, t.HeadSHA)
 }
 
+var errRetryObservation = errors.New("retry platform observation")
+
 // Retry reads only. A failed or ambiguous remote write is never replayed.
-func (d dispatcher) observe(ctx context.Context, t store.Task) (platform.Revision, platform.CI, error) {
-	for attempt := 0; ; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return platform.Revision{}, platform.CI{}, err
-		}
-		var ci platform.CI
-		var ciErr error
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			if d.cfg.CI.Mode != "disabled" && t.Phase != "Blocked" {
-				ci, ciErr = d.ci(ctx, t)
-			}
-		}()
-		r, err := d.revision(ctx, t)
-		<-done
-		if err == nil && (r.Merged || r.Closed || r.HeadSHA != t.HeadSHA || r.BaseSHA != t.BaselineSHA) {
-			return r, ci, nil
-		}
-		// A pending review does not have to wait through CI retries.
-		if err == nil && r.Verdict == "" && !t.Reviewed {
-			if ciErr != nil {
-				ci = platform.CI{HeadSHA: t.HeadSHA, State: "infrastructure"}
-			}
-			return r, ci, nil
-		}
-		if err == nil && ciErr == nil && ci.State != "infrastructure" {
-			return r, ci, nil
-		}
-		if errors.Is(err, github.ErrReviewUncertain) || errors.Is(err, gitlab.ErrPullRequestUncertain) || attempt >= d.cfg.Execution.MaxRetries {
-			if ciErr != nil {
-				ci = platform.CI{HeadSHA: t.HeadSHA, State: "infrastructure"}
-			}
-			return r, ci, err
-		}
-		select {
-		case <-ctx.Done():
-			return platform.Revision{}, platform.CI{}, ctx.Err()
-		case <-time.After(d.cfg.Execution.RetryInterval * time.Duration(1<<min(attempt, 4))):
-		}
+func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (platform.Revision, platform.CI, error) {
+	if err := ctx.Err(); err != nil {
+		return platform.Revision{}, platform.CI{}, err
 	}
+	var ci platform.CI
+	var ciErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if d.cfg.CI.Mode != "disabled" && t.Phase != "Blocked" {
+			ci, ciErr = d.ci(ctx, t)
+		}
+	}()
+	r, err := d.revision(ctx, t)
+	<-done
+	if err == nil && (r.Merged || r.Closed || r.HeadSHA != t.HeadSHA || r.BaseSHA != t.BaselineSHA) {
+		return r, ci, nil
+	}
+	// A pending review does not have to wait through CI retries.
+	if err == nil && r.Verdict == "" && !t.Reviewed {
+		if ciErr != nil {
+			ci = platform.CI{HeadSHA: t.HeadSHA, State: "infrastructure"}
+		}
+		return r, ci, nil
+	}
+	if err == nil && ciErr == nil && ci.State != "infrastructure" {
+		return r, ci, nil
+	}
+	if errors.Is(err, github.ErrReviewUncertain) || errors.Is(err, gitlab.ErrPullRequestUncertain) || attempt >= d.cfg.Execution.MaxRetries {
+		if ciErr != nil {
+			ci = platform.CI{HeadSHA: t.HeadSHA, State: "infrastructure"}
+		}
+		return r, ci, err
+	}
+	return platform.Revision{}, platform.CI{}, errRetryObservation
 }
 
 func (d dispatcher) authorized(ctx context.Context, t store.Task) bool {
@@ -88,11 +84,14 @@ func (d dispatcher) authorized(ctx context.Context, t store.Task) bool {
 	return err == nil && target == t.Target
 }
 
-func (d dispatcher) track(ctx context.Context, t store.Task) (Result, error) {
+func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Result, error) {
 	if t.Paused || t.Cancelled {
 		return result(t), nil
 	}
-	r, ci, err := d.observe(ctx, t)
+	r, ci, err := d.observe(ctx, t, attempt)
+	if errors.Is(err, errRetryObservation) {
+		return Result{}, err
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return Result{}, ctx.Err()

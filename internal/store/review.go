@@ -239,7 +239,7 @@ func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace 
 
 func safeReason(reason string) bool {
 	switch reason {
-	case "authorization", "workspace", "ambiguous", "agent", "turn_limit", "uncertain", "interrupted", "configuration",
+	case "authorization", "workspace", "ambiguous", "agent", "turn_limit", "uncertain", "interrupted", "termination_unconfirmed", "configuration",
 		"review_missing", "review_dismissed", "review_conflict", "ci_timeout", "ci_infrastructure", "repair_limit",
 		"head_changed", "closed_unmerged", "session", "permission", "base_changed", "repair_unverified", "authentication", "issue_closed":
 		return true

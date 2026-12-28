@@ -134,10 +134,14 @@ func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f fol
 	head, reason := d.runFollowup(ctx, &active, f)
 	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer stop()
-	if ctx.Err() != nil {
+	if ctx.Err() != nil && reason != terminationUnconfirmed {
 		reason = "interrupted"
 	}
-	return d.db.EndRun(finish, active, head, reason)
+	final, err := d.db.EndRun(finish, active, head, reason)
+	if reason == terminationUnconfirmed && err != nil {
+		err = errors.Join(err, agent.ErrTerminationUnconfirmed)
+	}
+	return final, err
 }
 
 func (f followup) prepare(ctx context.Context, t store.Task) bool {
@@ -155,6 +159,8 @@ func (f followup) prepare(ctx context.Context, t store.Task) bool {
 
 func stopReason(err error) string {
 	switch {
+	case errors.Is(err, agent.ErrTerminationUnconfirmed):
+		return terminationUnconfirmed
 	case errors.Is(err, errWorkspace):
 		return "workspace"
 	case errors.Is(err, agent.ErrAuthentication):
@@ -185,8 +191,8 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup) 
 		return "", stopReason(err)
 	}
 	defer func() {
-		if server.Close() != nil {
-			reason = "interrupted"
+		if err := server.Close(); err != nil {
+			reason = closeReason(err)
 		}
 	}()
 	save := func(ctx context.Context, ref agent.Reference) error {

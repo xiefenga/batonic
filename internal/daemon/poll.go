@@ -6,7 +6,6 @@ import (
 	"errors"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/xiefenga/batonic/internal/config"
 	"github.com/xiefenga/batonic/internal/platform"
@@ -136,7 +135,7 @@ func (s *scheduler) scan(ctx context.Context, d dispatcher, number int64, items 
 	return results, errors.Join(err, scanErr)
 }
 
-func (d dispatcher) process(ctx context.Context, item candidate) (Result, error) {
+func (d dispatcher) process(ctx context.Context, item candidate, attempt int) (Result, error) {
 	if d.lab != nil {
 		d = d.gitLabTask()
 	}
@@ -155,10 +154,11 @@ func (d dispatcher) process(ctx context.Context, item candidate) (Result, error)
 		if t.Version != expected.Version || t.ID != expected.ID || t.HeadSHA != expected.HeadSHA {
 			return Result{}, store.ErrStale
 		}
-		return d.track(ctx, t)
+		return d.track(ctx, t, attempt)
 	}
 	return d.dispatch(ctx, item.issue)
 }
+
 func (d dispatcher) issues(ctx context.Context, number int64) ([]platform.Issue, error) {
 	var issues []platform.Issue
 	var err error
@@ -194,14 +194,7 @@ func (d dispatcher) dispatch(ctx context.Context, i platform.Issue) (Result, err
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
 	defer cancel()
 	outcome := d.implement(ctx, i, &t)
-	// Persist a blocked result even if the agent exhausted its deadline.
-	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer stop()
-	if ctx.Err() != nil {
-		outcome = blocked("interrupted")
-	}
-	final, err := d.db.Finish(finish, t, outcome)
-	return result(final), err
+	return d.finishCoding(ctx, t, outcome)
 }
 
 // A standalone target directive selects an existing branch. Reject malformed

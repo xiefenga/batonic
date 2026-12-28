@@ -5,7 +5,9 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"time"
 
+	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
 )
@@ -13,16 +15,17 @@ import (
 // Share one scheduler across concurrent project passes. Only admitted tasks
 // get goroutines. The mutex protects admission, never storage or remote calls.
 type scheduler struct {
-	mu            sync.Mutex
-	limit, active int
-	projects      map[int64]*projectQueue
-	ready         []*projectQueue
+	mu                         sync.Mutex
+	after                      func(time.Duration) <-chan time.Time
+	limit, active, quarantined int
+	projects                   map[int64]*projectQueue
+	ready                      []*projectQueue
 }
 
 type projectQueue struct {
-	limit, active int
-	pending       []*job
-	seen          map[int64]bool // queued and running issues
+	limit, active, quarantined int
+	pending                    []*job
+	seen                       map[int64]bool // present while reserved, true when quarantined
 }
 
 type candidate struct {
@@ -33,15 +36,16 @@ type candidate struct {
 
 type job struct {
 	candidate
-	ctx    context.Context
-	d      dispatcher
-	done   chan struct{}
-	result Result
-	err    error
+	attempt int
+	ctx     context.Context
+	d       dispatcher
+	done    chan struct{}
+	result  Result
+	err     error
 }
 
 func newScheduler(global int) *scheduler {
-	return &scheduler{limit: global, projects: make(map[int64]*projectQueue)}
+	return &scheduler{after: time.After, limit: global, projects: make(map[int64]*projectQueue)}
 }
 
 // submit admits a batch atomically so repeated pages and overlapping polls
@@ -59,19 +63,34 @@ func (s *scheduler) submit(ctx context.Context, d dispatcher, items []candidate)
 	}
 	var jobs []*job
 	for _, item := range items {
-		if q.seen[item.issue.Number] {
+		held, reserved := q.seen[item.issue.Number]
+		if reserved && !held {
 			continue
 		}
-		q.seen[item.issue.Number] = true
 		j := &job{candidate: item, ctx: ctx, d: d, done: make(chan struct{})}
 		jobs = append(jobs, j)
-		if len(q.pending) == 0 && q.active < q.limit {
-			s.ready = append(s.ready, q)
+		if held {
+			j.err = agent.ErrTerminationUnconfirmed
+			close(j.done)
+			continue
 		}
-		q.pending = append(q.pending, j)
+		q.seen[item.issue.Number] = false
+		s.enqueue(q, j)
 	}
 	s.fill()
 	return jobs
+}
+
+func (s *scheduler) enqueue(q *projectQueue, j *job) {
+	if s.quarantined == s.limit || q.quarantined == q.limit {
+		j.err = agent.ErrTerminationUnconfirmed
+		s.finish(q, j)
+		return
+	}
+	if len(q.pending) == 0 && q.active < q.limit {
+		s.ready = append(s.ready, q)
+	}
+	q.pending = append(q.pending, j)
 }
 
 // Rotate runnable projects after each admission. Saturated projects
@@ -94,21 +113,75 @@ func (s *scheduler) fill() {
 }
 
 func (s *scheduler) execute(q *projectQueue, j *job) {
-	defer func() {
-		// Dispatch returns only after agent shutdown and persistence.
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if q.active == q.limit && len(q.pending) > 0 {
-			s.ready = append(s.ready, q)
-		}
-		s.active--
-		q.active--
+	defer s.complete(q, j)
+	if j.err = j.ctx.Err(); j.err == nil {
+		j.result, j.err = j.d.process(j.ctx, j.candidate, j.attempt)
+	}
+}
+
+func (s *scheduler) complete(q *projectQueue, j *job) {
+	s.mu.Lock()
+	if j.result.Reason == terminationUnconfirmed || errors.Is(j.err, agent.ErrTerminationUnconfirmed) {
+		s.quarantine(q, j)
+		s.mu.Unlock()
+		return
+	}
+	if q.active == q.limit && len(q.pending) > 0 {
+		s.ready = append(s.ready, q)
+	}
+	s.active--
+	q.active--
+	if !errors.Is(j.err, errRetryObservation) {
 		s.finish(q, j)
 		s.fill()
-	}()
-	if j.err = j.ctx.Err(); j.err == nil {
-		j.result, j.err = j.d.process(j.ctx, j.candidate)
+		s.mu.Unlock()
+		return
 	}
+
+	// Keep the task key, but let another project run throughout backoff.
+	// Re-enter through normal admission and reload the original snapshot
+	// before repeating any platform reads.
+	s.fill()
+	s.mu.Unlock()
+	s.retry(q, j)
+}
+
+func (s *scheduler) retry(q *projectQueue, j *job) {
+	delay := j.d.cfg.Execution.RetryInterval * time.Duration(1<<min(j.attempt, 4))
+	j.attempt++
+	select {
+	case <-j.ctx.Done():
+	case <-s.after(delay):
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if j.err = j.ctx.Err(); j.err != nil {
+		s.finish(q, j)
+		return
+	}
+	s.enqueue(q, j)
+	s.fill()
+}
+
+// No exit confirmation is available after a failed reap. Keep both
+// counters and the task reservation for the lifetime of this scheduler.
+// Fail queues that can never make progress instead of stranding callers.
+func (s *scheduler) quarantine(q *projectQueue, j *job) {
+	q.seen[j.issue.Number] = true
+	q.quarantined++
+	s.quarantined++
+	close(j.done)
+	for _, p := range s.projects {
+		if s.quarantined < s.limit && p.quarantined < p.limit {
+			continue
+		}
+		for _, pending := range p.pending {
+			pending.err = agent.ErrTerminationUnconfirmed
+			s.finish(p, pending)
+		}
+		p.pending = nil
+	}
+	s.ready = slices.DeleteFunc(s.ready, func(p *projectQueue) bool { return len(p.pending) == 0 })
 }
 
 func (s *scheduler) finish(q *projectQueue, j *job) {

@@ -14,7 +14,9 @@ Omit `--issue 42` to check tracked PRs or MRs and scan open issues once. Registr
 
 One command polls one project. Initial coding, independent review, repairs and explicit resumes share execution slots within the process. The global `scheduler.max_concurrent_runs` defaults to 4. The `scheduler.max_concurrent_runs_per_project` setting defaults to 2 and allows a project override. The lower limit applies to a single project. Separate CLI processes count slots independently.
 
-A shared scheduler rotates among runnable projects and deduplicates work by project and issue number. Each pass launches at most one agent per issue. Waiting for CI or a human merge releases the slot until a later poll. Cancellation removes queued work and holds active slots through agent shutdown.
+A shared scheduler rotates among runnable projects and deduplicates work by project and issue number. Each pass launches at most one agent per issue. Waiting for CI or a human merge releases the slot until a later poll. During retry delays the task stays reserved and other work can use the slot. On readmission, Batonic rechecks the task and revision.
+
+Cancellation removes queued work and holds active slots through agent shutdown. If Batonic cannot confirm that the process tree exited, it records `termination_unconfirmed` and disables resume for that run. The scheduler retains the task and slot for its lifetime. If no slot can become available, queued work returns an error.
 
 Run this offline check from the source root to exercise three mixed GitHub and GitLab projects. The multi-project foreground daemon, persistent enablement, IPC, log rotation and crash recovery remain planned.
 

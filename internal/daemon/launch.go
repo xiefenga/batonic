@@ -39,9 +39,26 @@ type managed struct {
 	env io.Closer
 }
 
+var errEnvironmentCleanup = errors.New("cannot clean up agent environment")
+
 func (m managed) Close() error {
-	err := m.Server.Close()
-	return errors.Join(err, m.env.Close())
+	treeErr := m.Server.Close()
+	envErr := m.env.Close()
+	if treeErr != nil {
+		return treeErr
+	}
+	if envErr != nil {
+		return errEnvironmentCleanup
+	}
+	return nil
+}
+
+// Only a known environment-only failure proves the process tree exited.
+func closeReason(err error) string {
+	if errors.Is(err, errEnvironmentCleanup) {
+		return "interrupted"
+	}
+	return terminationUnconfirmed
 }
 
 // Pass only basic runtime settings and the user's explicit agent environment.
