@@ -16,6 +16,13 @@ func TestApprovalResponses(t *testing.T) {
 		withdraw, valid bool
 	}{
 		{"compact", compact, false, true},
+		{"matching author", fixtureMR, false, true},
+		{"wrong withdrawal author", `{"author":{"id":8},` + withdrawal[1:], true, false},
+		{"null author", `{"id":43,"author":null}`, false, false},
+		{"missing author ID", `{"id":43,"author":{}}`, false, false},
+		{"string author ID", `{"id":43,"author":{"id":"4"}}`, false, false},
+		{"duplicate author", `{"id":43,"author":{"id":8},"author":{"id":4}}`, false, false},
+		{"duplicate author ID", `{"id":43,"author":{"id":8,"id":4}}`, false, false},
 		{"withdraw", withdrawal, true, true},
 		{"wrong action", withdrawal, false, false},
 		{"still approved", compact, true, false},
@@ -45,7 +52,7 @@ func TestApprovalResponses(t *testing.T) {
 }
 
 func TestApprovalPostconditions(t *testing.T) {
-	for _, failure := range []string{"failed POST", "stale head", "changed MR", "missing membership", "malformed"} {
+	for _, failure := range []string{"failed POST", "stale head", "changed MR", "wrong author", "missing membership", "malformed"} {
 		t.Run(failure, func(t *testing.T) {
 			posts := 0
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -64,6 +71,9 @@ func TestApprovalPostconditions(t *testing.T) {
 						w.WriteHeader(http.StatusConflict)
 					}
 					body = `{"user_has_approved":true,"user_can_approve":false,"approved":true,"approved_by":[{"user":{"id":9}}]}`
+					if failure == "wrong author" {
+						body = strings.Replace(fixtureMR, `"author":{"id":4}`, `"author":{"id":8}`, 1)
+					}
 					if failure == "malformed" {
 						body = "{"
 					}
@@ -86,6 +96,9 @@ func TestApprovalPostconditions(t *testing.T) {
 			}
 			if s.Approve(t.Context()) == nil {
 				t.Fatal("accepted uncertain write")
+			}
+			if s.proof != (ApprovalProof{}) {
+				t.Fatal("uncertain write produced approval proof")
 			}
 			if s.Approve(t.Context()) == nil || posts != 1 {
 				t.Fatal("accepted or repeated uncertain write")

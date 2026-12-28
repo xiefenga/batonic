@@ -60,6 +60,12 @@ func (s *ReviewSession) matchesApproval(fields map[string]json.RawMessage) bool 
 	if fields == nil {
 		return false
 	}
+	if author, ok := fields["author"]; ok {
+		id := approvalObject(author)["id"]
+		if string(id) != strconv.FormatInt(s.reader.binding.Bot.ID, 10) {
+			return false
+		}
+	}
 	for key, want := range map[string]int64{
 		"id": s.mrID, "iid": s.pull.Number, "project_id": s.reader.binding.ProjectID,
 		"source_project_id": s.reader.binding.ProjectID, "target_project_id": s.reader.binding.ProjectID,
