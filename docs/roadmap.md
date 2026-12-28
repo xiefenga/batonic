@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [Requirements](requirements.md) · [Architecture](architecture.md) · [Decisions and validation](decisions.md) · [简体中文](zh/roadmap.md)
 
-**Current position — M0, M1, M3 and M4 complete.** M2 still needs [#23](https://github.com/xiefenga/batonic/issues/23). M5 is in progress. M6 implementation is complete with live and cross-platform validation pending. M7–M8 are planned. Standalone [integration experiments](decisions.md) inform the design. A milestone passes when Batonic itself meets its exit criteria.
+**Current position — M0, M1, M3 and M4 complete.** M2 still needs [#23](https://github.com/xiefenga/batonic/issues/23). M5 is in progress. M6 implementation is complete with live and cross-platform validation pending. M7 is in progress. M8 is planned. Standalone [integration experiments](decisions.md) inform the design. A milestone passes when Batonic itself meets its exit criteria.
 
 M1 and M2 can proceed in parallel after M0. M3 uses both implementations. Its sandbox results do not establish M2 branch protection or organization approval. Run the first GitHub workflow in the foreground for one project. Add GitLab before scaling to a global daemon. Cover macOS, Windows and Linux throughout development.
 
@@ -92,6 +92,7 @@ M0-1 is independent. M0-3 and M0-4 follow M0-2. M0-5 follows M0-4.
 
 ## M7 · Reliability and recovery
 
+- [x] [#99](https://github.com/xiefenga/batonic/issues/99) · Retry sessionless Coder and Reviewer startup failures explicitly with version and revision checks.
 - [ ] Reconcile live processes, worktrees, exact sessions and remote effects after crashes, sleep or network loss. Separate retries from repair rounds.
 - [ ] Define behavior for reassignment, label removal, reopening, unexpected pushes, conflicts, rate limits and expired credentials.
 - [ ] Support pause, resume, cancellation, run history, blocking diagnostics, configuration reload and redacted log retention.

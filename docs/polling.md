@@ -133,6 +133,30 @@ Some sandboxes protect nested Git directories separately. Require both paths, ch
 
 All tasks in a project share objects, refs and worktree metadata. A Coder with write access to the bare repository can affect other tasks and review metadata. Use only trusted code and agents. These grants do not provide isolation between tasks or authorize network access.
 
+## Retry a startup failure before the first prompt
+
+Stop foreground polling. Fix the local startup problem, check that the old process tree has exited and inspect the remote project for outstanding writes. Keep `workspace-write` and the existing role permissions. Read the latest local record for the registered project.
+
+```sh
+batonic status --issue 42
+```
+
+Look for `startup_fetch` (baseline fetch), `startup_launch` (launch or initialization) or `startup_session` (opening the session). The `startup_resume_launch` and `startup_resume_session` variants require the exact prior Reviewer session and options. Use only the matching command below. Replace the example arguments after the checkout with the entire `Startup retry` value from status. It binds the issue, role, run ID, task version and full SHA.
+
+For initial coding, the SHA identifies the original target commit. The coding tree may still be absent before setup completes. An existing tree must be clean and detached at that commit, with no matching PR or MR.
+
+```sh
+batonic project poll ./checkout --issue 42 --retry-coding 17.3@0123456789abcdef0123456789abcdef01234567
+```
+
+For review, the SHA identifies the unchanged PR or MR head. The clean detached review tree must already be there, including after a repair. Keep the original session policy. A fresh review uses a new session. A retry never withdraws a GitLab approval.
+
+```sh
+batonic project poll ./checkout --issue 42 --retry-review 28.11@89abcdef0123456789abcdef0123456789abcdef
+```
+
+Batonic checks registration, issue triggers, target, revision and native evidence again. A retry reserves a new run once, preserves the failed record and starts a new process with the initial prompt for that revision. Poll normally afterward. Stop on stale arguments, an existing verdict, uncertain writes, unconfirmed exit or missing required sessions. Runs with a saved session or reserved prompt cannot use startup retry. See the separate recovery commands below.
+
 ## Recover an uncertain GitLab review
 
 A successful approval or withdrawal can return an approvals object without an MR ID. Batonic checks the authenticated Reviewer’s action and numeric membership, then independently reads the approval list and verifies the same open MR and head. Aggregate approval alone cannot prove who approved a revision. Batonic never automatically retries an uncertain POST.

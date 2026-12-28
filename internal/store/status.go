@@ -14,8 +14,8 @@ type TaskStatus struct {
 	Host, Repository, Phase, CIState, Reason string
 	Issue, PullRequest, RepairRounds         int64
 	GitLab, Paused, Cancelled                bool
-	RunID, StartedAt                         int64
-	Role, Agent, Status                      string
+	RunID, StartedAt, Version                int64
+	Role, Agent, Status, Revision            string
 	Workspace, CoderSession, ReviewerSession string
 }
 
@@ -45,7 +45,7 @@ func ReadStatus(ctx context.Context, home string, all bool, issue int64) ([]Task
 	rows, err := db.QueryContext(ctx, `
  SELECT p.host,p.repository,b.project_id IS NOT NULL,t.issue,t.phase,t.pull_request,
  t.ci_state,t.repair_rounds,t.reason,t.paused,t.cancelled,
- coalesce(r.id,0),coalesce(r.role,''),coalesce(r.agent,''),coalesce(r.status,''),coalesce(r.started_at,0),
+ t.version,coalesce(r.baseline_sha,''),coalesce(r.id,0),coalesce(r.role,''),coalesce(r.agent,''),coalesce(r.status,''),coalesce(r.started_at,0),
  CASE WHEN ?1>0 THEN t.workspace ELSE '' END,
  CASE WHEN ?1>0 THEN coalesce((SELECT session_id FROM runs
  WHERE task_id=t.id AND role='Coder' AND session_id<>'' ORDER BY id DESC LIMIT 1),'') ELSE '' END,
@@ -65,7 +65,7 @@ func ReadStatus(ctx context.Context, home string, all bool, issue int64) ([]Task
 		var t TaskStatus
 		if err := rows.Scan(&t.Host, &t.Repository, &t.GitLab, &t.Issue, &t.Phase, &t.PullRequest,
 			&t.CIState, &t.RepairRounds, &t.Reason, &t.Paused, &t.Cancelled,
-			&t.RunID, &t.Role, &t.Agent, &t.Status, &t.StartedAt, &t.Workspace, &t.CoderSession, &t.ReviewerSession); err != nil {
+			&t.Version, &t.Revision, &t.RunID, &t.Role, &t.Agent, &t.Status, &t.StartedAt, &t.Workspace, &t.CoderSession, &t.ReviewerSession); err != nil {
 			return nil, err
 		}
 		if t.Phase != "Blocked" {

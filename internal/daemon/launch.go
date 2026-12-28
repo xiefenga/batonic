@@ -133,6 +133,7 @@ func (d dispatcher) startAgent(ctx context.Context, t store.Task, purpose, path 
 	return managed{server, env}, nil
 }
 
+var errBaselineFetch = errors.New("cannot fetch initial baseline")
 var errWorkspace = errors.New("cannot verify managed workspace")
 
 func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, path string, env []string, fetch func(string, string) error) ([]string, error) {
@@ -143,7 +144,15 @@ func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, pat
 	rev := workspace.Revision{SHA: t.HeadSHA, Branch: t.Branch}
 	if purpose == "implement" {
 		rev = workspace.Revision{SHA: t.BaselineSHA}
-		prepared, err := tree.FetchBaseline(ctx, rev.SHA, fetch)
+		prepared, err := tree.FetchBaseline(ctx, rev.SHA, func(dir, ref string) error {
+			if err := fetch(dir, ref); err != nil {
+				return errors.Join(errBaselineFetch, err)
+			}
+			return nil
+		})
+		if errors.Is(err, errBaselineFetch) {
+			return nil, err
+		}
 		if err != nil || prepared != path {
 			return nil, errWorkspace
 		}

@@ -1,0 +1,95 @@
+package store
+
+import (
+	"errors"
+	"strings"
+	"testing"
+)
+
+func TestConcurrentStartupRetry(t *testing.T) {
+	home, ctx := t.TempDir(), t.Context()
+	a, b := openStore(t, home), openStore(t, home)
+	task, err := a.Begin(ctx, claim(t, a, register(t, a), 42), "agent", t.TempDir(), baseline, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed, err := a.Finish(ctx, task, Outcome{Reason: StartupLaunch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.RetryStartup(ctx, failed, false, Session{}); !errors.Is(err, ErrStale) {
+		t.Fatal(err)
+	}
+	results := make(chan error, 2)
+	for _, db := range []*Store{a, b} {
+		go func() {
+			_, err := db.RetryStartup(ctx, failed, true, Session{})
+			results <- err
+		}()
+	}
+	var wins int
+	for range 2 {
+		if err := <-results; err == nil {
+			wins++
+		} else if !errors.Is(err, ErrStale) {
+			t.Fatal(err)
+		}
+	}
+	var history int
+	err = a.db.QueryRowContext(ctx, `SELECT count(*) FROM runs WHERE id=? AND ended_at IS NOT NULL AND status='blocked' AND reason='startup_launch' AND turns=0 AND session_id=''`, failed.RunID).Scan(&history)
+	if err != nil || wins != 1 || history != 1 {
+		t.Fatal(err, wins, history)
+	}
+}
+
+func TestStartupRequiresEndedRun(t *testing.T) {
+	ctx := t.Context()
+	db := openStore(t, t.TempDir())
+	task, err := db.Begin(ctx, claim(t, db, register(t, db), 42), "agent", t.TempDir(), baseline, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed, err := db.Finish(ctx, task, Outcome{Reason: StartupLaunch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, update := range []string{"ended_at=NULL", "ended_at=1,turns=1", "turns=0,session_id='opaque'", "session_id='',reason='uncertain'", "reason='termination_unconfirmed'", "reason='startup_launch',role='Reviewer'"} {
+		if _, err := db.db.ExecContext(ctx, "UPDATE runs SET "+update); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.RetryStartup(ctx, failed, true, Session{}); !errors.Is(err, ErrStale) {
+			t.Fatal(update, err)
+		}
+	}
+}
+
+func TestStartupRequiresExactReviewer(t *testing.T) {
+	ctx, ok := t.Context(), mustTask(t)
+	db := openStore(t, t.TempDir())
+	initial := trackedPR(t, db)
+	prior := Session{Agent: "codex", Workspace: t.TempDir(), ID: "reviewer", Options: map[string]string{"mode": "reader"}}
+	task := ok(db.BeginRun(ctx, initial, "review", prior.Agent, prior.Workspace))
+	task = ok(db.SaveSession(ctx, task, prior.ID, prior.Options))
+	task = ok(db.StartTurn(ctx, task))
+	task = ok(db.EndRun(ctx, task, head, ""))
+	task = ok(db.BeginRun(ctx, task, "repair", initial.Agent, initial.Workspace))
+	task = ok(db.SaveSession(ctx, task, initial.SessionID, initial.Options))
+	task = ok(db.StartTurn(ctx, task))
+	task = ok(db.EndRun(ctx, task, strings.Repeat("b", 40), ""))
+	task = ok(db.BeginRun(ctx, task, "review", prior.Agent, prior.Workspace))
+	failed := ok(db.EndRun(ctx, task, "", StartupResumeSession))
+	for _, bad := range []Session{{}, {Agent: prior.Agent, Workspace: prior.Workspace, ID: "other", Options: prior.Options}, {Agent: prior.Agent, Workspace: prior.Workspace, ID: prior.ID, Options: map[string]string{"mode": "write"}}} {
+		if _, err := db.RetryStartup(ctx, failed, false, bad); !errors.Is(err, ErrStale) {
+			t.Fatal("accepted changed session", err)
+		}
+	}
+	retry := ok(db.RetryStartup(ctx, failed, false, prior))
+	if _, err := db.SaveSession(ctx, retry, "other", prior.Options); !errors.Is(err, ErrStale) {
+		t.Fatal("accepted replacement session", err)
+	}
+	retry = ok(db.SaveSession(ctx, retry, prior.ID, prior.Options))
+	retry = ok(db.StartTurn(ctx, retry))
+	if retry.RepairRounds != 1 || retry.Turns != 1 || !retry.Reviewed {
+		t.Fatal(retry)
+	}
+}

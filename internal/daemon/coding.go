@@ -114,7 +114,7 @@ const terminationUnconfirmed = "termination_unconfirmed"
 func (d dispatcher) finishCoding(ctx context.Context, active store.Task, outcome store.Outcome) (Result, error) {
 	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer stop()
-	if ctx.Err() != nil && outcome.Reason != terminationUnconfirmed {
+	if interrupted(ctx, outcome.Reason) {
 		outcome = blocked("interrupted")
 	}
 	final, err := d.db.Finish(finish, active, outcome)
@@ -131,14 +131,11 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 		return blocked("interrupted")
 	}
 	server, err := d.start(ctx, *t)
-	if errors.Is(err, agent.ErrTerminationUnconfirmed) {
-		return blocked(terminationUnconfirmed)
-	}
-	if errors.Is(err, errWorkspace) {
-		return blocked("workspace")
-	}
 	if err != nil {
-		return blocked("agent")
+		if prior == nil {
+			return blocked(startupReason(err, false, false))
+		}
+		return blocked(stopReason(err))
 	}
 	defer func() {
 		if err := server.Close(); err != nil {
@@ -153,6 +150,9 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 		return err
 	})
 	if err != nil {
+		if prior == nil && t.SessionID == "" {
+			return blocked(startupReason(err, true, false))
+		}
 		return blocked("agent")
 	}
 	if prior != nil && !sameSession(ref, *prior) {

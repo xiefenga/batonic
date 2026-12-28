@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
@@ -47,7 +48,7 @@ func reviewPass(t *testing.T, d dispatcher, phase string) Result {
 func reviewFixture(t *testing.T) (dispatcher, *offlineTracking) {
 	t.Helper()
 	d, c := acceptanceFixture(t, "release/1.5")
-	d.p.ReviewerID = 23
+
 	d.cfg.Execution.MaxRetries = 0
 	d.cfg.CI.Mode = "required"
 	c.after = (*offlineCoder).publish
@@ -185,7 +186,31 @@ func TestOfflineCombinedRepair(t *testing.T) {
 			if repaired.Rounds != 1 || r.source.pr.HeadSHA == initial || repaired.Verdict != "" || repaired.CI != "" {
 				t.Fatalf("repair retained stale evidence: %+v", repaired)
 			}
-			reviewPass(t, d, "Reviewing")
+			// Fail after AdvanceReview and before opening the new session.
+			launch := d.follow
+			d.follow = func(context.Context, store.Task, string, string) (coder, error) {
+				return nil, errors.New("offline launch failure")
+			}
+			reviewPass(t, d, "Blocked")
+			why := store.StartupLaunch
+			if mode == "resume" {
+				why = store.StartupResumeLaunch
+			}
+			retry := failedStartup(t, d.home, why)
+			if acceptanceGit(t, reviewPath, "rev-parse", "HEAD") != retry.SHA {
+				t.Fatal("expected advanced review tree")
+			}
+			d.cfg.Review.Session = "fresh"
+			if mode == "fresh" {
+				d.cfg.Review.Session = "resume"
+			}
+			rejectStartup(t, d, retry)
+			d.cfg.Review.Session = mode
+			d.follow = launch
+			if out, err := d.run(t.Context(), 42, retry); err != nil || len(out) != 1 || out[0].Phase != "Reviewing" {
+				t.Fatal(out, err)
+			}
+			rejectStartup(t, d, retry)
 			for range 2 {
 				waiting := reviewPass(t, d, "Reviewing")
 				if waiting.Verdict != "APPROVED" || waiting.CI != "pending" {

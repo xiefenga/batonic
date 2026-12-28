@@ -1,0 +1,130 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"os"
+
+	"github.com/xiefenga/batonic/internal/store"
+	"github.com/xiefenga/batonic/internal/workflow"
+	"github.com/xiefenga/batonic/internal/workspace"
+)
+
+// Preserve a timed-out startup only after cleanup has confirmed exit.
+// Explicit cancellation still interrupts the run.
+func interrupted(ctx context.Context, reason string) bool {
+	if ctx.Err() == nil || reason == terminationUnconfirmed {
+		return false
+	}
+	return !errors.Is(ctx.Err(), context.DeadlineExceeded) || !store.StartupFailure(reason)
+}
+
+// Startup reasons are positive evidence, never inferred from a zero counter.
+// Close errors override them before the run can be persisted.
+func startupReason(err error, opening, restoring bool) string {
+	if why := stopReason(err); why != "agent" {
+		return why
+	}
+	if errors.Is(err, errBaselineFetch) {
+		return store.StartupFetch
+	}
+	if restoring {
+		if opening {
+			return store.StartupResumeSession
+		}
+		return store.StartupResumeLaunch
+	}
+	if opening {
+		return store.StartupSession
+	}
+	return store.StartupLaunch
+}
+
+func (d dispatcher) registered(ctx context.Context) bool {
+	if d.lab != nil {
+		p, err := d.db.FindGitLab(ctx, d.p.Path)
+		return err == nil && p == d.lab.project
+	}
+	p, err := d.db.Find(ctx, d.p.Path)
+	return err == nil && githubProject(p) == d.p
+}
+
+func (d dispatcher) retryStartup(ctx context.Context, number int64, r Resume) (Result, error) {
+	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
+	defer cancel()
+	t, err := d.db.Task(ctx, d.p.ID, number)
+	if err != nil || t.Version != r.Version || t.RunID != r.Run || t.Phase != "Blocked" || !store.StartupFailure(t.Reason) ||
+		t.Turns != 0 || t.SessionID != "" || t.Paused || t.Cancelled || t.CoderID != d.p.CoderID || !d.registered(ctx) {
+		return Result{}, store.ErrStale
+	}
+	if r.Coding {
+		if t.PullRequest != 0 || r.SHA != t.BaselineSHA || t.Agent != d.cfg.Coding.Agent {
+			return Result{}, store.ErrStale
+		}
+		return d.retryImplementation(ctx, t)
+	}
+	if t.PullRequest <= 0 || t.Reviewed || r.SHA != t.HeadSHA || t.Agent != d.cfg.Review.Agent {
+		return Result{}, store.ErrStale
+	}
+	f, why := d.plan(ctx, t, workflow.Review, false)
+	if why != "" || f.path != t.RunWorkspace || !f.clean(ctx, t) {
+		return Result{}, store.ErrStale
+	}
+	if _, why := d.beforeTurn(ctx, t, f); why != "" {
+		return Result{}, store.ErrStale
+	}
+	if d.lab != nil {
+		id, err := d.lab.retryRevision(ctx, t)
+		if err != nil {
+			return Result{}, store.ErrStale
+		}
+		d.lab.retryMR = id
+	}
+	var prior store.Session
+	if f.prior != nil {
+		prior = store.Session{ID: f.prior.ID, Agent: f.prior.Agent, Workspace: f.prior.Workspace, Options: f.prior.Options}
+	}
+	active, err := d.db.RetryStartup(ctx, t, false, prior)
+	if err != nil {
+		return Result{}, err
+	}
+	// The failed launch already prepared this exact detached head.
+	f.prepared = true
+	next, err := d.finishFollowup(ctx, active, f)
+	return result(next), err
+}
+
+func (d dispatcher) retryImplementation(ctx context.Context, t store.Task) (Result, error) {
+	tree := d.tree(t.Issue)
+	path, err := tree.CodingPath(ctx, t.BaselineSHA)
+	if err != nil || path != t.Workspace {
+		return Result{}, store.ErrStale
+	}
+	// Only a launch failure may predate FetchBaseline. Existing trees must
+	// already be clean, detached and owned by this managed repository.
+	if _, err := os.Lstat(path); err == nil {
+		if tree.Verify(ctx, path, workspace.Revision{SHA: t.BaselineSHA}) != nil {
+			return Result{}, store.ErrStale
+		}
+	} else if !errors.Is(err, os.ErrNotExist) || (t.Reason != store.StartupLaunch && t.Reason != store.StartupFetch) {
+		return Result{}, store.ErrStale
+	}
+	i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
+	if err != nil || i.Number != t.Issue || !i.Eligible || !d.current(ctx, i, t) {
+		return Result{}, store.ErrStale
+	}
+	pr, err := d.source.DiscoverPullRequest(ctx, d.p.Repository, t.Issue, t.Target, "", "")
+	if err != nil || pr != nil {
+		return Result{}, store.ErrStale
+	}
+	messages, err := d.codingPrompt(t.Issue, t.Target)
+	if err != nil {
+		return Result{}, err
+	}
+	active, err := d.db.RetryStartup(ctx, t, true, store.Session{})
+	if err != nil {
+		return Result{}, err
+	}
+	outcome := d.code(ctx, i, &active, messages, nil)
+	return d.finishCoding(ctx, active, outcome)
+}

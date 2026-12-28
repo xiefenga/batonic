@@ -2,7 +2,7 @@
 
 [项目首页](../../README.md) · [需求与验收标准](requirements.md) · [架构设计](architecture.md) · [技术选型与验证](decisions.md) · [English](../roadmap.md)
 
-**M0、M1、M3 和 M4 已完成。** M2 仍有 [#23](https://github.com/xiefenga/batonic/issues/23) 待验收，M5 正在开发，M6 已实现，仍待真实环境及跨平台验证，M7–M8 待开发。独立[技术实验](decisions.md)为设计提供依据。每个阶段都要用 Batonic 自身完成相应验收。
+**M0、M1、M3 和 M4 已完成。** M2 仍有 [#23](https://github.com/xiefenga/batonic/issues/23) 待验收，M5 正在开发，M6 已实现，仍待真实环境及跨平台验证，M7 正在开发，M8 待开发。独立[技术实验](decisions.md)为设计提供依据。每个阶段都要用 Batonic 自身完成相应验收。
 
 M0 后可并行推进 M1 和 M2，M3 使用两者的实现，其沙箱结果不能证明 M2 的分支保护或组织审批生效。先以前台单项目方式跑通 GitHub，再接入 GitLab，随后扩展为全局 Daemon。开发全过程覆盖 macOS、Windows 和 Linux。
 
@@ -92,6 +92,7 @@ M0-1 可独立推进。M0-3 和 M0-4 依赖 M0-2，M0-5 依赖 M0-4。
 
 ## M7 · 可靠性与恢复
 
+- [x] [#99](https://github.com/xiefenga/batonic/issues/99) · 显式重试尚未建立会话的 Coder 和 Reviewer 启动失败，校验任务版本和提交。
 - [ ] 崩溃、休眠或断网后核对存活进程、工作区、指定会话和远端副作用。技术重试与返修分开计数。
 - [ ] 明确改派、移除标签、重新打开、意外推送、冲突、限流和凭据失效的处理策略。
 - [ ] 支持暂停、恢复、取消、执行历史、阻塞诊断、配置重载和脱敏日志保留。

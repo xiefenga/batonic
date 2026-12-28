@@ -6,11 +6,16 @@ import (
 	"testing"
 
 	"github.com/xiefenga/batonic/internal/daemon"
+	"github.com/xiefenga/batonic/internal/store"
 )
 
 func TestPollArguments(t *testing.T) {
 	sha := strings.Repeat("a", 40)
 	for _, args := range [][]string{
+		{"path", "--retry-review", "1.3@" + sha},
+		{"path", "--issue", "42", "--retry-coding", "1@" + sha},
+		{"path", "--issue", "42", "--retry-review", "1.0@" + sha},
+		{"path", "--issue", "42", "--retry-review", "1.3@" + sha, "--resume-review", "1@" + sha},
 		{}, {"path", "--issue", "0"}, {"path", "--issue", "-1"}, {"path", "--bad"}, {"path", "other"},
 		{"path", "--resume-review", "1@" + sha},
 		{"path", "--resume-coding", "1@" + sha},
@@ -38,6 +43,25 @@ func TestTaskDetail(t *testing.T) {
 	for _, v := range []string{"PR #7", "issue=OPEN", "open_threads=1", "repairs=2", "trees retained", "closed_unmerged"} {
 		if !strings.Contains(s, v) {
 			t.Fatalf("missing %s in %s", v, s)
+		}
+	}
+}
+
+func TestStartupArguments(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	for _, role := range []string{"Coder", "Reviewer"} {
+		task := store.TaskStatus{Role: role, Issue: 42, RunID: 7, Version: 12, Revision: sha, Reason: store.StartupSession, Status: "blocked", Phase: "Blocked"}
+		out := formatStatus([]store.TaskStatus{task}, false, 42)
+		flag := "retry-review"
+		if role == "Coder" {
+			flag = "retry-coding"
+		}
+		if !strings.Contains(out, "--issue 42 --"+flag+" 7.12@"+sha) {
+			t.Fatal(out)
+		}
+		got, err := parseRecovery(flag, "7.12@"+sha, 42)
+		if err != nil || got != (daemon.Resume{Run: 7, Version: 12, SHA: sha, Coding: role == "Coder"}) {
+			t.Fatal(got, err)
 		}
 	}
 }

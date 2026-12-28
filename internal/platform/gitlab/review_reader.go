@@ -72,6 +72,18 @@ func (r *Reader) PrepareReview(ctx context.Context, p PullRequest, round ReviewR
 
 // PrepareReviewAt additionally pins the MR ID observed before recovery.
 func (r *Reader) PrepareReviewAt(ctx context.Context, p PullRequest, round ReviewRound, b Binding, token string, requests bool, expectedMR int64) (*ReviewSession, error) {
+	return r.prepareReview(ctx, p, round, b, token, requests, expectedMR, true)
+}
+
+// RetryReviewAt refuses any retained approval instead of withdrawing it.
+func (r *Reader) RetryReviewAt(ctx context.Context, p PullRequest, round ReviewRound, b Binding, token string, expectedMR int64) (*ReviewSession, error) {
+	if expectedMR <= 0 {
+		return nil, ErrPullRequestUncertain
+	}
+	return r.prepareReview(ctx, p, round, b, token, true, expectedMR, false)
+}
+
+func (r *Reader) prepareReview(ctx context.Context, p PullRequest, round ReviewRound, b Binding, token string, requests bool, expectedMR int64, withdraw bool) (*ReviewSession, error) {
 	if b.Project != r.binding.Project || b.ProjectID != r.binding.ProjectID || b.OwnerID != r.binding.OwnerID ||
 		b.Role != "Reviewer" || b.Bot.ID <= 0 || b.Bot.ID == b.OwnerID || b.Bot.ID == r.binding.Bot.ID ||
 		round.Number <= 0 || round.HeadSHA != p.HeadSHA || token == "" || strings.ContainsAny(token, " \r\n\t\x00") {
@@ -98,6 +110,9 @@ func (r *Reader) PrepareReviewAt(ctx context.Context, p PullRequest, round Revie
 		return nil, err
 	}
 	if slices.Contains(ids, s.reviewer) {
+		if !withdraw {
+			return nil, ErrPullRequestUncertain
+		}
 		if err := s.write(ctx, false); err != nil {
 			return nil, err
 		}
