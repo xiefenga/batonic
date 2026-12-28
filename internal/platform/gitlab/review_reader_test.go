@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -28,11 +29,18 @@ func TestReviewSession(t *testing.T) {
 		{"request", "CHANGES_REQUESTED", false, false},
 		{"conflict", "CONFLICT", false, false},
 		{"suggestion", "", false, false},
+		{"mixed", "CONFLICT", false, false},
+		{"ambiguous", "", false, true},
+		{"question", "", false, false},
+		{"optional", "", false, false},
+		{"comment", "", false, false},
+		{"missing body", "", false, true},
 		{"stale", "", false, false},
 		{"unknown position", "", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			approved := tc.name == "retained" || tc.name == "conflict" || tc.name == "still present"
+			approve := tc.name == "retained" || tc.name == "conflict" || tc.name == "mixed"
+			approved := approve || tc.name == "still present"
 			withdrawn, verified, observing := false, false, false
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				path := strings.TrimPrefix(r.URL.Path, "/api/v4/projects/1/merge_requests/3")
@@ -100,20 +108,38 @@ func TestReviewSession(t *testing.T) {
 						return
 					}
 					head := fixtureSHA
+					body := "Required fix: prevent data loss."
 					extra := ""
+					const patch = "```suggestion\nsave()\n```"
 					switch tc.name {
 					case "stale":
 						head = strings.Repeat("a", 40)
 					case "unknown position":
 						head = ""
-					case "suggestion":
+					case "question":
+						body = "Does this handle empty input?"
+					case "optional":
+						body = "Optional: simplify the loop."
+					case "comment":
+						body = "This is easier to read."
+					case "missing body":
+						body = ""
+					case "suggestion", "mixed", "ambiguous":
+						switch tc.name {
+						case "suggestion":
+							body = patch
+						case "mixed":
+							body += "\n" + patch
+						case "ambiguous":
+							body = patch + "\nThis could lose data."
+						}
 						extra = `,"suggestions":[{"id":1}]`
 					case "finding":
 					default:
 						send("[]")
 						return
 					}
-					send(`[{"id":"b","notes":[{"id":2,"author":{"id":9},"system":false,"resolvable":true,"resolved":false,"position":{"head_sha":"` + head + `"}` + extra + `}]}]`)
+					send(`[{"id":"b","notes":[{"id":2,"author":{"id":9},"system":false,"resolvable":true,"resolved":false,"position":{"head_sha":"` + head + `"}` + `,"body":` + strconv.Quote(body) + extra + `}]}]`)
 				case "/reviewers":
 					if tc.name == "unsupported" {
 						t.Error("unsupported read")
@@ -151,7 +177,7 @@ func TestReviewSession(t *testing.T) {
 			if err != nil {
 				return
 			}
-			if tc.name == "retained" || tc.name == "conflict" {
+			if approve {
 				if err := s.Approve(t.Context()); err != nil {
 					t.Fatal(err)
 				}
@@ -164,5 +190,25 @@ func TestReviewSession(t *testing.T) {
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestBlockingFinding(t *testing.T) {
+	const patch = "```suggestion:-1+0\nBlocking: replacement text\n```"
+	for _, tc := range []struct {
+		body            string
+		want, ambiguous bool
+	}{
+		{patch, false, false},
+		{patch + "\nBlocking: guard the write.", true, false},
+		{"Optional: rename this.\n" + patch, false, false},
+		{"Blocking: fix this.\nOptional: rename.", false, true},
+		{"```suggestion\nmissing fence", false, true},
+		{"```text\nRequired fix: example only\n```", false, false},
+	} {
+		got, err := blockingFinding(tc.body, false)
+		if got != tc.want || (err != nil) != tc.ambiguous {
+			t.Errorf("%q: got %v, %v", tc.body, got, err)
+		}
 	}
 }

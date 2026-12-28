@@ -150,6 +150,54 @@ type discussion struct {
 	}
 }
 
+// GitLab resolvability describes thread state, not review intent. Only
+// explicit labels in Reviewer prose establish a required fix. Never treat
+// replacement code inside a suggestion as review instructions.
+func blockingFinding(body string, hasSuggestions bool) (bool, error) {
+	ambiguous := errors.New("cannot verify GitLab discussion intent: label the finding as blocking or optional")
+	if strings.TrimSpace(body) == "" {
+		return false, ambiguous
+	}
+	var prose, blocking, optional, inCode bool
+	for line := range strings.SplitSeq(body, "\n") {
+		line = strings.TrimSpace(line)
+		if inCode {
+			if line == "```" {
+				inCode = false
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "```") {
+			inCode = true
+			if strings.HasPrefix(line, "```suggestion") {
+				hasSuggestions = true
+			}
+			continue
+		}
+		if line == "" {
+			continue
+		}
+		prose = true
+		label, detail, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(label) {
+		case "blocking", "required fix":
+			if strings.TrimSpace(detail) == "" {
+				return false, ambiguous
+			}
+			blocking = true
+		case "optional", "non-blocking", "suggestion", "question":
+			optional = true
+		}
+	}
+	if inCode || blocking && optional || hasSuggestions && prose && !blocking && !optional {
+		return false, ambiguous
+	}
+	return blocking, nil
+}
+
 func (s *ReviewSession) signals(ctx context.Context, e *ReviewEvidence) error {
 	path := fmt.Sprintf("merge_requests/%d/", s.pull.Number)
 	threads, err := pages[discussion](ctx, s.reader, path+"discussions")
@@ -175,13 +223,17 @@ func (s *ReviewSession) signals(ctx context.Context, e *ReviewEvidence) error {
 		if *n.Resolved || *n.System || n.Author.ID != s.reviewer {
 			continue
 		}
-		if len(n.Suggestions) > 0 || strings.HasPrefix(strings.TrimSpace(n.Body), "```suggestion") {
-			continue
-		}
 		if n.ID <= 0 || n.Position == nil || !validRevision(s.pull.Target, s.pull.Branch, n.Position.Head) {
 			return errReview
 		}
-		if n.Position.Head == s.round.HeadSHA {
+		if n.Position.Head != s.round.HeadSHA {
+			continue
+		}
+		blocking, err := blockingFinding(n.Body, len(n.Suggestions) > 0)
+		if err != nil {
+			return err
+		}
+		if blocking {
 			e.Notes = append(e.Notes, Note{AuthorID: n.Author.ID, Resolvable: true, Finding: true})
 		}
 	}
