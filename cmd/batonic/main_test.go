@@ -15,6 +15,7 @@ Usage:
   batonic project register <path>    Register a trusted GitHub checkout
   batonic project register-gitlab    Register a trusted GitLab checkout
   batonic daemon                     Poll enabled projects in the foreground
+  batonic daemon status|projects|tasks|stop   Inspect or stop the live daemon
   batonic project enable <path>      Include a registered project in daemon polling
   batonic project disable <path>     Exclude a project from daemon polling
   batonic project poll <path>        Run one GitHub or GitLab foreground pass

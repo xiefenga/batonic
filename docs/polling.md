@@ -25,7 +25,22 @@ Press Ctrl+C to cancel work and wait for workers to exit. On macOS and Linux you
 
 On macOS and Linux, Batonic locks `/tmp/batonic-<uid>.lock` using the effective user ID. Leave this file in place while polling. Windows uses a global named mutex keyed by the account SID across login sessions. Explicit polls work on disabled projects and leave the preference unchanged.
 
-Use `batonic status` during polling. Diagnostics go to stderr. For `daemon.poll_failed`, check the reported project ID, settings, checkout, credentials and network. For `daemon.task_blocked`, inspect task status before retrying. The daemon runs in the foreground only. Service registration, local IPC and crash recovery remain pending.
+Use `batonic status` during polling. Diagnostics go to stderr. For `daemon.poll_failed`, check the reported project ID, settings, checkout, credentials and network. For `daemon.task_blocked`, inspect task status before retrying. The daemon runs in the foreground only. Service registration and crash recovery remain pending.
+
+### Live daemon controls
+
+From another terminal under the same OS account, inspect the running daemon. Run the last command only when ready to stop polling across **all enabled projects**.
+
+```sh
+batonic daemon status
+batonic daemon projects
+batonic daemon tasks
+batonic daemon stop
+```
+
+Status reports the startup count. Projects lists registrations by ID with platform and enabled state. Tasks shows recorded phases and flags by descending task ID. The daemon returns at most 256 rows per list and flags omissions. A live reply confirms daemon availability. Individual agent processes may have exited. With no verified reply the command fails. Use `batonic status [--all] [--issue N]` for a local database snapshot even when the daemon is stopped.
+
+The endpoint follows the OS account across home overrides. Changing `BATONIC_HOME` changes the snapshot source but cannot select a different daemon. Stop acknowledges a shutdown request. Wait for the foreground process to join workers and exit before enabling or disabling a project. Start `batonic daemon` again to apply changes. If the reply times out, check the foreground process before trying again.
 
 ### Daemon diagnostics
 

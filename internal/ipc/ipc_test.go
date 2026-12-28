@@ -1,0 +1,159 @@
+package ipc
+
+import (
+	"context"
+	"io"
+	"math/rand/v2"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/xiefenga/batonic/internal/store"
+)
+
+func start(t *testing.T, e Endpoint) (context.CancelFunc, <-chan error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	s, err := e.Listen(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(ctx, cancel, nil, 2) }()
+	return cancel, done
+}
+
+func joined(t *testing.T, done <-chan error) {
+	t.Helper()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown stalled")
+	}
+}
+
+func TestLifecycle(t *testing.T) {
+	e := Isolated(rand.Uint64())
+	_, done := start(t, e)
+	if other, err := e.Listen(t.Context()); err == nil {
+		other.listener.close()
+		t.Fatal("duplicate server")
+	}
+	for _, k := range []string{"HOME", "USERPROFILE", "BATONIC_HOME", "TMPDIR", "USER", "USERNAME", "UID"} {
+		t.Setenv(k, t.TempDir())
+	}
+	var wg sync.WaitGroup
+	for range maxClients * 2 {
+		wg.Go(func() {
+			r, err := e.Call(t.Context(), "status")
+			if err != nil || r.Enabled != 2 {
+				t.Errorf("status: %+v %v", r, err)
+			}
+		})
+	}
+	wg.Wait()
+	if _, err := e.Call(t.Context(), "stop"); err != nil {
+		t.Fatal(err)
+	}
+	joined(t, done)
+	if _, err := e.Call(t.Context(), "status"); err == nil {
+		t.Fatal("offline reply")
+	}
+	cancel, done := start(t, e)
+	ctx, end := context.WithTimeout(t.Context(), 5*time.Second)
+	defer end()
+	for range maxClients {
+		c, err := e.dial(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+		if _, err := io.WriteString(c, "v1 "); err != nil {
+			t.Fatal(err)
+		}
+	}
+	short, finish := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer finish()
+	if _, err := e.Call(short, "status"); err == nil {
+		t.Fatal("exceeded concurrency limit")
+	}
+	cancel()
+	joined(t, done)
+}
+
+func TestBadRequests(t *testing.T) {
+	e := Isolated(rand.Uint64())
+	cancel, done := start(t, e)
+	ctx, end := context.WithTimeout(t.Context(), 5*time.Second)
+	defer end()
+	for _, line := range []string{"stop\n", "v2 stop\n", "v1 stop now\n", "v1 stop\x00\n", "v1 /path\n", strings.Repeat("x", 32)} {
+		c, err := e.dial(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(c, line); err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		if n, _ := c.Read(b[:]); n != 0 {
+			t.Fatal("malformed request accepted")
+		}
+		_ = c.Close()
+	}
+	if _, err := e.Call(ctx, "status"); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	joined(t, done)
+}
+
+func TestUntrustedReplies(t *testing.T) {
+	for _, reply := range []string{
+		`{"Command":"status","Enabled":1,"Projects":null,"Tasks":null,"More":false,"Secret":"x"}`,
+		`{"Command":"status","Enabled":1,"Enabled":2,"Projects":null,"Tasks":null,"More":false}`,
+		`{"Command":"stop","Enabled":0,"Projects":null,"Tasks":null,"More":false}`,
+		strings.Repeat("x", maxResponse), ""} {
+		e := Isolated(rand.Uint64())
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		s, err := e.Listen(ctx)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			client, finish := context.WithTimeout(ctx, 300*time.Millisecond)
+			defer finish()
+			_, err := e.Call(client, "status")
+			if err == nil {
+				t.Error("accepted invalid response")
+			}
+			done <- nil
+		}()
+		c, err := s.listener.accept(ctx)
+		if err != nil || !c.authenticate(ctx) {
+			cancel()
+			t.Fatal("accept", err)
+		}
+		if _, err := readLine(c, 32); err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		if reply != "" {
+			_, _ = io.WriteString(c, reply+"\n")
+		}
+		joined(t, done)
+		_ = c.Close()
+		s.listener.close()
+		cancel()
+	}
+	r := Response{Command: "tasks", Tasks: []store.TaskSummary{{ID: 1, ProjectID: 1, Issue: 1, Phase: "secret\n"}}}
+	if r.valid("tasks") {
+		t.Fatal("unsafe phase")
+	}
+}

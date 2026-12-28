@@ -1,0 +1,197 @@
+// Package ipc implements one bounded request per authenticated local connection.
+package ipc
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"time"
+
+	"github.com/xiefenga/batonic/internal/store"
+)
+
+const (
+	timeout     = 3 * time.Second
+	maxClients  = 8
+	maxRows     = 256
+	maxResponse = 64 << 10
+)
+
+// Endpoint selects the current OS account. Its zero value is the daemon endpoint.
+type Endpoint struct{ suffix string }
+
+// Isolated returns a separate namespace for offline tests.
+func Isolated(id uint64) Endpoint { return Endpoint{suffix: fmt.Sprintf("-test-%x", id)} }
+
+// Response is the complete allowlist of live daemon metadata.
+type Response struct {
+	Command  string
+	Enabled  int
+	Projects []store.ProjectSummary
+	Tasks    []store.TaskSummary
+	More     bool
+}
+
+func validCommand(cmd string) bool {
+	switch cmd {
+	case "status", "projects", "tasks", "stop":
+		return true
+	}
+	return false
+}
+
+func (r Response) valid(cmd string) bool {
+	if !validCommand(cmd) || r.Command != cmd || r.Enabled < 0 || cmd != "status" && r.Enabled != 0 ||
+		cmd != "projects" && r.Projects != nil || cmd != "tasks" && r.Tasks != nil ||
+		len(r.Projects)+len(r.Tasks) > maxRows || r.More && len(r.Projects)+len(r.Tasks) != maxRows {
+		return false
+	}
+	for _, p := range r.Projects {
+		if p.ID <= 0 {
+			return false
+		}
+	}
+	for _, t := range r.Tasks {
+		if t.ID <= 0 || t.ProjectID <= 0 || t.Issue <= 0 {
+			return false
+		}
+		switch t.Phase {
+		case "Pending", "Coding", "Reviewing", "Blocked", "RunningReview", "Repairing", "AwaitingMerge", "Done":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+var errProtocol = errors.New("invalid local control message")
+
+func readLine(c io.Reader, n int) ([]byte, error) {
+	line, err := bufio.NewReaderSize(c, n).ReadSlice('\n')
+	if err != nil {
+		return nil, err
+	}
+	return line[:len(line)-1], nil
+}
+
+// Call contacts only the live daemon. A failed stop is never retried.
+func (e Endpoint) Call(ctx context.Context, cmd string) (Response, error) {
+	if !validCommand(cmd) {
+		return Response{}, errProtocol
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	c, err := e.dial(ctx)
+	if err != nil {
+		return Response{}, err
+	}
+	defer func() { _ = c.Close() }()
+	if err := ctx.Err(); err != nil {
+		return Response{}, err
+	}
+	if _, err := io.WriteString(c, "v1 "+cmd+"\n"); err != nil {
+		return Response{}, err
+	}
+	line, err := readLine(c, maxResponse)
+	if err != nil {
+		return Response{}, err
+	}
+	var r Response
+	if json.Unmarshal(line, &r) != nil || !r.valid(cmd) {
+		return Response{}, errProtocol
+	}
+	// Require canonical encoding to reject extra, duplicate and case-folded keys.
+	expected, err := json.Marshal(r)
+	if err != nil || !bytes.Equal(expected, line) {
+		return Response{}, errProtocol
+	}
+	return r, nil
+}
+
+// Server owns the listener and all accepted connections.
+type Server struct{ listener *listener }
+
+// Listen reserves the endpoint while the caller holds the polling lock.
+func (e Endpoint) Listen(ctx context.Context) (*Server, error) {
+	l, err := e.listen(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &Server{listener: l}, nil
+}
+
+// Serve stops polling on listener failure or an authenticated stop request.
+// It closes the listener and joins all handlers before returning.
+func (s *Server) Serve(ctx context.Context, stop context.CancelFunc, db *store.Store, enabled int) error {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer s.listener.close()
+	defer stop()
+	slots := make(chan struct{}, maxClients)
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case slots <- struct{}{}:
+		}
+		c, err := s.listener.accept(ctx)
+		if err != nil {
+			<-slots
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			defer func() { _ = c.Close() }()
+			request, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			if !c.authenticate(request) {
+				return
+			}
+			handle(request, c, stop, db, enabled)
+		})
+	}
+}
+
+func handle(ctx context.Context, c io.ReadWriter, stop context.CancelFunc, db *store.Store, enabled int) {
+	line, err := readLine(c, 32)
+	if err != nil || !bytes.HasPrefix(line, []byte("v1 ")) || ctx.Err() != nil {
+		return
+	}
+	cmd := string(line[3:])
+	r := Response{Command: cmd}
+	switch cmd {
+	case "status":
+		r.Enabled = enabled
+	case "projects":
+		r.Projects, err = db.Projects(ctx, maxRows+1)
+		if len(r.Projects) > maxRows {
+			r.More = true
+			r.Projects = r.Projects[:maxRows]
+		}
+	case "tasks":
+		r.Tasks, err = db.Tasks(ctx, maxRows+1)
+		if len(r.Tasks) > maxRows {
+			r.More = true
+			r.Tasks = r.Tasks[:maxRows]
+		}
+	case "stop":
+		defer stop()
+	default:
+		return
+	}
+	if err != nil || !r.valid(cmd) {
+		return
+	}
+	data, err := json.Marshal(r)
+	if err == nil && len(data) < maxResponse {
+		_, _ = c.Write(append(data, '\n'))
+	}
+}

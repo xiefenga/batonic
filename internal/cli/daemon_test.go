@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"io"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xiefenga/batonic/internal/ipc"
 	"github.com/xiefenga/batonic/internal/store"
 )
 
@@ -43,6 +45,8 @@ func TestDaemonCommands(t *testing.T) {
 		}
 	}
 	run(true, "daemon", "--help")
+	run(false, "daemon", "status")
+	run(false, "daemon", "stop", "extra")
 	run(false, "daemon", "extra")
 	run(false, "project", "enable")
 	run(false, "project", "enable", dir)
@@ -64,6 +68,9 @@ func TestDaemonCommands(t *testing.T) {
 	}
 	run(false, "daemon")
 	run(true, "project", "enable", dir)
+	if _, _, err := db.Claim(ctx, 1, 42); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte("logging:\n  level: debug\n  retention: 2d\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +79,9 @@ func TestDaemonCommands(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- Execute(ctx, []string{"daemon"}, "test", &stdout, notice) }()
 	defer func() {
-		cancel()
+		if t.Failed() {
+			cancel()
+		}
 		select {
 		case err := <-done:
 			if err != nil {
@@ -97,6 +106,7 @@ func TestDaemonCommands(t *testing.T) {
 				t.Errorf("missing %s", event)
 			}
 		}
+		run(false, "daemon", "status")
 		run(true, "project", "disable", dir)
 		run(false, "daemon")
 	}()
@@ -113,6 +123,12 @@ func TestDaemonCommands(t *testing.T) {
 	run(false, "project", "enable", dir)
 	run(false, "project", "poll", dir)
 	run(true, "status")
+	for action, want := range map[string]string{"status": "1 enabled", "projects": "Project 1  GitHub  enabled=true", "tasks": "Task 1  project 1  issue #42  Pending"} {
+		var out strings.Builder
+		if err := Execute(ctx, []string{"daemon", action}, "test", &out, io.Discard); err != nil || !strings.Contains(out.String(), "Live daemon") || !strings.Contains(out.String(), want) || strings.Contains(out.String(), root) {
+			t.Fatalf("%s: %v %s", action, err, out.String())
+		}
+	}
 	// Keep the database fixed but change both possible user home variables.
 	for _, args := range [][]string{{"project", "poll", dir}, {"daemon"}} {
 		other := t.TempDir()
@@ -125,6 +141,7 @@ func TestDaemonCommands(t *testing.T) {
 	if paths, err := db.Enabled(ctx); err != nil || paths[1] != root {
 		t.Fatal(paths, err)
 	}
+	run(true, "daemon", "stop")
 }
 
 // TestPollingContender runs in a separate process while the parent daemon
@@ -145,6 +162,7 @@ func TestPollingContender(t *testing.T) {
 // All CLI tests use a temporary namespace, including the contender process.
 // Atomic directory creation models exclusion without touching a running daemon.
 func TestMain(m *testing.M) {
+	controlEndpoint = ipc.Isolated(rand.Uint64())
 	acquirePollingLock = func() (io.Closer, error) {
 		home := os.Getenv("BATONIC_HOME")
 		if home == "" {
