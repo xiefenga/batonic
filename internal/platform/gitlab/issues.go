@@ -144,16 +144,12 @@ type event struct {
 	label     string
 }
 
-// GitLab notes and label events can arrive newest first. An identical
-// replay is harmless, but conflicting records or ties cannot prove order.
-func (e *event) observe(v event, seen map[int64]event) bool {
+// GitLab notes and label events can arrive newest first. Check for
+// timestamp ties after each caller has deduplicated its records.
+func (e *event) observe(v event) bool {
 	if v.id <= 0 || v.at.IsZero() || v.actor <= 0 {
 		return false
 	}
-	if prev, ok := seen[v.id]; ok {
-		return prev == v
-	}
-	seen[v.id] = v
 	if e.at.Equal(v.at) {
 		return false
 	}
@@ -173,11 +169,19 @@ type systemNote struct {
 
 func assigned(notes []systemNote, owner string) (event, bool) {
 	var latest event
-	seen := map[int64]event{}
+	seen := map[int64]systemNote{}
 	for _, n := range notes {
-		if n.System == nil || n.Body == "" {
+		if n.ID <= 0 || n.System == nil || n.Body == "" {
 			return event{}, false
 		}
+		// A replay can disagree on whether this was an assignment at all.
+		if prev, ok := seen[n.ID]; ok {
+			if *prev.System != *n.System || prev.Body != n.Body || prev.Author.ID != n.Author.ID || !prev.Created.Equal(n.Created) {
+				return event{}, false
+			}
+			continue
+		}
+		seen[n.ID] = n
 		if !*n.System || !strings.Contains(strings.ToLower(n.Body), "assign") {
 			continue
 		}
@@ -185,7 +189,7 @@ func assigned(notes []systemNote, owner string) (event, bool) {
 		if !add && n.Body != "unassigned @"+owner && n.Body != "removed all assignees" {
 			return event{}, false
 		}
-		if !latest.observe(event{id: n.ID, actor: n.Author.ID, at: n.Created, added: add}, seen) {
+		if !latest.observe(event{id: n.ID, actor: n.Author.ID, at: n.Created, added: add}) {
 			return event{}, false
 		}
 	}
@@ -210,8 +214,16 @@ func applied(events []labelEvent, issueID int64, required map[string]event) bool
 			return false
 		}
 		// A replay can change the label name, so record every event ID.
+		current := event{id: v.ID, actor: v.User.ID, at: v.Created, added: v.Action == "add", label: name}
+		if prev, ok := seen[v.ID]; ok {
+			if prev != current {
+				return false
+			}
+			continue
+		}
+		seen[v.ID] = current
 		e, ok := required[name]
-		if !e.observe(event{id: v.ID, actor: v.User.ID, at: v.Created, added: v.Action == "add", label: name}, seen) {
+		if !e.observe(current) {
 			return false
 		}
 		if ok {

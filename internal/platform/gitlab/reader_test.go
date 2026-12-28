@@ -203,3 +203,29 @@ func TestFatalPollReads(t *testing.T) {
 		})
 	}
 }
+
+func TestAssignmentNoteReplays(t *testing.T) {
+	comment := strings.Replace(fixtureNote, "true", "false", 1)
+	unrelated := strings.Replace(fixtureNote, "assigned to @alex", "changed the title", 1)
+	for _, tc := range []struct {
+		name, first, second string
+		eligible            bool
+	}{
+		{"comment first", comment, fixtureNote, false},
+		{"comment last", fixtureNote, comment, false},
+		{"unrelated system note first", unrelated, fixtureNote, false},
+		{"unrelated system note last", fixtureNote, unrelated, false},
+		{"identical replay", fixtureNote, fixtureNote, true},
+		{"distinct comment", fixtureNote, strings.Replace(comment, `"id":8`, `"id":12`, 1), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := responses()
+			f["issues/2/notes"] = "[" + tc.first + "]"
+			f["issues/2/notes:2"] = "[" + tc.second + "]"
+			i, err := f.reader(t).RecheckIssue(t.Context(), 2, []string{"implement"})
+			if err != nil || i.Eligible != tc.eligible || !tc.eligible && (i.SkipReason == "" || i.Body != "") {
+				t.Fatalf("%+v %v", i, err)
+			}
+		})
+	}
+}
