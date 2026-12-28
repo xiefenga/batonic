@@ -138,6 +138,14 @@ func verifySession(ctx context.Context, tx *sql.Tx, t Task, id string, options m
 	if err != nil {
 		return err
 	}
+	var reused bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs old JOIN runs active ON old.task_id=active.task_id
+ WHERE active.id=? AND active.purpose='fresh_review' AND old.role='Reviewer' AND old.session_id=?)`, t.RunID, id).Scan(&reused); err != nil {
+		return err
+	}
+	if reused {
+		return ErrStale
+	}
 	if prior.ID == id && (prior.Agent != t.Agent || !maps.Equal(prior.Options, options)) {
 		return ErrStale
 	}
@@ -147,16 +155,22 @@ func verifySession(ctx context.Context, tx *sql.Tx, t Task, id string, options m
 // BeginRun reserves a review or repair on the expected head. The workspace
 // and baseline of the original implementation remain on the task.
 func (s *Store) BeginRun(ctx context.Context, t Task, purpose, agent, workspace string) (Task, error) {
-	return s.beginRun(ctx, t, purpose, agent, workspace, false)
+	return s.beginRun(ctx, t, purpose, agent, workspace, "")
 }
 
 // ResumeReview reserves a new run for the last interrupted Reviewer session.
 // Keep the old run and review SHA intact for audit and cleanup.
 func (s *Store) ResumeReview(ctx context.Context, t Task) (Task, error) {
-	return s.beginRun(ctx, t, "review", t.Agent, t.RunWorkspace, true)
+	return s.beginRun(ctx, t, "review", t.Agent, t.RunWorkspace, "interrupted")
 }
 
-func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace string, resume bool) (Task, error) {
+// FreshGitLabReview reserves an independent review after a completed uncertain turn.
+func (s *Store) FreshGitLabReview(ctx context.Context, t Task) (Task, error) {
+	return s.beginRun(ctx, t, "review", t.Agent, t.RunWorkspace, "uncertain")
+}
+
+func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace string, recovery string) (Task, error) {
+	resume := recovery != ""
 	if strings.TrimSpace(agent) == "" || !filepath.IsAbs(workspace) || filepath.Clean(workspace) != workspace {
 		return Task{}, errors.New("expected an agent and absolute workspace")
 	}
@@ -165,7 +179,9 @@ func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace 
 	case "review":
 		// The original review keeps its unique revision reservation. Each
 		// interrupted run can authorize one audited continuation.
-		if resume {
+		if recovery == "uncertain" {
+			purpose = "fresh_review"
+		} else if resume {
 			purpose = "resume_review"
 		}
 	case "repair":
@@ -175,11 +191,13 @@ func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace 
 	}
 	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
 		if resume {
-			if current.Phase != "Blocked" || current.Reason != "interrupted" || !current.Reviewed || current.SessionID == "" || current.Agent != agent || current.RunWorkspace != workspace {
+			if current.Phase != "Blocked" || current.Reason != recovery || !current.Reviewed || current.SessionID == "" || current.Agent != agent || current.RunWorkspace != workspace {
 				return ErrStale
 			}
 			var ok bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND task_id=? AND purpose IN ('review','resume_review') AND role='Reviewer' AND status='blocked' AND reason='interrupted' AND ended_at IS NOT NULL AND baseline_sha=? AND pull_request=? AND turns>0)`, current.RunID, current.ID, current.HeadSHA, current.PullRequest).Scan(&ok); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND task_id=? AND purpose IN ('review','resume_review','fresh_review')
+ AND role='Reviewer' AND status='blocked' AND reason=? AND ended_at IS NOT NULL AND baseline_sha=? AND pull_request=? AND turns>0
+ AND (reason='interrupted' OR (head_sha=baseline_sha AND EXISTS(SELECT 1 FROM gitlab_bots WHERE project_id=?))))`, current.RunID, current.ID, recovery, current.HeadSHA, current.PullRequest, current.ProjectID).Scan(&ok); err != nil {
 				return err
 			}
 			if !ok {

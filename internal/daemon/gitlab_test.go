@@ -30,6 +30,7 @@ type labFixture struct {
 	t                                          *testing.T
 	remote, base, head, finding                string
 	approved, merged, reply                    bool
+	recoverReview, conflict                    bool
 	approvals, withdrawals, ciReads, failReads int
 }
 
@@ -130,6 +131,10 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			send(`{"approved":true,"approved_by":[]}`)
 		}
 	case "merge_requests/7/reviewers":
+		if f.conflict {
+			send(`[{"user":{"id":3},"state":"requested_changes"}]`)
+			return
+		}
 		send("[]")
 	case "merge_requests/7/unapprove":
 		if role != "Reviewer" || !f.approved || r.Method != "POST" {
@@ -137,6 +142,10 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.withdrawals++
 		f.approved = false
+		if f.recoverReview {
+			send(`{"user_has_approved":false,"user_can_approve":true,"approved":true,"approved_by":[]}`)
+			return
+		}
 		send(mr)
 	case "merge_requests/7/approve":
 		if role != "Reviewer" || f.approved || r.Method != "POST" || r.URL.Query().Get("sha") != f.head {
@@ -144,6 +153,14 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.approvals++
 		f.approved = true
+		if f.recoverReview {
+			if f.approvals == 1 {
+				send(`{}`)
+				return
+			}
+			send(`{"user_has_approved":true,"user_can_approve":false,"approved":true,"approved_by":[{"user":{"id":3}}]}`)
+			return
+		}
 		send(mr)
 	case "merge_requests/7/discussions":
 		if r.Method == "POST" {
@@ -200,7 +217,7 @@ type labPeer struct {
 }
 
 func (p *labPeer) Open(ctx context.Context, prior *agent.Reference, save func(context.Context, agent.Reference) error) (agent.Reference, error) {
-	if p.task.RepairRounds > 0 || p.purpose == "repair" {
+	if p.task.RepairRounds > 0 && !p.f.recoverReview || p.purpose == "repair" {
 		if prior == nil || !sameSession(*prior, p.ref) {
 			p.f.t.Fatal("wrong resumed session")
 		}
@@ -307,7 +324,15 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 		if p.task.RepairRounds > 0 || p.approve {
 			path = "approve?sha=" + p.task.HeadSHA
 		}
-		if err := p.post(ctx, "/7/"+path); err != nil {
+		err := p.post(ctx, "/7/"+path)
+		f.mu.Lock()
+		firstApproval := f.recoverReview && p.task.RepairRounds > 0 && f.approvals == 1
+		f.mu.Unlock()
+		if firstApproval {
+			if err == nil || p.post(ctx, "/7/"+path) == nil {
+				t.Fatal("accepted ambiguous approval or retry")
+			}
+		} else if err != nil {
 			t.Fatal(path, err)
 		}
 	}
@@ -317,11 +342,11 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 func TestGitLabForeground(t *testing.T) {
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"auto", "disabled", "missing", "retry_limit"} {
+	for _, mode := range []string{"auto", "disabled", "missing", "retry_limit", "recover"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			remote, base := offlineRemote(t, "main")
-			f := &labFixture{t: t, remote: remote, base: base, approved: true}
+			f := &labFixture{t: t, remote: remote, base: base, approved: true, recoverReview: mode == "recover"}
 			server := httptest.NewServer(f)
 			defer server.Close()
 			p := store.GitLabProject{Path: t.TempDir(), Version: "test", ProjectID: 41, OwnerID: 1, AuthorName: "Alex", AuthorEmail: "alex@example.org",
@@ -360,7 +385,12 @@ func TestGitLabForeground(t *testing.T) {
 			cfg.Execution.MaxTurns = 2
 			cfg.Execution.MaxRetries = 1
 			cfg.Execution.RetryInterval = time.Millisecond
+			if f.recoverReview {
+				cfg.Review.Session = "fresh"
+			}
 			starts := 0
+			var resume Resume
+			var reviewPath string
 			pass := func(phase string) Result {
 				t.Helper()
 				db, err := store.Open(ctx, home)
@@ -407,13 +437,28 @@ func TestGitLabForeground(t *testing.T) {
 					if strings.Contains(all, "fixture-") || !strings.Contains(all, "BATONIC_ROLE="+roleFor(purpose)) {
 						t.Fatal("role isolation failed")
 					}
-					return &labPeer{env, f, agent.Reference{Role: role, Agent: task.Agent, Workspace: path, ID: string(role)}, task, purpose, mode == "disabled"}, nil
+					id := string(role)
+					if f.recoverReview && role == agent.Reviewer {
+						reviewPath = path
+						id = fmt.Sprintf("review-%d", task.RunID)
+					}
+					return &labPeer{env, f, agent.Reference{Role: role, Agent: task.Agent, Workspace: path, ID: id}, task, purpose, mode == "disabled"}, nil
 				}
 				d.start = func(ctx context.Context, task store.Task) (coder, error) {
 					return launch(ctx, task, "implement", task.Workspace)
 				}
 				d.follow = launch
-				res, err := d.run(ctx, 0, Resume{})
+				var issue int64
+				if resume.Run != 0 {
+					issue = 42
+				}
+				res, err := d.run(ctx, issue, resume)
+				if phase == "rejected" {
+					if err == nil || len(res) != 0 {
+						t.Fatal("accepted invalid recovery", res)
+					}
+					return Result{}
+				}
 				if err != nil || len(res) != 1 || res[0].Issue != 42 || res[0].PullRequest != 7 || res[0].Phase != phase {
 					t.Fatalf("expected %s, got %+v %v", phase, res, err)
 				}
@@ -459,6 +504,61 @@ func TestGitLabForeground(t *testing.T) {
 			}
 			if r := pass("Reviewing"); r.Rounds != 1 || !f.reply {
 				t.Fatal(r)
+			}
+			if f.recoverReview {
+				if r := pass("Blocked"); r.Reason != "uncertain" {
+					t.Fatal(r)
+				}
+				pass("Blocked")
+				status, err := store.ReadStatus(ctx, home, false, 42)
+				if err != nil || len(status) != 1 || status[0].Status != "blocked" || status[0].Reason != "uncertain" {
+					t.Fatal(status, err)
+				}
+				run := status[0].RunID
+				resume = Resume{Run: run - 1, SHA: f.head}
+				pass("rejected")
+				resume = Resume{Run: run, SHA: base}
+				pass("rejected")
+				resume.SHA = f.head
+				cfg.Review.Session = "resume"
+				pass("rejected")
+				cfg.Review.Session = "fresh"
+				dirty := filepath.Join(reviewPath, "untracked")
+				if err := os.WriteFile(dirty, []byte("local edits"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				pass("rejected")
+				if err := os.Remove(dirty); err != nil {
+					t.Fatal(err)
+				}
+				cfg.GitLab.Trigger.Labels = []string{"other"}
+				pass("rejected")
+				cfg.GitLab.Trigger.Labels = []string{"implement"}
+				f.mu.Lock()
+				f.conflict = true
+				f.mu.Unlock()
+				pass("rejected")
+				f.mu.Lock()
+				f.conflict = false
+				f.mu.Unlock()
+				if starts != 4 || f.withdrawals != 1 || f.approvals != 1 {
+					t.Fatal("premature write or launch")
+				}
+				if r := pass("Reviewing"); r.Rounds != 1 {
+					t.Fatal(r)
+				}
+				pass("rejected")
+				resume = Resume{}
+				for range 2 {
+					if r := pass("AwaitingMerge"); r.Verdict != "APPROVED" {
+						t.Fatal(r)
+					}
+				}
+				after, err := store.ReadStatus(ctx, home, false, 42)
+				if err != nil || len(after) != 1 || after[0].RunID <= run || after[0].ReviewerSession == status[0].ReviewerSession || after[0].Status != "verified" || starts != 5 || f.withdrawals != 2 || f.approvals != 2 {
+					t.Fatal(after, err, starts, f.withdrawals, f.approvals)
+				}
+				return
 			}
 			if r := pass("Reviewing"); r.Verdict != "APPROVED" || r.CI != "passed" {
 				t.Fatal(r)

@@ -74,6 +74,7 @@ M0-1 is independent. M0-3 and M0-4 follow M0-2. M0-5 follows M0-4.
 - [x] [#86](https://github.com/xiefenga/batonic/issues/86) · M5-8 · P0 · Explicit HTTP consent, internal IPv4 addresses and custom ports. Git and glab verified with local fixtures. Live validation pending.
 - [x] [#87](https://github.com/xiefenga/batonic/issues/87) · M5-9 · P1 · Project-scoped private CAs, self-signed certificates and IPv6. Verified REST, Git and glab with local fixtures. Live validation pending.
 - [x] [#71](https://github.com/xiefenga/batonic/issues/71) · Foreground coding, MR review, CI, combined repairs and cleanup after human merge. Tested offline. Live validation remains in #72.
+- [x] [#92](https://github.com/xiefenga/batonic/issues/92) · Verify compact GitLab approval and withdrawal responses and start independent reviews after uncertain outcomes. Tested offline. Live validation remains in #72.
 - [ ] [#72](https://github.com/xiefenga/batonic/issues/72) · Validate the live sandbox without CI first, including attribution and protected branches. Track live CI and edition limits separately. M6 can proceed in parallel while M5 remains open until full acceptance.
 
 **Exit** — Complete a real issue, MR, blocking discussion, repair, re-review and human merge. Test with and without CI. Report deployment-specific limitations and rerun GitHub scenarios.

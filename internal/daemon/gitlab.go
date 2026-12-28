@@ -25,8 +25,9 @@ type gitLabSource struct {
 	project store.GitLabProject
 	db      *store.Store
 	// Only the current serialized review may use in-memory approval evidence.
-	review *gitlab.ReviewSession
-	run    int64
+	review            *gitlab.ReviewSession
+	run               int64
+	freshRun, freshMR int64
 }
 
 func gitLabDispatcher(ctx context.Context, db *store.Store, p store.GitLabProject, home string, cfg config.Settings) (dispatcher, error) {
@@ -132,11 +133,23 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 		if err != nil || current != b || len(warnings) > 0 || !d.authorized(ctx, t) {
 			return nil, errors.New("verify GitLab Reviewer")
 		}
-		r, err := d.revision(ctx, t)
-		if err != nil || r.Merged || r.Closed || r.BaseSHA != t.BaselineSHA || r.Verdict != "" {
-			return nil, gitlab.ErrPullRequestUncertain
+		var expected int64
+		if t.RunID == d.lab.freshRun {
+			expected, err = d.lab.freshRevision(ctx, t)
+			if err != nil || expected != d.lab.freshMR {
+				return nil, gitlab.ErrPullRequestUncertain
+			}
+			now, err := d.db.Task(ctx, p.ID, t.Issue)
+			if err != nil || now.Version != t.Version || now.RunID != t.RunID || now.Paused || now.Cancelled {
+				return nil, store.ErrStale
+			}
+		} else {
+			r, err := d.revision(ctx, t)
+			if err != nil || r.Merged || r.Closed || r.BaseSHA != t.BaselineSHA || r.Verdict != "" {
+				return nil, gitlab.ErrPullRequestUncertain
+			}
 		}
-		session, err = d.lab.PrepareReview(ctx, labPull(t), gitlab.ReviewRound{HeadSHA: t.HeadSHA, Number: int(t.RunID)}, b, token, true)
+		session, err = d.lab.PrepareReviewAt(ctx, labPull(t), gitlab.ReviewRound{HeadSHA: t.HeadSHA, Number: int(t.RunID)}, b, token, true, expected)
 		if err != nil {
 			return nil, err
 		}
@@ -157,4 +170,25 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 	}
 	scope := gitlab.RunScope{Purpose: purpose, PullRequest: t.PullRequest, Review: session, Authorize: authorize}
 	return b.ManagedProcess(ctx, token, p.AuthorName, p.AuthorEmail, environment(d.cfg.Agents[t.Agent].Env), scope)
+}
+
+// freshRevision permits a retained approval only for withdrawal. Check
+// independent blocking signals before authorizing any remote mutation.
+func (s *gitLabSource) freshRevision(ctx context.Context, t store.Task) (int64, error) {
+	p := labPull(t)
+	reviewer := s.project.Reviewer.ID
+	r, id, err := s.Revision(ctx, p, t.Issue, reviewer)
+	if err != nil || r.Merged || r.Closed || r.BaseSHA != t.BaselineSHA || r.HeadSHA != t.HeadSHA {
+		return 0, gitlab.ErrPullRequestUncertain
+	}
+	round := gitlab.ReviewRound{HeadSHA: t.HeadSHA, Number: int(t.RunID)}
+	evidence, err := s.ReadReview(ctx, p, id, reviewer, round, false)
+	if err != nil {
+		return 0, err
+	}
+	evidence.ApprovedBy = nil
+	if evidence.Verdict(round, reviewer) != "" {
+		return 0, gitlab.ErrPullRequestUncertain
+	}
+	return id, nil
 }

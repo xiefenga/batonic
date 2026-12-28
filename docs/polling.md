@@ -71,13 +71,25 @@ Some sandboxes protect nested Git directories separately. Require both paths, ch
 
 All tasks in a project share objects, refs and worktree metadata. A Coder with write access to the bare repository can affect other tasks and review metadata. Use only trusted code and agents. These grants do not provide isolation between tasks or authorize network access.
 
+## Recover an uncertain GitLab review
+
+A successful approval or withdrawal can return an approvals object without an MR ID. Batonic checks the authenticated Reviewer’s action and numeric membership, then independently reads the approval list and verifies the same open MR and head. Aggregate approval alone cannot prove who approved a revision. Batonic never automatically retries an uncertain POST.
+
+If a completed Reviewer run is blocked as `uncertain`, inspect `batonic status --issue 42`, confirm the Reviewer has stopped and check the MR for outstanding writes. With `review.session: fresh`, use the latest blocked Reviewer run ID and the unchanged full MR head SHA once.
+
+```sh
+batonic project poll ./checkout --issue 42 --resume-review <run-id>@<full-head-sha>
+```
+
+Batonic rechecks authorization, the clean review worktree, target and source commits, MR links, discussions and change requests. Conflicting evidence blocks recovery. A new run preserves the old record. Before opening an independent session, Batonic withdraws only the assigned Reviewer’s retained approval if present and confirms absence. Approval requires a new explicit SHA-guarded action. Poll normally to recheck review and CI.
+
 ## Resume an interrupted run
 
 Use the latest interrupted run ID shown as `run=` and the full 40-character SHA. Both commands recheck authorization and reserve at most one prompt per interrupted run. Only the local operator can change permissions. Recheck the bot login against `BATONIC_BOT_LOGIN` before any write.
 
 For an interrupted implementation, first confirm the original writer has exited and no remote write is outstanding. Use `batonic project poll ./checkout --issue 42 --resume-coding <run-id>@<baseline-sha>` with the original full target SHA. This requires the original session, an unchanged target, a clean detached baseline and no matching PR. Inspect any existing branch or edits manually. Recovery does not grant network or Git metadata access.
 
-After confirming the old Reviewer has stopped and checking remote writes, run `batonic project poll ./checkout --issue 42 --resume-review <run-id>@<full-head-sha>` once. Only an interrupted review with a saved session, unchanged base and head, valid triggers, clean review tree and no registered verdict qualifies. This requires `review.session: resume`. The next ordinary poll checks both gates. Other blocked runs require inspection.
+After confirming the old Reviewer has stopped and checking remote writes, run `batonic project poll ./checkout --issue 42 --resume-review <run-id>@<full-head-sha>` once. To continue an interrupted conversation, set `review.session: resume`. This requires a saved session, unchanged base and head, valid triggers, a clean review tree and no registered verdict. The next ordinary poll checks both gates. Inspect other blocked runs separately.
 
 For GitHub, use the Git and gh executables under `BATONIC_TOOLS` in global prompt overrides too. Login shells can reorder PATH. An invalid default `GH_TOKEN` prevents an unmanaged gh inheriting that value from using the keyring. Only the managed gh substitutes the App token. This does not isolate a process that replaces its environment or uses a separate connector.
 
