@@ -80,6 +80,12 @@ Only a confirmed remote merge completes the task. Report the actual issue state 
 
 ## Local operation and user control
 
+### Self-managed GitLab (M5 target)
+
+Register a project by DNS name, IPv4 or bracketed IPv6 with an optional port. Require HTTPS and a valid certificate chain by default. Support an operator-selected enterprise CA and reverse proxies. Allow HTTP only after the operator explicitly accepts cleartext transport for that project. Repository contents, project configuration, server responses and redirects cannot grant trust.
+
+Use two independent servers for acceptance. Check that address mismatches, project replacement, redirects and certificate errors never send credentials to the other server. Verify the same policy after rotation and restart and preserve GitHub behavior.
+
 - The first release targets macOS, Windows and Linux. One daemon per user manages multiple projects. Hosting platforms and model providers may require network access.
 - The CLI shows projects, task phase, workspace, PR/MR, run history, blocking reason and next action. Users can pause, resume and cancel. Cancellation preserves uncommitted work.
 - Registration and configuration stay on the local machine. Managed repositories need no Batonic files. Users can customize prompts globally. Projects cannot override them. Agents still follow existing repository guidelines.

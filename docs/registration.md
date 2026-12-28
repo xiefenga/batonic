@@ -49,3 +49,15 @@ batonic project register-gitlab ./checkout --host https://gitlab.example.com --o
 Registration checks both tokens against GitLab REST. Review warnings and confirm neither bot can push to or merge into the target branch. Check push rules and approval policies separately. The broad `api` scope can permit code writes even without `write_repository`.
 
 After rotating a token in GitLab, rerun the command with both current tokens. Batonic requires the same project, owner, bot identities and Git author. It stages separate system credentials and switches both references together in SQLite. Creating a replacement bot with the same name changes its numeric ID and fails verification.
+
+### Self-managed registration examples (planned M5 options)
+
+These options ship in stages. Supply the same two lines from a secret manager as above. Each checkout below uses a remote on the corresponding origin.
+
+```sh
+batonic project register-gitlab ./proxy --owner alex --host https://git.example.org --allow-advertised-origin-mismatch
+batonic project register-gitlab ./lab --owner alex --host http://192.0.2.10:8080 --allow-http
+batonic project register-gitlab ./corp --owner alex --host 'https://[2001:db8::1]:8443' --ca-file /etc/company/gitlab.pem
+```
+
+The proxy option tolerates only an advertised origin mismatch. HTTP sends tokens and code in cleartext. Use a trusted CA file only with HTTPS. Never grant these permissions from the repository.

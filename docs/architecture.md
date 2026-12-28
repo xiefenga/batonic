@@ -241,6 +241,12 @@ Validate unknown fields, scopes, ranges and agent references on load. Report the
 
 ## Identity, permissions and trust boundaries
 
+### GitLab addresses and identity (M5 target)
+
+- The operator selects a trusted origin (scheme, host and port) for REST and glab. Verify the Git fetch and push URLs independently. Both must agree and match that origin and the full project path. Reject user information, queries, fragments and ambiguous paths. Arbitrary cross-host token use is out of scope.
+- Identify the project by trusted origin and numeric project ID. Bind the full path, owner, role and numeric bot IDs. Proxy mode permits a different origin only in the advertised clone URL. Validate its path and never contact it. Stop if project or actor identity changes.
+- Persist nonsecret transport policy with the registration. Existing registrations keep strict defaults. Recheck bindings at launch, rotation and workspace reuse. Keep tokens in the system credential store. Prohibit automatic downgrade, cross-origin redirects and personal credential fallback.
+
 - **GitHub setup.** Each developer owns two Apps. For personal repositories, offer private Apps. Submit a Manifest per role with a short-lived loopback callback and random state. Verify state and owner before binding. Exchange the temporary code locally, store the key and guide the user to select specific repositories. Verify the installation and repository IDs. Reuse authorized installations. A private App can only be installed on its owning account. Organization repositories may require a different registration and administrator approval.
 - **GitHub credentials.** Bind host, owner, role, App ID, bot user ID and installation to the project. Exchange an App JWT over HTTP Bearer for short-lived installation tokens limited to the repository and needed permissions. Keep tokens in memory. Use read-only access for polling. Renew credentials for long runs and stop issuing them on cancellation. Agents receive no App private keys. Isolate `GH_CONFIG_DIR`, `GH_TOKEN` and Git HTTPS credentials while preserving necessary proxy settings.
 - **Bot names.** Use `{username} Batonic {role}` for GitHub App names and GitLab bot display names. Use the owner’s platform username and `Coder` or `Reviewer`. For GitHub name collisions or length limits, shorten the username as needed and add a short suffix while retaining brand and role.

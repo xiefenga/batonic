@@ -130,6 +130,12 @@ The [merge endpoint](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-re
 
 ## 5. Native GitLab collaboration with minimal verification
 
+### Self-managed transport policy (decided, staged delivery)
+
+A proxy can expose an instance that advertises a container name or internal HTTP address. Require the advertised URL to match the trusted remote by default. An operator may explicitly accept an origin mismatch while retaining project path and numeric identity checks. This exception grants no cleartext access.
+
+HTTP exposes tokens and code and cannot authenticate the server. Warn at registration and require explicit per-project consent, even for private IPs. Scope private CAs to the project's REST, Git and glab processes. Keep certificate lifetime and hostname or IP checks. Stop with guidance if a tool cannot enforce the policy. Test policy with fixtures and record live compatibility separately.
+
 ### Two bots per person per project
 
 Create two identities with [project access tokens](https://docs.gitlab.com/user/project/settings/project_access_tokens/). Use the display name format `{username} Batonic {role}` and distinguish roles by actual user ID. Two personal tokens for one account share an identity. Humans merge changes in the first release, so no merge bot is needed.

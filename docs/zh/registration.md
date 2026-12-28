@@ -49,3 +49,15 @@ batonic project register-gitlab ./checkout --host https://gitlab.example.com --o
 注册时通过 GitLab REST 验证两个令牌。请查看警告，确认两个机器人都无法直接推送到目标分支或合并到该分支。另行检查推送规则和审批策略。即使没有 `write_repository`，`api` 权限仍可能允许写入代码。
 
 在 GitLab 轮换令牌后，用两个当前令牌重新运行命令。项目、所有者、机器人身份和 Git 作者必须保持一致。Batonic 在系统凭据库中分别保存新凭据，再在 SQLite 中同时切换两个引用。新建同名机器人会改变数字 ID，无法通过验证。
+
+### 自托管注册示例（计划中的 M5 选项）
+
+以下选项按阶段交付。仍须按上文从凭据管理器传入两行令牌。示例中的检出目录分别使用对应来源的远端。
+
+```sh
+batonic project register-gitlab ./proxy --owner alex --host https://git.example.org --allow-advertised-origin-mismatch
+batonic project register-gitlab ./lab --owner alex --host http://192.0.2.10:8080 --allow-http
+batonic project register-gitlab ./corp --owner alex --host 'https://[2001:db8::1]:8443' --ca-file /etc/company/gitlab.pem
+```
+
+代理选项只接受公布地址的来源差异。HTTP 选项会让令牌和代码明文传输。CA 文件必须来自可信位置，不能与 HTTP 搭配。不要在仓库内授予这些权限。

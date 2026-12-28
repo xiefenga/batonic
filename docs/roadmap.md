@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [Requirements](requirements.md) · [Architecture](architecture.md) · [Decisions and validation](decisions.md) · [简体中文](zh/roadmap.md)
 
-**Current position — M0, M1, M3 and M4 complete.** M2 still needs [#23](https://github.com/xiefenga/batonic/issues/23). M5–M8 are planned. Standalone [integration experiments](decisions.md) inform the design. A milestone passes when Batonic itself meets its exit criteria.
+**Current position — M0, M1, M3 and M4 complete.** M2 still needs [#23](https://github.com/xiefenga/batonic/issues/23). M5 is in progress. M6 has local status reporting. M7–M8 are planned. Standalone [integration experiments](decisions.md) inform the design. A milestone passes when Batonic itself meets its exit criteria.
 
 M1 and M2 can proceed in parallel after M0. M3 uses both implementations. Its sandbox results do not establish M2 branch protection or organization approval. Run the first GitHub workflow in the foreground for one project. Add GitLab before scaling to a global daemon. Cover macOS, Windows and Linux throughout development.
 
@@ -68,13 +68,19 @@ M0-1 is independent. M0-3 and M0-4 follow M0-2. M0-5 follows M0-4.
 
 ## M5 · GitLab integration
 
-- [ ] Use `{username} Batonic {role}` for display names. Test human authorship, bot commits, blame, push rules and the Coder bot’s push, MR and reply identities on GitLab.
-- [ ] Implement GitLab REST polling, project bot setup, credential rotation, isolated `glab` and Git HTTPS identities.
-- [ ] Map MR closing links, discussions, supported change requests, current approvals and pipelines to the same workflow. Verify stale approvals and merged results pipelines.
+- [x] [#67](https://github.com/xiefenga/batonic/issues/67), [#68](https://github.com/xiefenga/batonic/issues/68), [#69](https://github.com/xiefenga/batonic/issues/69), [#70](https://github.com/xiefenga/batonic/issues/70) · Revision verdicts, registration, issue and MR links, review and pipeline evidence. Verified with fixtures.
+- [x] [#74](https://github.com/xiefenga/batonic/issues/74), [#76](https://github.com/xiefenga/batonic/issues/76) · Identity isolation, interrupted run recovery and managed bare repositories for self-hosted development.
+- [ ] [#85](https://github.com/xiefenga/batonic/issues/85) · M5-7 · P0 · Trusted origins, Git remotes and project identity behind reverse proxies.
+- [ ] [#86](https://github.com/xiefenga/batonic/issues/86) · M5-8 · P0 · Explicit HTTP consent, internal IPs and custom ports.
+- [ ] [#87](https://github.com/xiefenga/batonic/issues/87) · M5-9 · P1 · Project-scoped private CAs, self-signed certificates and IPv6.
+- [ ] [#71](https://github.com/xiefenga/batonic/issues/71) · Wire foreground coding, review and repairs after M5-7 through M5-9 in order.
+- [ ] [#72](https://github.com/xiefenga/batonic/issues/72) · Validate the live sandbox without CI first, including attribution and protected branches. Track live CI and edition limits separately. M6 can proceed in parallel while M5 remains open until full acceptance.
 
 **Exit** — Complete a real issue, MR, blocking discussion, repair, re-review and human merge. Test with and without CI. Report deployment-specific limitations and rerun GitHub scenarios.
 
 ## M6 · Global daemon and scheduling
+
+- [x] [#83](https://github.com/xiefenga/batonic/issues/83) · Inspect local task and run snapshots with `batonic status`.
 
 - [ ] Enforce one daemon per user. Load registered projects, poll independently, serialize each task and schedule fairly within global and project limits.
 - [ ] Provide user-only local IPC, project enablement, task inspection, status and graceful shutdown. Use Unix domain sockets on macOS and Linux and named pipes on Windows.

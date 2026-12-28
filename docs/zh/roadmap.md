@@ -2,7 +2,7 @@
 
 [项目首页](../../README.md) · [需求与验收标准](requirements.md) · [架构设计](architecture.md) · [技术选型与验证](decisions.md) · [English](../roadmap.md)
 
-**M0、M1、M3 和 M4 已完成。** M2 仍有 [#23](https://github.com/xiefenga/batonic/issues/23) 待验收，M5–M8 待开发。独立[技术实验](decisions.md)为设计提供依据。每个阶段都要用 Batonic 自身完成相应验收。
+**M0、M1、M3 和 M4 已完成。** M2 仍有 [#23](https://github.com/xiefenga/batonic/issues/23) 待验收，M5 正在开发，M6 已有本机状态查询，M7–M8 待开发。独立[技术实验](decisions.md)为设计提供依据。每个阶段都要用 Batonic 自身完成相应验收。
 
 M0 后可并行推进 M1 和 M2，M3 使用两者的实现，其沙箱结果不能证明 M2 的分支保护或组织审批生效。先以前台单项目方式跑通 GitHub，再接入 GitLab，随后扩展为全局 Daemon。开发全过程覆盖 macOS、Windows 和 Linux。
 
@@ -68,13 +68,19 @@ M0-1 可独立推进。M0-3 和 M0-4 依赖 M0-2，M0-5 依赖 M0-4。
 
 ## M5 · GitLab 接入
 
-- [ ] 按 `{username} Batonic {role}` 设置显示名。在 GitLab 验证人类作者、Bot 提交者、逐行归属、Push Rules，以及 Coder Bot 的推送、MR 创建和回复身份。
-- [ ] 实现 GitLab REST 轮询、项目 Bot 配置、凭据轮换、`glab` 与 Git HTTPS 身份隔离。
-- [ ] 将 MR 关闭关联、讨论、可用的修改请求、当前批准与流水线接入同一工作流。核验旧批准及合并结果流水线。
+- [x] [#67](https://github.com/xiefenga/batonic/issues/67)、[#68](https://github.com/xiefenga/batonic/issues/68)、[#69](https://github.com/xiefenga/batonic/issues/69)、[#70](https://github.com/xiefenga/batonic/issues/70) · 版本判定、项目注册、Issue 与 MR 关联、评审和流水线证据采集。已通过模拟测试。
+- [x] [#74](https://github.com/xiefenga/batonic/issues/74)、[#76](https://github.com/xiefenga/batonic/issues/76) · 自举所需的身份隔离、中断恢复和独立托管裸仓库。
+- [ ] [#85](https://github.com/xiefenga/batonic/issues/85) · M5-7 · P0 · 反向代理下的可信来源、Git 远端与项目身份。
+- [ ] [#86](https://github.com/xiefenga/batonic/issues/86) · M5-8 · P0 · 显式授权 HTTP、内网 IP 与自定义端口。
+- [ ] [#87](https://github.com/xiefenga/batonic/issues/87) · M5-9 · P1 · 项目级私有 CA、自签名证书与 IPv6。
+- [ ] [#71](https://github.com/xiefenga/batonic/issues/71) · 依次完成 M5-7 至 M5-9 后接入前台编码、评审与返修。
+- [ ] [#72](https://github.com/xiefenga/batonic/issues/72) · 先验证无 CI 的真实沙箱、身份与分支保护。另行跟踪真实 CI 和版本受限功能。可并行推进 M6，完整验收前 M5 保持开放。
 
 **验收** — 真实跑通 Issue、MR、阻塞讨论、返修、复审和人工合并。分别测试有无 CI，说明部署差异并回归 GitHub 场景。
 
 ## M6 · 全局 Daemon 与调度
+
+- [x] [#83](https://github.com/xiefenga/batonic/issues/83) · 通过 `batonic status` 查看本机任务和运行快照。
 
 - [ ] 保证每用户一个 Daemon。加载注册项目，独立轮询，按任务串行处理，在全局和项目并发限制内公平调度。
 - [ ] 提供限当前用户的本机 IPC、项目启停、任务查询、状态展示和优雅退出。macOS、Linux 使用 Unix Domain Socket，Windows 使用 Named Pipe。
