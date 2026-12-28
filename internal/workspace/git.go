@@ -33,6 +33,28 @@ func git(ctx context.Context, dir string, args ...string) (string, error) {
 	return strings.TrimSuffix(string(out), "\n"), nil
 }
 
+// CheckRemoteProxies rejects remote-specific routing before a role can use
+// the repository. Git gives remote.<name>.proxy precedence over http.proxy.
+// Read only names, including worktree config and conditional includes.
+func CheckRemoteProxies(ctx context.Context, dir string) error {
+	if !filepath.IsAbs(dir) {
+		return errors.New("specify an absolute Git worktree path")
+	}
+	if _, err := git(ctx, dir, "rev-parse", "--show-toplevel"); err != nil {
+		return errors.New("cannot verify Git worktree")
+	}
+	names, err := git(ctx, dir, "config", "--includes", "--null", "--name-only", "--list")
+	if err != nil {
+		return errors.New("cannot verify Git remote proxy settings")
+	}
+	for key := range strings.SplitSeq(names, "\x00") {
+		if strings.HasPrefix(key, "remote.") && strings.HasSuffix(key, ".proxy") {
+			return errors.New("remove remote.<name>.proxy settings from the Git worktree before using GitLab")
+		}
+	}
+	return nil
+}
+
 func checkCommit(ctx context.Context, dir, sha string) error {
 	commit, err := git(ctx, dir, "rev-parse", "--verify", sha+"^{commit}")
 	if err != nil {

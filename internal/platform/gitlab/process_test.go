@@ -14,6 +14,7 @@ import (
 	"github.com/zalando/go-keyring"
 
 	"github.com/xiefenga/batonic/internal/credential"
+	"github.com/xiefenga/batonic/internal/workspace"
 )
 
 func TestGitLabProcesses(t *testing.T) {
@@ -94,15 +95,16 @@ func TestStartRequiresBoundCredential(t *testing.T) {
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
 	b := Binding{Project: Project{Host: "https://gitlab.example.org", Repository: "team/sub/demo", Owner: "alex"}, ProjectID: 41, OwnerID: 1, Role: "Coder", Bot: Bot{ID: 2}}
+	dir := gitConfigFixture(t)
 	key := credential.GitLabToken{Host: b.Host, ProjectID: 41, OwnerID: 1, BotID: 2, Role: "Coder", Version: "test"}
-	if _, err := b.Start(t.Context(), key, "Alex", "alex@example.org", os.Environ()); err == nil {
+	if _, err := b.Start(t.Context(), dir, key, "Alex", "alex@example.org", os.Environ()); err == nil {
 		t.Fatal("accepted missing token")
 	}
 	key.Role = "Reviewer"
 	if err := key.Set("reviewer-secret"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.Start(t.Context(), key, "Alex", "alex@example.org", os.Environ()); err == nil || strings.Contains(err.Error(), "secret") {
+	if _, err := b.Start(t.Context(), dir, key, "Alex", "alex@example.org", os.Environ()); err == nil || strings.Contains(err.Error(), "secret") {
 		t.Fatal("wrong role or unsafe error")
 	}
 }
@@ -172,4 +174,49 @@ func roleGit(t *testing.T, p *ProcessEnv, dir, input string, args ...string) *ex
 	}
 	cmd.Stdin = strings.NewReader(input)
 	return cmd
+}
+
+func gitConfigFixture(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	exe := "git"
+	if tools := os.Getenv("BATONIC_TOOLS"); tools != "" {
+		exe = filepath.Join(tools, "git")
+	}
+	cmd := exec.CommandContext(t.Context(), exe, "init", "-q")
+	cmd.Dir = dir
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(strings.ToUpper(entry), "GIT_") {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	cmd.Env = append(cmd.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_ALLOW_PROTOCOL=")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestRejectRemoteProxyBeforeRoleStartup(t *testing.T) {
+	for _, remote := range []string{"origin", "team.mirror"} {
+		t.Run(remote, func(t *testing.T) {
+			dir := gitConfigFixture(t)
+			path := filepath.Join(dir, ".git", "config")
+			config := fmt.Sprintf("[remote %q]\n url = http://gitlab.example:8080/team/demo.git\n", remote)
+			if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := workspace.CheckRemoteProxies(t.Context(), dir); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(config+" ProXy = http://proxy.invalid:8080\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			b := Binding{Project: Project{Host: "http://gitlab.example:8080", AllowHTTP: true, Repository: "team/demo"}, Role: "Reviewer", ProjectID: 41, OwnerID: 1, Bot: Bot{ID: 2}}
+			key := credential.GitLabToken{Host: b.Host, AllowHTTP: true, Role: b.Role, ProjectID: 41, OwnerID: 1, BotID: 2}
+			if _, err := b.Start(t.Context(), dir, key, "", "", nil); err == nil || !strings.Contains(err.Error(), "remote.<name>.proxy") || strings.Contains(err.Error(), "proxy.invalid") {
+				t.Fatalf("expected a redacted Git configuration error, got %v", err)
+			}
+		})
+	}
 }

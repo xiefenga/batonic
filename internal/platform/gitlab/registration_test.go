@@ -152,8 +152,9 @@ func testProxyStart(t *testing.T, client *http.Client, b Binding, advertised str
 	if err := key.Set("secret-" + b.Role); err != nil {
 		t.Fatal(err)
 	}
+	dir := gitConfigFixture(t)
 	start := func() error {
-		env, err := b.start(t.Context(), client, key, "Alex", "alex@example.org", nil)
+		env, err := b.start(t.Context(), client, dir, key, "Alex", "alex@example.org", nil)
 		if err != nil {
 			return err
 		}

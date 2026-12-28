@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/xiefenga/batonic/internal/credential"
+	"github.com/xiefenga/batonic/internal/workspace"
 )
 
 // ProcessEnv owns the private home for one role. Never log Env.
@@ -33,15 +34,18 @@ func (p *ProcessEnv) Close() error {
 	return errors.Join(p.server.Close(), os.RemoveAll(p.dir))
 }
 
-// Start loads just this role's credential and checks its identity again before
-// constructing an isolated environment for Git and glab.
-func (b Binding) Start(ctx context.Context, key credential.GitLabToken, name, email string, base []string) (*ProcessEnv, error) {
-	return b.start(ctx, b.client(), key, name, email, base)
+// Start checks the managed worktree before loading the role credential,
+// verifying its identity and creating an isolated Git and glab environment.
+func (b Binding) Start(ctx context.Context, dir string, key credential.GitLabToken, name, email string, base []string) (*ProcessEnv, error) {
+	return b.start(ctx, b.client(), dir, key, name, email, base)
 }
 
-func (b Binding) start(ctx context.Context, client *http.Client, key credential.GitLabToken, name, email string, base []string) (*ProcessEnv, error) {
+func (b Binding) start(ctx context.Context, client *http.Client, dir string, key credential.GitLabToken, name, email string, base []string) (*ProcessEnv, error) {
 	if !b.ValidOrigin() || key.AllowHTTP != b.AllowHTTP || key.Host != b.Host || key.ProjectID != b.ProjectID || key.OwnerID != b.OwnerID || key.Role != b.Role || key.BotID != b.Bot.ID {
 		return nil, errors.New("GitLab credential binding mismatch")
+	}
+	if err := workspace.CheckRemoteProxies(ctx, dir); err != nil {
+		return nil, err
 	}
 	token, err := key.Get()
 	if err != nil {

@@ -209,3 +209,21 @@ func TestGitLabHTTPWarningRequired(t *testing.T) {
 		t.Fatalf("missing warning error: %v", err)
 	}
 }
+
+func TestGitLabRegistrationRejectsIncludedRemoteProxy(t *testing.T) {
+	dir := testCheckout(t)
+	testGit(t, dir, "remote", "set-url", "origin", "https://gitlab.example/team/demo.git")
+	include := filepath.Join(dir, "proxy.config")
+	if err := os.WriteFile(include, []byte("[remote \"origin\"]\nproxy = http://proxy.invalid\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, dir, "config", "include.path", include)
+	cmd := gitLabCommand()
+	cmd.SilenceErrors = true
+	cmd.SilenceUsage = true
+	cmd.SetIn(strings.NewReader(""))
+	cmd.SetArgs([]string{dir, "--host", "https://gitlab.example", "--owner", "alex"})
+	if err := cmd.ExecuteContext(t.Context()); err == nil || !strings.Contains(err.Error(), "remote.<name>.proxy") {
+		t.Fatalf("expected registration to reject the included proxy setting, got %v", err)
+	}
+}

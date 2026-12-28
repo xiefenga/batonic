@@ -14,6 +14,7 @@ import (
 	"github.com/xiefenga/batonic/internal/config"
 	"github.com/xiefenga/batonic/internal/platform/gitlab"
 	"github.com/xiefenga/batonic/internal/store"
+	"github.com/xiefenga/batonic/internal/workspace"
 )
 
 func gitLabCommand() *cobra.Command {
@@ -34,6 +35,9 @@ func gitLabCommand() *cobra.Command {
 			checkout, err := inspectRemote(ctx, args[0], project.RepositoryPath, "GitLab")
 			if err != nil {
 				return err
+			}
+			if err := workspace.CheckRemoteProxies(ctx, checkout.path); err != nil {
+				return registrationFailure(err.Error())
 			}
 			home, err := config.Home()
 			if err != nil {
