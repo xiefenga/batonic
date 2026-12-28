@@ -9,13 +9,15 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
 
 // Project identifies the expected GitLab origin, namespace path and human owner.
 type Project struct {
-	Host, Repository, Owner string
+	Host, Repository, Owner       string
+	AllowAdvertisedOriginMismatch bool
 }
 
 // RepositoryPath accepts only credential-free HTTPS remotes on the explicit origin.
@@ -31,6 +33,28 @@ func RepositoryPath(host, remote string) string {
 		return ""
 	}
 	return path
+}
+
+// matchesCloneURL treats the advertised address as metadata only. Compare
+// the raw spelling so URL decoding cannot hide separators or empty delimiters.
+func (p Project) matchesCloneURL(raw string) bool {
+	suffix := "/" + p.Repository + ".git"
+	if raw == p.Host+suffix {
+		return true
+	}
+	if !p.AllowAdvertisedOriginMismatch {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" ||
+		raw != u.Scheme+"://"+u.Host+suffix || !regexp.MustCompile(`^[a-zA-Z0-9_-]+([.][a-zA-Z0-9_-]+)*(:[0-9]+)?$`).MatchString(u.Host) {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		return err == nil && n != 0
+	}
+	return true
 }
 
 // Bot contains the project access token user's public identity and Git email.
@@ -77,7 +101,11 @@ func failure(message string) error { return &VerificationError{message} }
 // Verify checks a role without performing remote writes. Errors never include
 // response bodies, request URLs or transport errors.
 func (p Project) Verify(ctx context.Context, role, token string) (Binding, []string, error) {
-	return p.verify(ctx, &http.Client{Timeout: 15 * time.Second}, role, token)
+	return p.verify(ctx, verificationClient(), role, token)
+}
+
+func verificationClient() *http.Client {
+	return &http.Client{Timeout: 15 * time.Second}
 }
 
 func (p Project) verify(ctx context.Context, client *http.Client, role, token string) (Binding, []string, error) {
@@ -107,7 +135,7 @@ func (p Project) verify(ctx context.Context, client *http.Client, role, token st
 	}
 	var project projectInfo
 	endpoint := "projects/" + url.PathEscape(p.Repository)
-	if !get(endpoint, &project) || project.ID <= 0 || project.Path != p.Repository || project.URL != p.Host+"/"+p.Repository+".git" ||
+	if !get(endpoint, &project) || project.ID <= 0 || project.Path != p.Repository || !p.matchesCloneURL(project.URL) ||
 		project.Branch == "" || project.Archived || project.MR == "disabled" {
 		return Binding{}, nil, failure("Check the " + role + " project's HTTPS remote, default branch and merge request settings.")
 	}

@@ -28,3 +28,27 @@ func TestGitLabMigrationPreservesGitHub(t *testing.T) {
 		t.Fatal("GitHub re-registration failed")
 	}
 }
+
+func TestGitLabV4DefaultsToStrict(t *testing.T) {
+	ctx, home, path := t.Context(), t.TempDir(), t.TempDir()
+	s := openStore(t, home)
+	if _, err := s.db.ExecContext(ctx, `ALTER TABLE gitlab_bots DROP COLUMN allow_advertised_origin_mismatch;
+ PRAGMA user_version=4;
+ INSERT INTO projects VALUES(1,?,'https://gitlab.example','team/sub/demo',41,1,'alex','Alex','alex@example.org');
+ INSERT INTO gitlab_bots VALUES(1,2,'project_41_bot_a','a@example.org',3,'project_41_bot_b','b@example.org','original');`, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = openStore(t, home)
+	p, err := s.FindGitLab(ctx, path)
+	if err != nil || p.AllowAdvertisedOriginMismatch || p.Version != "original" || p.ProjectID != 41 {
+		t.Fatalf("unexpected migration: %+v %v", p, err)
+	}
+	p.AllowAdvertisedOriginMismatch = true
+	p.Version = "replacement"
+	if _, err := s.RegisterGitLab(ctx, p, "original"); err == nil {
+		t.Fatal("rotation broadened trust")
+	}
+}

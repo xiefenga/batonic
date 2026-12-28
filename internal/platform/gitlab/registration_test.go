@@ -4,11 +4,20 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/xiefenga/batonic/internal/credential"
+	"github.com/zalando/go-keyring"
 )
 
 func TestVerifyProject(t *testing.T) {
+	advertised := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("request reached advertised origin")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer advertised.Close()
 	for _, tc := range []struct {
 		field, replace string
 		warn           bool
@@ -25,6 +34,7 @@ func TestVerifyProject(t *testing.T) {
 		{`"can_push":false`, `"can_push":true`, true},
 		{`"protected":true`, `"protected":false`, true},
 		{"redirect", "", false},
+		{"proxy", "", false}, {"strict", "", false},
 	} {
 		t.Run(tc.field, func(t *testing.T) {
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -34,7 +44,7 @@ func TestVerifyProject(t *testing.T) {
 					return
 				}
 				if tc.field == "redirect" {
-					http.Redirect(w, r, "/secret", http.StatusFound)
+					http.Redirect(w, r, advertised.URL+"/secret", http.StatusFound)
 					return
 				}
 				id, scope := 2, "write_repository"
@@ -48,6 +58,9 @@ func TestVerifyProject(t *testing.T) {
 						t.Error("unescaped project")
 					}
 					body = `{"id":41,"path_with_namespace":"team/sub/demo","http_url_to_repo":"https://` + r.Host + `/team/sub/demo.git","default_branch":"main","permissions":{"project_access":{"access_level":30}}}`
+					if tc.field == "proxy" || tc.field == "strict" {
+						body = strings.ReplaceAll(body, "https://"+r.Host, advertised.URL)
+					}
 					if tc.field == "/wrong" {
 						body = strings.ReplaceAll(body, r.Host, "wrong.example")
 					}
@@ -72,15 +85,17 @@ func TestVerifyProject(t *testing.T) {
 				_, _ = fmt.Fprint(w, body)
 			}))
 			defer server.Close()
-			p := Project{server.URL, "team/sub/demo", "alex"}
+			p := Project{Host: server.URL, Repository: "team/sub/demo", Owner: "alex", AllowAdvertisedOriginMismatch: tc.field == "proxy" || tc.field == "redirect"}
 			for _, role := range []string{"Coder", "Reviewer"} {
 				b, warnings, err := p.verify(t.Context(), server.Client(), role, "secret-"+role)
-				if tc.field != "" && !tc.warn {
+				if tc.field != "" && tc.field != "proxy" && !tc.warn {
 					if err == nil || strings.Contains(err.Error(), "secret") {
 						t.Fatal("invalid response accepted or leaked")
 					}
 				} else if err != nil || b.OwnerID != 1 || b.ProjectID != 41 || b.Bot.Name != "alex Batonic "+role || (len(warnings) > 0) != tc.warn {
 					t.Fatalf("verification: %v %v %v", b, warnings, err)
+				} else if tc.field == "proxy" {
+					testProxyStart(t, server.Client(), b, advertised.URL)
 				}
 			}
 		})
@@ -96,5 +111,60 @@ func TestRepositoryPath(t *testing.T) {
 		if RepositoryPath(host, remote) != "" {
 			t.Error("unsafe remote")
 		}
+	}
+}
+
+func TestAdvertisedCloneURL(t *testing.T) {
+	p := Project{Host: "https://trusted.example", Repository: "team/sub/demo", AllowAdvertisedOriginMismatch: true}
+	const suffix = "/team/sub/demo.git"
+	for _, origin := range []string{"http://gitlab:8080", "https://internal.example"} {
+		if !p.matchesCloneURL(origin + suffix) {
+			t.Errorf("rejected %s", origin)
+		}
+	}
+	for _, raw := range []string{
+		"ssh://gitlab" + suffix, "http:///team/sub/demo.git", "http://user:pass@gitlab" + suffix,
+		"http://@gitlab" + suffix, "http://gitlab:99999" + suffix, "http://gitlab" + suffix + "?",
+		"http://gitlab" + suffix + "#frag", "http://gitlab" + suffix + "?query", "http://gitlab" + suffix + "#",
+		"http://gitlab/team/demo.git", "http://gitlab/Team/sub/demo.git", "http://gitlab/team/sub/demo",
+		"http://gitlab/team%2Fsub/demo.git", "http://gitlab/team/sub/%64emo.git",
+		"http://gitlab/team/%252e%252e/sub/demo.git", "http://gitlab/team/../sub/demo.git",
+		"http://gitlab/team//sub/demo.git", "http://gitlab/" + suffix,
+	} {
+		if p.matchesCloneURL(raw) {
+			t.Errorf("accepted %q", raw)
+		}
+	}
+}
+
+func testProxyStart(t *testing.T, client *http.Client, b Binding, advertised string) {
+	t.Helper()
+	keyring.MockInit()
+	defer keyring.MockRestore()
+	key := credential.GitLabToken{Host: b.Host, ProjectID: b.ProjectID, OwnerID: b.OwnerID, BotID: b.Bot.ID, Role: b.Role, Version: "test"}
+	if err := key.Set("secret-" + b.Role); err != nil {
+		t.Fatal(err)
+	}
+	start := func() error {
+		env, err := b.start(t.Context(), client, key, "Alex", "alex@example.org", nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = env.Close() }()
+		if !slices.Contains(env.Env, "GITLAB_URI="+b.Host) || strings.Contains(strings.Join(env.Env, "\n"), advertised) {
+			t.Fatal("unexpected role origin")
+		}
+		return nil
+	}
+	if err := start(); err != nil {
+		t.Fatal(err)
+	}
+	b.ProjectID++
+	key.ProjectID++
+	if err := key.Set("secret-" + b.Role); err != nil {
+		t.Fatal(err)
+	}
+	if start() == nil {
+		t.Fatal("started with a replaced project")
 	}
 }

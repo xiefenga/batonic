@@ -25,9 +25,9 @@ func TestGitLabRotation(t *testing.T) {
 	}
 	defer func() { _ = db.Close() }()
 	c := checkout{t.TempDir(), "team/sub/demo", "Alex", "alex@example.org"}
-	project := gitlab.Project{Host: "https://gitlab.example.org", Repository: c.repository, Owner: "alex"}
+	project := gitlab.Project{Host: "https://gitlab.example.org", Repository: c.repository, Owner: "alex", AllowAdvertisedOriginMismatch: true}
 	reviewerID := int64(3)
-	verify := func(_ context.Context, role, token string) (gitlab.Binding, []string, error) {
+	verify := func(project gitlab.Project, _ context.Context, role, token string) (gitlab.Binding, []string, error) {
 		if !strings.HasPrefix(token, role+"-secret") {
 			t.Fatal("wrong role")
 		}
@@ -51,9 +51,20 @@ func TestGitLabRotation(t *testing.T) {
 	if err := register("1"); err != nil {
 		t.Fatal(err)
 	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = store.Open(ctx, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	project.AllowAdvertisedOriginMismatch = false
 	old, err := db.FindGitLab(ctx, c.path)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !old.AllowAdvertisedOriginMismatch {
+		t.Fatal("lost proxy policy on restart")
 	}
 	for _, id := range []int64{1, 2, 4} {
 		reviewerID = id
@@ -71,10 +82,13 @@ func TestGitLabRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	current, err := db.FindGitLab(ctx, c.path)
-	if err != nil || current.ID != old.ID || current.Version == old.Version {
+	if err != nil || !current.AllowAdvertisedOriginMismatch || current.ID != old.ID || current.Version == old.Version {
 		t.Fatal("rotation failed")
 	}
 	for _, role := range []string{"Coder", "Reviewer"} {
+		if b := current.Binding(role); b != old.Binding(role) || !b.AllowAdvertisedOriginMismatch || b.Bot.ID != current.Token(role).BotID {
+			t.Fatal("role binding changed on rotation")
+		}
 		if token, e := current.Token(role).Get(); e != nil || token != role+"-secret2" {
 			t.Fatal("missing replacement")
 		}
@@ -97,12 +111,35 @@ func TestGitLabRegistrationRedactsFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
-	verify := func(_ context.Context, role, token string) (gitlab.Binding, []string, error) {
+	verify := func(project gitlab.Project, _ context.Context, role, token string) (gitlab.Binding, []string, error) {
 		return gitlab.Binding{}, nil, errors.New("transport error: " + token)
 	}
 	var guide bytes.Buffer
 	_, err = registerGitLab(t.Context(), db, checkout{path: t.TempDir()}, gitlab.Project{}, strings.NewReader("coder-secret\nreviewer-secret\n"), &guide, verify)
 	if err == nil || strings.Contains(guide.String()+err.Error(), "secret") {
 		t.Fatal("unsafe registration error")
+	}
+}
+
+func TestGitLabRemotes(t *testing.T) {
+	const host = "https://gitlab.example"
+	const remote = host + "/team/sub/demo.git"
+	dir := testCheckout(t)
+	testGit(t, dir, "remote", "set-url", "origin", remote)
+	inspect := func() error {
+		_, err := inspectRemote(t.Context(), dir, func(raw string) string { return gitlab.RepositoryPath(host, raw) }, "GitLab")
+		return err
+	}
+	if err := inspect(); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"remote.origin.pushurl", "remote.origin.url"} {
+		for _, bad := range []string{"http://gitlab.example/team/sub/demo.git", "https://internal/team/sub/demo.git", host + "/team/Sub/demo.git", remote + "#", "https://user@gitlab.example/team/sub/demo.git", host + "/team%2Fsub/demo.git"} {
+			testGit(t, dir, "config", key, bad)
+			if inspect() == nil {
+				t.Errorf("accepted %s %s", key, bad)
+			}
+		}
+		testGit(t, dir, "config", key, remote)
 	}
 }

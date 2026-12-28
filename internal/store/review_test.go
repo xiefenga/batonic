@@ -43,7 +43,7 @@ func TestMigrateVersion2(t *testing.T) {
 	s := openStore(t, home)
 	projectID := register(t, s)
 	// Recreate the exact pre-review schema, including the old phase constraint.
-	if _, err := s.db.ExecContext(ctx, "DROP TABLE pending_actions; DROP TABLE runs; DROP TABLE tasks;"+taskSchema); err != nil {
+	if _, err := s.db.ExecContext(ctx, "DROP TABLE gitlab_bots; DROP TABLE pending_actions; DROP TABLE runs; DROP TABLE tasks;"+taskSchema); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO tasks(id,project_id,issue,coder_id,version,phase,workspace,branch,target,head_sha,pull_request)

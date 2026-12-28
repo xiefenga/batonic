@@ -303,7 +303,7 @@ func TestMigrateRegistrations(t *testing.T) {
 	home := t.TempDir()
 	s := openStore(t, home)
 	id := register(t, s)
-	if _, err := s.db.ExecContext(t.Context(), "DROP TABLE runs; DROP TABLE pending_actions; DROP TABLE tasks; PRAGMA user_version=1;"); err != nil {
+	if _, err := s.db.ExecContext(t.Context(), "DROP TABLE gitlab_bots; DROP TABLE runs; DROP TABLE pending_actions; DROP TABLE tasks; PRAGMA user_version=1;"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {

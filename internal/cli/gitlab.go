@@ -18,6 +18,7 @@ import (
 
 func gitLabCommand() *cobra.Command {
 	var host, owner string
+	var allowMismatch bool
 	cmd := &cobra.Command{
 		Use:   "register-gitlab <path> --host <https-origin> --owner <username>",
 		Short: "Register or rotate GitLab project tokens from stdin (Coder then Reviewer, one per line)",
@@ -39,8 +40,8 @@ func gitLabCommand() *cobra.Command {
 				return registrationFailure("Check access to batonic.db.")
 			}
 			defer func() { _ = db.Close() }()
-			project := gitlab.Project{Host: host, Repository: checkout.repository, Owner: owner}
-			id, err := registerGitLab(ctx, db, checkout, project, cmd.InOrStdin(), cmd.ErrOrStderr(), project.Verify)
+			project := gitlab.Project{Host: host, Repository: checkout.repository, Owner: owner, AllowAdvertisedOriginMismatch: allowMismatch}
+			id, err := registerGitLab(ctx, db, checkout, project, cmd.InOrStdin(), cmd.ErrOrStderr(), gitlab.Project.Verify)
 			if err != nil {
 				return err
 			}
@@ -48,6 +49,7 @@ func gitLabCommand() *cobra.Command {
 			return err
 		},
 	}
+	cmd.Flags().BoolVar(&allowMismatch, "allow-advertised-origin-mismatch", false, "Allow only the advertised clone origin to differ behind a reverse proxy (HTTPS still required for access)")
 	cmd.Flags().StringVar(&host, "host", "", "Trusted GitLab HTTPS origin")
 	cmd.Flags().StringVar(&owner, "owner", "", "Personal GitLab username")
 	cmd.SetFlagErrorFunc(func(*cobra.Command, error) error {
@@ -56,7 +58,7 @@ func gitLabCommand() *cobra.Command {
 	return cmd
 }
 
-type verifyGitLab func(context.Context, string, string) (gitlab.Binding, []string, error)
+type verifyGitLab func(gitlab.Project, context.Context, string, string) (gitlab.Binding, []string, error)
 
 func registerGitLab(ctx context.Context, db *store.Store, c checkout, project gitlab.Project, in io.Reader, guide io.Writer, verify verifyGitLab) (int64, error) {
 	old, err := db.FindGitLab(ctx, c.path)
@@ -64,6 +66,10 @@ func registerGitLab(ctx context.Context, db *store.Store, c checkout, project gi
 		return 0, registrationFailure("Check the saved GitLab registration.")
 	}
 	changed := registrationFailure("GitLab project, owner, author or bot identity changed. Verify the existing registration.")
+	// Rotation inherits the registered policy and cannot broaden it.
+	if old.ID != 0 && old.AllowAdvertisedOriginMismatch {
+		project.AllowAdvertisedOriginMismatch = true
+	}
 	if old.ID != 0 && (old.Project != project || old.AuthorName != c.name || old.AuthorEmail != c.email) {
 		return 0, changed
 	}
@@ -81,7 +87,7 @@ func registerGitLab(ctx context.Context, db *store.Store, c checkout, project gi
 	p := store.GitLabProject{ID: old.ID, Path: c.path, AuthorName: c.name, AuthorEmail: c.email, Project: project, Version: old.Version}
 	roles := []string{"Coder", "Reviewer"}
 	for i, role := range roles {
-		b, warnings, e := verify(ctx, role, tokens[i])
+		b, warnings, e := verify(project, ctx, role, tokens[i])
 		if e != nil {
 			var guidance *gitlab.VerificationError
 			if errors.As(e, &guidance) {

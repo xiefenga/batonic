@@ -82,7 +82,7 @@ func (f fixtures) reader(t *testing.T) *Reader {
 		}
 	}))
 	t.Cleanup(s.Close)
-	reader, err := NewReader(Binding{Project: Project{s.URL, "team/project", "alex"}, ProjectID: 1, OwnerID: 7, Role: "Coder", Bot: Bot{ID: 4}}, "test-secret")
+	reader, err := NewReader(Binding{Project: Project{Host: s.URL, Repository: "team/project", Owner: "alex"}, ProjectID: 1, OwnerID: 7, Role: "Coder", Bot: Bot{ID: 4}}, "test-secret")
 	if err != nil {
 		t.Fatal(err)
 	}

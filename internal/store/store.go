@@ -63,7 +63,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 4
+const currentSchemaVersion = 5
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
@@ -120,6 +120,12 @@ PRAGMA user_version=1;`)
 	case 3:
 		if _, err := tx.ExecContext(ctx, gitLabSchema); err != nil {
 			return fmt.Errorf("create GitLab bindings: %w", err)
+		}
+		fallthrough
+	case 4:
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE gitlab_bots ADD COLUMN allow_advertised_origin_mismatch INTEGER NOT NULL DEFAULT 0 CHECK(allow_advertised_origin_mismatch IN (0,1));
+ PRAGMA user_version=5;`); err != nil {
+			return fmt.Errorf("migrate GitLab origin policy: %w", err)
 		}
 	case currentSchemaVersion:
 	default:

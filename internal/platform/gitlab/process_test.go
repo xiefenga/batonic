@@ -18,7 +18,7 @@ func TestGitLabProcesses(t *testing.T) {
 		t.Run(role, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
-			b := Binding{Project: Project{"https://gitlab.example.org", "team/sub/demo", "alex"}, Role: role, Bot: Bot{2, "project_41_bot_" + role, "alex Batonic " + role, "bot@example.org"}}
+			b := Binding{Project: Project{Host: "https://gitlab.example.org", Repository: "team/sub/demo", Owner: "alex"}, Role: role, Bot: Bot{2, "project_41_bot_" + role, "alex Batonic " + role, "bot@example.org"}}
 			token := "secret-" + b.Bot.Username
 			p, err := b.environment(token, "Alex", "alex@example.org", append(os.Environ(), "GITLAB_TOKEN=personal-secret", "GIT_CONFIG_COUNT=10", "GLAB_TOKEN=personal-secret", "SSH_AUTH_SOCK=personal-secret", "GIT_AUTHOR_NAME=personal-secret"))
 			if err != nil {
@@ -97,7 +97,7 @@ func TestGitLabProcesses(t *testing.T) {
 func TestStartRequiresBoundCredential(t *testing.T) {
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	b := Binding{Project: Project{"https://gitlab.example.org", "team/sub/demo", "alex"}, ProjectID: 41, OwnerID: 1, Role: "Coder", Bot: Bot{ID: 2}}
+	b := Binding{Project: Project{Host: "https://gitlab.example.org", Repository: "team/sub/demo", Owner: "alex"}, ProjectID: 41, OwnerID: 1, Role: "Coder", Bot: Bot{ID: 2}}
 	key := credential.GitLabToken{Host: b.Host, ProjectID: 41, OwnerID: 1, BotID: 2, Role: "Coder", Version: "test"}
 	if _, err := b.Start(t.Context(), key, "Alex", "alex@example.org", os.Environ()); err == nil {
 		t.Fatal("accepted missing token")
