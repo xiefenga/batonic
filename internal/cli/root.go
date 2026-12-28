@@ -17,6 +17,7 @@ const help = `Batonic — local-first orchestration for coding agents
 Usage:
   batonic help                       Show this message
   batonic version                    Print the build version
+  batonic status [--all] [--issue N] Show recorded local task and run progress
   batonic project register <path>    Register a trusted GitHub checkout
   batonic project register-gitlab    Register a trusted GitLab checkout
   batonic project poll <path>        Run one GitHub coding or review pass
@@ -50,7 +51,7 @@ func execute(ctx context.Context, args []string, version string, out, errOut io.
 
 func run(ctx context.Context, args []string, version string, out, errOut io.Writer) error {
 	// Preserve the standalone help and version forms outside the project tree.
-	if len(args) > 1 && args[0] != "project" {
+	if len(args) > 1 && args[0] != "project" && args[0] != "status" {
 		return errInvalidArguments
 	}
 	if len(args) == 1 {
@@ -89,7 +90,7 @@ func newRoot(version string, out, errOut io.Writer) *cobra.Command {
 		SilenceErrors: true,
 		SilenceUsage:  true,
 	}
-	root.AddCommand(newProjectCommand())
+	root.AddCommand(newProjectCommand(), statusCommand())
 	root.SetOut(out)
 	root.SetErr(errOut)
 	root.SetHelpTemplate(help)

@@ -11,6 +11,7 @@ const help = `Batonic — local-first orchestration for coding agents
 Usage:
   batonic help                       Show this message
   batonic version                    Print the build version
+  batonic status [--all] [--issue N] Show recorded local task and run progress
   batonic project register <path>    Register a trusted GitHub checkout
   batonic project register-gitlab    Register a trusted GitLab checkout
   batonic project poll <path>        Run one GitHub coding or review pass

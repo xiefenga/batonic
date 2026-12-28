@@ -1,0 +1,110 @@
+package cli
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/spf13/cobra"
+	"github.com/xiefenga/batonic/internal/config"
+	"github.com/xiefenga/batonic/internal/store"
+)
+
+func statusCommand() *cobra.Command {
+	var all bool
+	var number string
+	cmd := &cobra.Command{
+		Use:   "status",
+		Short: "Show recorded local task and run progress",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) != 0 {
+				return registrationFailure("Status takes no positional arguments. See 'batonic status --help'.")
+			}
+			var issue int64
+			if cmd.Flags().Changed("issue") {
+				n, err := strconv.ParseInt(number, 10, 64)
+				if err != nil || n <= 0 {
+					return registrationFailure("Specify a positive issue number with --issue.")
+				}
+				issue = n
+			}
+			home, err := config.Home()
+			if err != nil {
+				return registrationFailure("Set BATONIC_HOME to an absolute directory.")
+			}
+			tasks, err := store.ReadStatus(cmd.Context(), home, all, issue)
+			if err != nil {
+				return registrationFailure("Cannot read local status. Check BATONIC_HOME, database permissions and schema version.")
+			}
+			_, err = fmt.Fprint(cmd.OutOrStdout(), formatStatus(tasks, all, issue))
+			return err
+		},
+	}
+	cmd.SetHelpTemplate(`Usage:
+  batonic status [--all] [--issue N]
+
+Show unfinished tasks across registered projects, running first.
+This local snapshot does not verify whether processes are alive.
+
+{{.LocalFlags.FlagUsages}}`)
+	cmd.SetFlagErrorFunc(func(*cobra.Command, error) error {
+		return registrationFailure("Check flags with 'batonic status --help'.")
+	})
+	cmd.Flags().BoolVar(&all, "all", false, "Include completed and cancelled tasks")
+	cmd.Flags().StringVar(&number, "issue", "", "Show all matches for issue `N`, including workspaces and native session IDs")
+	return cmd
+}
+
+func statusValue(value string) string {
+	if value == "" {
+		return "-"
+	}
+	if strings.IndexFunc(value, func(r rune) bool { return !unicode.IsPrint(r) }) >= 0 {
+		return strconv.Quote(value)
+	}
+	return value
+}
+
+func formatStatus(tasks []store.TaskStatus, all bool, issue int64) string {
+	if len(tasks) == 0 {
+		if issue > 0 {
+			return fmt.Sprintf("No local tasks match issue #%d.\n", issue)
+		}
+		if all {
+			return "No local tasks recorded.\n"
+		}
+		return "No unfinished local tasks.\n"
+	}
+	var out strings.Builder
+	out.WriteString("Local snapshot. Process liveness has not been verified.\n")
+	for _, t := range tasks {
+		fmt.Fprintf(&out, "\n%s/%s#%d  %s", statusValue(t.Host), statusValue(t.Repository), t.Issue, statusValue(t.Phase))
+		if t.Cancelled {
+			out.WriteString(" (cancelled)")
+		} else if t.Paused {
+			out.WriteString(" (paused)")
+		}
+		if t.PullRequest > 0 {
+			label := "PR #"
+			if t.GitLab {
+				label = "MR !"
+			}
+			fmt.Fprintf(&out, "  %s%d", label, t.PullRequest)
+		}
+		fmt.Fprintf(&out, "  CI %s  repairs %d", statusValue(t.CIState), t.RepairRounds)
+		if t.Reason != "" {
+			fmt.Fprintf(&out, "  reason %s", t.Reason)
+		}
+		if t.RunID == 0 {
+			out.WriteString("\n  No runs recorded\n")
+		} else {
+			fmt.Fprintf(&out, "\n  Run %d  %s  %s  %s  started %s\n", t.RunID, statusValue(t.Role), statusValue(t.Agent), statusValue(t.Status), time.Unix(t.StartedAt, 0).UTC().Format(time.RFC3339))
+		}
+		if issue > 0 {
+			fmt.Fprintf(&out, "  Workspace: %s\n  Coder session: %s\n  Reviewer session: %s\n", statusValue(t.Workspace), statusValue(t.CoderSession), statusValue(t.ReviewerSession))
+		}
+	}
+	return out.String()
+}

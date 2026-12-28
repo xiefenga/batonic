@@ -4,6 +4,8 @@ Batonic is a local, event-driven orchestrator for coding agents. It follows a Gi
 
 **Current status · GitHub review and repair.** [Register a trusted checkout](docs/registration.md), then [run one foreground poll](docs/polling.md) with `batonic project poll ./checkout --issue 42`. Repeat the command to review the current revision, observe CI and repair failures. Each pass can run local tools, publish reviews and push code. Background scheduling is still planned. [GitLab registration and credential rotation](docs/registration.md#register-a-gitlab-project) are available. GitLab polling is planned. The [roadmap](docs/roadmap.md) tracks the work ahead.
 
+Run `batonic status` from any directory to [inspect local progress](docs/polling.md#check-local-progress) while a poll runs. Use `batonic status --all` for finished tasks or `batonic status --issue 42` for matching workspaces and native session IDs across projects. The snapshot requires no credentials and does not check process liveness.
+
 ## Build and test
 
 Use Go 1.25 or later. Builds, tests, help and version need no credentials.

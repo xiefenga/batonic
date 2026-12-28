@@ -1,0 +1,76 @@
+package store
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestReadStatus(t *testing.T) {
+	ctx, ok := t.Context(), mustTask(t)
+	home := filepath.Join(t.TempDir(), "home #1 %")
+	s := openStore(t, home)
+	done := trackedPR(t, s)
+	ok(s.Transition(ctx, done, "Done", "merged", "closed"))
+	pending := claim(t, s, done.ProjectID, 1)
+	blocked := claim(t, s, done.ProjectID, 2)
+	ok(s.Finish(ctx, blocked, Outcome{Reason: "configuration"}))
+	p := project(t.TempDir())
+	p.Repository, p.RepositoryID = "z/other", 12
+	id, err := s.Register(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := claim(t, s, id, 42)
+	if _, err := s.db.ExecContext(ctx, `
+ UPDATE tasks SET phase='Repairing',workspace='work',pull_request=8,ci_state='failed',repair_rounds=2 WHERE id=?1;
+ INSERT INTO runs(task_id,writer,role,purpose,agent,baseline_sha,session_id,status,ended_at,started_at) VALUES
+ (?1,'private','Coder','implementation','codex','a','old','verified',2,1),
+ (?1,'private','Reviewer','review','pi','b','review-id','verified',3,2),
+ (?1,'private','Coder','repair','codex','b','code-id','verified',4,3),
+ (?1,'private','Coder','repair','codex','c','','running',NULL,4)`, active.ID); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(home, "batonic.db")
+	read := func() []byte {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	before := read()
+	tasks, err := ReadStatus(ctx, home, false, 0)
+	if err != nil || len(tasks) != 3 {
+		t.Fatalf("default: %+v %v", tasks, err)
+	}
+	r := tasks[0]
+	if r.Repository != p.Repository || r.RunID != 5 || r.Role != "Coder" || r.Agent != "codex" ||
+		r.Status != "running" || r.StartedAt != 4 || r.PullRequest != 8 ||
+		r.CIState != "failed" || r.RepairRounds != 2 || r.CoderSession != "" || r.Workspace != "" {
+		t.Fatalf("running: %+v", r)
+	}
+	if tasks[1].Issue != pending.Issue || tasks[1].RunID != 0 || tasks[1].Phase != "Pending" || tasks[2].Reason != "configuration" {
+		t.Fatalf("waiting: %+v", tasks)
+	}
+	tasks, err = ReadStatus(ctx, home, true, 0)
+	if err != nil || len(tasks) != 4 || tasks[3].Phase != "Done" {
+		t.Fatalf("all: %+v %v", tasks, err)
+	}
+	tasks, err = ReadStatus(ctx, home, false, 42)
+	if err != nil || len(tasks) != 2 || tasks[0].CoderSession != "code-id" || tasks[0].ReviewerSession != "review-id" ||
+		tasks[0].Workspace != "work" || tasks[1].CoderSession != "original" || tasks[1].Phase != "Done" {
+		t.Fatalf("issue: %+v %v", tasks, err)
+	}
+	if !bytes.Equal(before, read()) {
+		t.Fatal("status changed database")
+	}
+	if _, err := s.db.ExecContext(ctx, "PRAGMA user_version=2"); err != nil {
+		t.Fatal(err)
+	}
+	before = read()
+	if _, err := ReadStatus(ctx, home, true, 0); err == nil || !bytes.Equal(before, read()) {
+		t.Fatal("status accepted or migrated old schema")
+	}
+}

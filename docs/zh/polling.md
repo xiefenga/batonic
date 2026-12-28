@@ -10,6 +10,22 @@ batonic project poll ./checkout --issue 42
 
 省略 `--issue 42` 可检查跟踪中的 PR 并扫描所有打开的 Issue。注册本身不会启用轮询。前台进程按顺序处理符合条件的 Issue，输出任务状态和跳过原因后退出。任务受阻时返回非零退出码。后台调度与崩溃恢复仍在计划中。
 
+## 查看本地进度
+
+在另一个终端中使用相同的 Batonic 主目录，可从任意目录运行以下命令。
+
+```sh
+batonic status
+batonic status --all
+batonic status --issue 42
+```
+
+默认列出所有已注册项目中尚未完成的任务，记录为运行中的任务排在最前。每项显示仓库和 Issue 编号、阶段、已有的 PR 或 MR、记录的 CI 状态、返修次数及受阻原因。最近一次运行会显示运行 ID、角色、代理、记录的状态和 UTC 开始时间。尚无运行记录的任务也会列出。短横线表示暂无记录。
+
+使用 `--all` 可同时查看已完成和已取消的任务。`--issue 42` 会列出各仓库中编号匹配的所有任务，包括已结束的任务。复制工作区路径或会话 ID 前请先核对仓库。要查找 Codex 对话，请完整复制 `Coder session` 或 `Reviewer session` 旁的原生会话 ID。即使较新的运行尚未记录 ID，每个角色仍会显示最近保存的 ID。
+
+每次调用只读取现有本地数据库的快照，不会创建或迁移数据库、访问远端或启动代理，也无需凭据。进程退出后，记录仍可能显示为 `running`。再次运行命令即可刷新快照。
+
 ## 允许 Coder 访问托管的 Git 元数据
 
 前台 GitHub 工作流使用注册的工作目录核验身份。Batonic 通过限定授权范围的 HTTPS 将所选分支获取到 `<workspace.root>/<project-id>/project.git`，并核对获取的提交与观测到的 SHA 是否一致。编码和分离式评审工作树仍位于 `<workspace.root>/<project-id>/<issue>/coding` 和 `<workspace.root>/<project-id>/<issue>/review`。清理时保留裸仓库及其分支。仓库绑定变化、存储不安全、工作树有本地改动或旧工作树仍依赖开发者工作目录时，任务可能受阻。重试前请检查并保留已有工作。Batonic 不会迁移这些工作树。
