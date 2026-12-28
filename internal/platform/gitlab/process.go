@@ -5,18 +5,21 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 
 	"github.com/xiefenga/batonic/internal/credential"
+	"github.com/xiefenga/batonic/internal/workspace"
 )
 
 // ProcessEnv owns the private home for one role. Never log Env.
 type ProcessEnv struct {
-	Env []string
-	dir string
+	Env    []string
+	dir    string
+	server *http.Server
 }
 
 // String redacts credentials from diagnostics.
@@ -28,18 +31,21 @@ func (p ProcessEnv) GoString() string { return p.String() }
 // Close removes private tool state after the process tree exits.
 func (p *ProcessEnv) Close() error {
 	clear(p.Env)
-	return os.RemoveAll(p.dir)
+	return errors.Join(p.server.Close(), os.RemoveAll(p.dir))
 }
 
-// Start loads just this role's credential and checks its identity again before
-// constructing an isolated environment for Git HTTPS and glab.
-func (b Binding) Start(ctx context.Context, key credential.GitLabToken, name, email string, base []string) (*ProcessEnv, error) {
-	return b.start(ctx, verificationClient(), key, name, email, base)
+// Start checks the managed worktree before loading the role credential,
+// verifying its identity and creating an isolated Git and glab environment.
+func (b Binding) Start(ctx context.Context, dir string, key credential.GitLabToken, name, email string, base []string) (*ProcessEnv, error) {
+	return b.start(ctx, b.client(), dir, key, name, email, base)
 }
 
-func (b Binding) start(ctx context.Context, client *http.Client, key credential.GitLabToken, name, email string, base []string) (*ProcessEnv, error) {
-	if key.Host != b.Host || key.ProjectID != b.ProjectID || key.OwnerID != b.OwnerID || key.Role != b.Role || key.BotID != b.Bot.ID {
+func (b Binding) start(ctx context.Context, client *http.Client, dir string, key credential.GitLabToken, name, email string, base []string) (*ProcessEnv, error) {
+	if !b.ValidOrigin() || key.AllowHTTP != b.AllowHTTP || key.Host != b.Host || key.ProjectID != b.ProjectID || key.OwnerID != b.OwnerID || key.Role != b.Role || key.BotID != b.Bot.ID {
 		return nil, errors.New("GitLab credential binding mismatch")
+	}
+	if err := workspace.CheckRemoteProxies(ctx, dir); err != nil {
+		return nil, err
 	}
 	token, err := key.Get()
 	if err != nil {
@@ -52,7 +58,7 @@ func (b Binding) start(ctx context.Context, client *http.Client, key credential.
 	if current != b || len(warnings) != 0 {
 		return nil, errors.New("verify GitLab identity and default branch protection before starting a run")
 	}
-	return b.environment(token, name, email, base)
+	return b.environment(ctx, token, name, email, base, client.Transport)
 }
 
 // Git runs shell credential helpers through its own shell, including on Windows.
@@ -70,14 +76,18 @@ const credentialHelper = `!f() {
  done
  if [ "$protocol://$host" = "$GITLAB_URI" ] &&
     { [ "$path" = "$BATONIC_REPOSITORY" ] || [ "$path" = "$BATONIC_REPOSITORY.git" ]; } &&
-    [ "${username:-$BATONIC_BOT_LOGIN}" = "$BATONIC_BOT_LOGIN" ] && [ -n "$GITLAB_TOKEN" ]; then
-   printf 'username=%s\npassword=%s\n' "$BATONIC_BOT_LOGIN" "$GITLAB_TOKEN"
+    [ "${username:-$BATONIC_BOT_LOGIN}" = "$BATONIC_BOT_LOGIN" ] && [ -n "$BATONIC_GITLAB_TOKEN" ]; then
+   printf 'username=%s\npassword=%s\n' "$BATONIC_BOT_LOGIN" "$BATONIC_GITLAB_TOKEN"
  else
    echo quit=true
  fi
 }; f`
 
-func (b Binding) environment(token, name, email string, base []string) (*ProcessEnv, error) {
+func (b Binding) environment(ctx context.Context, token, name, email string, base []string, transport http.RoundTripper) (*ProcessEnv, error) {
+	if !b.ValidRepository() || token == "" || (b.Role != "Coder" && b.Role != "Reviewer") {
+		return nil, errors.New("invalid GitLab role or origin")
+	}
+	origin, _ := url.Parse(b.Host)
 	if b.Role == "Coder" {
 		for _, value := range []string{name, email, b.Bot.Name, b.Bot.Email} {
 			if strings.TrimSpace(value) == "" || strings.ContainsAny(value, "<>\x00\r\n") {
@@ -98,18 +108,18 @@ func (b Binding) environment(token, name, email string, base []string) (*Process
 		}
 	}
 	env = append(env, "HOME="+dir, "USERPROFILE="+dir, "CURL_HOME="+dir, "XDG_CONFIG_HOME="+dir,
-		"GITLAB_HOST="+strings.TrimPrefix(b.Host, "https://"), "GITLAB_URI="+b.Host, "GITLAB_TOKEN="+token, "GLAB_CONFIG_DIR="+filepath.Join(dir, "glab"), "GLAB_PROMPT_DISABLED=1",
+		"GITLAB_HOST="+origin.Host, "GITLAB_URI="+b.Host, "BATONIC_GITLAB_TOKEN="+token, "GLAB_PROMPT_DISABLED=1",
 		"BATONIC_BOT_LOGIN="+b.Bot.Username, "BATONIC_REPOSITORY="+b.Repository,
-		"GIT_CONFIG_GLOBAL="+filepath.Join(dir, "gitconfig"), "GIT_CONFIG_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL=https", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS="+filepath.Join(dir, "disabled"))
+		"GIT_CONFIG_GLOBAL="+filepath.Join(dir, "gitconfig"), "GIT_CONFIG_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL="+origin.Scheme, "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS="+filepath.Join(dir, "disabled"))
 	settings := [][2]string{
 		{"credential.helper", ""}, {"credential.useHttpPath", "true"}, {"credential.helper", credentialHelper},
-		{"http.extraHeader", ""}, {"http.followRedirects", "false"}, {"user.name", ""}, {"user.email", ""},
+		{"http.sslVerify", "true"}, {"http.proxy", ""}, {"http.extraHeader", ""}, {"http.followRedirects", "false"}, {"user.name", ""}, {"user.email", ""},
 	}
 	// Git prefers a longer matching URL over a later generic HTTP setting.
 	// Match every accepted spelling, including Git's trailing slash.
 	for _, suffix := range []string{"", "/", ".git", ".git/"} {
 		prefix := "http." + b.Host + "/" + b.Repository + suffix + "."
-		settings = append(settings, [2]string{prefix + "extraHeader", ""}, [2]string{prefix + "followRedirects", "false"})
+		settings = append(settings, [2]string{prefix + "sslVerify", "true"}, [2]string{prefix + "proxy", ""}, [2]string{prefix + "extraHeader", ""}, [2]string{prefix + "followRedirects", "false"})
 	}
 	env = append(env, "GIT_CONFIG_COUNT="+strconv.Itoa(len(settings)))
 	for i, pair := range settings {
@@ -118,5 +128,10 @@ func (b Binding) environment(token, name, email string, base []string) (*Process
 	if b.Role == "Coder" {
 		env = append(env, "GIT_AUTHOR_NAME="+name, "GIT_AUTHOR_EMAIL="+email, "GIT_COMMITTER_NAME="+b.Bot.Name, "GIT_COMMITTER_EMAIL="+b.Bot.Email)
 	}
-	return &ProcessEnv{Env: env, dir: dir}, nil
+	p := &ProcessEnv{Env: env, dir: dir}
+	if err := p.configureGlab(ctx, origin, token, transport); err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, err
+	}
+	return p, nil
 }

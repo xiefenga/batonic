@@ -71,7 +71,7 @@ M0-1 可独立推进。M0-3 和 M0-4 依赖 M0-2，M0-5 依赖 M0-4。
 - [x] [#67](https://github.com/xiefenga/batonic/issues/67)、[#68](https://github.com/xiefenga/batonic/issues/68)、[#69](https://github.com/xiefenga/batonic/issues/69)、[#70](https://github.com/xiefenga/batonic/issues/70) · 版本判定、项目注册、Issue 与 MR 关联、评审和流水线证据采集。已通过模拟测试。
 - [x] [#74](https://github.com/xiefenga/batonic/issues/74)、[#76](https://github.com/xiefenga/batonic/issues/76) · 自举所需的身份隔离、中断恢复和独立托管裸仓库。
 - [x] [#85](https://github.com/xiefenga/batonic/issues/85) · M5-7 · P0 · 反向代理下的可信来源、Git 远端与项目身份。 已用本地测试服务器验证。
-- [ ] [#86](https://github.com/xiefenga/batonic/issues/86) · M5-8 · P0 · 显式授权 HTTP、内网 IP 与自定义端口。
+- [x] [#86](https://github.com/xiefenga/batonic/issues/86) · M5-8 · P0 · 显式授权 HTTP、内网 IPv4 与自定义端口。已用本地测试服务器验证 Git 和 glab，真实环境验证仍待完成。
 - [ ] [#87](https://github.com/xiefenga/batonic/issues/87) · M5-9 · P1 · 项目级私有 CA、自签名证书与 IPv6。
 - [ ] [#71](https://github.com/xiefenga/batonic/issues/71) · 依次完成 M5-7 至 M5-9 后接入前台编码、评审与返修。
 - [ ] [#72](https://github.com/xiefenga/batonic/issues/72) · 先验证无 CI 的真实沙箱、身份与分支保护。另行跟踪真实 CI 和版本受限功能。可并行推进 M6，完整验收前 M5 保持开放。

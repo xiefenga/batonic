@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,13 @@ import (
 )
 
 func TestGitLabRotation(t *testing.T) {
+	for _, host := range []string{"https://gitlab.example.org", "https://gitlab.example.", "http://192.0.2.10:8080"} {
+		t.Run(host, func(t *testing.T) { testGitLabRotation(t, host) })
+	}
+}
+
+func testGitLabRotation(t *testing.T, host string) {
+	cleartext := strings.HasPrefix(host, "http://")
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
 	ctx := t.Context()
@@ -25,9 +33,13 @@ func TestGitLabRotation(t *testing.T) {
 	}
 	defer func() { _ = db.Close() }()
 	c := checkout{t.TempDir(), "team/sub/demo", "Alex", "alex@example.org"}
-	project := gitlab.Project{Host: "https://gitlab.example.org", Repository: c.repository, Owner: "alex", AllowAdvertisedOriginMismatch: true}
+	project := gitlab.Project{Host: host, Repository: c.repository, Owner: "alex", AllowAdvertisedOriginMismatch: true, AllowHTTP: cleartext}
+	var guide bytes.Buffer
 	reviewerID := int64(3)
 	verify := func(project gitlab.Project, _ context.Context, role, token string) (gitlab.Binding, []string, error) {
+		if cleartext && !strings.Contains(guide.String(), "tokens and code in cleartext") {
+			t.Fatal("sent token before warning")
+		}
 		if !strings.HasPrefix(token, role+"-secret") {
 			t.Fatal("wrong role")
 		}
@@ -38,7 +50,7 @@ func TestGitLabRotation(t *testing.T) {
 		return gitlab.Binding{Project: project, ProjectID: 41, OwnerID: 1, Role: role, Bot: gitlab.Bot{ID: id, Name: "alex Batonic " + role, Username: "project_41_bot_" + role, Email: role + "@example.org"}}, []string{"protection gap"}, nil
 	}
 	register := func(version string) error {
-		var guide bytes.Buffer
+		guide.Reset()
 		_, err := registerGitLab(ctx, db, c, project, strings.NewReader("Coder-secret"+version+"\nReviewer-secret"+version+"\n"), &guide, verify)
 		if strings.Contains(guide.String(), "secret") || err != nil && strings.Contains(err.Error(), "secret") {
 			t.Fatal("secret leaked")
@@ -62,6 +74,21 @@ func TestGitLabRotation(t *testing.T) {
 	old, err := db.FindGitLab(ctx, c.path)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if old.AllowHTTP != cleartext || old.Host != project.Host {
+		t.Fatal("lost origin or consent")
+	}
+	if cleartext {
+		project.Host = "http://192.0.2.10:8081"
+		if register("2") == nil || guide.Len() != 0 {
+			t.Fatal("rotation changed port")
+		}
+		project.Host = old.Host
+		project.AllowHTTP = false
+		if register("2") == nil {
+			t.Fatal("missing consent")
+		}
+		project.AllowHTTP = true
 	}
 	if !old.AllowAdvertisedOriginMismatch {
 		t.Fatal("lost proxy policy on restart")
@@ -115,7 +142,7 @@ func TestGitLabRegistrationRedactsFailure(t *testing.T) {
 		return gitlab.Binding{}, nil, errors.New("transport error: " + token)
 	}
 	var guide bytes.Buffer
-	_, err = registerGitLab(t.Context(), db, checkout{path: t.TempDir()}, gitlab.Project{}, strings.NewReader("coder-secret\nreviewer-secret\n"), &guide, verify)
+	_, err = registerGitLab(t.Context(), db, checkout{path: t.TempDir()}, gitlab.Project{Host: "https://gitlab.example"}, strings.NewReader("coder-secret\nreviewer-secret\n"), &guide, verify)
 	if err == nil || strings.Contains(guide.String()+err.Error(), "secret") {
 		t.Fatal("unsafe registration error")
 	}
@@ -141,5 +168,61 @@ func TestGitLabRemotes(t *testing.T) {
 			}
 		}
 		testGit(t, dir, "config", key, remote)
+	}
+}
+
+func TestGitLabHTTPFlags(t *testing.T) {
+	for _, args := range [][]string{
+		{"--host", "http://192.0.2.10:8080"},
+		{"--host", "http://gitlab", "--allow-advertised-origin-mismatch"},
+		{"--host", "https://gitlab", "--allow-http"},
+		{"--host", "http://gitlab:0", "--allow-http"},
+	} {
+		cmd := gitLabCommand()
+		cmd.SilenceErrors = true
+		cmd.SilenceUsage = true
+		cmd.SetArgs(append(args, "--owner", "alex", t.TempDir()))
+		if err := cmd.ExecuteContext(t.Context()); err == nil || !strings.Contains(err.Error(), "--allow-http") {
+			t.Errorf("expected origin error for %v: %v", args, err)
+		}
+	}
+}
+
+type failedWarning struct{}
+
+func (failedWarning) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestGitLabHTTPWarningRequired(t *testing.T) {
+	db, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	project := gitlab.Project{Host: "http://gitlab:8080", AllowHTTP: true, Repository: "team/demo", Owner: "alex"}
+	verify := func(gitlab.Project, context.Context, string, string) (gitlab.Binding, []string, error) {
+		t.Fatal("transmitted token after failed warning")
+		return gitlab.Binding{}, nil, nil
+	}
+	_, err = registerGitLab(t.Context(), db, checkout{path: t.TempDir()}, project, strings.NewReader("synthetic-a\nsynthetic-b\n"), failedWarning{}, verify)
+	if err == nil || !strings.Contains(err.Error(), "warning") {
+		t.Fatalf("missing warning error: %v", err)
+	}
+}
+
+func TestGitLabRegistrationRejectsIncludedRemoteProxy(t *testing.T) {
+	dir := testCheckout(t)
+	testGit(t, dir, "remote", "set-url", "origin", "https://gitlab.example/team/demo.git")
+	include := filepath.Join(dir, "proxy.config")
+	if err := os.WriteFile(include, []byte("[remote \"origin\"]\nproxy = http://proxy.invalid\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, dir, "config", "include.path", include)
+	cmd := gitLabCommand()
+	cmd.SilenceErrors = true
+	cmd.SilenceUsage = true
+	cmd.SetIn(strings.NewReader(""))
+	cmd.SetArgs([]string{dir, "--host", "https://gitlab.example", "--owner", "alex"})
+	if err := cmd.ExecuteContext(t.Context()); err == nil || !strings.Contains(err.Error(), "remote.<name>.proxy") {
+		t.Fatalf("expected registration to reject the included proxy setting, got %v", err)
 	}
 }

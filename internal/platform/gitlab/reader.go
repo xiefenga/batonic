@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // Reader collects project evidence with the registered Coder token.
@@ -22,15 +21,11 @@ type Reader struct {
 // NewReader binds reads to a verified project and its corresponding credential.
 func NewReader(b Binding, token string) (*Reader, error) {
 	if b.Role != "Coder" || b.ProjectID <= 0 || b.Bot.ID <= 0 || b.OwnerID <= 0 || b.OwnerID == b.Bot.ID ||
-		b.Owner == "" || b.Repository == "" || RepositoryPath(b.Host, b.Host+"/"+b.Repository+".git") != b.Repository ||
+		b.Owner == "" || !b.ValidRepository() ||
 		token == "" || strings.ContainsAny(token, " \r\n\t\x00") {
 		return nil, errors.New("expected a registered GitLab Coder and project token")
 	}
-	client := http.Client{
-		Timeout:       15 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
-	return &Reader{binding: b, token: token, client: client}, nil
+	return &Reader{binding: b, token: token, client: *b.client()}, nil
 }
 
 type readStatus int

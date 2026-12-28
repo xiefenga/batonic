@@ -44,7 +44,7 @@ func (p GitLabProject) Binding(role string) gitlab.Binding {
 // Token identifies the system credential for a registered role.
 func (p GitLabProject) Token(role string) credential.GitLabToken {
 	b := p.Binding(role)
-	return credential.GitLabToken{Host: b.Host, ProjectID: b.ProjectID, OwnerID: b.OwnerID, BotID: b.Bot.ID, Role: role, Version: p.Version}
+	return credential.GitLabToken{Host: b.Host, AllowHTTP: b.AllowHTTP, ProjectID: b.ProjectID, OwnerID: b.OwnerID, BotID: b.Bot.ID, Role: role, Version: p.Version}
 }
 
 // FindGitLab loads the current identities and credential generation.
@@ -55,9 +55,9 @@ func (s *Store) FindGitLab(ctx context.Context, path string) (GitLabProject, err
 func findGitLab(ctx context.Context, r reader, path string) (GitLabProject, error) {
 	var p GitLabProject
 	err := r.QueryRowContext(ctx, `SELECT p.id,p.path,p.host,p.repository,p.repository_id,p.owner_id,p.owner_login,p.author_name,p.author_email,
- b.coder_id,b.coder_login,b.coder_email,b.reviewer_id,b.reviewer_login,b.reviewer_email,b.credential_version,b.allow_advertised_origin_mismatch
+ b.coder_id,b.coder_login,b.coder_email,b.reviewer_id,b.reviewer_login,b.reviewer_email,b.credential_version,b.allow_advertised_origin_mismatch,b.allow_http
  FROM projects p JOIN gitlab_bots b ON p.id=b.project_id WHERE p.path=?`, path).Scan(&p.ID, &p.Path, &p.Host, &p.Repository, &p.ProjectID, &p.OwnerID, &p.Owner, &p.AuthorName, &p.AuthorEmail,
-		&p.Coder.ID, &p.Coder.Username, &p.Coder.Email, &p.Reviewer.ID, &p.Reviewer.Username, &p.Reviewer.Email, &p.Version, &p.AllowAdvertisedOriginMismatch)
+		&p.Coder.ID, &p.Coder.Username, &p.Coder.Email, &p.Reviewer.ID, &p.Reviewer.Username, &p.Reviewer.Email, &p.Version, &p.AllowAdvertisedOriginMismatch, &p.AllowHTTP)
 	if errors.Is(err, sql.ErrNoRows) {
 		return GitLabProject{}, ErrNotFound
 	}
@@ -70,8 +70,7 @@ func findGitLab(ctx context.Context, r reader, path string) (GitLabProject, erro
 }
 
 func (p GitLabProject) valid() bool {
-	return filepath.IsAbs(p.Path) && filepath.Clean(p.Path) == p.Path && p.AuthorName != "" && p.AuthorEmail != "" && p.Owner != "" && p.Repository != "" &&
-		gitlab.RepositoryPath(p.Host, p.Host+"/"+p.Repository+".git") == p.Repository && p.Token("Coder").Reference() != "" && p.Token("Reviewer").Reference() != "" &&
+	return filepath.IsAbs(p.Path) && filepath.Clean(p.Path) == p.Path && p.AuthorName != "" && p.AuthorEmail != "" && p.Owner != "" && p.ValidRepository() && p.Token("Coder").Reference() != "" && p.Token("Reviewer").Reference() != "" &&
 		p.Coder.ID != p.Reviewer.ID && p.OwnerID != p.Coder.ID && p.OwnerID != p.Reviewer.ID && p.Coder.Username != "" && p.Reviewer.Username != "" && p.Coder.Username != p.Reviewer.Username && p.Coder.Email != "" && p.Reviewer.Email != "" &&
 		p.Coder.Name == p.Owner+" Batonic Coder" && p.Reviewer.Name == p.Owner+" Batonic Reviewer"
 }
@@ -91,8 +90,8 @@ func (s *Store) RegisterGitLab(ctx context.Context, p GitLabProject, previous st
 		err = tx.QueryRowContext(ctx, `INSERT INTO projects(path,host,repository,repository_id,owner_id,owner_login,author_name,author_email)
  VALUES(?,?,?,?,?,?,?,?) RETURNING id`, p.Path, p.Host, p.Repository, p.ProjectID, p.OwnerID, p.Owner, p.AuthorName, p.AuthorEmail).Scan(&p.ID)
 		if err == nil {
-			_, err = tx.ExecContext(ctx, `INSERT INTO gitlab_bots(project_id,coder_id,coder_login,coder_email,reviewer_id,reviewer_login,reviewer_email,credential_version,allow_advertised_origin_mismatch)
- VALUES(?,?,?,?,?,?,?,?,?)`, p.ID, p.Coder.ID, p.Coder.Username, p.Coder.Email, p.Reviewer.ID, p.Reviewer.Username, p.Reviewer.Email, p.Version, p.AllowAdvertisedOriginMismatch)
+			_, err = tx.ExecContext(ctx, `INSERT INTO gitlab_bots(project_id,coder_id,coder_login,coder_email,reviewer_id,reviewer_login,reviewer_email,credential_version,allow_advertised_origin_mismatch,allow_http)
+ VALUES(?,?,?,?,?,?,?,?,?,?)`, p.ID, p.Coder.ID, p.Coder.Username, p.Coder.Email, p.Reviewer.ID, p.Reviewer.Username, p.Reviewer.Email, p.Version, p.AllowAdvertisedOriginMismatch, p.AllowHTTP)
 		}
 	} else {
 		current, e := findGitLab(ctx, tx, p.Path)

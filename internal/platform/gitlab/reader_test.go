@@ -233,3 +233,36 @@ func TestAssignmentNoteReplays(t *testing.T) {
 		})
 	}
 }
+
+func TestHTTPReaderConsentAndRedirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("forwarded request to another port")
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Private-Token") != "synthetic" {
+			t.Error("missing reader credential")
+		}
+		if strings.HasSuffix(r.URL.Path, "/redirect") {
+			http.Redirect(w, r, target.URL, http.StatusFound)
+			return
+		}
+		_, _ = fmt.Fprint(w, "{}")
+	}))
+	defer source.Close()
+	b := Binding{Project: Project{Host: source.URL, Repository: "team/demo", Owner: "alex", AllowAdvertisedOriginMismatch: true}, Role: "Coder", ProjectID: 1, OwnerID: 2, Bot: Bot{ID: 3}}
+	if _, err := NewReader(b, "synthetic"); err == nil {
+		t.Fatal("proxy policy authorized HTTP")
+	}
+	b.AllowHTTP = true
+	reader, err := NewReader(b, "synthetic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.get(t.Context(), "issues", new(any)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.get(t.Context(), "redirect", new(any)); err == nil {
+		t.Fatal("accepted redirect")
+	}
+}

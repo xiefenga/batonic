@@ -38,7 +38,7 @@ batonic project register ./checkout --owner alex --coder-app 123 --reviewer-app 
 
 目前支持 GitLab 注册和本地凭据轮换。轮询和 Agent 调度仍仅支持 GitHub。
 
-1. 在可信的工作目录中配置人类作者的 Git 姓名和邮箱。只配置一个不含凭据的 HTTPS 远端，拉取和推送地址必须一致。支持嵌套群组。显式指定可信的主机地址，末尾不加斜杠。
+1. 在可信的工作目录中配置人类作者的 Git 姓名和邮箱。只配置一个不含凭据的远端（默认使用 HTTPS），拉取和推送地址必须一致。支持嵌套群组。显式指定可信的主机地址，末尾不加斜杠。
 2. 创建两个 Developer 角色的[项目访问令牌](https://docs.gitlab.com/user/project/settings/project_access_tokens/)。以用户名 `alex` 为例，`alex Batonic Coder` 需要 `api` 和 `write_repository`，`alex Batonic Reviewer` 需要 `api` 和 `read_repository`。不要给 Reviewer 添加 `write_repository`。
 3. 解锁系统凭据库。从密钥管理器通过管道向以下命令传入两个令牌，每行一个，Coder 在前。避免在命令参数、配置文件和远端 URL 中写入令牌。
 
@@ -62,11 +62,26 @@ batonic project register-gitlab ./proxy --owner alex --host https://git.example.
 
 Batonic 按项目保存此设置。重启、令牌轮换和角色启动时沿用原设置，轮换时可省略该选项。已有注册默认保持严格检查，轮换不能放宽限制。项目配置无法开启此选项。
 
-### 计划中的自托管选项
+### 内网主机与 HTTP 授权
 
-以下示例尚不可用。HTTP 会明文传输令牌和代码。私有 CA 文件仅用于 HTTPS。
+可使用小写 DNS 名称（包括单标签名称）或点分十进制 IPv4 地址，可选端口范围为 1 到 65535，例如 `https://gitlab:8443`。请勿在端口前补零。拉取和推送地址的协议、主机、显式端口和完整项目路径必须一致。
+
+如果注册的 HTTPS 来源使用末尾带点的完整域名（例如 `https://gitlab.example.`），请在拉取和推送地址中保留这个点，轮换令牌时也要在 `--host` 中保留它。
+
+**HTTP 无法验证服务器身份，会明文传输令牌和代码。** 仅在愿意为该项目承担风险时，才使用以下命令并按上文通过管道传入令牌。Batonic 在发送令牌前发出警告。内网地址、仓库配置、公布的克隆地址和重定向均不能授权 HTTP。
 
 ```sh
 batonic project register-gitlab ./lab --owner alex --host http://192.0.2.10:8080 --allow-http
+```
+
+授权仅适用于已注册的项目和来源，重启后仍有效。轮换 HTTP 项目的令牌时，请再次指定 `--allow-http`。轮换不能更改来源。HTTPS 不接受该选项。反向代理选项单独控制公布地址的检查。
+
+角色启动时，Git 按来源和路径匹配凭据。每个角色的 glab 使用独立的本机回环接口，仅向已注册来源发送项目令牌。REST、Git 和 glab 均拒绝重定向。目前仅使用本地测试服务器和模拟令牌验证了这些行为。
+
+### 计划中的自托管选项
+
+以下 IPv6 和私有 CA 示例尚不可用。私有 CA 文件仅用于 HTTPS。
+
+```sh
 batonic project register-gitlab ./corp --owner alex --host 'https://[2001:db8::1]:8443' --ca-file /etc/company/gitlab.pem
 ```
