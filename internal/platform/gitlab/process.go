@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -21,6 +23,8 @@ type ProcessEnv struct {
 	Env    []string
 	dir    string
 	server *http.Server
+	run    *RunScope
+	remote string
 }
 
 // String redacts credentials from diagnostics.
@@ -89,6 +93,55 @@ const credentialHelper = `!f() {
 }; f`
 
 func (b Binding) environment(ctx context.Context, token, name, email string, base []string, transport http.RoundTripper) (*ProcessEnv, error) {
+	return b.process(ctx, token, name, email, base, transport, nil)
+}
+
+// RunScope binds managed writes to one foreground run and its assigned MR.
+// Only an implementation may start without a pull request.
+type RunScope struct {
+	Purpose     string
+	PullRequest int64
+	Review      *ReviewSession
+	Authorize   func(context.Context) bool
+}
+
+func (run RunScope) valid(b Binding, token string) bool {
+	if run.Authorize == nil {
+		return false
+	}
+	switch run.Purpose {
+	case "implement":
+		return b.Role == "Coder" && run.PullRequest == 0 && run.Review == nil
+	case "repair":
+		return b.Role == "Coder" && run.PullRequest > 0 && run.Review == nil
+	case "review":
+		s := run.Review
+		return b.Role == "Reviewer" && run.PullRequest > 0 && s != nil && s.pull.Number == run.PullRequest &&
+			s.reviewer == b.Bot.ID && s.token == token && s.reader.binding.Project == b.Project && s.reader.binding.ProjectID == b.ProjectID
+	default:
+		return false
+	}
+}
+
+// ManagedProcess verifies the registered role and keeps the project token
+// inside the local transport, including during the initial bare fetch.
+func (b Binding) ManagedProcess(ctx context.Context, token, name, email string, base []string, run RunScope) (*ProcessEnv, error) {
+	if !run.valid(b, token) {
+		return nil, errReview
+	}
+	client, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	current, warnings, err := b.verify(ctx, client, b.Role, token)
+	if err != nil || current != b || len(warnings) > 0 {
+		return nil, errors.New("verify GitLab role and branch protection")
+	}
+	return b.process(ctx, token, name, email, base, client.Transport, &run)
+}
+
+func (b Binding) process(ctx context.Context, token, name, email string, base []string, transport http.RoundTripper, run *RunScope) (*ProcessEnv, error) {
+	managed := run != nil
 	if !b.ValidRepository() || token == "" || (b.Role != "Coder" && b.Role != "Reviewer") {
 		return nil, errors.New("invalid GitLab role or origin")
 	}
@@ -105,7 +158,7 @@ func (b Binding) environment(ctx context.Context, token, name, email string, bas
 		return nil, err
 	}
 	protocol := origin.Scheme
-	if b.CAPEM != "" {
+	if managed || b.CAPEM != "" {
 		protocol = "batonic"
 		if err := os.WriteFile(filepath.Join(dir, "git-remote-batonic"), []byte(gitRemote), 0700); err != nil {
 			_ = os.RemoveAll(dir)
@@ -116,15 +169,20 @@ func (b Binding) environment(ctx context.Context, token, name, email string, bas
 	for _, item := range base {
 		k, _, _ := strings.Cut(item, "=")
 		switch strings.ToUpper(k) {
+		case "CODEX_HOME", "CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR":
+			// Only the global agent configuration may supply persistent session paths.
+			if managed {
+				env = append(env, item)
+			}
 		case "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL":
-			if b.CAPEM != "" && strings.EqualFold(k, "PATH") {
+			if (managed || b.CAPEM != "") && strings.EqualFold(k, "PATH") {
 				item = "PATH=" + dir + string(os.PathListSeparator) + item[len("PATH="):]
 			}
 			env = append(env, item)
 		}
 	}
 	env = append(env, "HOME="+dir, "USERPROFILE="+dir, "CURL_HOME="+dir, "XDG_CONFIG_HOME="+dir,
-		"GITLAB_HOST="+origin.Host, "GITLAB_URI="+b.Host, "BATONIC_GITLAB_TOKEN="+token, "GLAB_PROMPT_DISABLED=1",
+		"GITLAB_HOST="+origin.Host, "GITLAB_URI="+b.Host, "BATONIC_ROLE="+b.Role, "BATONIC_BOT_ID="+strconv.FormatInt(b.Bot.ID, 10), "GLAB_PROMPT_DISABLED=1",
 		"BATONIC_BOT_LOGIN="+b.Bot.Username, "BATONIC_REPOSITORY="+b.Repository,
 		"GIT_CONFIG_GLOBAL="+filepath.Join(dir, "gitconfig"), "GIT_CONFIG_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL="+protocol, "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS="+filepath.Join(dir, "disabled"))
 	settings := [][2]string{
@@ -137,13 +195,16 @@ func (b Binding) environment(ctx context.Context, token, name, email string, bas
 		prefix := "http." + b.Host + "/" + b.Repository + suffix + "."
 		settings = append(settings, [2]string{prefix + "sslVerify", "true"}, [2]string{prefix + "proxy", ""}, [2]string{prefix + "extraHeader", ""}, [2]string{prefix + "followRedirects", "false"})
 	}
-	p := &ProcessEnv{dir: dir}
+	if !managed {
+		env = append(env, "BATONIC_GITLAB_TOKEN="+token)
+	}
+	p := &ProcessEnv{dir: dir, run: run, remote: b.Host + "/" + b.Repository + ".git"}
 	gitSecret := rand.Text()
 	if err := p.configureProxy(ctx, origin, b, token, gitSecret, transport); err != nil {
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
-	if b.CAPEM != "" {
+	if managed || b.CAPEM != "" {
 		local := "http://" + p.server.Addr + "/git"
 		env = append(env, "BATONIC_GIT_ENDPOINT="+local)
 		repo := b.Host + "/" + b.Repository
@@ -174,3 +235,13 @@ esac
 export GIT_ALLOW_PROTOCOL=http
 exec git-remote-http batonic "$BATONIC_GIT_ENDPOINT"
 `
+
+// Fetch pins one target through the Coder's private smart HTTP transport.
+func (p *ProcessEnv) Fetch(ctx context.Context, dir, target, ref string) error {
+	if p.run == nil || p.run.Purpose != "implement" || !regexp.MustCompile(`^refs/batonic/baselines/[1-9][0-9]*$`).MatchString(ref) || target == "" || strings.ContainsAny(target, ":*") {
+		return errors.New("invalid GitLab fetch")
+	}
+	cmd := exec.CommandContext(ctx, "git", "-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance", p.remote, "refs/heads/"+target+":"+ref)
+	cmd.Dir, cmd.Env = dir, p.Env
+	return cmd.Run()
+}

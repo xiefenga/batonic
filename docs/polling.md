@@ -1,14 +1,44 @@
-# Run one GitHub workflow pass
+# Run one GitHub or GitLab workflow pass
 
 [Registration](registration.md) · [Roadmap](roadmap.md) · [简体中文](zh/polling.md)
 
-Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. The task migration preserves registrations but older builds cannot open schema version 3.
+Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. The task migration preserves registrations but older builds cannot open schema version 8.
 
 ```sh
 batonic project poll ./checkout --issue 42
 ```
 
-Omit `--issue 42` to check tracked PRs and scan open issues once. Registration alone never enables polling. The foreground process handles eligible issues sequentially, prints task states and skip reasons, then exits. A blocked task returns a nonzero status. Background scheduling and crash recovery are planned.
+Omit `--issue 42` to check tracked PRs or MRs and scan open issues once. Registration alone never enables polling. The foreground process handles eligible issues sequentially, prints task states and skip reasons, then exits. A blocked task returns a nonzero status. Background scheduling and crash recovery are planned.
+
+## GitLab foreground polling
+
+Run this offline example from the Batonic source root. It uses temporary repositories, a local HTTP server and synthetic tokens. It exercises `glab` when installed.
+
+```sh
+go test ./internal/daemon -run '^TestGitLabForeground$' -count=1 -v
+```
+
+Batonic selects GitLab from the registered checkout. Keep both remotes, author and project transport settings unchanged. Allow the launcher to reach its private loopback proxy. The proxy uses the registered origin for Git and `glab`, including the first fetch. A trusted wrapper can use `BATONIC_ROLE` (`Coder` or `Reviewer`), `BATONIC_BOT_ID` and `BATONIC_BOT_LOGIN`. Keep the supplied environment and configure persistent, separate agent session storage outside the temporary tool home.
+
+Assign the issue only to the registered owner. Use `gitlab.trigger.labels` (default `batonic::implement`). Batonic checks assignment notes, label history and current project membership. Use the default target for the first sandbox run. The MR needs reciprocal closing links on every target. Repeat the poll command once per step and after human merge.
+
+```sh
+batonic project poll ./checkout --issue 42
+batonic status --issue 42
+```
+
+For a sandbox without CI, add this to the registered project's `projects/<project-id>/config.yaml` under the Batonic home. Remove it to restore the default.
+
+```yaml
+ci:
+  mode: disabled
+```
+
+`disabled` makes no pipeline requests. In `auto`, empty or skipped pipelines do not prove absence. Batonic needs repeated evidence that project builds are disabled, separated by the discovery interval below. Otherwise it waits for current branch and MR pipelines, checking the source parent for merged results. Use `required` to insist on success.
+
+The [GitLab prompts](../internal/prompt/templates/gitlab.md) use numeric project and MR identifiers. Global overrides are `prompts/gitlab-coding.md`, `prompts/gitlab-review.md` and `prompts/gitlab-repair.md`. Use `.ProjectID` and the fields below. Only the Reviewer may explicitly approve through `glab api -X POST 'projects/{{.ProjectID}}/merge_requests/{{.PullRequest}}/approve?sha={{.HeadSHA}}'`. Batonic withdraws retained approvals before a fresh review, verifies active approval by numeric ID and rechecks it against the recorded run on later polls. An ACP message or turn ending cannot approve an MR.
+
+Use `Blocking: ` for required fixes in resolvable inline discussions on this head and `Optional: ` for suggestions. Batonic also checks change requests where supported. Conflicting signals or a missing continuation page prevent approval. The Coder can open an MR only during implementation. During repair, the proxy permits replies only in discussions on the tracked MR. The Reviewer verifies prior fixes and resolves findings where permitted. [Live validation](https://github.com/xiefenga/batonic/issues/72) remains open for deployment permissions, push attribution and CI.
 
 ## Check local progress
 
@@ -28,7 +58,7 @@ Each invocation reads a snapshot of the existing local database. It never create
 
 ## Give the Coder access to managed Git metadata
 
-Foreground GitHub runs use the registered checkout for identity checks. Batonic fetches the selected branch over scoped HTTPS into `<workspace.root>/<project-id>/project.git` and checks the fetched commit against the observed SHA. Coding and detached review stay at `<workspace.root>/<project-id>/<issue>/coding` and `<workspace.root>/<project-id>/<issue>/review`. Cleanup retains the bare repository and its branches. A changed repository binding, unsafe store, dirty tree or old checkout-backed tree can block work. Inspect and preserve existing work before retrying. Batonic does not migrate these trees.
+Foreground runs use the registered checkout for identity checks. Batonic fetches the selected branch using the registered Coder transport into `<workspace.root>/<project-id>/project.git` and checks the fetched commit against the observed SHA. Coding and detached review stay at `<workspace.root>/<project-id>/<issue>/coding` and `<workspace.root>/<project-id>/<issue>/review`. Cleanup retains the bare repository and its branches. A changed repository binding, unsafe store, dirty tree or old checkout-backed tree can block work. Inspect and preserve existing work before retrying. Batonic does not migrate these trees.
 
 Keep `workspace-write`. Configure a trusted local launcher as the Coder command in global settings. For implementation and repair, Batonic supplies two validated absolute paths. If you opt in, pass each value as a separate additional writable root to the sandbox when starting the Coder.
 
@@ -49,11 +79,11 @@ For an interrupted implementation, first confirm the original writer has exited 
 
 After confirming the old Reviewer has stopped and checking remote writes, run `batonic project poll ./checkout --issue 42 --resume-review <run-id>@<full-head-sha>` once. Only an interrupted review with a saved session, unchanged base and head, valid triggers, clean review tree and no registered verdict qualifies. This requires `review.session: resume`. The next ordinary poll checks both gates. Other blocked runs require inspection.
 
-Use the Git and gh executables under `BATONIC_TOOLS` in global prompt overrides too. Login shells can reorder PATH. An invalid default `GH_TOKEN` prevents an unmanaged gh inheriting that value from using the keyring. Only the managed gh substitutes the App token. This does not isolate a process that replaces its environment or uses a separate connector.
+For GitHub, use the Git and gh executables under `BATONIC_TOOLS` in global prompt overrides too. Login shells can reorder PATH. An invalid default `GH_TOKEN` prevents an unmanaged gh inheriting that value from using the keyring. Only the managed gh substitutes the App token. This does not isolate a process that replaces its environment or uses a separate connector.
 
 ## Eligibility and destination
 
-The sole assignee must be the registered owner. The default trigger is `batonic::implement`. All configured labels must be present. The current assignment and every required label need timeline evidence from actors with verified write, maintain or admin access. Unverifiable triggers are skipped. Batonic rechecks eligibility and the target revision before prompting.
+The sole assignee must be the registered owner. The default trigger is `batonic::implement`. All configured labels must be present. On GitHub the current assignment and every required label need timeline evidence from actors with verified write, maintain or admin access. Unverifiable triggers are skipped. Batonic rechecks eligibility and the target revision before prompting.
 
 The target defaults to the repository's default branch. To select an existing alternative, add one standalone line to the issue body.
 
@@ -61,26 +91,26 @@ The target defaults to the repository's default branch. To select an existing al
 Target branch: release/1.5
 ```
 
-Use a simple branch name with ASCII letters, digits, underscores, dots, slashes or hyphens. Duplicate or invalid directives block work. The Coder chooses a separate development branch. Default targets require GitHub's native closing relationship. Other targets require a matching issue reference in the PR body. Both paths check the repository, numeric Coder identity, branches and exact head commit.
+Use a simple branch name with ASCII letters, digits, underscores, dots, slashes or hyphens. Duplicate or invalid directives block work. The Coder chooses a separate development branch. On GitHub, default targets require the repository's native closing relationship. Other targets require a matching issue reference in the PR body. Both paths check the repository, numeric Coder identity, branches and exact head commit.
 
 ## Prompts and results
 
-The [embedded template](../internal/prompt/templates/coding.md) can be replaced by `prompts/coding.md` under the global Batonic home. The Go template receives `.Repository`, `.Issue`, `.Target` and `.Continuation`. Both renderings must be nonempty. Agent options and explicit environment values belong in the global configuration. Keep secrets out of templates. The managed Git and gh helpers use scoped App credentials.
+The GitHub [embedded template](../internal/prompt/templates/coding.md) can be replaced by `prompts/coding.md` under the global Batonic home. The Go template receives `.Repository`, `.Issue`, `.Target` and `.Continuation`. Both renderings must be nonempty. Agent options and explicit environment values belong in the global configuration. Keep secrets out of templates. The managed Git and gh helpers use scoped App credentials.
 
 A session is saved before the first prompt. Implementation continuation is limited by `execution.max_turns` and requires a clean, unchanged detached baseline with no matching PR. Uncertain writes stop the writer. A subsequent poll can confirm a late PR for the recorded branch and SHA without starting another writer. Preserve blocked worktrees for inspection. `Reviewing` means the PR is being tracked for review and CI. Batonic never merges it.
 
 ## Review and repair
 
-Repeat the poll command for each step. Each pass starts at most one agent run per issue. The Reviewer uses a separate detached worktree and its own GitHub App. Only the registered Reviewer's effective formal review for the exact head counts. A dismissed review blocks progress. Open threads are reported separately. Batonic never resolves them automatically.
+Repeat the poll command for each step. Each pass starts at most one agent run per issue. The Reviewer uses a separate detached worktree. On GitHub it uses its own App. Only the registered Reviewer's effective formal review for the exact head counts. A dismissed review blocks progress. Open threads are reported separately. Batonic never resolves them automatically.
 
-CI and review are observed concurrently. The default `ci.mode: auto` requires two observations without signals or active workflows separated by at least 30 seconds or half the CI timeout, whichever is shorter. An external service could still start later. Choose `required` to require success or `disabled` to skip CI observation. Job and step names help distinguish failed tests and builds from runner failures. Unknown failures need human attention. A new revision resets CI and invalidates previous approval.
+CI and review are observed concurrently. On GitHub the default `ci.mode: auto` requires two observations without signals or active workflows separated by at least 30 seconds or half the CI timeout, whichever is shorter. An external service could still start later. Choose `required` to require success or `disabled` to skip CI observation. Job and step names help distinguish failed tests and builds from runner failures. Unknown failures need human attention. A new revision resets CI and invalidates previous approval.
 
 After both gates settle, the original Coder resumes by exact session ID and handles both causes in one repair. The default `repair.max_rounds` is three. Re-reviews resume the Reviewer unless `review.session` is `fresh`. Missing sessions, revoked authorization, unexpected heads, base changes and uncertain writes block work. `AwaitingMerge` means both applicable gates passed on the last observation. Continue polling to detect changes.
 
-Global `prompts/review.md` and `prompts/repair.md` can override the embedded templates. In addition to the coding fields, use `.PullRequest`, `.Branch`, `.HeadSHA`, `.Round` and `.CIFailed`. The agents read findings and job logs directly with scoped credentials.
+Global GitHub templates `prompts/review.md` and `prompts/repair.md` can override the embedded templates. In addition to the coding fields, use `.PullRequest`, `.Branch`, `.HeadSHA`, `.Round` and `.CIFailed`. The agents read findings and job logs directly with scoped credentials.
 
 ## After a human merge
 
-Poll again even if the issue is closed. Batonic tracks the PR independently, records a confirmed merge as `Done` and reports the issue's actual state. A non-default target can leave the issue open. Closing the PR without merging blocks the task. Batonic does not close issues.
+Poll again even if the issue is closed. Batonic tracks the PR or MR independently, records a confirmed merge as `Done` and reports the issue's actual state. A non-default target can leave the issue open. Closing the PR or MR without merging blocks the task. Batonic does not close issues.
 
-With the default `workspace.cleanup: on_merge`, cleanup requires a merge attributed to a GitHub User, an unchanged head and verified clean managed trees. This actor type cannot prove that branch protections enforce human-only merges. Dirty or unverifiable trees are retained. The developer checkout and local branches are preserved. Set `workspace.cleanup: never` to retain managed trees.
+With the default `workspace.cleanup: on_merge`, cleanup requires a merge attributed to a GitHub User or a GitLab merge user verified by numeric ID through the human user filter, an unchanged head and verified clean managed trees. This actor type cannot prove that branch protections enforce human-only merges. Dirty or unverifiable trees are retained. The developer checkout and local branches are preserved. Set `workspace.cleanup: never` to retain managed trees.

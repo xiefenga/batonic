@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -41,6 +42,7 @@ func (p *ProcessEnv) configureProxy(ctx context.Context, origin *url.URL, b Bind
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(origin)
 			r.Out.Header.Del("Authorization")
+			r.Out.Header.Del("X-HTTP-Method-Override")
 			r.Out.Header.Del("X-Batonic-Git")
 			if strings.HasPrefix(r.In.URL.Path, "/git/") {
 				r.Out.Header.Del("Private-Token")
@@ -60,10 +62,38 @@ func (p *ProcessEnv) configureProxy(ctx context.Context, origin *url.URL, b Bind
 	}
 	p.server = &http.Server{Addr: addr, ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		api := strings.HasPrefix(r.URL.Path, "/api/") && r.Header.Get("Private-Token") == secret
-		git := b.CAPEM != "" && r.Header.Get("X-Batonic-Git") == gitSecret && b.gitRequest(r)
+		git := (p.run != nil || b.CAPEM != "") && r.Header.Get("X-Batonic-Git") == gitSecret && b.gitRequest(r)
 		if r.Host != addr || r.URL.IsAbs() || (!api && !git) {
 			w.WriteHeader(http.StatusForbidden)
 			return
+		}
+		apiWrite := api && r.Method != http.MethodGet && r.Method != http.MethodHead
+		if p.run != nil && (apiWrite || git && strings.Contains(r.RequestURI, "git-receive-pack")) {
+			if !p.run.Authorize(r.Context()) {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+		}
+		if apiWrite && p.run != nil {
+			prefix := fmt.Sprintf("/api/v4/projects/%d/merge_requests", b.ProjectID)
+			if p.run.PullRequest > 0 {
+				prefix = fmt.Sprintf("%s/%d", prefix, p.run.PullRequest)
+			}
+			if s := p.run.Review; s != nil {
+				if r.Method == http.MethodPost && r.RequestURI == prefix+"/approve?sha="+s.round.HeadSHA {
+					if s.Approve(r.Context()) != nil {
+						w.WriteHeader(http.StatusConflict)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(w, `{"id":%d}`, s.mrID)
+					return
+				}
+			}
+			if !allowedWrite(r, prefix, p.run.Purpose) {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 		}
 		proxy.ServeHTTP(w, r)
 	})}
@@ -79,4 +109,23 @@ func (b Binding) gitRequest(r *http.Request) bool {
 			r.Method == http.MethodPost && r.RequestURI == "/git/"+service
 	}
 	return allowed("git-upload-pack") || b.Role == "Coder" && allowed("git-receive-pack")
+}
+
+// Only the Coder opens MRs and replies. Reviewers publish or resolve
+// discussions on their assigned MR. Approval uses the guarded route above.
+func allowedWrite(r *http.Request, prefix, purpose string) bool {
+	path, ok := strings.CutPrefix(r.URL.EscapedPath(), prefix)
+	if !ok {
+		return false
+	}
+	switch purpose {
+	case "implement":
+		return r.Method == http.MethodPost && path == ""
+	case "repair":
+		return r.Method == http.MethodPost && regexp.MustCompile(`^/discussions/[a-zA-Z0-9_-]+/notes$`).MatchString(path)
+	case "review":
+		return r.Method == http.MethodPost && path == "/discussions" || r.Method == http.MethodPut && regexp.MustCompile(`^/discussions/[a-zA-Z0-9_-]+$`).MatchString(path)
+	default:
+		return false
+	}
 }

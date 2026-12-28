@@ -28,7 +28,6 @@ func (d dispatcher) plan(ctx context.Context, t store.Task, action workflow.Acti
 	if action == workflow.Repair {
 		role = agent.Coder
 		f.name, f.purpose, f.path = d.cfg.Coding.Agent, "repair", t.Workspace
-		f.messages, err = prompt.Repair(d.home, r)
 	} else {
 		role = agent.Reviewer
 		f.name, f.purpose = d.cfg.Review.Agent, "review"
@@ -37,6 +36,13 @@ func (d dispatcher) plan(ctx context.Context, t store.Task, action workflow.Acti
 		if err != nil {
 			return f, "workspace"
 		}
+	}
+	if d.lab != nil {
+		r.ProjectID = d.p.RepositoryID
+		f.messages, err = prompt.GitLab(d.home, f.purpose, r)
+	} else if action == workflow.Repair {
+		f.messages, err = prompt.Repair(d.home, r)
+	} else {
 		f.messages, err = prompt.Review(d.home, r)
 	}
 	if err != nil {
@@ -254,7 +260,7 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f followup) (b
 			return false, "review_missing"
 		}
 		if d.cfg.CI.Mode != "disabled" {
-			ci, err := d.remote.ObserveCI(ctx, d.p.Repository, t.HeadSHA)
+			ci, err := d.ci(ctx, t)
 			if err != nil || ci.HeadSHA != t.HeadSHA || ci.State != t.CIState {
 				return false, "uncertain"
 			}
@@ -274,6 +280,7 @@ func (d dispatcher) verifyRepair(ctx context.Context, t store.Task) (string, str
 	if err != nil || rev.Branch != t.Branch || !d.tree(t.Issue).Advances(ctx, t.HeadSHA, rev.SHA) {
 		return "", "repair_unverified"
 	}
+	t.HeadSHA = rev.SHA
 	r, err := d.revision(ctx, t)
 	if err != nil || r.Merged || r.Closed || r.HeadSHA != rev.SHA || r.BaseSHA != t.BaselineSHA {
 		return "", "repair_unverified"

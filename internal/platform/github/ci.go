@@ -7,15 +7,13 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 // CI summarizes evidence for one commit. The caller owns discovery delays,
 // timeouts and the decision to skip an absent pipeline in automatic mode.
-type CI struct {
-	HeadSHA string
-	// State is pending, empty, absent, passed, failed or infrastructure.
-	State string
-}
+type CI = platform.CI
 
 // States are ordered by precedence. Never start a repair on partial results.
 type ciOutcome int

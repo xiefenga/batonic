@@ -6,13 +6,12 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 // PullRequest identifies a verified GitLab MR revision.
-type PullRequest struct {
-	Number                  int64
-	Branch, Target, HeadSHA string
-}
+type PullRequest = platform.PullRequest
 
 // ErrPullRequestUncertain requires reconciliation before another write.
 var ErrPullRequestUncertain = errors.New("verify GitLab closing links, project, Coder, branches and revision before retrying")
@@ -25,6 +24,7 @@ type mergeRequest struct {
 	Branch     string `json:"source_branch"`
 	Base       string `json:"target_branch"`
 	Author     account
+	MergeUser  account `json:"merge_user"`
 	SHA, State string
 }
 
@@ -35,7 +35,11 @@ func (r *Reader) matches(m mergeRequest, p PullRequest) bool {
 }
 
 func validRevision(target, branch, sha string) bool {
-	return target != "" && branch != "" && branch != target && branch != "." && branch != ".." && regexp.MustCompile("^[0-9a-f]{40}$").MatchString(sha)
+	return target != "" && branch != "" && branch != target && branch != "." && branch != ".." && validCommit(sha)
+}
+
+func validCommit(sha string) bool {
+	return regexp.MustCompile("^[0-9a-f]{40}$").MatchString(sha)
 }
 
 // DiscoverPullRequest accepts only reciprocal closing links, even for
@@ -68,7 +72,7 @@ func (r *Reader) DiscoverPullRequest(ctx context.Context, issue int64, target, b
 		return nil, ErrPullRequestUncertain
 	}
 	candidate := closing[0]
-	p := PullRequest{candidate.IID, branch, target, sha}
+	p := PullRequest{Number: candidate.IID, Branch: branch, Target: target, HeadSHA: sha}
 	if p.Number <= 0 || branch == "" || !r.matches(candidate, p) || candidate.State != "opened" {
 		return nil, ErrPullRequestUncertain
 	}

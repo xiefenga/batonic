@@ -115,7 +115,7 @@ stateDiagram-v2
 | 版本 | Run 绑定目标 SHA。审批前后复核 PR、目标分支与最新差异。A 的迟到结果不能推进 B |
 | GitHub 审查 | 使用 `gh api` 指定 `commit_id` 提交原生 Review。按 Reviewer 数字 ID 和当前 Head SHA 核对最近有效的正式结论。`APPROVED` 通过，`CHANGES_REQUESTED` 返修。普通评论和待提交审查不提供结论，撤销或歧义时重新核验。不能用 `reviewDecision` 或讨论状态推断结论 |
 | GitHub 讨论 | Reviewer 批准前复核修复。有权限的角色可在批准后解决讨论。单独提示仓库剩余合并条件，不为解决讨论单独启动 Run |
-| GitLab 审批 | 使用 `glab mr approve --sha` 并核对 `approvals.approved_by` 中指定 Bot 的批准。不能只看整体 `approved` |
+| GitLab 审批 | 通过 Reviewer 代理使用 `glab api` 明确批准精确 SHA。将回执绑定到已核验的运行，每次轮询重新核对 `approvals.approved_by` 中指定 Bot 的批准。不能只看整体 `approved` |
 | GitLab 旧批准 | 开始新一轮审查前检查遗留批准。必要时由 Reviewer 撤销自己的旧批准并核验，无法证明属于本轮时阻塞 |
 | GitLab 返修 | 查 Reviewer 的尚未解决的阻塞讨论及可用的 `requested_changes`。普通建议不触发返修，明确批准与阻塞信号冲突时暂停 |
 | CI | 跟踪 GitHub Checks、提交状态和 Actions 或 GitLab 流水线。只采信能对应当前变更的流水线。合并结果流水线需核对关联的源提交。区分尚未创建、已跳过、代码失败和基础设施异常 |

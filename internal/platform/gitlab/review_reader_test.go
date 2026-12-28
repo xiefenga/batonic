@@ -9,7 +9,9 @@ import (
 	"testing"
 )
 
-func revision() PullRequest { return PullRequest{3, "fix/2", "release", fixtureSHA} }
+func revision() PullRequest {
+	return PullRequest{Number: 3, Branch: "fix/2", Target: "release", HeadSHA: fixtureSHA}
+}
 
 func TestReviewSession(t *testing.T) {
 	for _, tc := range []struct {
@@ -17,6 +19,8 @@ func TestReviewSession(t *testing.T) {
 		prepareErr, observeErr bool
 	}{
 		{"retained", "APPROVED", false, false},
+		{"reviewers missing", "APPROVED", false, false},
+		{"missing reviewer continuation", "", false, true},
 		{"still present", "", true, false},
 		{"missing approvals", "", true, false},
 		{"wrong user", "", true, false},
@@ -41,7 +45,7 @@ func TestReviewSession(t *testing.T) {
 		{"unknown position", "", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			approve := tc.name == "retained" || tc.name == "conflict" || tc.name == "mixed" || tc.name == "bold blocking"
+			approve := tc.name == "reviewers missing" || tc.name == "missing reviewer continuation" || tc.name == "retained" || tc.name == "conflict" || tc.name == "mixed" || tc.name == "bold blocking"
 			approved := approve || tc.name == "still present"
 			withdrawn, verified, observing := false, false, false
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -147,6 +151,15 @@ func TestReviewSession(t *testing.T) {
 					}
 					send(`[{"id":"b","notes":[{"id":2,"author":{"id":9},"system":false,"resolvable":true,"resolved":false,"position":{"head_sha":"` + head + `"}` + `,"body":` + strconv.Quote(body) + extra + `}]}]`)
 				case "/reviewers":
+					if tc.name == "reviewers missing" || tc.name == "missing reviewer continuation" && second {
+						http.Error(w, "review-secret", http.StatusNotFound)
+						return
+					}
+					if tc.name == "missing reviewer continuation" {
+						w.Header().Set("X-Next-Page", "2")
+						send(`[{"user":{"id":9},"state":"requested_changes"}]`)
+						return
+					}
 					if tc.name == "unsupported" {
 						t.Error("unsupported read")
 					}

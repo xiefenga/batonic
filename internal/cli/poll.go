@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
@@ -11,13 +12,14 @@ import (
 	"github.com/xiefenga/batonic/internal/config"
 	"github.com/xiefenga/batonic/internal/daemon"
 	"github.com/xiefenga/batonic/internal/store"
+	"github.com/xiefenga/batonic/internal/workspace"
 )
 
 func pollCommand() *cobra.Command {
 	var number int64
 	var review, coding string
 	var resume daemon.Resume
-	cmd := &cobra.Command{Use: "poll <path>", Short: "Run one coding or review pass in a registered GitHub project",
+	cmd := &cobra.Command{Use: "poll <path>", Short: "Run one coding or review pass in a registered GitHub or GitLab project",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if cmd.Flags().Changed("resume-review") || cmd.Flags().Changed("resume-coding") {
 				value := review
@@ -39,7 +41,7 @@ func pollCommand() *cobra.Command {
 		},
 		RunE: func(cmd *cobra.Command, args []string) error { return pollProject(cmd, args[0], number, resume) },
 	}
-	cmd.SetHelpTemplate("Usage:\n  batonic project poll <path> [--issue number [--resume-review RUN_ID@SHA | --resume-coding RUN_ID@SHA]]\n\nRun one pass for eligible issues and tracked PRs. This can publish reviews, push branches and open PRs. Use only trusted projects.\n\n{{.LocalFlags.FlagUsages}}")
+	cmd.SetHelpTemplate("Usage:\n  batonic project poll <path> [--issue number [--resume-review RUN_ID@SHA | --resume-coding RUN_ID@SHA]]\n\nRun one pass for eligible issues and tracked PRs or MRs. This can publish reviews, push branches and open PRs or MRs. Use only trusted projects.\n\n{{.LocalFlags.FlagUsages}}")
 	cmd.SetFlagErrorFunc(func(*cobra.Command, error) error {
 		return registrationFailure("Check flags with 'batonic project poll --help'.")
 	})
@@ -52,7 +54,7 @@ func pollCommand() *cobra.Command {
 
 func pollProject(cmd *cobra.Command, path string, number int64, resume daemon.Resume) error {
 	ctx := cmd.Context()
-	checkout, err := inspectCheckout(ctx, path)
+	root, _, err := checkoutRoot(ctx, path)
 	if err != nil {
 		return err
 	}
@@ -65,9 +67,32 @@ func pollProject(cmd *cobra.Command, path string, number int64, resume daemon.Re
 		return registrationFailure("Check the Batonic home and database version.")
 	}
 	defer func() { _ = db.Close() }()
-	p, err := db.Find(ctx, checkout.path)
-	if err != nil || !strings.EqualFold(p.Repository, checkout.repository) || checkout.name != p.AuthorName || checkout.email != p.AuthorEmail {
-		return registrationFailure("Check the registered project, Git remote and author identity before polling.")
+	lab, err := db.FindGitLab(ctx, root)
+	var p store.Project
+	var checkout checkout
+	tool := "gh"
+	switch {
+	case err == nil:
+		tool = "glab"
+		checkout, err = inspectRemote(ctx, path, lab.RepositoryPath, "GitLab")
+		if err != nil || checkout.path != root || checkout.repository != lab.Repository || workspace.CheckRemoteProxies(ctx, root) != nil {
+			return registrationFailure("Check the registered GitLab origin, both remotes and local transport settings.")
+		}
+		p.ID, p.AuthorName, p.AuthorEmail = lab.ID, lab.AuthorName, lab.AuthorEmail
+	case errors.Is(err, store.ErrNotFound):
+		checkout, err = inspectCheckout(ctx, path)
+		if err != nil {
+			return err
+		}
+		p, err = db.Find(ctx, root)
+		if err != nil || checkout.path != root || !strings.EqualFold(p.Repository, checkout.repository) {
+			return registrationFailure("Check the registered project and Git remote before polling.")
+		}
+	default:
+		return registrationFailure("Check the saved GitLab registration.")
+	}
+	if checkout.name != p.AuthorName || checkout.email != p.AuthorEmail {
+		return registrationFailure("Check the registered author identity before polling.")
 	}
 	cfg, err := config.Load(home, p.ID)
 	if err != nil {
@@ -76,16 +101,26 @@ func pollProject(cmd *cobra.Command, path string, number int64, resume daemon.Re
 	if _, err := exec.LookPath(cfg.Agents[cfg.Coding.Agent].Command); err != nil {
 		return registrationFailure("Install the configured coding agent or check config.yaml.")
 	}
-	if _, err := exec.LookPath("gh"); err != nil {
-		return registrationFailure("Install the GitHub CLI (gh) and add it to PATH.")
+	if _, err := exec.LookPath(tool); err != nil {
+		return registrationFailure("Install " + tool + " and add it to PATH.")
 	}
 	if _, err := fmt.Fprintln(cmd.ErrOrStderr(), "Check target branch protections separately. Human-only merging is unverified."); err != nil {
 		return err
 	}
-	results, err := daemon.Poll(ctx, db, p, home, cfg, number, resume)
+	var results []daemon.Result
+	if lab.ID != 0 {
+		if lab.AllowHTTP {
+			if _, err := fmt.Fprintln(cmd.ErrOrStderr(), "Warning: HTTP exposes GitLab tokens and code in cleartext."); err != nil {
+				return err
+			}
+		}
+		results, err = daemon.PollGitLab(ctx, db, lab, home, cfg, number, resume)
+	} else {
+		results, err = daemon.Poll(ctx, db, p, home, cfg, number, resume)
+	}
 	failed := false
 	for _, r := range results {
-		detail := taskDetail(r)
+		detail := taskDetail(r, lab.ID != 0)
 		if r.Phase == "Blocked" {
 			failed = true
 		}
@@ -97,18 +132,22 @@ func pollProject(cmd *cobra.Command, path string, number int64, resume daemon.Re
 		return registrationFailure("Polling failed. Check the registration, keychain, network and task state.")
 	}
 	if failed {
-		return registrationFailure("Task blocked. Inspect the issue, workspace and GitHub before further writes.")
+		return registrationFailure("Task blocked. Inspect the issue, workspace and remote project before further writes.")
 	}
 	return nil
 }
 
-func taskDetail(r daemon.Result) string {
+func taskDetail(r daemon.Result, gitLab bool) string {
 	var parts []string
 	if r.InterruptedRun > 0 {
 		parts = append(parts, fmt.Sprintf("run=%d", r.InterruptedRun))
 	}
 	if r.PullRequest > 0 {
-		parts = append(parts, fmt.Sprintf("PR #%d", r.PullRequest))
+		label := "PR #"
+		if gitLab {
+			label = "MR !"
+		}
+		parts = append(parts, fmt.Sprintf("%s%d", label, r.PullRequest))
 	}
 	if r.Reason != "" {
 		parts = append(parts, r.Reason)

@@ -31,7 +31,10 @@ func TestPollArguments(t *testing.T) {
 }
 
 func TestTaskDetail(t *testing.T) {
-	s := taskDetail(daemon.Result{PullRequest: 7, IssueState: "OPEN", OpenThreads: 1, Rounds: 2, Cleanup: "trees retained", Reason: "closed_unmerged"})
+	if got := taskDetail(daemon.Result{PullRequest: 7}, true); got != "MR !7" {
+		t.Fatal(got)
+	}
+	s := taskDetail(daemon.Result{PullRequest: 7, IssueState: "OPEN", OpenThreads: 1, Rounds: 2, Cleanup: "trees retained", Reason: "closed_unmerged"}, false)
 	for _, v := range []string{"PR #7", "issue=OPEN", "open_threads=1", "repairs=2", "trees retained", "closed_unmerged"} {
 		if !strings.Contains(s, v) {
 			t.Fatalf("missing %s in %s", v, s)

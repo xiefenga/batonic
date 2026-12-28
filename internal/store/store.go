@@ -63,7 +63,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 7
+const currentSchemaVersion = 8
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
@@ -138,6 +138,11 @@ PRAGMA user_version=1;`)
 		if _, err := tx.ExecContext(ctx, `ALTER TABLE gitlab_bots ADD COLUMN ca_pem TEXT NOT NULL DEFAULT '' CHECK(allow_http=0 OR ca_pem='');
  PRAGMA user_version=7;`); err != nil {
 			return fmt.Errorf("migrate GitLab project trust: %w", err)
+		}
+		fallthrough
+	case 7:
+		if _, err := tx.ExecContext(ctx, foregroundSchema); err != nil {
+			return fmt.Errorf("migrate foreground tasks: %w", err)
 		}
 	case currentSchemaVersion:
 	default:

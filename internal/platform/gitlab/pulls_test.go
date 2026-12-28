@@ -8,7 +8,7 @@ import (
 func TestClosingMergeRequest(t *testing.T) {
 	f := responses()
 	p, err := f.reader(t).DiscoverPullRequest(t.Context(), 2, "release", "fix/2", fixtureSHA)
-	if err != nil || p == nil || *p != (PullRequest{3, "fix/2", "release", fixtureSHA}) {
+	if err != nil || p == nil || *p != (PullRequest{Number: 3, Branch: "fix/2", Target: "release", HeadSHA: fixtureSHA}) {
 		t.Fatalf("%+v %v", p, err)
 	}
 	for _, states := range [][2]string{{"merged", "opened"}, {"merged", "closed"}, {"closed", "opened"}, {"opened", "closed"}} {
@@ -70,7 +70,7 @@ func TestIncompleteStates(t *testing.T) {
 	f := responses()
 	f["merge_requests/3"] = strings.ReplaceAll(fixtureMR, "opened", "merged")
 	f["issues/2"] = "null"
-	m, i, err := f.reader(t).States(t.Context(), PullRequest{3, "fix/2", "release", fixtureSHA}, 2)
+	m, i, err := f.reader(t).States(t.Context(), PullRequest{Number: 3, Branch: "fix/2", Target: "release", HeadSHA: fixtureSHA}, 2)
 	if err == nil || m != "" || i != "" {
 		t.Fatalf("%s %s %v", m, i, err)
 	}

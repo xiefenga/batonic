@@ -21,8 +21,25 @@ var review string
 //go:embed templates/repair.md
 var repair string
 
+//go:embed templates/gitlab.md
+var lab string
+
+// GitLab renders a role-specific prompt for the numeric project API.
+func GitLab(home, purpose string, r Revision) (Coding, error) {
+	if r.ProjectID <= 0 || purpose != "coding" && purpose != "review" && purpose != "repair" {
+		return Coding{}, errors.New("invalid GitLab prompt")
+	}
+	r.Purpose = purpose
+	if purpose == "coding" {
+		return render(home, "gitlab-"+purpose, lab, r)
+	}
+	return followup(home, "gitlab-"+purpose, lab, r)
+}
+
 // Revision identifies the verified PR and revision for review or repair.
 type Revision struct {
+	ProjectID                           int64
+	Purpose                             string
 	Repository, Target, Branch, HeadSHA string
 	Issue, PullRequest                  int64
 	Round                               int

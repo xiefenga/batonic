@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"io"
 	"maps"
 	"os"
 	"strings"
@@ -35,7 +36,7 @@ func identity(p store.Project, role github.Role) (github.ProcessIdentity, *githu
 
 type managed struct {
 	*agent.Server
-	env *github.ProcessEnv
+	env io.Closer
 }
 
 func (m managed) Close() error {
@@ -69,6 +70,22 @@ func (d dispatcher) launchRun(ctx context.Context, t store.Task, id github.Proce
 	if err != nil {
 		return nil, err
 	}
+	env, err := id.Start(ctx, exe, environment(d.cfg.Agents[t.Agent].Env), tokens)
+	if err != nil {
+		return nil, err
+	}
+	return d.startAgent(ctx, t, purpose, path, env, env.Env, func(dir, ref string) error {
+		return env.Fetch(ctx, dir, id.Repository, t.Target, ref)
+	})
+}
+
+func (d dispatcher) startAgent(ctx context.Context, t store.Task, purpose, path string, env io.Closer, values []string, fetch func(string, string) error) (coder, error) {
+	success := false
+	defer func() {
+		if !success {
+			_ = env.Close()
+		}
+	}()
 	cfg := d.cfg.Agents[t.Agent]
 	options := maps.Clone(cfg.Options)
 	role, model := agent.Coder, d.cfg.Coding.Model
@@ -84,19 +101,7 @@ func (d dispatcher) launchRun(ctx context.Context, t store.Task, id github.Proce
 		}
 		options["model"] = model
 	}
-	env, err := id.Start(ctx, exe, environment(cfg.Env), tokens)
-	if err != nil {
-		return nil, err
-	}
-	success := false
-	defer func() {
-		if !success {
-			_ = env.Close()
-		}
-	}()
-	launchEnv, err := d.workspaceEnv(ctx, t, purpose, path, env.Env, func(dir, ref string) error {
-		return env.Fetch(ctx, dir, id.Repository, t.Target, ref)
-	})
+	launchEnv, err := d.workspaceEnv(ctx, t, purpose, path, values, fetch)
 	if err != nil {
 		return nil, err
 	}

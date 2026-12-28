@@ -181,7 +181,7 @@ func acceptanceFixture(t *testing.T, target string) (dispatcher, *offlineCoder) 
 	protectCheckout(t, repo)
 	src := &offlineSource{issue: issue, target: target, baseline: baseline}
 	c := &offlineCoder{t: t, source: src, observer: open()}
-	d := dispatcher{db: db, p: p, home: home, cfg: cfg, github: src}
+	d := dispatcher{db: db, p: githubProject(p), home: home, cfg: cfg, source: src}
 	d.start = func(ctx context.Context, task store.Task) (coder, error) {
 		c.starts++
 		c.task = task

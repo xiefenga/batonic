@@ -84,6 +84,11 @@ func collectPages[T any](ctx context.Context, r *Reader, path string, envelope f
 		var rows []T
 		h, err := r.get(ctx, fmt.Sprintf("%s%spage=%d&per_page=100", path, sep, page), envelope(&rows))
 		if err != nil {
+			// Only a first-page 404 can mean an optional endpoint is absent.
+			// Losing a continuation invalidates the whole observation.
+			if page > 1 && errors.Is(err, readStatus(http.StatusNotFound)) {
+				return nil, errors.New("missing GitLab continuation page")
+			}
 			return nil, err
 		}
 		if n := h.Get("X-Total-Pages"); n != "" {

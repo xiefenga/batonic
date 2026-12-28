@@ -19,10 +19,18 @@ import (
 func ManagedTree(root string, project, issue, repositoryID int64, host, repository string) Tree {
 	dir := filepath.Join(root, strconv.FormatInt(project, 10), "project.git")
 	return Tree{Root: root, ProjectID: project, Issue: issue, Role: Coding, Repository: dir,
-		binding: &binding{repositoryID, host, repository}}
+		binding: &binding{id: repositoryID, host: host, repo: repository}}
+}
+
+// ManagedGitLabTree binds a private store to a validated GitLab origin and namespace.
+func ManagedGitLabTree(root string, project, issue, repositoryID int64, origin, repository string) Tree {
+	t := ManagedTree(root, project, issue, repositoryID, origin, repository)
+	t.binding.gitlab = true
+	return t
 }
 
 type binding struct {
+	gitlab     bool
 	id         int64
 	host, repo string
 }
@@ -30,7 +38,12 @@ type binding struct {
 func (t Tree) checkBinding(root, project string) error {
 	b := t.binding
 	validName, _ := regexp.MatchString(`^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$`, b.repo)
-	if t.Repository != filepath.Join(project, "project.git") || b.id <= 0 || b.host != "github.com" ||
+	validHost := b.host == "github.com"
+	if b.gitlab {
+		validHost, _ = regexp.MatchString(`^https?://[a-z0-9.\[\]:-]+$`, b.host)
+		validName, _ = regexp.MatchString(`^([a-zA-Z0-9_][a-zA-Z0-9_.-]*/)+[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`, b.repo)
+	}
+	if t.Repository != filepath.Join(project, "project.git") || b.id <= 0 || !validHost ||
 		!validName || strings.HasSuffix(b.repo, "/.") || strings.HasSuffix(b.repo, "/..") {
 		return errors.New("invalid managed repository binding")
 	}

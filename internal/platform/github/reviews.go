@@ -7,18 +7,14 @@ import (
 	"math"
 	"strings"
 	"time"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 // Revision is one observed GitHub revision. IssueState is OPEN or CLOSED,
 // independent of the PR. Closed means closed without merge. MergedByType is
 // the actor type reported by GitHub, if available.
-type Revision struct {
-	HeadSHA, BaseSHA    string
-	Verdict, IssueState string
-	MergedByType        string
-	Merged, Closed      bool
-	OpenThreads         int
-}
+type Revision = platform.Revision
 
 // ErrReviewUncertain means the observation is incomplete or contradictory.
 var ErrReviewUncertain = errors.New("cannot verify GitHub pull request revision and review evidence")

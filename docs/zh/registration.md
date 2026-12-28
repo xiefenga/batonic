@@ -36,7 +36,7 @@ batonic project register ./checkout --owner alex --coder-app 123 --reviewer-app 
 
 ## 注册 GitLab 项目
 
-目前支持 GitLab 注册和本地凭据轮换。轮询和 Agent 调度仍仅支持 GitHub。
+请安装 Git、`glab` 和 ACP 适配器。注册和轮换令牌不会启动代理。检查保护规则后可手动执行[前台轮询](polling.md)。真实环境验证仍待完成。
 
 1. 在可信的工作目录中配置人类作者的 Git 姓名和邮箱。只配置一个不含凭据的远端（默认使用 HTTPS），拉取和推送地址必须一致。支持嵌套群组。显式指定可信的主机地址，末尾不加斜杠。
 2. 创建两个 Developer 角色的[项目访问令牌](https://docs.gitlab.com/user/project/settings/project_access_tokens/)。以用户名 `alex` 为例，`alex Batonic Coder` 需要 `api` 和 `write_repository`，`alex Batonic Reviewer` 需要 `api` 和 `read_repository`。不要给 Reviewer 添加 `write_repository`。
@@ -92,4 +92,4 @@ batonic project register-gitlab ./corp --owner alex --host 'https://[2001:db8::1
 
 Batonic 将证书副本随项目保存，仅供该项目的 REST、Git 和 glab 使用。重启或轮换令牌时不会重新读取原文件。轮换时可省略 `--ca-file`，也可提供内容相同的文件，不能更改信任设置。证书必须在有效期内，且服务器证书必须匹配 DNS 名称或 IP 地址。验证失败时，请检查证书链、名称和有效期，保持 TLS 验证开启。
 
-使用 `--ca-file` 时，Git 通过专用远端助手和该角色的本机回环代理访问仓库。助手要求来源和仓库路径与注册信息完全一致，可选用 `.git` 后缀和末尾斜杠。子路径下的其他仓库或将省略的端口改为显式 `:443` 均无法通过检查。代理使用项目证书验证 Git 智能 HTTP 请求的 HTTPS 连接。注册前请移除仓库中的 `insteadOf` 和 `pushInsteadOf` 规则。
+前台轮询期间，Git 通过专用远端助手和该角色的本机回环代理访问仓库。助手要求来源和仓库路径与注册信息完全一致，可选用 `.git` 后缀和末尾斜杠。子路径下的其他仓库或将省略的端口改为显式 `:443` 均无法通过检查。使用 HTTPS 时，代理按配置使用项目或系统信任根验证 Git 智能 HTTP 请求。注册前请移除仓库中的 `insteadOf` 和 `pushInsteadOf` 规则。

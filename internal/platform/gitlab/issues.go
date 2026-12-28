@@ -8,15 +8,12 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 // Issue contains untrusted prompt text only when all trigger checks pass.
-type Issue struct {
-	ID, Number              int64
-	UpdatedAt               time.Time
-	Eligible                bool
-	SkipReason, Title, Body string
-}
+type Issue = platform.Issue
 
 type issueRow struct {
 	ID, IID                   int64

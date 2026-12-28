@@ -1,0 +1,527 @@
+package daemon
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/xiefenga/batonic/internal/agent"
+	"github.com/xiefenga/batonic/internal/config"
+	"github.com/xiefenga/batonic/internal/platform/gitlab"
+	"github.com/xiefenga/batonic/internal/store"
+	"github.com/zalando/go-keyring"
+)
+
+// GitLab and the ACP peer are local fixtures. Each pass reopens the database,
+// credentials, transport, reader and dispatcher, including after approval.
+type labFixture struct {
+	mu                                         sync.Mutex
+	t                                          *testing.T
+	remote, base, head, finding                string
+	approved, merged, reply                    bool
+	approvals, withdrawals, ciReads, failReads int
+}
+
+func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if strings.HasPrefix(r.URL.Path, "/team/sub/demo.git/") {
+		user, token, _ := r.BasicAuth()
+		if user != "project_41_bot_2" || token != "fixture-Coder" {
+			f.t.Error("wrong baseline identity")
+			w.WriteHeader(403)
+			return
+		}
+		service := "upload-pack"
+		if strings.Contains(r.RequestURI, "git-receive-pack") {
+			service = "receive-pack"
+		}
+		args := []string{service, "--stateless-rpc"}
+		if r.Method == "GET" {
+			w.Header().Set("Content-Type", "application/x-git-"+service+"-advertisement")
+			line := "# service=git-" + service + "\n"
+			_, _ = fmt.Fprintf(w, "%04x%s0000", len(line)+4, line)
+			args = append(args, "--advertise-refs")
+		} else {
+			w.Header().Set("Content-Type", "application/x-git-"+service+"-result")
+		}
+		cmd := exec.CommandContext(r.Context(), "git", append(args, f.remote)...)
+		cmd.Stdin, cmd.Stdout = r.Body, w
+		if err := cmd.Run(); err != nil {
+			f.t.Error(err)
+		}
+		return
+	}
+	role := strings.TrimPrefix(r.Header.Get("Private-Token"), "fixture-")
+	id, scope := 2, "write_repository"
+	if role == "Reviewer" {
+		id, scope = 3, "read_repository"
+	} else if role != "Coder" {
+		f.t.Error("unexpected credential")
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/api/v4/")
+	w.Header().Set("Content-Type", "application/json")
+	send := func(body string) { _, _ = io.WriteString(w, body) }
+	const issue = `{"id":100,"iid":42,"project_id":41,"state":"opened","title":"task","updated_at":"2026-12-01T12:00:00Z","assignees":[{"id":1,"username":"alex"}],"labels":["implement"]}`
+	state := "opened"
+	if f.merged {
+		state = "merged"
+	}
+	mr := fmt.Sprintf(`{"id":73,"iid":7,"project_id":41,"source_project_id":41,"target_project_id":41,"source_branch":"topic","target_branch":"main","author":{"id":2},"sha":%q,"state":%q,"merge_user":{"id":1,"username":"alex"}}`, f.head, state)
+	switch strings.TrimPrefix(path, "projects/41/") {
+	case "projects/team/sub/demo", "projects/41":
+		send(`{"id":41,"path_with_namespace":"team/sub/demo","http_url_to_repo":"http://internal.invalid/team/sub/demo.git","default_branch":"main","permissions":{"project_access":{"access_level":30}}}`)
+	case "projects/team/sub/demo/repository/branches/main":
+		send(`{"protected":true,"can_push":false,"developers_can_merge":false}`)
+	case "user":
+		send(fmt.Sprintf(`{"id":%d,"bot":true,"name":"alex Batonic %s","username":"project_41_bot_%d","state":"active","email":"bot%d@example.org"}`, id, role, id, id))
+	case "users":
+		if r.URL.Query().Get("humans") == "true" {
+			send(`[{"id":1,"username":"alex","state":"active"}]`)
+		} else {
+			send(fmt.Sprintf(`[{"id":%d,"username":"project_41_bot_%d"}]`, id, id))
+		}
+	case "personal_access_tokens/self":
+		send(fmt.Sprintf(`{"user_id":%d,"active":true,"scopes":["api","%s"]}`, id, scope))
+	case "repository/branches/main":
+		send(`{"name":"main","commit":{"id":"` + f.base + `"}}`)
+	case "repository/branches/topic":
+		send(`{"name":"topic","commit":{"id":"` + f.head + `"}}`)
+	case "issues":
+		send("[" + issue + "]")
+	case "issues/42":
+		send(issue)
+	case "issues/42/notes":
+		send(`[{"id":8,"system":true,"author":{"id":1},"body":"assigned to @alex","created_at":"2026-11-01T12:00:00Z"}]`)
+	case "issues/42/resource_label_events":
+		send(`[{"id":9,"resource_type":"Issue","resource_id":100,"user":{"id":1},"action":"add","label":{"name":"implement"},"created_at":"2026-11-01T12:00:00Z"}]`)
+	case "members/all/1":
+		send(`{"id":1,"access_level":30,"state":"active"}`)
+	case "issues/42/closed_by", "issues/42/related_merge_requests", "merge_requests":
+		if r.Method == "POST" {
+			if path != "projects/41/merge_requests" || role != "Coder" || f.head != "" {
+				f.t.Error("unexpected MR creation")
+			}
+			send(`{"iid":7}`)
+		} else if f.head == "" {
+			send("[]")
+		} else {
+			send("[" + mr + "]")
+		}
+	case "merge_requests/7/closes_issues":
+		send("[" + issue + "]")
+	case "merge_requests/7":
+		send(mr)
+	case "merge_requests/7/approvals":
+		if f.approved {
+			send(`{"approved_by":[{"user":{"id":3}}]}`)
+		} else {
+			send(`{"approved":true,"approved_by":[]}`)
+		}
+	case "merge_requests/7/reviewers":
+		send("[]")
+	case "merge_requests/7/unapprove":
+		if role != "Reviewer" || !f.approved || r.Method != "POST" {
+			f.t.Error("unexpected withdrawal")
+		}
+		f.withdrawals++
+		f.approved = false
+		send(mr)
+	case "merge_requests/7/approve":
+		if role != "Reviewer" || f.approved || r.Method != "POST" || r.URL.Query().Get("sha") != f.head {
+			f.t.Error("unsafe approval")
+		}
+		f.approvals++
+		f.approved = true
+		send(mr)
+	case "merge_requests/7/discussions":
+		if r.Method == "POST" {
+			if role != "Reviewer" {
+				f.t.Error("wrong finding actor")
+			}
+			f.finding = f.head
+			send("{}")
+		} else if f.finding == "" {
+			send("[]")
+		} else {
+			send(`[{"id":"thread","notes":[{"id":10,"author":{"id":3},"system":false,"resolvable":true,"resolved":false,"position":{"head_sha":"` + f.finding + `"},"body":"Blocking: bug"}]}]`)
+		}
+	case "merge_requests/7/discussions/thread/notes":
+		if f.head == "" {
+			f.t.Error("implementation reply reached upstream")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if role != "Coder" || r.Method != "POST" || f.reply {
+			f.t.Error("unexpected reply")
+		}
+		f.reply = true
+		send("{}")
+	case "pipelines":
+		f.ciReads++
+		if f.failReads > 0 {
+			f.failReads--
+			w.WriteHeader(503)
+			return
+		}
+		status := "failed"
+		if f.reply {
+			status = "success"
+		}
+		send(fmt.Sprintf(`[{"id":6,"project_id":41,"sha":%q,"ref":"topic","status":%q}]`, f.head, status))
+	case "merge_requests/7/pipelines":
+		send("[]")
+	case "pipelines/6/jobs":
+		send(`[{"id":5,"status":"failed","allow_failure":false,"failure_reason":"script_failure","pipeline":{"id":6,"sha":"` + f.head + `"}}]`)
+	default:
+		f.t.Errorf("unexpected API %s", path)
+		w.WriteHeader(404)
+	}
+}
+
+type labPeer struct {
+	*gitlab.ProcessEnv
+	f       *labFixture
+	ref     agent.Reference
+	task    store.Task
+	purpose string
+	approve bool
+}
+
+func (p *labPeer) Open(ctx context.Context, prior *agent.Reference, save func(context.Context, agent.Reference) error) (agent.Reference, error) {
+	if p.task.RepairRounds > 0 || p.purpose == "repair" {
+		if prior == nil || !sameSession(*prior, p.ref) {
+			p.f.t.Fatal("wrong resumed session")
+		}
+		return p.ref, nil
+	}
+	if prior != nil {
+		p.f.t.Fatal("unexpected session")
+	}
+	return p.ref, save(ctx, p.ref)
+}
+
+func (p *labPeer) post(ctx context.Context, path string) error {
+	if exe, err := exec.LookPath("glab"); err == nil {
+		cmd := exec.CommandContext(ctx, exe, "api", "-X", "POST", "projects/41/merge_requests"+path)
+		cmd.Dir, cmd.Env = p.ref.Workspace, p.Env
+		return cmd.Run()
+	}
+	// Exercise the same private endpoint on builders without glab.
+	values := map[string]string{}
+	for _, item := range p.Env {
+		k, v, _ := strings.Cut(item, "=")
+		values[k] = v
+	}
+	data, err := os.ReadFile(filepath.Join(values["GLAB_CONFIG_DIR"], "config.yml"))
+	if err != nil {
+		return err
+	}
+	_, tail, _ := strings.Cut(string(data), `api_host: "`)
+	addr, _, _ := strings.Cut(tail, `"`)
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://"+addr+"/api/v4/projects/41/merge_requests"+path, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Private-Token", values["GITLAB_TOKEN"])
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != 200 {
+		return fmt.Errorf("response %d", res.StatusCode)
+	}
+	return nil
+}
+
+func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
+	f, t := p.f, p.f.t
+	if !strings.Contains(text, "glab api") || strings.Contains(text, "GitHub") || strings.Contains(text, "fixture-") {
+		t.Fatal("unsafe prompt")
+	}
+	if p.purpose != "implement" && (!strings.Contains(text, "MR !7") || !strings.Contains(text, p.task.HeadSHA)) {
+		t.Fatal("missing MR revision")
+	}
+	switch p.purpose {
+	case "implement", "repair":
+		path := p.ref.Workspace
+		if p.purpose == "implement" {
+			if !strings.Contains(text, "Closes #42") {
+				t.Fatal("missing closing link")
+			}
+			fixtureGit(ctx, t, path, "checkout", "-b", "topic")
+		} else if !strings.Contains(text, "failed CI jobs together") {
+			t.Fatal("missing combined repair")
+		}
+		run := func(args ...string) {
+			cmd := exec.CommandContext(ctx, "git", args...)
+			cmd.Dir, cmd.Env = path, p.Env
+			if err := cmd.Run(); err != nil {
+				t.Fatal(args[0], err)
+			}
+		}
+		run("commit", "--allow-empty", "-m", p.purpose)
+		run("push", osOrigin(p.Env)+"/team/sub/demo.git", "HEAD:refs/heads/topic")
+		if got := fixtureGit(ctx, t, f.remote, "log", "-1", "--format=%an|%cn", "topic"); got != "Alex|alex Batonic Coder" {
+			t.Fatal(got)
+		}
+		if p.purpose == "implement" {
+			if p.post(ctx, "/7/discussions/thread/notes") == nil {
+				t.Error("implementation permitted a discussion reply")
+			}
+			if err := p.post(ctx, ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.mu.Lock()
+		f.head = fixtureGit(ctx, t, f.remote, "rev-parse", "topic")
+		f.mu.Unlock()
+		if p.purpose == "repair" {
+			if p.post(ctx, "") == nil {
+				t.Error("repair permitted another MR")
+			}
+			if p.post(ctx, "/70/discussions/thread/notes") == nil {
+				t.Error("repair permitted a reply on another MR")
+			}
+			if err := p.post(ctx, "/7/discussions/thread/notes"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	case "review":
+		if p.post(ctx, "/7/approve?sha="+strings.Repeat("a", 40)) == nil {
+			t.Fatal("accepted stale approval")
+		}
+		path := "discussions"
+		if p.task.RepairRounds > 0 || p.approve {
+			path = "approve?sha=" + p.task.HeadSHA
+		}
+		if err := p.post(ctx, "/7/"+path); err != nil {
+			t.Fatal(path, err)
+		}
+	}
+	return agent.Turn{StopReason: "end_turn"}, nil
+}
+
+func TestGitLabForeground(t *testing.T) {
+	keyring.MockInit()
+	t.Cleanup(keyring.MockRestore)
+	for _, mode := range []string{"auto", "disabled", "missing", "retry_limit"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, home := t.Context(), t.TempDir()
+			remote, base := offlineRemote(t, "main")
+			f := &labFixture{t: t, remote: remote, base: base, approved: true}
+			server := httptest.NewServer(f)
+			defer server.Close()
+			p := store.GitLabProject{Path: t.TempDir(), Version: "test", ProjectID: 41, OwnerID: 1, AuthorName: "Alex", AuthorEmail: "alex@example.org",
+				Project:  gitlab.Project{Host: server.URL, Repository: "team/sub/demo", Owner: "alex", AllowHTTP: true, AllowAdvertisedOriginMismatch: true},
+				Coder:    gitlab.Bot{ID: 2, Username: "project_41_bot_2", Name: "alex Batonic Coder", Email: "bot2@example.org"},
+				Reviewer: gitlab.Bot{ID: 3, Username: "project_41_bot_3", Name: "alex Batonic Reviewer", Email: "bot3@example.org"}}
+			for _, role := range []string{"Coder", "Reviewer"} {
+				if err := p.Token(role).Set("fixture-" + role); err != nil {
+					t.Fatal(err)
+				}
+			}
+			db, err := store.Open(ctx, home)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.ID, err = db.RegisterGitLab(ctx, p, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = db.Close()
+			cfg, err := config.Load(home, p.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.GitLab.Trigger.Labels = []string{"implement"}
+			if mode == "missing" || mode == "disabled" {
+				cfg.CI.Mode = "disabled"
+			}
+			if mode == "missing" {
+				exe, err := os.Executable()
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.Agents[cfg.Review.Agent] = config.Agent{Command: exe, Args: []string{"-test.run=^TestSilentReviewer$", "--", "silent-review"}}
+			}
+			cfg.Execution.MaxTurns = 2
+			cfg.Execution.MaxRetries = 1
+			cfg.Execution.RetryInterval = time.Millisecond
+			starts := 0
+			pass := func(phase string) Result {
+				t.Helper()
+				db, err := store.Open(ctx, home)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = db.Close() }()
+				saved, err := db.FindGitLab(ctx, p.Path)
+				if err != nil || saved != p {
+					t.Fatal("registration changed")
+				}
+				d, err := gitLabDispatcher(ctx, db, saved, home, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				launch := func(ctx context.Context, task store.Task, purpose, path string) (coder, error) {
+					starts++
+					if purpose == "review" && mode == "missing" {
+						return d.launchGitLab(ctx, task, purpose, path)
+					}
+					env, err := d.gitLabEnv(ctx, task, purpose, path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					// The outer managed Git executable requires its own fixture dispatch.
+					if os.Getenv("BATONIC_TOOLS") != "" {
+						env.Env = append(env.Env, "BATONIC_GIT="+os.Getenv("BATONIC_GIT"), "GH_HOST=github.com", "GH_REPO=fixture/test", "BATONIC_AUTH_KEY=fixture")
+					}
+					values, err := d.workspaceEnv(ctx, task, purpose, path, env.Env, func(dir, ref string) error { return env.Fetch(ctx, dir, task.Target, ref) })
+					if err != nil {
+						_ = env.Close()
+						t.Fatal(err)
+					}
+					role := agent.Coder
+					if purpose == "review" {
+						role = agent.Reviewer
+						if strings.Contains(strings.Join(values, "\n"), "_GIT_DIR=") {
+							t.Fatal("Reviewer received Coder grant")
+						}
+					} else {
+						checkCoderRoots(ctx, t, values[len(values)-2:], path, d.tree(42).Repository)
+					}
+					all := strings.Join(values, "\n")
+					if strings.Contains(all, "fixture-") || !strings.Contains(all, "BATONIC_ROLE="+roleFor(purpose)) {
+						t.Fatal("role isolation failed")
+					}
+					return &labPeer{env, f, agent.Reference{Role: role, Agent: task.Agent, Workspace: path, ID: string(role)}, task, purpose, mode == "disabled"}, nil
+				}
+				d.start = func(ctx context.Context, task store.Task) (coder, error) {
+					return launch(ctx, task, "implement", task.Workspace)
+				}
+				d.follow = launch
+				res, err := d.run(ctx, 0, Resume{})
+				if err != nil || len(res) != 1 || res[0].Issue != 42 || res[0].PullRequest != 7 || res[0].Phase != phase {
+					t.Fatalf("expected %s, got %+v %v", phase, res, err)
+				}
+				return res[0]
+			}
+			pass("Reviewing")
+			if mode == "disabled" {
+				if r := pass("Reviewing"); r.Verdict != "APPROVED" || r.CI != "disabled" {
+					t.Fatal(r)
+				}
+				pass("AwaitingMerge")
+				if f.ciReads != 0 || f.approvals != 1 {
+					t.Fatal("unexpected disabled CI behavior")
+				}
+				f.mu.Lock()
+				f.approved = false
+				f.mu.Unlock()
+				if r := pass("Blocked"); r.Reason != "review_missing" {
+					t.Fatal(r)
+				}
+				return
+			}
+			if mode == "missing" {
+				if r := pass("Blocked"); r.Reason != "review_missing" || r.CI != "disabled" || f.ciReads != 0 || f.approvals != 0 {
+					t.Fatal(r)
+				}
+				return
+			}
+			if r := pass("Reviewing"); r.Verdict != "CHANGES_REQUESTED" || r.CI != "failed" {
+				t.Fatal(r)
+			}
+			f.mu.Lock()
+			f.failReads = 1
+			if mode == "retry_limit" {
+				f.failReads = 3
+			}
+			f.mu.Unlock()
+			if mode == "retry_limit" {
+				if r := pass("Blocked"); r.Reason != "ci_infrastructure" || r.Rounds != 0 || f.failReads != 1 || starts != 2 {
+					t.Fatal(r)
+				}
+				return
+			}
+			if r := pass("Reviewing"); r.Rounds != 1 || !f.reply {
+				t.Fatal(r)
+			}
+			if r := pass("Reviewing"); r.Verdict != "APPROVED" || r.CI != "passed" {
+				t.Fatal(r)
+			}
+			pass("AwaitingMerge")
+			pass("AwaitingMerge")
+			f.mu.Lock()
+			f.merged = true
+			f.mu.Unlock()
+			if r := pass("Done"); r.IssueState != "open" || r.Cleanup != "coding and review trees removed" || starts != 4 || f.approvals != 1 || f.withdrawals != 1 {
+				t.Fatal(r, starts, f.approvals, f.withdrawals)
+			}
+		})
+	}
+}
+
+func roleFor(purpose string) string {
+	if purpose == "review" {
+		return "Reviewer"
+	}
+	return "Coder"
+}
+
+func osOrigin(env []string) string {
+	for _, item := range env {
+		if origin, ok := strings.CutPrefix(item, "GITLAB_URI="); ok {
+			return origin
+		}
+	}
+	return ""
+}
+
+// TestSilentReviewer exercises the shared ACP launch path. Neither a message
+// claiming approval nor repeated end_turn results can approve the MR.
+func TestSilentReviewer(t *testing.T) {
+	if os.Args[len(os.Args)-1] != "silent-review" {
+		return
+	}
+	if os.Getenv("BATONIC_ROLE") != "Reviewer" || os.Getenv("BATONIC_MANAGED_GIT_DIR") != "" || os.Getenv("BATONIC_CODER_GIT_DIR") != "" || os.Getenv("GITLAB_TOKEN") == "" || os.Getenv("GITLAB_TOKEN") == "fixture-Reviewer" {
+		os.Exit(1)
+	}
+	scanner := bufio.NewScanner(os.Stdin)
+	for scanner.Scan() {
+		var msg struct {
+			ID     int
+			Method string
+		}
+		if json.Unmarshal(scanner.Bytes(), &msg) != nil {
+			os.Exit(1)
+		}
+		var result string
+		switch msg.Method {
+		case "initialize":
+			result = `{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}`
+		case "session/new":
+			result = `{"sessionId":"review-only"}`
+		case "session/prompt":
+			fmt.Println(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"review-only","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"APPROVED"}}}}`)
+			result = `{"stopReason":"end_turn"}`
+		default:
+			os.Exit(1)
+		}
+		fmt.Printf("{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":%s}\n", msg.ID, result)
+	}
+	os.Exit(0)
+}
