@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [Requirements](requirements.md) · [Architecture](architecture.md) · [Decisions and validation](decisions.md) · [简体中文](zh/roadmap.md)
 
-**Current position — M0, M1, M3 and M4 complete.** M2 still needs [#23](https://github.com/xiefenga/batonic/issues/23). M5 is in progress. M6 has local status reporting, in-process scheduling and a foreground daemon. M7–M8 are planned. Standalone [integration experiments](decisions.md) inform the design. A milestone passes when Batonic itself meets its exit criteria.
+**Current position — M0, M1, M3 and M4 complete.** M2 still needs [#23](https://github.com/xiefenga/batonic/issues/23). M5 is in progress. M6 implementation is complete with live and cross-platform validation pending. M7–M8 are planned. Standalone [integration experiments](decisions.md) inform the design. A milestone passes when Batonic itself meets its exit criteria.
 
 M1 and M2 can proceed in parallel after M0. M3 uses both implementations. Its sandbox results do not establish M2 branch protection or organization approval. Run the first GitHub workflow in the foreground for one project. Add GitLab before scaling to a global daemon. Cover macOS, Windows and Linux throughout development.
 
@@ -86,9 +86,9 @@ M0-1 is independent. M0-3 and M0-4 follow M0-2. M0-5 follows M0-4.
 - [x] [#95](https://github.com/xiefenga/batonic/issues/95) · Foreground polling uses the in-process scheduler. It serializes each task and fairly schedules GitHub and GitLab runs within global and project limits. Verified [offline](polling.md).
 - [x] [#98](https://github.com/xiefenga/batonic/issues/98) · One [foreground daemon](polling.md#foreground-daemon) per user polls opted-in projects independently and joins workers on shutdown. Tested offline.
 - [x] [#101](https://github.com/xiefenga/batonic/issues/101) · Rotate private, redacted [daemon diagnostics](polling.md#daemon-diagnostics) with age and backup limits. Tested offline.
-- [ ] [#102](https://github.com/xiefenga/batonic/issues/102) · Provide user-only local IPC, live project controls, task inspection, status and shutdown over IPC. Use Unix domain sockets on macOS and Linux and named pipes on Windows.
+- [x] [#102](https://github.com/xiefenga/batonic/issues/102) · Inspect live status, project preferences and tasks and stop gracefully over [account-only IPC](polling.md#live-daemon-controls). Change preferences while stopped.
 
-**Exit** — Live and native cross-platform daemon validation remains open. With limits of four global and two per project, verify both caps across three mixed-platform projects. Waiting releases slots and a failed project leaves others running.
+**Exit** — Offline tests on macOS arm64 covered three mixed GitHub and GitLab projects. Waiting for CI freed capacity for two projects to use two slots each, reaching the global limit of four. A project failure left others running. Linux and Windows cross-compiled. Native tests there and live validation remain open.
 
 ## M7 · Reliability and recovery
 

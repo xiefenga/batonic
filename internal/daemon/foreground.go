@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/xiefenga/batonic/internal/config"
+	"github.com/xiefenga/batonic/internal/ipc"
 	"github.com/xiefenga/batonic/internal/store"
 )
 
@@ -21,7 +22,7 @@ type Target struct {
 
 // Serve polls a snapshot of enabled projects until cancellation. The caller
 // holds the user lock and supplies the same local checks as explicit polling.
-func Serve(ctx context.Context, db *store.Store, home string, cfg config.Settings, log *slog.Logger, prepare func(context.Context, *store.Store, string, string) (Target, error)) error {
+func Serve(ctx context.Context, db *store.Store, home string, cfg config.Settings, log *slog.Logger, endpoint ipc.Endpoint, prepare func(context.Context, *store.Store, string, string) (Target, error)) error {
 	paths, err := db.Enabled(ctx)
 	if err != nil {
 		return err
@@ -29,6 +30,14 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 	if len(paths) == 0 {
 		return errors.New("no enabled projects")
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	server, err := endpoint.Listen(ctx)
+	if err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(ctx, cancel, db, len(paths)) }()
 	log.Info("daemon.started")
 	defer log.Info("daemon.stopped")
 	newScheduler(cfg.Scheduler.Global).runProjects(ctx, paths, cfg.Scheduler.Poll, log, func(ctx context.Context, id int64, path string) (dispatcher, error) {
@@ -51,7 +60,8 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 		}
 		return dispatcher{}, errors.New("registration changed")
 	})
-	return nil
+	cancel()
+	return <-done
 }
 
 type projectLoader func(context.Context, int64, string) (dispatcher, error)

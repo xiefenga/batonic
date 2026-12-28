@@ -9,11 +9,13 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/xiefenga/batonic/internal/config"
 	"github.com/xiefenga/batonic/internal/daemon"
+	"github.com/xiefenga/batonic/internal/ipc"
 	"github.com/xiefenga/batonic/internal/store"
 )
 
 // Tests substitute a private cross-process lock before running commands.
 var acquirePollingLock = daemon.Acquire
+var controlEndpoint ipc.Endpoint
 
 func withPollingStore(cmd *cobra.Command, run func(*store.Store, string) error) error {
 	f, err := acquirePollingLock()
@@ -52,14 +54,17 @@ func daemonCommand() *cobra.Command {
 			days, _ := strconv.Atoi(strings.TrimSuffix(cfg.Logging.Retention, "d")) // validated by config.Load
 			log, closeLog := daemonDiagnostics(home, cmd.ErrOrStderr(), level, days)
 			defer closeLog()
-			if err := daemon.Serve(ctx, db, home, cfg, log, preparePoll); err != nil && ctx.Err() == nil {
+			if err := daemon.Serve(ctx, db, home, cfg, log, controlEndpoint, preparePoll); err != nil && ctx.Err() == nil {
 				log.Error("daemon.start_failed")
-				return registrationFailure("Check global settings and registrations. Enable at least one trusted project with 'batonic project enable <path>'.")
+				return registrationFailure("Check the local control endpoint, global settings and registrations. Enable at least one trusted project with 'batonic project enable <path>'.")
 			}
 			return nil
 		})
 	}}
-	cmd.SetHelpTemplate("Usage:\n  batonic daemon\n\nPoll enabled projects in the foreground. Press Ctrl+C to stop.\n")
+	for _, action := range []string{"status", "projects", "tasks", "stop"} {
+		cmd.AddCommand(controlCommand(action))
+	}
+	cmd.SetHelpTemplate("Usage:\n  batonic daemon [status|projects|tasks|stop]\n\nPoll enabled projects in the foreground. Press Ctrl+C to stop.\n")
 	return cmd
 }
 
@@ -83,5 +88,42 @@ func enableCommand(enabled bool) *cobra.Command {
 		})
 	}}
 	cmd.SetHelpTemplate("Usage:\n  batonic project " + action + " <path>\n\nStop polling before changing a trusted registered project.\n")
+	return cmd
+}
+
+func controlCommand(action string) *cobra.Command {
+	cmd := &cobra.Command{Use: action, Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		r, err := controlEndpoint.Call(cmd.Context(), action)
+		if err != nil {
+			return registrationFailure("No verified live daemon reply. Check the foreground process and local endpoint. Use 'batonic status' for a local snapshot.")
+		}
+		var out strings.Builder
+		switch action {
+		case "status":
+			fmt.Fprintf(&out, "Live daemon running. %d enabled projects at startup.\n", r.Enabled)
+		case "stop":
+			out.WriteString("Live daemon stopping. Wait for the foreground process to exit.\n")
+		case "projects":
+			out.WriteString("Live daemon projects\n")
+			for _, p := range r.Projects {
+				platform := "GitHub"
+				if p.GitLab {
+					platform = "GitLab"
+				}
+				fmt.Fprintf(&out, "Project %d  %s  enabled=%t\n", p.ID, platform, p.Enabled)
+			}
+		case "tasks":
+			out.WriteString("Live daemon task records\n")
+			for _, t := range r.Tasks {
+				fmt.Fprintf(&out, "Task %d  project %d  issue #%d  %s  paused=%t  cancelled=%t\n", t.ID, t.ProjectID, t.Issue, t.Phase, t.Paused, t.Cancelled)
+			}
+		}
+		if r.More {
+			out.WriteString("Additional records omitted.\n")
+		}
+		_, err = fmt.Fprint(cmd.OutOrStdout(), out.String())
+		return err
+	}}
+	cmd.SetHelpTemplate("Usage:\n  batonic daemon " + action + "\n")
 	return cmd
 }

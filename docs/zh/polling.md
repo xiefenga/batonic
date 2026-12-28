@@ -25,7 +25,22 @@ Batonic 启动时读取已启用项目的根目录和全局并发上限。每个
 
 在 macOS 和 Linux 上，Batonic 根据有效用户 ID 锁定 `/tmp/batonic-<uid>.lock`。轮询期间请保留该文件。Windows 使用按账户 SID 命名的全局互斥量，覆盖该账户的所有登录会话。手动轮询可用于未启用的项目，不改变启用状态。
 
-轮询期间可运行 `batonic status`。诊断信息写入标准错误。出现 `daemon.poll_failed` 时，按项目 ID 检查配置、工作目录、凭据和网络。出现 `daemon.task_blocked` 时，先查看任务状态再重试。Daemon 仅在前台运行。系统服务注册、本机 IPC 和崩溃恢复仍待实现。
+轮询期间可运行 `batonic status`。诊断信息写入标准错误。出现 `daemon.poll_failed` 时，按项目 ID 检查配置、工作目录、凭据和网络。出现 `daemon.task_blocked` 时，先查看任务状态再重试。Daemon 仅在前台运行。系统服务注册和崩溃恢复仍待实现。
+
+### 在线控制 Daemon
+
+使用同一操作系统账户，在另一个终端查询正在运行的 Daemon。最后一条命令会停止**所有已启用项目**的轮询，请在准备好时再执行。
+
+```sh
+batonic daemon status
+batonic daemon projects
+batonic daemon tasks
+batonic daemon stop
+```
+
+状态命令显示启动时已启用的项目数。项目列表按 ID 显示已注册项目的平台和启用状态。任务列表按任务 ID 降序显示记录的阶段和标志。每个列表最多返回 256 行，超出时会提示。收到在线响应表明 Daemon 可用，单个代理进程可能已经退出。无法验证响应时命令会失败。即使 Daemon 已停止，也可用 `batonic status [--all] [--issue N]` 读取本机数据库快照。
+
+端点由操作系统账户决定。更改 `BATONIC_HOME` 会改变快照来源，无法选择另一个 Daemon。停止命令确认已收到关闭请求。请等待前台进程回收所有工作线程并退出，再启用或禁用项目。重新启动 `batonic daemon` 使变更生效。响应超时时，请先检查前台进程再重试。
 
 ### Daemon 诊断
 
