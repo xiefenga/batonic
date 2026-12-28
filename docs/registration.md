@@ -36,7 +36,7 @@ Repeat the command for the same path to verify the existing registration. A chan
 
 ## Register a GitLab project
 
-GitLab registration and local credential rotation are available. Polling and agent dispatch remain GitHub-only.
+Install Git, `glab` and your ACP adapters. Registration and token rotation do not launch agents. Run a [foreground pass](polling.md) explicitly after checking protections. Live validation is pending.
 
 1. Configure the human author's Git name and email in a trusted checkout. Use one credential-free remote (HTTPS by default) with matching fetch and push URLs. Nested groups are supported. Supply the trusted origin explicitly, without a trailing slash.
 2. Create two [project access tokens](https://docs.gitlab.com/user/project/settings/project_access_tokens/) with the Developer role. For username `alex`, name them `alex Batonic Coder` with `api` and `write_repository`, and `alex Batonic Reviewer` with `api` and `read_repository`. Omit `write_repository` from Reviewer.
@@ -92,4 +92,4 @@ Use an absolute path outside the checkout to a regular PEM file of at most 1 MiB
 
 Batonic saves a copy of the certificates with the project for its REST, Git and glab traffic only. Restart and token rotation do not reread the original file. Omit `--ca-file` during rotation or supply identical contents. Rotation cannot change trust. Certificates must be current and the server certificate must match the DNS name or IP address. If verification fails, check the chain, name and validity dates and keep TLS verification enabled.
 
-With `--ca-file`, Git uses a private remote helper and the role’s loopback proxy. The helper requires the exact registered origin and repository, with an optional `.git` suffix and optional trailing slash. A nested repository or a change from an omitted port to `:443` fails this check. The proxy verifies HTTPS for Git smart HTTP requests using the project certificates. Remove repository `insteadOf` and `pushInsteadOf` rules before registration.
+During foreground polling, Git uses a private remote helper and the role’s loopback proxy. The helper requires the exact registered origin and repository, with an optional `.git` suffix and optional trailing slash. A nested repository or a change from an omitted port to `:443` fails this check. For HTTPS the proxy verifies Git smart HTTP requests with the configured project or system trust roots. Remove repository `insteadOf` and `pushInsteadOf` rules before registration.

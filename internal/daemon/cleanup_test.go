@@ -16,7 +16,7 @@ func TestCleanup(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			var d dispatcher
-			d.p.ID, d.p.Path, d.p.Coder.BotID = 1, t.TempDir(), 4
+			d.p.ID, d.p.Path, d.p.CoderID = 1, t.TempDir(), 4
 			d.p.Host, d.p.Repository, d.p.RepositoryID = "github.com", "org/project", 1
 			d.cfg.Workspace.Root = filepath.Join(t.TempDir(), "workspaces")
 			d.cfg.Workspace.Cleanup = "on_merge"
@@ -57,7 +57,7 @@ func TestCleanup(t *testing.T) {
 			acceptanceGit(t, coding, "checkout", "-b", "topic")
 			acceptanceGit(t, coding, "commit", "--allow-empty", "-m", "implementation")
 			head := acceptanceGit(t, coding, "rev-parse", "HEAD")
-			task := store.Task{ProjectID: d.p.ID, Issue: 42, CoderID: d.p.Coder.BotID, PullRequest: 7, Phase: "Done", Workspace: coding, RunWorkspace: coding, Branch: "topic", HeadSHA: head}
+			task := store.Task{ProjectID: d.p.ID, Issue: 42, CoderID: d.p.CoderID, PullRequest: 7, Phase: "Done", Workspace: coding, RunWorkspace: coding, Branch: "topic", HeadSHA: head}
 			revision := github.Revision{Merged: true, HeadSHA: head, IssueState: "OPEN"}
 			paths := []string{coding}
 			if scenario != "coding only" {

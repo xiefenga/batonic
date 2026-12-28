@@ -28,7 +28,7 @@ func TestTerminalObservation(t *testing.T) {
 			}
 			// A targeted pass must read the tracked PR even after the issue
 			// no longer qualifies for new work.
-			src := d.github.(*offlineSource)
+			src := d.source.(*offlineSource)
 			src.revoked = true
 			results, err := d.pass(ctx, 42)
 			if err != nil || len(results) != 1 {

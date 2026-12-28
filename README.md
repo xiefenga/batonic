@@ -2,7 +2,7 @@
 
 Batonic is a local, event-driven orchestrator for coding agents. It follows a GitHub or GitLab issue from implementation through independent review and repairs. A human decides when to merge.
 
-**Current status · GitHub review and repair.** [Register a trusted checkout](docs/registration.md), then [run one foreground poll](docs/polling.md) with `batonic project poll ./checkout --issue 42`. Repeat the command to review the current revision, observe CI and repair failures. Each pass can run local tools, publish reviews and push code. Background scheduling is still planned. [GitLab registration and credential rotation](docs/registration.md#register-a-gitlab-project) are available. GitLab polling is planned. The [roadmap](docs/roadmap.md) tracks the work ahead.
+**Current status · GitHub and GitLab foreground workflows.** [Register a trusted checkout](docs/registration.md), then [run one foreground poll](docs/polling.md) with `batonic project poll ./checkout --issue 42`. Repeat the command to review the current revision, observe CI and repair failures. Each pass can run local tools, publish reviews and push code. Background scheduling is still planned. [GitLab registration and credential rotation](docs/registration.md#register-a-gitlab-project) are available. GitLab polling has passed offline tests. [Live validation](https://github.com/xiefenga/batonic/issues/72) is pending. The [roadmap](docs/roadmap.md) tracks the work ahead.
 
 Run `batonic status` from any directory to [inspect local progress](docs/polling.md#check-local-progress) while a poll runs. Use `batonic status --all` for finished tasks or `batonic status --issue 42` for matching workspaces and native session IDs across projects. The snapshot requires no credentials and does not check process liveness.
 
@@ -77,7 +77,7 @@ Enable only trusted projects. Authorized teammates can trigger work on your mach
 
 | English | 简体中文 |
 |---|---|
-| [GitHub registration](docs/registration.md) | [GitHub 项目注册](docs/zh/registration.md) |
+| [Project registration](docs/registration.md) | [项目注册](docs/zh/registration.md) |
 | [Foreground polling](docs/polling.md) | [前台轮询](docs/zh/polling.md) |
 | [Requirements and acceptance criteria](docs/requirements.md) | [需求与验收标准](docs/zh/requirements.md) |
 | [Architecture](docs/architecture.md) | [架构设计](docs/zh/architecture.md) |

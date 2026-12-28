@@ -1,14 +1,44 @@
-# 运行一次 GitHub 工作流
+# 运行一次 GitHub 或 GitLab 工作流
 
 [项目注册](registration.md) · [路线图](roadmap.md) · [English](../polling.md)
 
-仅对已注册的可信工作目录运行此命令。它能以代理的权限执行本地工具、推送分支、创建 PR、提交评审和推送返修。工作树不提供操作系统级沙箱。请单独核实目标分支保护及仅允许人类合并的限制。升级前请备份已有数据库。任务迁移会保留注册信息，旧版程序无法打开版本 3 的数据库。
+仅对已注册的可信工作目录运行此命令。它能以代理的权限执行本地工具、推送分支、创建 PR 或 MR、提交评审和推送返修。工作树不提供操作系统级沙箱。请单独核实目标分支保护及仅允许人类合并的限制。升级前请备份已有数据库。任务迁移会保留注册信息，旧版程序无法打开版本 8 的数据库。
 
 ```sh
 batonic project poll ./checkout --issue 42
 ```
 
-省略 `--issue 42` 可检查跟踪中的 PR 并扫描所有打开的 Issue。注册本身不会启用轮询。前台进程按顺序处理符合条件的 Issue，输出任务状态和跳过原因后退出。任务受阻时返回非零退出码。后台调度与崩溃恢复仍在计划中。
+省略 `--issue 42` 可检查跟踪中的 PR 或 MR 并扫描所有打开的 Issue。注册本身不会启用轮询。前台进程按顺序处理符合条件的 Issue，输出任务状态和跳过原因后退出。任务受阻时返回非零退出码。后台调度与崩溃恢复仍在计划中。
+
+## GitLab 前台轮询
+
+在 Batonic 源码根目录执行以下离线示例。测试使用临时仓库、本地 HTTP 服务和模拟令牌。安装了 `glab` 时还会运行该工具。
+
+```sh
+go test ./internal/daemon -run '^TestGitLabForeground$' -count=1 -v
+```
+
+Batonic 根据已注册的工作目录选择 GitLab。保持拉取与推送地址、作者和项目传输设置不变。请允许启动器访问专用回环代理。包括首次获取基线在内，代理始终使用注册来源访问 Git 和 `glab`。可信包装程序可读取 `BATONIC_ROLE`（`Coder` 或 `Reviewer`）、`BATONIC_BOT_ID` 和 `BATONIC_BOT_LOGIN`。请保留传入的环境，在临时工具主目录之外为两个角色分别配置持久会话存储。
+
+仅将 Issue 指派给已注册的所有者。使用 `gitlab.trigger.labels`（默认为 `batonic::implement`）。Batonic 会核验指派记录、标签历史与当前项目成员权限。首次沙箱运行请使用默认目标分支。所有目标分支都要求 MR 与 Issue 之间存在双向关闭关联。每一步及人类合并后都请再次轮询。
+
+```sh
+batonic project poll ./checkout --issue 42
+batonic status --issue 42
+```
+
+若沙箱没有 CI，在 Batonic 主目录下的 `projects/<project-id>/config.yaml` 中加入以下设置。删除该设置即可恢复默认值。
+
+```yaml
+ci:
+  mode: disabled
+```
+
+`disabled` 不查询流水线。使用 `auto` 时，空列表或跳过的流水线无法证明 CI 不存在。Batonic 需要按下文的发现间隔重复确认项目已禁用构建，否则等待当前分支与 MR 流水线，并在合并结果流水线中核验源分支父提交。若必须成功，请使用 `required`。
+
+[GitLab 提示模板](../../internal/prompt/templates/gitlab.md)使用项目和 MR 数字编号。全局覆盖文件为 `prompts/gitlab-coding.md`、`prompts/gitlab-review.md` 和 `prompts/gitlab-repair.md`。可使用 `.ProjectID` 和下文字段。仅 Reviewer 能通过 `glab api -X POST 'projects/{{.ProjectID}}/merge_requests/{{.PullRequest}}/approve?sha={{.HeadSHA}}'` 明确批准。Batonic 在新评审前撤回遗留批准，通过数字 ID 核实有效批准，并在后续轮询中与已记录的运行重新核对。ACP 消息或轮次结束无法批准 MR。
+
+针对当前头提交，在可解决的行内讨论中用 `Blocking: ` 标记必改项，用 `Optional: ` 标记建议。Batonic 也会检查受支持的变更请求。信号冲突会阻塞任务。Coder 在原讨论中回复，Reviewer 核验之前的修复并在权限允许时解决讨论。部署权限、推送归属和 CI 仍待[真实沙箱验证](https://github.com/xiefenga/batonic/issues/72)。
 
 ## 查看本地进度
 
@@ -28,7 +58,7 @@ batonic status --issue 42
 
 ## 允许 Coder 访问托管的 Git 元数据
 
-前台 GitHub 工作流使用注册的工作目录核验身份。Batonic 通过限定授权范围的 HTTPS 将所选分支获取到 `<workspace.root>/<project-id>/project.git`，并核对获取的提交与观测到的 SHA 是否一致。编码和分离式评审工作树仍位于 `<workspace.root>/<project-id>/<issue>/coding` 和 `<workspace.root>/<project-id>/<issue>/review`。清理时保留裸仓库及其分支。仓库绑定变化、存储不安全、工作树有本地改动或旧工作树仍依赖开发者工作目录时，任务可能受阻。重试前请检查并保留已有工作。Batonic 不会迁移这些工作树。
+前台工作流使用注册的工作目录核验身份。Batonic 通过已注册的 Coder 传输通道 将所选分支获取到 `<workspace.root>/<project-id>/project.git`，并核对获取的提交与观测到的 SHA 是否一致。编码和分离式评审工作树仍位于 `<workspace.root>/<project-id>/<issue>/coding` 和 `<workspace.root>/<project-id>/<issue>/review`。清理时保留裸仓库及其分支。仓库绑定变化、存储不安全、工作树有本地改动或旧工作树仍依赖开发者工作目录时，任务可能受阻。重试前请检查并保留已有工作。Batonic 不会迁移这些工作树。
 
 保留 `workspace-write`。在全局设置中将可信的本地启动器配置为 Coder 命令。实现和返修时，Batonic 提供两个已验证的绝对路径。若明确选择授权，请在启动 Coder 时将这两个值分别作为额外的可写根目录传给沙箱。
 
@@ -49,11 +79,11 @@ batonic status --issue 42
 
 确认原 Reviewer 已退出并核对远端写入后，运行一次 `batonic project poll ./checkout --issue 42 --resume-review <run-id>@<full-head-sha>`。仅允许恢复已保存会话、目标和源提交未变、触发条件仍满足、评审工作树干净且指定机器人尚无裁决的中断评审。需设置 `review.session: resume`。下一次普通轮询检查评审和 CI。其他受阻运行仍需人工检查。
 
-全局提示模板也应使用 `BATONIC_TOOLS` 目录中的 Git 和 gh。登录 shell 可能重排 PATH。默认的无效 `GH_TOKEN` 防止继承该值的系统 gh 使用钥匙串。只有托管 gh 会换用 App 令牌。这无法隔离自行替换环境或使用独立连接器的进程。
+GitHub 全局提示模板也应使用 `BATONIC_TOOLS` 目录中的 Git 和 gh。登录 shell 可能重排 PATH。默认的无效 `GH_TOKEN` 防止继承该值的系统 gh 使用钥匙串。只有托管 gh 会换用 App 令牌。这无法隔离自行替换环境或使用独立连接器的进程。
 
 ## 触发条件与目标分支
 
-唯一被指派人必须是已注册的所有者。默认触发标签为 `batonic::implement`，配置中的所有必需标签都须存在。当前指派和每个必需标签都须有时间线记录，操作人须具备可核验的写入、维护或管理权限。无法核实的触发会被跳过。发送提示前会再次核验资格和目标分支版本。
+唯一被指派人必须是已注册的所有者。默认触发标签为 `batonic::implement`，配置中的所有必需标签都须存在。在 GitHub 上，当前指派和每个必需标签都须有时间线记录，操作人须具备可核验的写入、维护或管理权限。无法核实的触发会被跳过。发送提示前会再次核验资格和目标分支版本。
 
 默认使用仓库的默认分支。若要选择已有的其他分支，请在 Issue 正文中单独写一行。
 
@@ -61,26 +91,26 @@ batonic status --issue 42
 Target branch: release/1.5
 ```
 
-请使用由 ASCII 字母、数字、下划线、点、斜线或连字符组成的简单分支名。指令重复或无效会阻塞任务。Coder 另选开发分支。目标为默认分支时须有 GitHub 原生关闭关联，其他目标须在 PR 正文中明确引用该 Issue。两种情况都会核对仓库、Coder 数字身份、两个分支和精确的头提交。
+请使用由 ASCII 字母、数字、下划线、点、斜线或连字符组成的简单分支名。指令重复或无效会阻塞任务。Coder 另选开发分支。在 GitHub 上，目标为默认分支时须有 原生关闭关联，其他目标须在 PR 正文中明确引用该 Issue。两种情况都会核对仓库、Coder 数字身份、两个分支和精确的头提交。
 
 ## 提示与结果
 
-全局 Batonic 主目录中的 `prompts/coding.md` 可覆盖[内置模板](../../internal/prompt/templates/coding.md)。Go 模板可使用 `.Repository`、`.Issue`、`.Target` 和 `.Continuation`，初次和继续执行时渲染的结果都不能为空。代理选项和显式环境变量由全局配置指定。不要在模板中放入密钥。托管的 Git 和 gh 辅助程序使用限定范围的 App 凭据。
+全局 Batonic 主目录中的 `prompts/coding.md` 可覆盖 GitHub [内置模板](../../internal/prompt/templates/coding.md)。Go 模板可使用 `.Repository`、`.Issue`、`.Target` 和 `.Continuation`，初次和继续执行时渲染的结果都不能为空。代理选项和显式环境变量由全局配置指定。不要在模板中放入密钥。托管的 Git 和 gh 辅助程序使用限定范围的 App 凭据。
 
 首次发送提示前会保存会话。初次实现仅在工作树干净、仍处于原始分离基线且没有匹配的 PR 时才可继续，轮次受 `execution.max_turns` 限制。写入结果不明确时会停止执行。后续轮询可根据已记录的分支和 SHA 只读确认延迟出现的 PR，无需重启写入进程。请保留受阻的工作树以供检查。`Reviewing` 表示正在跟踪 PR 的评审与 CI。Batonic 从不合并 PR。
 
 ## 评审与返修
 
-每一步都需再次运行轮询命令。每次轮询对每条 Issue 最多启动一次代理运行。Reviewer 使用独立的分离工作树和自己的 GitHub App。只采信已注册 Reviewer 对当前精确头提交的有效正式评审。评审被撤销时会阻塞任务。未解决的讨论单独展示，Batonic 不会自动解决这些讨论。
+每一步都需再次运行轮询命令。每次轮询对每条 Issue 最多启动一次代理运行。Reviewer 使用独立的分离工作树。在 GitHub 上使用自己的 App。只采信已注册 Reviewer 对当前精确头提交的有效正式评审。评审被撤销时会阻塞任务。未解决的讨论单独展示，Batonic 不会自动解决这些讨论。
 
-CI 和评审并发查询。默认的 `ci.mode: auto` 需要两次观测均无信号且无启用的工作流，最短间隔为 30 秒与 CI 超时时间一半中的较小值。外部服务仍可能更晚启动。选择 `required` 可要求 CI 成功，选择 `disabled` 则跳过 CI 查询。通过作业和步骤名称辅助区分测试、构建失败与运行器故障。无法判断的失败需要人工处理。新提交会重置 CI 并使此前批准失效。
+CI 和评审并发查询。在 GitHub 上，默认的 `ci.mode: auto` 需要两次观测均无信号且无启用的工作流，最短间隔为 30 秒与 CI 超时时间一半中的较小值。外部服务仍可能更晚启动。选择 `required` 可要求 CI 成功，选择 `disabled` 则跳过 CI 查询。通过作业和步骤名称辅助区分测试、构建失败与运行器故障。无法判断的失败需要人工处理。新提交会重置 CI 并使此前批准失效。
 
 两类检查都有明确结果后，原 Coder 按精确会话 ID 恢复，将两类问题合并到一次返修。`repair.max_rounds` 默认为三次。复审默认恢复原 Reviewer 会话，设置 `review.session` 为 `fresh` 可新建会话。会话丢失、授权撤销、意外头提交、目标分支变化和写入结果不确定都会阻塞任务。`AwaitingMerge` 表示上次观测时适用的检查都已通过。继续轮询可发现后续变化。
 
-全局 `prompts/review.md` 和 `prompts/repair.md` 可覆盖内置模板。除编码模板字段外，还可使用 `.PullRequest`、`.Branch`、`.HeadSHA`、`.Round`、`.CIFailed`。代理使用限定范围的凭据直接读取评审意见与作业日志。
+GitHub 全局模板 `prompts/review.md` 和 `prompts/repair.md` 可覆盖内置模板。除编码模板字段外，还可使用 `.PullRequest`、`.Branch`、`.HeadSHA`、`.Round`、`.CIFailed`。代理使用限定范围的凭据直接读取评审意见与作业日志。
 
 ## 人类合并后
 
-即使 Issue 已关闭也请再次轮询。Batonic 独立跟踪 PR，确认合并后记录为 `Done`，并报告 Issue 的实际状态。合入非默认目标分支后，Issue 可能仍然开放。未经合并直接关闭 PR 会阻塞任务。Batonic 不会关闭 Issue。
+即使 Issue 已关闭也请再次轮询。Batonic 独立跟踪 PR 或 MR，确认合并后记录为 `Done`，并报告 Issue 的实际状态。合入非默认目标分支后，Issue 可能仍然开放。未经合并直接关闭 PR 或 MR 会阻塞任务。Batonic 不会关闭 Issue。
 
-默认的 `workspace.cleanup: on_merge` 要求合并者的 GitHub 类型为 User、头提交未变化且托管工作树可核验并且干净。该身份类型无法证明分支保护强制仅允许人类合并。存在未保存改动或无法核验的工作树会保留。开发者工作目录和本地分支也会保留。如需保留托管工作树，设置 `workspace.cleanup: never`。
+默认的 `workspace.cleanup: on_merge` 要求合并者的 GitHub 类型为 User 或通过 GitLab 人类用户筛选核实其数字 ID、头提交未变化且托管工作树可核验并且干净。该身份类型无法证明分支保护强制仅允许人类合并。存在未保存改动或无法核验的工作树会保留。开发者工作目录和本地分支也会保留。如需保留托管工作树，设置 `workspace.cleanup: never`。

@@ -14,7 +14,7 @@ Usage:
   batonic status [--all] [--issue N] Show recorded local task and run progress
   batonic project register <path>    Register a trusted GitHub checkout
   batonic project register-gitlab    Register a trusted GitLab checkout
-  batonic project poll <path>        Run one GitHub coding or review pass
+  batonic project poll <path>        Run one GitHub or GitLab foreground pass
 
 Foreground polling only. A human decides when to merge.
 `

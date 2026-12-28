@@ -5,14 +5,16 @@ import (
 	"errors"
 	"time"
 
+	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/platform/github"
+	"github.com/xiefenga/batonic/internal/platform/gitlab"
 	"github.com/xiefenga/batonic/internal/store"
 	"github.com/xiefenga/batonic/internal/workflow"
 )
 
 type tracking interface {
-	ObservePullRequest(context.Context, string, int64, int64, int64, string, string) (github.Revision, error)
-	ObserveCI(context.Context, string, string) (github.CI, error)
+	ObservePullRequest(context.Context, string, int64, int64, int64, string, string) (platform.Revision, error)
+	ObserveCI(context.Context, string, string) (platform.CI, error)
 }
 
 // A foreground pass performs at most one agent run per issue. The slot is
@@ -47,23 +49,33 @@ func (d dispatcher) pass(ctx context.Context, number int64) ([]Result, error) {
 	return results, err
 }
 
-func (d dispatcher) revision(ctx context.Context, t store.Task) (github.Revision, error) {
-	return d.remote.ObservePullRequest(ctx, d.p.Repository, t.Issue, t.PullRequest, d.p.Reviewer.BotID, t.Target, t.Branch)
+func (d dispatcher) revision(ctx context.Context, t store.Task) (platform.Revision, error) {
+	if d.lab != nil {
+		return d.lab.revision(ctx, t)
+	}
+	return d.remote.ObservePullRequest(ctx, d.p.Repository, t.Issue, t.PullRequest, d.p.ReviewerID, t.Target, t.Branch)
+}
+
+func (d dispatcher) ci(ctx context.Context, t store.Task) (platform.CI, error) {
+	if d.lab != nil {
+		return d.lab.ObserveCI(ctx, labPull(t))
+	}
+	return d.remote.ObserveCI(ctx, d.p.Repository, t.HeadSHA)
 }
 
 // Retry reads only. A failed or ambiguous remote write is never replayed.
-func (d dispatcher) observe(ctx context.Context, t store.Task) (github.Revision, github.CI, error) {
+func (d dispatcher) observe(ctx context.Context, t store.Task) (platform.Revision, platform.CI, error) {
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return github.Revision{}, github.CI{}, err
+			return platform.Revision{}, platform.CI{}, err
 		}
-		var ci github.CI
+		var ci platform.CI
 		var ciErr error
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
 			if d.cfg.CI.Mode != "disabled" && t.Phase != "Blocked" {
-				ci, ciErr = d.remote.ObserveCI(ctx, d.p.Repository, t.HeadSHA)
+				ci, ciErr = d.ci(ctx, t)
 			}
 		}()
 		r, err := d.revision(ctx, t)
@@ -74,33 +86,33 @@ func (d dispatcher) observe(ctx context.Context, t store.Task) (github.Revision,
 		// A pending review does not have to wait through CI retries.
 		if err == nil && r.Verdict == "" && !t.Reviewed {
 			if ciErr != nil {
-				ci = github.CI{HeadSHA: t.HeadSHA, State: "infrastructure"}
+				ci = platform.CI{HeadSHA: t.HeadSHA, State: "infrastructure"}
 			}
 			return r, ci, nil
 		}
 		if err == nil && ciErr == nil && ci.State != "infrastructure" {
 			return r, ci, nil
 		}
-		if errors.Is(err, github.ErrReviewUncertain) || attempt >= d.cfg.Execution.MaxRetries {
+		if errors.Is(err, github.ErrReviewUncertain) || errors.Is(err, gitlab.ErrPullRequestUncertain) || attempt >= d.cfg.Execution.MaxRetries {
 			if ciErr != nil {
-				ci = github.CI{HeadSHA: t.HeadSHA, State: "infrastructure"}
+				ci = platform.CI{HeadSHA: t.HeadSHA, State: "infrastructure"}
 			}
 			return r, ci, err
 		}
 		select {
 		case <-ctx.Done():
-			return github.Revision{}, github.CI{}, ctx.Err()
+			return platform.Revision{}, platform.CI{}, ctx.Err()
 		case <-time.After(d.cfg.Execution.RetryInterval * time.Duration(1<<min(attempt, 4))):
 		}
 	}
 }
 
 func (d dispatcher) authorized(ctx context.Context, t store.Task) bool {
-	i, err := d.github.RecheckIssue(ctx, d.p.Repository, t.Issue, d.cfg.GitHub.Trigger.Labels)
-	if err != nil || !i.Eligible || i.Number != t.Issue || t.CoderID != d.p.Coder.BotID {
+	i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
+	if err != nil || !i.Eligible || i.Number != t.Issue || t.CoderID != d.p.CoderID {
 		return false
 	}
-	def, err := d.github.DefaultBranch(ctx, d.p.Repository)
+	def, err := d.source.DefaultBranch(ctx, d.p.Repository)
 	if err != nil {
 		return false
 	}
@@ -178,7 +190,7 @@ func (d dispatcher) track(ctx context.Context, t store.Task) (Result, error) {
 
 // A confirmed merge ends execution even if the issue stayed open. Only
 // the platform can report issue closure. Cleanup follows the durable update.
-func (d dispatcher) terminal(ctx context.Context, t store.Task, r github.Revision) (Result, error) {
+func (d dispatcher) terminal(ctx context.Context, t store.Task, r platform.Revision) (Result, error) {
 	var err error
 	switch {
 	case r.Merged:

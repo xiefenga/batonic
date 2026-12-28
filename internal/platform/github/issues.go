@@ -11,17 +11,13 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 // Issue describes a checked issue snapshot. Title and Body are untrusted
 // prompt inputs and are omitted for skipped issues. SkipReason is safe to show.
-type Issue struct {
-	ID, Number  int64
-	UpdatedAt   time.Time
-	Eligible    bool
-	SkipReason  string
-	Title, Body string
-}
+type Issue = platform.Issue
 
 type issueSnapshot struct {
 	ID, Number         int64

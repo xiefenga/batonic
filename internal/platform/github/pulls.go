@@ -7,13 +7,12 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 // PullRequest contains verified evidence from the registered GitHub repository.
-type PullRequest struct {
-	Number                  int64
-	Branch, Target, HeadSHA string
-}
+type PullRequest = platform.PullRequest
 
 // ErrPullRequestUncertain means the caller must pause before another write.
 var ErrPullRequestUncertain = errors.New("verify GitHub issue links, Coder, repository, branches and commit before retrying pull request discovery")

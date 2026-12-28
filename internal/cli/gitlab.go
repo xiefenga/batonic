@@ -62,7 +62,7 @@ func gitLabCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Registered GitLab project %d. Polling is disabled.\n", id)
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Registered GitLab project %d. Use project poll to run one foreground pass.\n", id)
 			return err
 		},
 	}

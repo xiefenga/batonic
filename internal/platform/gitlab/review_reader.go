@@ -7,11 +7,13 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // ReviewSession belongs to a single serialized Reviewer run. Discard it on
 // restart, cancellation, or a change of revision or round.
 type ReviewSession struct {
+	mu        sync.Mutex
 	reader    *Reader
 	pull      PullRequest
 	round     ReviewRound
@@ -118,6 +120,8 @@ func (s *ReviewSession) write(ctx context.Context, action string) error {
 // because a turn ended. A successful SHA-guarded write and a separate active
 // approval read are both required. Never retry ambiguous writes automatically.
 func (s *ReviewSession) Approve(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.attempted {
 		return errReview
 	}
@@ -277,6 +281,10 @@ func (s *ReviewSession) signals(ctx context.Context, e *ReviewEvidence) error {
 		User  account
 		State string
 	}](ctx, s.reader, path+"reviewers")
+	if errors.Is(err, readStatus(http.StatusNotFound)) {
+		e.SupportsChangeRequests = false
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("verify GitLab change requests: %w", err)
 	}
@@ -300,6 +308,11 @@ func (s *ReviewSession) signals(ctx context.Context, e *ReviewEvidence) error {
 // Observe reads active review facts between matching MR and approval reads.
 // A missing proof leaves a retained approval in conflict in Verdict.
 func (s *ReviewSession) Observe(ctx context.Context) (ReviewEvidence, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.attempted && s.proof.ActorID == 0 {
+		return ReviewEvidence{}, errReview
+	}
 	id, err := s.reader.openRevision(ctx, s.pull)
 	if err != nil {
 		return ReviewEvidence{}, err

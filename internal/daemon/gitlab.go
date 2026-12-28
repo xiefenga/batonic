@@ -1,0 +1,159 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+
+	"github.com/xiefenga/batonic/internal/config"
+	"github.com/xiefenga/batonic/internal/platform"
+	"github.com/xiefenga/batonic/internal/platform/gitlab"
+	"github.com/xiefenga/batonic/internal/store"
+	"github.com/xiefenga/batonic/internal/workspace"
+)
+
+// PollGitLab runs the same foreground dispatcher with project-token identities.
+func PollGitLab(ctx context.Context, db *store.Store, p store.GitLabProject, home string, cfg config.Settings, number int64, resume Resume) ([]Result, error) {
+	d, err := gitLabDispatcher(ctx, db, p, home, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return d.run(ctx, number, resume)
+}
+
+type gitLabSource struct {
+	*gitlab.Reader
+	project store.GitLabProject
+	db      *store.Store
+	// Only the current serialized review may use in-memory approval evidence.
+	review *gitlab.ReviewSession
+	run    int64
+}
+
+func gitLabDispatcher(ctx context.Context, db *store.Store, p store.GitLabProject, home string, cfg config.Settings) (dispatcher, error) {
+	token, err := p.Token("Coder").Get()
+	if err != nil {
+		return dispatcher{}, err
+	}
+	b, warnings, err := p.Verify(ctx, "Coder", token)
+	if err != nil || b != p.Binding("Coder") || len(warnings) > 0 {
+		return dispatcher{}, errors.New("verify GitLab Coder and protection")
+	}
+	reader, err := gitlab.NewReader(b, token)
+	if err != nil {
+		return dispatcher{}, err
+	}
+	lab := &gitLabSource{Reader: reader, project: p, db: db}
+	d := dispatcher{lab: lab, db: db, home: home, cfg: cfg, source: lab, p: project{
+		ID: p.ID, Path: p.Path, Host: p.Host, Repository: p.Repository, RepositoryID: p.ProjectID,
+		CoderID: p.Coder.ID, ReviewerID: p.Reviewer.ID}}
+	d.start = func(ctx context.Context, t store.Task) (coder, error) {
+		return d.launchGitLab(ctx, t, "implement", t.Workspace)
+	}
+	d.follow = d.launchGitLab
+	return d, nil
+}
+
+func (s *gitLabSource) PollIssues(ctx context.Context, _ string, labels []string) ([]platform.Issue, error) {
+	return s.Reader.PollIssues(ctx, labels)
+}
+
+func (s *gitLabSource) RecheckIssue(ctx context.Context, _ string, number int64, labels []string) (platform.Issue, error) {
+	return s.Reader.RecheckIssue(ctx, number, labels)
+}
+
+func (s *gitLabSource) DiscoverPullRequest(ctx context.Context, _ string, number int64, target, branch, sha string) (*platform.PullRequest, error) {
+	return s.Reader.DiscoverPullRequest(ctx, number, target, branch, sha)
+}
+
+func labPull(t store.Task) platform.PullRequest {
+	return platform.PullRequest{Number: t.PullRequest, Branch: t.Branch, Target: t.Target, HeadSHA: t.HeadSHA}
+}
+
+func (s *gitLabSource) revision(ctx context.Context, t store.Task) (platform.Revision, error) {
+	p := labPull(t)
+	r, id, err := s.Revision(ctx, p, t.Issue, s.project.Reviewer.ID)
+	if err != nil || r.Closed || r.Merged || t.Phase == "Blocked" && t.Reason != "interrupted" {
+		return r, err
+	}
+	reviewer := s.project.Reviewer.ID
+	round := gitlab.ReviewRound{HeadSHA: t.HeadSHA, Number: int(t.RunID)}
+	var evidence gitlab.ReviewEvidence
+	switch {
+	case t.Phase == "RunningReview" && s.run == t.RunID && s.review != nil:
+		evidence, err = s.review.Observe(ctx)
+	case t.ReviewSHA == t.HeadSHA:
+		var run int64
+		var approved bool
+		run, approved, err = s.db.ReviewReceipt(ctx, t, id, reviewer)
+		round.Number = int(run)
+		if err == nil {
+			evidence, err = s.ReadReview(ctx, p, id, reviewer, round, approved)
+		}
+	default:
+		// A new revision must start a fresh round, even with a retained approval.
+		return r, nil
+	}
+	if err != nil {
+		return r, err
+	}
+	r.Verdict = evidence.Verdict(round, reviewer)
+	r.OpenThreads = len(evidence.Notes)
+	if r.Verdict == "APPROVED" && t.Phase == "RunningReview" {
+		err = s.db.RecordApproval(ctx, t, id, reviewer)
+	}
+	return r, err
+}
+
+func (d dispatcher) launchGitLab(ctx context.Context, t store.Task, purpose, path string) (coder, error) {
+	env, err := d.gitLabEnv(ctx, t, purpose, path)
+	if err != nil {
+		return nil, err
+	}
+	return d.startAgent(ctx, t, purpose, path, env, env.Env, func(dir, ref string) error { return env.Fetch(ctx, dir, t.Target, ref) })
+}
+
+func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path string) (*gitlab.ProcessEnv, error) {
+	p := d.lab.project
+	role := "Coder"
+	if purpose == "review" {
+		role = "Reviewer"
+	}
+	if purpose != "implement" && workspace.CheckRemoteProxies(ctx, path) != nil {
+		return nil, errWorkspace
+	}
+	token, err := p.Token(role).Get()
+	if err != nil {
+		return nil, err
+	}
+	b := p.Binding(role)
+	var session *gitlab.ReviewSession
+	if role == "Reviewer" {
+		current, warnings, err := p.Verify(ctx, role, token)
+		if err != nil || current != b || len(warnings) > 0 || !d.authorized(ctx, t) {
+			return nil, errors.New("verify GitLab Reviewer")
+		}
+		r, err := d.revision(ctx, t)
+		if err != nil || r.Merged || r.Closed || r.BaseSHA != t.BaselineSHA || r.Verdict != "" {
+			return nil, gitlab.ErrPullRequestUncertain
+		}
+		session, err = d.lab.PrepareReview(ctx, labPull(t), gitlab.ReviewRound{HeadSHA: t.HeadSHA, Number: int(t.RunID)}, b, token, true)
+		if err != nil {
+			return nil, err
+		}
+		d.lab.review, d.lab.run = session, t.RunID
+	}
+	// The proxy starts before session initialization. Permit writes only
+	// after the dispatcher has durably reserved a turn for this exact run.
+	authorize := func(request context.Context) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		saved, err := d.db.FindGitLab(request, p.Path)
+		if err != nil || saved != p {
+			return false
+		}
+		now, err := d.db.Task(request, p.ID, t.Issue)
+		return err == nil && now.RunID == t.RunID && now.Phase == t.Phase && now.HeadSHA == t.HeadSHA && now.Turns > 0 && !now.Paused && !now.Cancelled
+	}
+	return b.ManagedProcess(ctx, token, p.AuthorName, p.AuthorEmail, environment(d.cfg.Agents[t.Agent].Env), session, authorize)
+}

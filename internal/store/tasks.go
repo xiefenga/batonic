@@ -96,8 +96,9 @@ func (s *Store) Claim(ctx context.Context, projectID, issue int64) (Task, bool, 
 	}
 	defer func() { _ = tx.Rollback() }()
 	var id int64
-	err = tx.QueryRowContext(ctx, `INSERT INTO tasks(project_id,issue,coder_id)
- SELECT project_id,?,bot_id FROM project_apps WHERE project_id=? AND role='Coder'
+	err = tx.QueryRowContext(ctx, `INSERT INTO tasks(project_id,issue,coder_id,gitlab)
+ SELECT project_id,?1,bot_id,0 FROM project_apps WHERE project_id=?2 AND role='Coder'
+ UNION ALL SELECT project_id,?1,coder_id,1 FROM gitlab_bots WHERE project_id=?2
  ON CONFLICT(project_id,issue) DO NOTHING RETURNING id`, issue, projectID).Scan(&id)
 	created := err == nil
 	if created {

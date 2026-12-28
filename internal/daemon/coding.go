@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/xiefenga/batonic/internal/agent"
-	"github.com/xiefenga/batonic/internal/platform/github"
+	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/prompt"
 	"github.com/xiefenga/batonic/internal/store"
 	"github.com/xiefenga/batonic/internal/workflow"
@@ -19,11 +19,18 @@ type coder interface {
 	Close() error
 }
 
+func (d dispatcher) codingPrompt(number int64, target string) (prompt.Coding, error) {
+	if d.lab != nil {
+		return prompt.GitLab(d.home, "coding", prompt.Revision{ProjectID: d.p.RepositoryID, Repository: d.p.Repository, Issue: number, Target: target})
+	}
+	return prompt.Load(d.home, d.p.Repository, number, target)
+}
+
 func blocked(reason string) store.Outcome { return store.Outcome{Reason: reason} }
 
-func (d dispatcher) implement(ctx context.Context, i github.Issue, t *store.Task) (out store.Outcome) {
+func (d dispatcher) implement(ctx context.Context, i platform.Issue, t *store.Task) (out store.Outcome) {
 	repo := d.p.Repository
-	def, err := d.github.DefaultBranch(ctx, repo)
+	def, err := d.source.DefaultBranch(ctx, repo)
 	if err != nil {
 		return blocked("uncertain")
 	}
@@ -31,11 +38,11 @@ func (d dispatcher) implement(ctx context.Context, i github.Issue, t *store.Task
 	if err != nil {
 		return blocked("configuration")
 	}
-	baseline, err := d.github.BranchSHA(ctx, repo, target)
+	baseline, err := d.source.BranchSHA(ctx, repo, target)
 	if err != nil {
 		return blocked("uncertain")
 	}
-	messages, err := prompt.Load(d.home, repo, i.Number, target)
+	messages, err := d.codingPrompt(i.Number, target)
 	if err != nil {
 		return blocked("configuration")
 	}
@@ -44,7 +51,7 @@ func (d dispatcher) implement(ctx context.Context, i github.Issue, t *store.Task
 	if err != nil {
 		return blocked("workspace")
 	}
-	if t.CoderID != d.p.Coder.BotID {
+	if t.CoderID != d.p.CoderID {
 		return blocked("authorization")
 	}
 	next, err := d.db.Begin(ctx, *t, d.cfg.Coding.Agent, path, baseline, target)
@@ -55,7 +62,7 @@ func (d dispatcher) implement(ctx context.Context, i github.Issue, t *store.Task
 	if !d.current(ctx, i, *t) {
 		return blocked("authorization")
 	}
-	if pr, err := d.github.DiscoverPullRequest(ctx, repo, i.Number, target, "", ""); err != nil || pr != nil {
+	if pr, err := d.source.DiscoverPullRequest(ctx, repo, i.Number, target, "", ""); err != nil || pr != nil {
 		return blocked("ambiguous")
 	}
 	return d.code(ctx, i, t, messages, nil)
@@ -65,7 +72,7 @@ func (d dispatcher) resumeCoding(ctx context.Context, number, run int64, baselin
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
 	defer cancel()
 	t, err := d.db.Task(ctx, d.p.ID, number)
-	if err != nil || t.RunID != run || t.BaselineSHA != baseline || t.CoderID != d.p.Coder.BotID || t.Agent != d.cfg.Coding.Agent || t.Phase != "Blocked" || t.Reason != "interrupted" || t.PullRequest != 0 || t.Paused || t.Cancelled {
+	if err != nil || t.RunID != run || t.BaselineSHA != baseline || t.CoderID != d.p.CoderID || t.Agent != d.cfg.Coding.Agent || t.Phase != "Blocked" || t.Reason != "interrupted" || t.PullRequest != 0 || t.Paused || t.Cancelled {
 		return Result{}, store.ErrStale
 	}
 	tree := d.tree(number)
@@ -77,15 +84,15 @@ func (d dispatcher) resumeCoding(ctx context.Context, number, run int64, baselin
 	if err != nil || rev.Branch != "" || rev.SHA != baseline {
 		return Result{}, store.ErrStale
 	}
-	i, err := d.github.RecheckIssue(ctx, d.p.Repository, number, d.cfg.GitHub.Trigger.Labels)
+	i, err := d.source.RecheckIssue(ctx, d.p.Repository, number, d.labels())
 	if err != nil || i.Number != number || !i.Eligible || !d.current(ctx, i, t) {
 		return Result{}, store.ErrStale
 	}
-	pr, err := d.github.DiscoverPullRequest(ctx, d.p.Repository, number, t.Target, "", "")
+	pr, err := d.source.DiscoverPullRequest(ctx, d.p.Repository, number, t.Target, "", "")
 	if err != nil || pr != nil {
 		return Result{}, store.ErrStale
 	}
-	messages, err := prompt.Load(d.home, d.p.Repository, number, t.Target)
+	messages, err := d.codingPrompt(number, t.Target)
 	if err != nil {
 		return Result{}, err
 	}
@@ -106,7 +113,7 @@ func (d dispatcher) resumeCoding(ctx context.Context, number, run int64, baselin
 	return result(final), err
 }
 
-func (d dispatcher) code(ctx context.Context, i github.Issue, t *store.Task, messages prompt.Coding, prior *agent.Reference) (out store.Outcome) {
+func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, messages prompt.Coding, prior *agent.Reference) (out store.Outcome) {
 	repo, target, baseline := d.p.Repository, t.Target, t.BaselineSHA
 	tree := d.tree(i.Number)
 	server, err := d.start(ctx, *t)
@@ -141,7 +148,7 @@ func (d dispatcher) code(ctx context.Context, i github.Issue, t *store.Task, mes
 		if branch == "" || inspectErr != nil {
 			branch, sha = "", ""
 		}
-		pr, lookupErr := d.github.DiscoverPullRequest(ctx, repo, i.Number, target, branch, sha)
+		pr, lookupErr := d.source.DiscoverPullRequest(ctx, repo, i.Number, target, branch, sha)
 		if inspectErr != nil {
 			return blocked("workspace")
 		}

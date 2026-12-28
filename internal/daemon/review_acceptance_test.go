@@ -47,7 +47,7 @@ func reviewPass(t *testing.T, d dispatcher, phase string) Result {
 func reviewFixture(t *testing.T) (dispatcher, *offlineTracking) {
 	t.Helper()
 	d, c := acceptanceFixture(t, "release/1.5")
-	d.p.Reviewer.BotID = 23
+	d.p.ReviewerID = 23
 	d.cfg.Execution.MaxRetries = 0
 	d.cfg.CI.Mode = "required"
 	c.after = (*offlineCoder).publish

@@ -9,7 +9,9 @@ import (
 	"testing"
 )
 
-func revision() PullRequest { return PullRequest{3, "fix/2", "release", fixtureSHA} }
+func revision() PullRequest {
+	return PullRequest{Number: 3, Branch: "fix/2", Target: "release", HeadSHA: fixtureSHA}
+}
 
 func TestReviewSession(t *testing.T) {
 	for _, tc := range []struct {

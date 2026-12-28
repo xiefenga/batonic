@@ -1,0 +1,35 @@
+// Package platform defines the repository facts consumed by foreground polling.
+package platform
+
+import "time"
+
+// Issue contains observed platform facts.
+type Issue struct {
+	ID, Number  int64
+	UpdatedAt   time.Time
+	Eligible    bool
+	SkipReason  string
+	Title, Body string
+}
+
+// PullRequest contains observed platform facts.
+type PullRequest struct {
+	Number                  int64
+	Branch, Target, HeadSHA string
+}
+
+// CI contains observed platform facts.
+type CI struct {
+	HeadSHA string
+	// State is pending, empty, absent, passed, failed or infrastructure.
+	State string
+}
+
+// Revision contains observed platform facts.
+type Revision struct {
+	HeadSHA, BaseSHA    string
+	Verdict, IssueState string
+	MergedByType        string
+	Merged, Closed      bool
+	OpenThreads         int
+}

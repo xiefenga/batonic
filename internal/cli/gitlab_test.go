@@ -6,10 +6,13 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/xiefenga/batonic/internal/platform/gitlab"
@@ -242,5 +245,83 @@ func TestGitLabRegistrationRejectsIncludedRemoteProxy(t *testing.T) {
 	cmd.SetArgs([]string{dir, "--host", "https://gitlab.example", "--owner", "alex"})
 	if err := cmd.ExecuteContext(t.Context()); err == nil || !strings.Contains(err.Error(), "remote.<name>.proxy") {
 		t.Fatalf("expected registration to reject the included proxy setting, got %v", err)
+	}
+}
+
+func TestPollSelectsRegisteredGitLab(t *testing.T) {
+	keyring.MockInit()
+	t.Cleanup(keyring.MockRestore)
+	ctx, home, dir := t.Context(), t.TempDir(), testCheckout(t)
+	t.Setenv("BATONIC_HOME", home)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Header.Get("Private-Token") != "fixture-coder" || r.Method != "GET" {
+			t.Error("unexpected token or write")
+		}
+		var body string
+		switch r.URL.Path {
+		case "/api/v4/projects/team/sub/demo":
+			body = `{"id":41,"path_with_namespace":"team/sub/demo","http_url_to_repo":"http://` + r.Host + `/team/sub/demo.git","default_branch":"main","permissions":{"project_access":{"access_level":30}}}`
+		case "/api/v4/projects/team/sub/demo/repository/branches/main":
+			body = `{"protected":true,"can_push":false,"developers_can_merge":false}`
+		case "/api/v4/user":
+			body = `{"id":2,"name":"alex Batonic Coder","username":"project_41_bot_2","email":"bot@example.org","state":"active"}`
+		case "/api/v4/users":
+			if r.URL.Query().Get("humans") == "true" {
+				body = `[{"id":1,"username":"alex","state":"active"}]`
+			} else {
+				body = `[{"id":2,"username":"project_41_bot_2"}]`
+			}
+		case "/api/v4/personal_access_tokens/self":
+			body = `{"user_id":2,"active":true,"scopes":["api","write_repository"]}`
+		case "/api/v4/projects/41/issues/42":
+			body = `{"id":100,"iid":42,"project_id":41,"state":"closed"}`
+		default:
+			t.Error("unexpected GitLab endpoint")
+		}
+		_, _ = io.WriteString(w, body)
+	}))
+	defer server.Close()
+	testGit(t, dir, "remote", "set-url", "origin", server.URL+"/team/sub/demo.git")
+	root, _, err := checkoutRoot(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := store.GitLabProject{Path: root, Version: "test", ProjectID: 41, OwnerID: 1, AuthorName: "Alex Tester", AuthorEmail: "alex@example.test",
+		Project:  gitlab.Project{Host: server.URL, Repository: "team/sub/demo", Owner: "alex", AllowHTTP: true},
+		Coder:    gitlab.Bot{ID: 2, Username: "project_41_bot_2", Name: "alex Batonic Coder", Email: "bot@example.org"},
+		Reviewer: gitlab.Bot{ID: 3, Username: "project_41_bot_3", Name: "alex Batonic Reviewer", Email: "review@example.org"}}
+	db, err := store.Open(ctx, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.RegisterGitLab(ctx, p, ""); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	if err := p.Token("Coder").Set("fixture-coder"); err != nil {
+		t.Fatal(err)
+	}
+	// This skipped issue requires tool discovery but no agent process.
+	bin := t.TempDir()
+	for _, name := range []string{"glab", "codex-acp"} {
+		if runtime.GOOS == "windows" {
+			name += ".exe"
+		}
+		if err := os.WriteFile(filepath.Join(bin, name), nil, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	var out, diag bytes.Buffer
+	args := []string{"project", "poll", dir, "--issue", "42"}
+	if err := Execute(ctx, args, "test", &out, &diag); err != nil || !strings.Contains(out.String(), "#42 Skipped") || !strings.Contains(diag.String(), "cleartext") {
+		t.Fatal(err, out.String(), diag.String())
+	}
+	calls.Store(0)
+	testGit(t, dir, "remote", "set-url", "--push", "origin", server.URL+"/team/other.git")
+	if err := Execute(ctx, args, "test", &out, &diag); err == nil || calls.Load() != 0 {
+		t.Fatal("accepted changed GitLab push remote")
 	}
 }

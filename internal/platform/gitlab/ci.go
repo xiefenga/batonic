@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 // CI reports the source revision even when a merged results pipeline runs
 // on a synthetic commit. The caller owns discovery delays and timeouts.
-type CI struct{ HeadSHA, State string }
+type CI = platform.CI
 
 type pipeline struct {
 	ID               int64
@@ -23,7 +25,7 @@ var errPipeline = errors.New("cannot verify GitLab pipeline evidence for this MR
 // ObserveCI checks both branch and MR pipelines. Only disabled project CI
 // establishes absence. Skips and empty listings cannot establish success.
 func (r *Reader) ObserveCI(ctx context.Context, p PullRequest) (CI, error) {
-	blocked := CI{p.HeadSHA, "infrastructure"}
+	blocked := CI{HeadSHA: p.HeadSHA, State: "infrastructure"}
 	id, err := r.openRevision(ctx, p)
 	if err != nil {
 		return blocked, err
@@ -76,7 +78,7 @@ func (r *Reader) ObserveCI(ctx context.Context, p PullRequest) (CI, error) {
 	if current, err := r.openRevision(ctx, p); err != nil || current != id {
 		return blocked, ErrPullRequestUncertain
 	}
-	return CI{p.HeadSHA, state}, nil
+	return CI{HeadSHA: p.HeadSHA, State: state}, nil
 }
 
 func (r *Reader) pipelines(ctx context.Context, p PullRequest) (map[int64]pipeline, error) {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/xiefenga/batonic/internal/config"
+	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/platform/github"
 	"github.com/xiefenga/batonic/internal/store"
 	"github.com/xiefenga/batonic/internal/workflow"
@@ -18,9 +19,9 @@ import (
 type source interface {
 	DefaultBranch(context.Context, string) (string, error)
 	BranchSHA(context.Context, string, string) (string, error)
-	PollIssues(context.Context, string, []string) ([]github.Issue, error)
-	RecheckIssue(context.Context, string, int64, []string) (github.Issue, error)
-	DiscoverPullRequest(context.Context, string, int64, string, string, string) (*github.PullRequest, error)
+	PollIssues(context.Context, string, []string) ([]platform.Issue, error)
+	RecheckIssue(context.Context, string, int64, []string) (platform.Issue, error)
+	DiscoverPullRequest(context.Context, string, int64, string, string, string) (*platform.PullRequest, error)
 }
 
 // Result contains only safe metadata for a single observed issue.
@@ -46,7 +47,7 @@ func Poll(ctx context.Context, db *store.Store, p store.Project, home string, cf
 	if err != nil {
 		return nil, err
 	}
-	d := dispatcher{db: db, p: p, cfg: cfg, github: tokens, home: home}
+	d := dispatcher{db: db, p: githubProject(p), cfg: cfg, source: tokens, home: home}
 	d.start = func(ctx context.Context, t store.Task) (coder, error) { return d.launch(ctx, t, id, tokens) }
 	d.remote = tokens
 	d.follow = func(ctx context.Context, t store.Task, purpose, path string) (coder, error) {
@@ -59,6 +60,18 @@ func Poll(ctx context.Context, db *store.Store, p store.Project, home string, cf
 		}
 		return d.launchRun(ctx, t, id, tokens, purpose, path)
 	}
+	return d.run(ctx, number, resume)
+}
+
+func (d dispatcher) labels() []string {
+	if d.lab != nil {
+		return d.cfg.GitLab.Trigger.Labels
+	}
+	return d.cfg.GitHub.Trigger.Labels
+}
+
+func (d dispatcher) run(ctx context.Context, number int64, resume Resume) ([]Result, error) {
+	var err error
 	if resume != (Resume{}) {
 		var result Result
 		if resume.Coding {
@@ -74,11 +87,22 @@ func Poll(ctx context.Context, db *store.Store, p store.Project, home string, cf
 	return d.pass(ctx, number)
 }
 
+// project holds only the identities needed by the shared dispatcher.
+type project struct {
+	ID, RepositoryID, CoderID, ReviewerID int64
+	Path, Host, Repository                string
+}
+
+func githubProject(p store.Project) project {
+	return project{ID: p.ID, RepositoryID: p.RepositoryID, CoderID: p.Coder.BotID, ReviewerID: p.Reviewer.BotID, Path: p.Path, Host: p.Host, Repository: p.Repository}
+}
+
 type dispatcher struct {
+	lab    *gitLabSource
 	db     *store.Store
-	p      store.Project
+	p      project
 	cfg    config.Settings
-	github source
+	source source
 	home   string
 	start  func(context.Context, store.Task) (coder, error)
 	remote tracking
@@ -86,14 +110,14 @@ type dispatcher struct {
 }
 
 func (d dispatcher) poll(ctx context.Context, number int64) ([]Result, error) {
-	var issues []github.Issue
+	var issues []platform.Issue
 	var err error
 	if number > 0 {
-		var issue github.Issue
-		issue, err = d.github.RecheckIssue(ctx, d.p.Repository, number, d.cfg.GitHub.Trigger.Labels)
-		issues = []github.Issue{issue}
+		var issue platform.Issue
+		issue, err = d.source.RecheckIssue(ctx, d.p.Repository, number, d.labels())
+		issues = []platform.Issue{issue}
 	} else {
-		issues, err = d.github.PollIssues(ctx, d.p.Repository, d.cfg.GitHub.Trigger.Labels)
+		issues, err = d.source.PollIssues(ctx, d.p.Repository, d.labels())
 	}
 	if err != nil {
 		return nil, err
@@ -120,7 +144,7 @@ func result(t store.Task) Result {
 	return Result{InterruptedRun: interrupted, Issue: t.Issue, PullRequest: t.PullRequest, Phase: t.Phase, Reason: t.Reason, Rounds: t.RepairRounds}
 }
 
-func (d dispatcher) dispatch(ctx context.Context, i github.Issue) (Result, error) {
+func (d dispatcher) dispatch(ctx context.Context, i platform.Issue) (Result, error) {
 	if !i.Eligible {
 		return Result{Issue: i.Number, Phase: "Skipped", Reason: i.SkipReason}, nil
 	}
@@ -168,13 +192,13 @@ func targetBranch(body, def string) (string, error) {
 	return target, nil
 }
 
-func (d dispatcher) current(ctx context.Context, i github.Issue, t store.Task) bool {
-	now, err := d.github.RecheckIssue(ctx, d.p.Repository, i.Number, d.cfg.GitHub.Trigger.Labels)
+func (d dispatcher) current(ctx context.Context, i platform.Issue, t store.Task) bool {
+	now, err := d.source.RecheckIssue(ctx, d.p.Repository, i.Number, d.labels())
 	if err != nil || !now.Eligible || now.Number != i.Number || now.ID != i.ID ||
 		(t.Turns == 0 && !now.UpdatedAt.Equal(i.UpdatedAt)) || now.Title != i.Title || now.Body != i.Body {
 		return false
 	}
-	def, err := d.github.DefaultBranch(ctx, d.p.Repository)
+	def, err := d.source.DefaultBranch(ctx, d.p.Repository)
 	if err != nil {
 		return false
 	}
@@ -182,18 +206,21 @@ func (d dispatcher) current(ctx context.Context, i github.Issue, t store.Task) b
 	if err != nil || target != t.Target {
 		return false
 	}
-	sha, err := d.github.BranchSHA(ctx, d.p.Repository, target)
+	sha, err := d.source.BranchSHA(ctx, d.p.Repository, target)
 	return err == nil && sha == t.BaselineSHA
 }
 
 func (d dispatcher) tree(issue int64) workspace.Tree {
+	if d.lab != nil {
+		return workspace.ManagedGitLabTree(d.cfg.Workspace.Root, d.p.ID, issue, d.p.RepositoryID, d.p.Host, d.p.Repository)
+	}
 	return workspace.ManagedTree(d.cfg.Workspace.Root, d.p.ID, issue, d.p.RepositoryID, d.p.Host, d.p.Repository)
 }
 
-// Replayed polls may observe late GitHub evidence. Never call the agent or
+// Replayed polls may observe late platform evidence. Never call the agent or
 // change Git state here, even if the previous run has no visible PR.
-func (d dispatcher) recheck(ctx context.Context, i github.Issue, t store.Task) (Result, error) {
-	if t.PullRequest != 0 || t.Phase != "Blocked" || t.Paused || t.Cancelled || t.Turns == 0 || t.CoderID != d.p.Coder.BotID ||
+func (d dispatcher) recheck(ctx context.Context, i platform.Issue, t store.Task) (Result, error) {
+	if t.PullRequest != 0 || t.Phase != "Blocked" || t.Paused || t.Cancelled || t.Turns == 0 || t.CoderID != d.p.CoderID ||
 		(t.Reason != "ambiguous" && t.Reason != "uncertain") {
 		return result(t), nil
 	}
@@ -206,7 +233,7 @@ func (d dispatcher) recheck(ctx context.Context, i github.Issue, t store.Task) (
 }
 
 // Any missing or conflicting fact leaves the original block in place.
-func (d dispatcher) lateEvidence(ctx context.Context, i github.Issue, t store.Task) *github.PullRequest {
+func (d dispatcher) lateEvidence(ctx context.Context, i platform.Issue, t store.Task) *platform.PullRequest {
 	tree := d.tree(i.Number)
 	path, err := tree.CodingPath(ctx, t.BaselineSHA)
 	if err != nil || path != t.Workspace || !d.current(ctx, i, t) {
@@ -217,7 +244,7 @@ func (d dispatcher) lateEvidence(ctx context.Context, i github.Issue, t store.Ta
 		rev.Branch != t.Branch || rev.SHA != t.HeadSHA {
 		return nil
 	}
-	pr, err := d.github.DiscoverPullRequest(ctx, d.p.Repository, t.Issue, t.Target, rev.Branch, rev.SHA)
+	pr, err := d.source.DiscoverPullRequest(ctx, d.p.Repository, t.Issue, t.Target, rev.Branch, rev.SHA)
 	if err != nil || pr == nil || pr.HeadSHA != rev.SHA || pr.Branch != rev.Branch || pr.Target != t.Target {
 		return nil
 	}
