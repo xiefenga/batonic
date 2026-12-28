@@ -146,6 +146,11 @@ func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, pat
 		rev = workspace.Revision{SHA: t.BaselineSHA}
 		prepared, err := tree.FetchBaseline(ctx, rev.SHA, func(dir, ref string) error {
 			if err := fetch(dir, ref); err != nil {
+				// CommandContext waits for the direct process only. A killed
+				// helper can leave Git or a transport writing to the bare repo.
+				if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return errors.Join(errBaselineFetch, agent.ErrTerminationUnconfirmed)
+				}
 				return errors.Join(errBaselineFetch, err)
 			}
 			return nil

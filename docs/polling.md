@@ -143,6 +143,8 @@ batonic status --issue 42
 
 Look for `startup_fetch` (baseline fetch), `startup_launch` (launch or initialization) or `startup_session` (opening the session). The `startup_resume_launch` and `startup_resume_session` variants require the exact prior Reviewer session and options. Use only the matching command below. Replace the example arguments after the checkout with the entire `Startup retry` value from status. It binds the issue, role, run ID, task version and full SHA.
 
+If the baseline fetch times out or is cancelled, Batonic cannot verify that all child processes exited. It records `termination_unconfirmed` and disables startup retry. Check for surviving Git processes and preserve the managed repository for inspection.
+
 For initial coding, the SHA identifies the original target commit. The coding tree may still be absent before setup completes. An existing tree must be clean and detached at that commit, with no matching PR or MR.
 
 ```sh

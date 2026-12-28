@@ -1,0 +1,87 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"testing"
+	"time"
+
+	"github.com/xiefenga/batonic/internal/agent"
+	"github.com/xiefenga/batonic/internal/store"
+)
+
+// Model the managed fetch helper waiting for a child that inherits its pipes.
+// Killing the helper leaves the child able to write until the test closes stdin.
+func TestFetchHelper(t *testing.T) {
+	switch os.Args[len(os.Args)-1] {
+	case "fetch-helper":
+		child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestFetchHelper$", "--", "fetch-child")
+		child.Stdin, child.Stdout = os.Stdin, os.Stdout
+		if err := child.Run(); err != nil {
+			t.Fatal(err)
+		}
+	case "fetch-child":
+		if _, err := io.Copy(os.Stdout, os.Stdin); err != nil {
+			t.Fatal(err)
+		}
+		os.Exit(0)
+	}
+}
+
+func TestInterruptedFetchBlocksReplacement(t *testing.T) {
+	d, c := acceptanceFixture(t, "main")
+	input, send, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = send.Close(); _ = input.Close() }()
+	recv, output, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = output.Close(); _ = recv.Close() }()
+
+	starts := 0
+	d.cfg.Execution.Timeout = 3 * time.Second
+	d.start = func(ctx context.Context, task store.Task) (coder, error) {
+		starts++
+		_, err := d.workspaceEnv(ctx, task, "implement", task.Workspace, nil, func(string, string) error {
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFetchHelper$", "--", "fetch-helper")
+			cmd.Env = []string{}
+			cmd.Stdin, cmd.Stdout = input, output
+			return cmd.Run()
+		})
+		return nil, err
+	}
+	s := newScheduler(1)
+	out, err := s.pass(t.Context(), d, 42, Resume{})
+	_ = input.Close()
+	_ = output.Close()
+	if err != nil || len(out) != 1 {
+		t.Fatal(out, err)
+	}
+	if out[0].Reason != terminationUnconfirmed {
+		t.Fatal(out)
+	}
+	retry := failedStartup(t, d.home, terminationUnconfirmed)
+	if _, err := s.pass(t.Context(), d, 42, retry); !errors.Is(err, agent.ErrTerminationUnconfirmed) {
+		t.Fatal(err)
+	}
+	d.db = c.observer
+	rejectStartup(t, d, retry)
+	if starts != 1 {
+		t.Fatal("replacement launched")
+	}
+	// Probe after both refusals. A reply proves its child survived.
+	if _, err = send.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	_ = send.Close()
+	reply, err := io.ReadAll(recv)
+	if err != nil || string(reply) != "x" {
+		t.Fatal("expected a surviving fetch child", err)
+	}
+}
