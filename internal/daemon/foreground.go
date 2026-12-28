@@ -21,11 +21,7 @@ type Target struct {
 
 // Serve polls a snapshot of enabled projects until cancellation. The caller
 // holds the user lock and supplies the same local checks as explicit polling.
-func Serve(ctx context.Context, db *store.Store, home string, log *slog.Logger, prepare func(context.Context, *store.Store, string, string) (Target, error)) error {
-	cfg, err := config.Load(home, 0)
-	if err != nil {
-		return err
-	}
+func Serve(ctx context.Context, db *store.Store, home string, cfg config.Settings, log *slog.Logger, prepare func(context.Context, *store.Store, string, string) (Target, error)) error {
 	paths, err := db.Enabled(ctx)
 	if err != nil {
 		return err
@@ -33,6 +29,8 @@ func Serve(ctx context.Context, db *store.Store, home string, log *slog.Logger, 
 	if len(paths) == 0 {
 		return errors.New("no enabled projects")
 	}
+	log.Info("daemon.started")
+	defer log.Info("daemon.stopped")
 	newScheduler(cfg.Scheduler.Global).runProjects(ctx, paths, cfg.Scheduler.Poll, log, func(ctx context.Context, id int64, path string) (dispatcher, error) {
 		target, err := prepare(ctx, db, home, path)
 		if err != nil {
@@ -73,6 +71,7 @@ func (s *scheduler) pollProject(ctx context.Context, id int64, path string, inte
 	delay := interval
 	failures := 0
 	for ctx.Err() == nil {
+		log.Debug("daemon.poll_started", "project_id", uint64(id))
 		d, err := load(ctx, id, path)
 		if ctx.Err() != nil {
 			return

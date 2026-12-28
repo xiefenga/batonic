@@ -21,13 +21,13 @@ These choices guide the [M0 work](roadmap.md). The CLI uses Cobra. Batonic is li
 | Area | Decision and rationale |
 |---|---|
 | Commands | Cobra provides nested commands and shared flags. Keep parsing and output in `internal/cli`. Use explicit Go structs for configuration so allowed overrides remain visible. Defer parser selection to M2 and omit Viper. |
-| Diagnostics | Use standard `log/slog` with DEBUG, INFO (default), WARN and ERROR. Keep results on stdout and human-readable diagnostics on stderr. The daemon will write JSON Lines under `~/.batonic/logs/`. In M6, implement rotation with initial limits of 20 MiB per file, five backups and seven days. |
+| Diagnostics | Use standard `log/slog` with DEBUG, INFO (default), WARN and ERROR. Keep results on stdout and human-readable diagnostics on stderr. The daemon writes [private JSON Lines](polling.md#daemon-diagnostics) under the configured home’s `logs/` directory. The limits are 20 MiB per file, five backups and seven days by default. |
 | Data boundaries | Log event names and identifiers such as project, task and run IDs. Exclude credentials, raw URLs with credentials, environments, prompts, agent responses, ACP payloads, subprocess output and issue, review or CI bodies, even at DEBUG. Keep task history in SQLite. |
 | Licensing | [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) supports commercial integration and includes an explicit patent grant. |
 | Build and test | Use native Go commands and `testing`. Avoid extra task runners and test frameworks. Introduce GoReleaser in M8. |
 | Maintenance | Use Dependabot for Go modules and GitHub Actions. Pin actions to full commit SHAs. |
 
-The foreground CLI defaults to INFO. Callers can enable DEBUG when constructing the handler. Events are `cli.execute` (DEBUG), `cli.invalid_arguments` and `cli.output_failed` (ERROR). The foreground daemon reports `daemon.poll_failed` (ERROR), `daemon.task_blocked` and `daemon.gitlab_http` (WARN) with the project ID. Allowed fields are time, level, fixed event names, a fixed usage hint and unsigned integer IDs (`project_id`, `task_id`, `run_id`). The CLI omits raw arguments and error text and writes no log files.
+The foreground CLI defaults to INFO. Callers can enable DEBUG when constructing the handler. Events are `cli.execute` (DEBUG), `cli.invalid_arguments` and `cli.output_failed` (ERROR). The foreground daemon reports `daemon.poll_failed` (ERROR), `daemon.task_blocked` and `daemon.gitlab_http` (WARN) with the project ID. Allowed fields are time, level, fixed event names, a fixed usage hint and unsigned integer IDs (`project_id`, `task_id`, `run_id`). The daemon also reports start and stop (INFO), poll start (DEBUG), startup failure (ERROR) and file logging failure (ERROR, stderr only). All commands omit raw arguments and error text. Only the daemon writes log files.
 
 ### M0 checks
 

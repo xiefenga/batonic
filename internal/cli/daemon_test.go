@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -63,9 +64,13 @@ func TestDaemonCommands(t *testing.T) {
 	}
 	run(false, "daemon")
 	run(true, "project", "enable", dir)
+	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte("logging:\n  level: debug\n  retention: 2d\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout strings.Builder
 	notice := make(failureNotice, 1)
 	done := make(chan error, 1)
-	go func() { done <- Execute(ctx, []string{"daemon"}, "test", io.Discard, notice) }()
+	go func() { done <- Execute(ctx, []string{"daemon"}, "test", &stdout, notice) }()
 	defer func() {
 		cancel()
 		select {
@@ -75,6 +80,22 @@ func TestDaemonCommands(t *testing.T) {
 			}
 		case <-time.After(10 * time.Second):
 			t.Fatal("shutdown stalled")
+		}
+		files := segments(t, home)
+		if len(files) != 2 || stdout.Len() != 0 {
+			t.Fatalf("unexpected files or stdout: %v %q", files, stdout.String())
+		}
+		if b, err := os.ReadFile(files[0]); err != nil || !strings.Contains(string(b), "daemon.start_failed") {
+			t.Error("missing startup failure", err)
+		}
+		b, err := os.ReadFile(files[1])
+		if err != nil || strings.Contains(string(b), root) {
+			t.Fatal("unsafe or missing daemon log", err)
+		}
+		for _, event := range []string{"daemon.started", "daemon.poll_started", "daemon.poll_failed", "daemon.stopped"} {
+			if !strings.Contains(string(b), event) {
+				t.Errorf("missing %s", event)
+			}
 		}
 		run(true, "project", "disable", dir)
 		run(false, "daemon")
@@ -107,7 +128,7 @@ func TestDaemonCommands(t *testing.T) {
 }
 
 // TestPollingContender runs in a separate process while the parent daemon
-// holds the account lock. Require rejection before any checkout validation.
+// holds the isolated lock. Require rejection before any checkout validation.
 func TestPollingContender(t *testing.T) {
 	if flag.Arg(0) != "polling-contender" {
 		return
@@ -120,3 +141,21 @@ func TestPollingContender(t *testing.T) {
 		t.Fatalf("expected lock contention, got %v (%s)", err, diag.String())
 	}
 }
+
+// All CLI tests use a temporary namespace, including the contender process.
+// Atomic directory creation models exclusion without touching a running daemon.
+func TestMain(m *testing.M) {
+	acquirePollingLock = func() (io.Closer, error) {
+		home := os.Getenv("BATONIC_HOME")
+		if home == "" {
+			return nil, os.ErrInvalid
+		}
+		lock := testLock(filepath.Join(home, "test-poll.lock"))
+		return lock, os.Mkdir(string(lock), 0700)
+	}
+	m.Run()
+}
+
+type testLock string
+
+func (l testLock) Close() error { return os.Remove(string(l)) }

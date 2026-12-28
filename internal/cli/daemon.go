@@ -3,6 +3,8 @@ package cli
 import (
 	"fmt"
 	"log/slog"
+	"strconv"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/xiefenga/batonic/internal/config"
@@ -10,8 +12,11 @@ import (
 	"github.com/xiefenga/batonic/internal/store"
 )
 
+// Tests substitute a private cross-process lock before running commands.
+var acquirePollingLock = daemon.Acquire
+
 func withPollingStore(cmd *cobra.Command, run func(*store.Store, string) error) error {
-	f, err := daemon.Acquire()
+	f, err := acquirePollingLock()
 	if err != nil {
 		return registrationFailure("Stop the foreground daemon or poll first, and check account lock permissions.")
 	}
@@ -36,7 +41,19 @@ func daemonCommand() *cobra.Command {
 			if _, err := fmt.Fprintln(cmd.ErrOrStderr(), "Check target protections separately. Human-only merging is unverified. GitLab HTTP exposes tokens and code in cleartext."); err != nil {
 				return err
 			}
-			if err := daemon.Serve(ctx, db, home, diagnostics(cmd.ErrOrStderr(), slog.LevelInfo), preparePoll); err != nil && ctx.Err() == nil {
+			cfg, err := config.Load(home, 0)
+			if err != nil {
+				return registrationFailure("Check global settings in config.yaml.")
+			}
+			var level slog.Level
+			if err := level.UnmarshalText([]byte(cfg.Logging.Level)); err != nil {
+				return registrationFailure("Check logging.level in config.yaml.")
+			}
+			days, _ := strconv.Atoi(strings.TrimSuffix(cfg.Logging.Retention, "d")) // validated by config.Load
+			log, closeLog := daemonDiagnostics(home, cmd.ErrOrStderr(), level, days)
+			defer closeLog()
+			if err := daemon.Serve(ctx, db, home, cfg, log, preparePoll); err != nil && ctx.Err() == nil {
+				log.Error("daemon.start_failed")
 				return registrationFailure("Check global settings and registrations. Enable at least one trusted project with 'batonic project enable <path>'.")
 			}
 			return nil

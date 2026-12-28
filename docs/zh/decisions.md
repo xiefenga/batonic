@@ -21,13 +21,13 @@
 | 领域 | 方案与理由 |
 |---|---|
 | 命令行 | Cobra 支持多级命令与共享参数。参数解析和输出放在 `internal/cli`。用显式 Go 结构体定义配置，便于检查允许覆盖的字段。M2 再选解析库，不引入 Viper。 |
-| 运行诊断 | 使用标准库 `log/slog`，支持 DEBUG、INFO（默认）、WARN、ERROR。正常结果写入 stdout，前台诊断以可读文本写入 stderr。Daemon 将 JSON Lines 写入 `~/.batonic/logs/`。M6 实现轮转，初始限制为单文件 20 MiB、最多五份备份、保留七天。 |
+| 运行诊断 | 使用标准库 `log/slog`，支持 DEBUG、INFO（默认）、WARN、ERROR。正常结果写入 stdout，前台诊断以可读文本写入 stderr。Daemon 将[私有 JSON Lines 日志](polling.md#daemon-诊断)写入配置的主目录下的 `logs/`。单文件限制为 20 MiB，最多五份备份，默认保留七天。 |
 | 数据边界 | 记录事件名及项目、任务、运行 ID 等标识。即使在 DEBUG 下也不记录凭据、带凭据的 URL、环境变量、Prompt、Agent 回复、ACP 原始消息、子进程原始输出及 Issue、审查或 CI 正文。任务历史保存在 SQLite。 |
 | 许可证 | [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) 支持商业集成，包含明确的专利授权。 |
 | 构建与测试 | 使用 Go 原生命令和 `testing`，暂不增加任务运行器或测试框架。M8 引入 GoReleaser。 |
 | 依赖维护 | 使用 Dependabot 更新 Go Modules 和 GitHub Actions。将 Action 固定到完整提交 SHA。 |
 
-前台 CLI 默认使用 INFO。调用方可在构造日志处理器时显式启用 DEBUG。当前事件为 `cli.execute`（DEBUG）、`cli.invalid_arguments` 和 `cli.output_failed`（ERROR）。前台 Daemon 报告带项目 ID 的 `daemon.poll_failed`（ERROR）、`daemon.task_blocked` 和 `daemon.gitlab_http`（WARN）。仅允许时间、级别、固定事件名、固定用法提示及无符号整数 `project_id`、`task_id`、`run_id`。CLI 不记录原始参数或错误正文，也不写日志文件。
+前台 CLI 默认使用 INFO。调用方可在构造日志处理器时显式启用 DEBUG。当前事件为 `cli.execute`（DEBUG）、`cli.invalid_arguments` 和 `cli.output_failed`（ERROR）。前台 Daemon 报告带项目 ID 的 `daemon.poll_failed`（ERROR）、`daemon.task_blocked` 和 `daemon.gitlab_http`（WARN）。仅允许时间、级别、固定事件名、固定用法提示及无符号整数 `project_id`、`task_id`、`run_id`。Daemon 还报告启动和停止（INFO）、轮询开始（DEBUG）、启动失败（ERROR）和文件日志故障（ERROR，仅标准错误）。所有命令均不记录原始参数或错误正文。仅 Daemon 写日志文件。
 
 ### M0 自动化检查
 
