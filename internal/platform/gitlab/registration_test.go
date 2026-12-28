@@ -34,10 +34,14 @@ func TestVerifyProject(t *testing.T) {
 		{`"can_push":false`, `"can_push":true`, true},
 		{`"protected":true`, `"protected":false`, true},
 		{"redirect", "", false},
-		{"proxy", "", false}, {"strict", "", false},
+		{"cleartext", "", false}, {"proxy", "", false}, {"strict", "", false},
 	} {
 		t.Run(tc.field, func(t *testing.T) {
-			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			newServer := httptest.NewTLSServer
+			if tc.field == "cleartext" {
+				newServer = httptest.NewServer
+			}
+			server := newServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				role, ok := strings.CutPrefix(r.Header.Get("Private-Token"), "secret-")
 				if !ok || r.Method != "GET" {
 					t.Error("missing authentication or unexpected write")
@@ -58,6 +62,9 @@ func TestVerifyProject(t *testing.T) {
 						t.Error("unescaped project")
 					}
 					body = `{"id":41,"path_with_namespace":"team/sub/demo","http_url_to_repo":"https://` + r.Host + `/team/sub/demo.git","default_branch":"main","permissions":{"project_access":{"access_level":30}}}`
+					if tc.field == "cleartext" {
+						body = strings.ReplaceAll(body, "https://", "http://")
+					}
 					if tc.field == "proxy" || tc.field == "strict" {
 						body = strings.ReplaceAll(body, "https://"+r.Host, advertised.URL)
 					}
@@ -85,16 +92,16 @@ func TestVerifyProject(t *testing.T) {
 				_, _ = fmt.Fprint(w, body)
 			}))
 			defer server.Close()
-			p := Project{Host: server.URL, Repository: "team/sub/demo", Owner: "alex", AllowAdvertisedOriginMismatch: tc.field == "proxy" || tc.field == "redirect"}
+			p := Project{Host: server.URL, AllowHTTP: tc.field == "cleartext", Repository: "team/sub/demo", Owner: "alex", AllowAdvertisedOriginMismatch: tc.field == "proxy" || tc.field == "redirect"}
 			for _, role := range []string{"Coder", "Reviewer"} {
 				b, warnings, err := p.verify(t.Context(), server.Client(), role, "secret-"+role)
-				if tc.field != "" && tc.field != "proxy" && !tc.warn {
+				if tc.field != "" && tc.field != "proxy" && tc.field != "cleartext" && !tc.warn {
 					if err == nil || strings.Contains(err.Error(), "secret") {
 						t.Fatal("invalid response accepted or leaked")
 					}
 				} else if err != nil || b.OwnerID != 1 || b.ProjectID != 41 || b.Bot.Name != "alex Batonic "+role || (len(warnings) > 0) != tc.warn {
 					t.Fatalf("verification: %v %v %v", b, warnings, err)
-				} else if tc.field == "proxy" {
+				} else if tc.field == "proxy" || tc.field == "cleartext" {
 					testProxyStart(t, server.Client(), b, advertised.URL)
 				}
 			}
@@ -141,7 +148,7 @@ func testProxyStart(t *testing.T, client *http.Client, b Binding, advertised str
 	t.Helper()
 	keyring.MockInit()
 	defer keyring.MockRestore()
-	key := credential.GitLabToken{Host: b.Host, ProjectID: b.ProjectID, OwnerID: b.OwnerID, BotID: b.Bot.ID, Role: b.Role, Version: "test"}
+	key := credential.GitLabToken{Host: b.Host, AllowHTTP: b.AllowHTTP, ProjectID: b.ProjectID, OwnerID: b.OwnerID, BotID: b.Bot.ID, Role: b.Role, Version: "test"}
 	if err := key.Set("secret-" + b.Role); err != nil {
 		t.Fatal(err)
 	}
@@ -166,5 +173,30 @@ func testProxyStart(t *testing.T, client *http.Client, b Binding, advertised str
 	}
 	if start() == nil {
 		t.Fatal("started with a replaced project")
+	}
+}
+
+func TestTransportPolicy(t *testing.T) {
+	for _, host := range []string{"gitlab", "git.internal:8443", "192.168.1.5:8080", "127.0.0.1", "lab-1.example:65535"} {
+		for _, scheme := range []string{"http", "https"} {
+			p := Project{Host: scheme + "://" + host, AllowHTTP: scheme == "http", Repository: "team/demo", Owner: "alex"}
+			remote := p.Host + "/team/demo.git"
+			if p.RepositoryPath(remote) != p.Repository {
+				t.Errorf("rejected %s", remote)
+			}
+			p.AllowHTTP = !p.AllowHTTP
+			if p.RepositoryPath(remote) != "" {
+				t.Error("accepted incompatible transport")
+			}
+			b := Binding{Project: p, Role: "Coder", ProjectID: 1, OwnerID: 2, Bot: Bot{ID: 3}}
+			if _, err := NewReader(b, "synthetic"); err == nil {
+				t.Error("reader ignored transport policy")
+			}
+		}
+	}
+	for _, host := range []string{"github.com", "a:", "a:0", "a:00080", "a:65536", "a:+80", "a:80:80", "a#", "a?", "a/", "a%2fb", "@gitlab", "a@b", "a..b", "-a", "a-", "a.", "127.1", "0x7f.1", "0177.0.0.1", "256.1.1.1", "2130706433", "[::1]", "a\\b", "a\nb"} {
+		if (Project{Host: "http://" + host, AllowHTTP: true}).ValidOrigin() {
+			t.Errorf("ambiguous host %q", host)
+		}
 	}
 }

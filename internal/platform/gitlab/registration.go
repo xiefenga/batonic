@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -18,21 +19,66 @@ import (
 type Project struct {
 	Host, Repository, Owner       string
 	AllowAdvertisedOriginMismatch bool
+	AllowHTTP                     bool
 }
 
-// RepositoryPath accepts only credential-free HTTPS remotes on the explicit origin.
+// ValidOrigin requires a canonical origin. Reject legacy numeric addresses
+// that Git and Go could resolve differently (octal, hex or shortened IPv4).
+func (p Project) ValidOrigin() bool {
+	scheme := "https"
+	if p.AllowHTTP {
+		scheme = "http"
+	}
+	authority, ok := strings.CutPrefix(p.Host, scheme+"://")
+	host, port, explicit := strings.Cut(authority, ":")
+	if !ok || host == "github.com" || len(host) > 253 {
+		return false
+	}
+	if explicit {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 || strconv.FormatUint(n, 10) != port {
+			return false
+		}
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.Is4()
+	}
+	label := regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	numeric := regexp.MustCompile(`^([0-9]+|0x[0-9a-f]+)$`)
+	dns := false
+	for part := range strings.SplitSeq(host, ".") {
+		if !label.MatchString(part) {
+			return false
+		}
+		if !numeric.MatchString(part) {
+			dns = true
+		}
+	}
+	return dns
+}
+
+// RepositoryPath checks an HTTPS remote without any transport exceptions.
 func RepositoryPath(host, remote string) string {
-	u, err := url.Parse(host)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || host != "https://"+u.Host ||
-		!regexp.MustCompile(`^[a-z0-9.-]+(:[0-9]+)?$`).MatchString(u.Host) || u.Hostname() == "github.com" {
+	return (Project{Host: host}).RepositoryPath(remote)
+}
+
+// RepositoryPath accepts only credential-free remotes on the approved origin.
+func (p Project) RepositoryPath(remote string) string {
+	if !p.ValidOrigin() {
 		return ""
 	}
+	host := p.Host
 	path, ok := strings.CutPrefix(remote, host+"/")
 	path = strings.TrimSuffix(strings.TrimSuffix(path, "/"), ".git")
 	if !ok || !regexp.MustCompile(`^([a-zA-Z0-9_][a-zA-Z0-9_.-]*/)+[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`).MatchString(path) {
 		return ""
 	}
 	return path
+}
+
+// ValidRepository checks the stored project path and its transport policy.
+func (p Project) ValidRepository() bool {
+	return p.Repository != "" && p.RepositoryPath(p.Host+"/"+p.Repository+".git") == p.Repository
 }
 
 // matchesCloneURL treats the advertised address as metadata only. Compare
@@ -52,7 +98,7 @@ func (p Project) matchesCloneURL(raw string) bool {
 	}
 	if port := u.Port(); port != "" {
 		n, err := strconv.ParseUint(port, 10, 16)
-		return err == nil && n != 0
+		return err == nil && n != 0 && strconv.FormatUint(n, 10) == port
 	}
 	return true
 }
@@ -101,21 +147,28 @@ func failure(message string) error { return &VerificationError{message} }
 // Verify checks a role without performing remote writes. Errors never include
 // response bodies, request URLs or transport errors.
 func (p Project) Verify(ctx context.Context, role, token string) (Binding, []string, error) {
-	return p.verify(ctx, verificationClient(), role, token)
+	return p.verify(ctx, p.client(), role, token)
 }
 
-func verificationClient() *http.Client {
-	return &http.Client{Timeout: 15 * time.Second}
+func (p Project) client() *http.Client {
+	c := &http.Client{Timeout: 15 * time.Second, CheckRedirect: refuseRedirect}
+	// Never send cleartext credentials through an ambient HTTP proxy.
+	if p.AllowHTTP {
+		c.Transport = &http.Transport{DisableKeepAlives: true}
+	}
+	return c
 }
+
+func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 func (p Project) verify(ctx context.Context, client *http.Client, role, token string) (Binding, []string, error) {
-	if p.Repository == "" || RepositoryPath(p.Host, p.Host+"/"+p.Repository+".git") != p.Repository ||
+	if !p.ValidRepository() ||
 		!regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`).MatchString(p.Owner) ||
 		(role != "Coder" && role != "Reviewer") || token == "" || strings.ContainsAny(token, " \t\r\n\x00") {
-		return Binding{}, nil, failure("Check the GitLab HTTPS origin, project, username, role and token.")
+		return Binding{}, nil, failure("Check the GitLab origin and HTTP consent, project, username, role and token.")
 	}
 	c := *client
-	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	c.CheckRedirect = refuseRedirect
 	get := func(path string, out any) bool {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.Host+"/api/v4/"+path, nil)
 		if err != nil {
@@ -137,7 +190,7 @@ func (p Project) verify(ctx context.Context, client *http.Client, role, token st
 	endpoint := "projects/" + url.PathEscape(p.Repository)
 	if !get(endpoint, &project) || project.ID <= 0 || project.Path != p.Repository || !p.matchesCloneURL(project.URL) ||
 		project.Branch == "" || project.Archived || project.MR == "disabled" {
-		return Binding{}, nil, failure("Check the " + role + " project's HTTPS remote, default branch and merge request settings.")
+		return Binding{}, nil, failure("Check the " + role + " project's remote, default branch and merge request settings.")
 	}
 	const developer = 30
 	if project.Permissions.Project.Access != developer {

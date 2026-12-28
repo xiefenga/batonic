@@ -32,7 +32,7 @@ func TestGitLabMigrationPreservesGitHub(t *testing.T) {
 func TestGitLabV4DefaultsToStrict(t *testing.T) {
 	ctx, home, path := t.Context(), t.TempDir(), t.TempDir()
 	s := openStore(t, home)
-	if _, err := s.db.ExecContext(ctx, `ALTER TABLE gitlab_bots DROP COLUMN allow_advertised_origin_mismatch;
+	if _, err := s.db.ExecContext(ctx, `ALTER TABLE gitlab_bots DROP COLUMN allow_http; ALTER TABLE gitlab_bots DROP COLUMN allow_advertised_origin_mismatch;
  PRAGMA user_version=4;
  INSERT INTO projects VALUES(1,?,'https://gitlab.example','team/sub/demo',41,1,'alex','Alex','alex@example.org');
  INSERT INTO gitlab_bots VALUES(1,2,'project_41_bot_a','a@example.org',3,'project_41_bot_b','b@example.org','original');`, path); err != nil {
@@ -43,7 +43,7 @@ func TestGitLabV4DefaultsToStrict(t *testing.T) {
 	}
 	s = openStore(t, home)
 	p, err := s.FindGitLab(ctx, path)
-	if err != nil || p.AllowAdvertisedOriginMismatch || p.Version != "original" || p.ProjectID != 41 {
+	if err != nil || p.AllowHTTP || p.AllowAdvertisedOriginMismatch || p.Version != "original" || p.ProjectID != 41 {
 		t.Fatalf("unexpected migration: %+v %v", p, err)
 	}
 	p.AllowAdvertisedOriginMismatch = true

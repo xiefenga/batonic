@@ -38,7 +38,7 @@ Repeat the command for the same path to verify the existing registration. A chan
 
 GitLab registration and local credential rotation are available. Polling and agent dispatch remain GitHub-only.
 
-1. Configure the human author's Git name and email in a trusted checkout. Use one credential-free HTTPS remote with matching fetch and push URLs. Nested groups are supported. Supply the trusted origin explicitly, without a trailing slash.
+1. Configure the human author's Git name and email in a trusted checkout. Use one credential-free remote (HTTPS by default) with matching fetch and push URLs. Nested groups are supported. Supply the trusted origin explicitly, without a trailing slash.
 2. Create two [project access tokens](https://docs.gitlab.com/user/project/settings/project_access_tokens/) with the Developer role. For username `alex`, name them `alex Batonic Coder` with `api` and `write_repository`, and `alex Batonic Reviewer` with `api` and `read_repository`. Omit `write_repository` from Reviewer.
 3. Unlock the system credential store. Pipe the two tokens from a secret manager to the following command, one per line, Coder first. Keep tokens out of command arguments, configuration files and remote URLs.
 
@@ -62,11 +62,24 @@ Only the scheme, host or port of the advertised URL may differ. Batonic never co
 
 Batonic saves the policy per project across restarts, token rotation and role startup. You can omit the flag during rotation. Existing registrations remain strict and rotation cannot relax the policy. Project configuration cannot enable it.
 
-### Planned self-managed options
+### Internal hosts and HTTP consent
 
-These examples are not yet available. HTTP exposes tokens and code in cleartext. Private CA files apply only to HTTPS.
+Use a lowercase DNS name (including a single label) or dotted decimal IPv4 address. An optional port from 1 to 65535 must have no leading zeros, as in `https://gitlab:8443`. Fetch and push must match the exact scheme, host, explicit port and full project path.
+
+**HTTP exposes tokens and code in cleartext and cannot authenticate the server.** Use the command below only if you accept that risk for this project. Pipe the tokens as above. Batonic warns before transmitting either token. Private addresses, repository settings, advertised clone URLs and redirects cannot authorize HTTP.
 
 ```sh
 batonic project register-gitlab ./lab --owner alex --host http://192.0.2.10:8080 --allow-http
+```
+
+Consent survives restarts and applies only to the registered project and origin. Repeat `--allow-http` when rotating HTTP credentials. Rotation cannot change the origin. HTTPS rejects this flag. The proxy option controls advertised URL checks independently.
+
+At role startup, Git matches credentials by origin and path. Each role’s glab uses a private loopback endpoint that sends the project token only to the registered origin. REST, Git and glab reject redirects. These behaviors have been tested only with local fixtures and synthetic tokens.
+
+### Planned self-managed options
+
+The following IPv6 and private CA example is not yet available. Private CA files apply only to HTTPS.
+
+```sh
 batonic project register-gitlab ./corp --owner alex --host 'https://[2001:db8::1]:8443' --ca-file /etc/company/gitlab.pem
 ```

@@ -11,13 +11,18 @@ import (
 // GitLabToken identifies one version of a project bot credential.
 type GitLabToken struct {
 	Host                      string
+	AllowHTTP                 bool
 	ProjectID, OwnerID, BotID int64
 	Role, Version             string
 }
 
 // Reference returns a non-secret system credential account.
 func (k GitLabToken) Reference() string {
-	if !strings.HasPrefix(k.Host, "https://") || k.ProjectID <= 0 || k.OwnerID <= 0 || k.BotID <= 0 || k.Version == "" || strings.ContainsAny(k.Version, "/\r\n") || (k.Role != "Coder" && k.Role != "Reviewer") {
+	scheme := "https://"
+	if k.AllowHTTP {
+		scheme = "http://"
+	}
+	if !strings.HasPrefix(k.Host, scheme) || k.ProjectID <= 0 || k.OwnerID <= 0 || k.BotID <= 0 || k.Version == "" || strings.ContainsAny(k.Version, "/\r\n") || (k.Role != "Coder" && k.Role != "Reviewer") {
 		return ""
 	}
 	return fmt.Sprintf("gitlab/%s/%d/%d/%s/%d/%s", k.Host, k.ProjectID, k.OwnerID, k.Role, k.BotID, k.Version)

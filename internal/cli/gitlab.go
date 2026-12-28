@@ -18,16 +18,20 @@ import (
 
 func gitLabCommand() *cobra.Command {
 	var host, owner string
-	var allowMismatch bool
+	var allowMismatch, allowHTTP bool
 	cmd := &cobra.Command{
-		Use:   "register-gitlab <path> --host <https-origin> --owner <username>",
+		Use:   "register-gitlab <path> --host <origin> --owner <username>",
 		Short: "Register or rotate GitLab project tokens from stdin (Coder then Reviewer, one per line)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) != 1 || owner == "" || host == "" {
 				return registrationFailure("Specify a checkout, --host https://gitlab.example.com and --owner username.")
 			}
+			project := gitlab.Project{Host: host, Owner: owner, AllowHTTP: allowHTTP, AllowAdvertisedOriginMismatch: allowMismatch}
+			if !project.ValidOrigin() {
+				return registrationFailure("Use an HTTPS origin or explicitly specify --allow-http only with an HTTP origin. Use a DNS name or IPv4 and optional port.")
+			}
 			ctx := cmd.Context()
-			checkout, err := inspectRemote(ctx, args[0], func(remote string) string { return gitlab.RepositoryPath(host, remote) }, "GitLab")
+			checkout, err := inspectRemote(ctx, args[0], project.RepositoryPath, "GitLab")
 			if err != nil {
 				return err
 			}
@@ -40,7 +44,7 @@ func gitLabCommand() *cobra.Command {
 				return registrationFailure("Check access to batonic.db.")
 			}
 			defer func() { _ = db.Close() }()
-			project := gitlab.Project{Host: host, Repository: checkout.repository, Owner: owner, AllowAdvertisedOriginMismatch: allowMismatch}
+			project.Repository = checkout.repository
 			id, err := registerGitLab(ctx, db, checkout, project, cmd.InOrStdin(), cmd.ErrOrStderr(), gitlab.Project.Verify)
 			if err != nil {
 				return err
@@ -49,8 +53,9 @@ func gitLabCommand() *cobra.Command {
 			return err
 		},
 	}
-	cmd.Flags().BoolVar(&allowMismatch, "allow-advertised-origin-mismatch", false, "Allow only the advertised clone origin to differ behind a reverse proxy (HTTPS still required for access)")
-	cmd.Flags().StringVar(&host, "host", "", "Trusted GitLab HTTPS origin")
+	cmd.Flags().BoolVar(&allowHTTP, "allow-http", false, "Accept cleartext HTTP exposure of tokens and code for this project")
+	cmd.Flags().BoolVar(&allowMismatch, "allow-advertised-origin-mismatch", false, "Allow only the advertised clone origin to differ behind a reverse proxy")
+	cmd.Flags().StringVar(&host, "host", "", "Trusted GitLab origin (HTTPS by default)")
 	cmd.Flags().StringVar(&owner, "owner", "", "Personal GitLab username")
 	cmd.SetFlagErrorFunc(func(*cobra.Command, error) error {
 		return registrationFailure("Check 'batonic project register-gitlab --help'.")
@@ -72,6 +77,14 @@ func registerGitLab(ctx context.Context, db *store.Store, c checkout, project gi
 	}
 	if old.ID != 0 && (old.Project != project || old.AuthorName != c.name || old.AuthorEmail != c.email) {
 		return 0, changed
+	}
+	if !project.ValidOrigin() {
+		return 0, registrationFailure("Check the GitLab origin and --allow-http.")
+	}
+	if project.AllowHTTP {
+		if _, err := fmt.Fprintf(guide, "Warning: HTTP to %s exposes tokens and code in cleartext and cannot authenticate the server. Use HTTPS whenever possible.\n", project.Host); err != nil {
+			return 0, registrationFailure("Cannot report GitLab HTTP exposure warning.")
+		}
 	}
 	if f, ok := in.(*os.File); ok {
 		if stat, e := f.Stat(); e != nil || stat.Mode()&os.ModeCharDevice != 0 {

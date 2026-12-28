@@ -63,7 +63,7 @@ func inspectRemote(ctx context.Context, path string, parse func(string) string, 
 	fetch := parse(git("remote", "get-url", "--all", remote))
 	push := parse(git("remote", "get-url", "--push", "--all", remote))
 	if provider == "GitLab" && (fetch == "" || fetch != push) {
-		return checkout{}, registrationFailure("Use matching credential-free GitLab HTTPS fetch and push URLs on the specified host.")
+		return checkout{}, registrationFailure("Use matching credential-free GitLab fetch and push URLs with the specified scheme, host and port.")
 	}
 	if fetch == "" || !strings.EqualFold(fetch, push) {
 		return checkout{}, registrationFailure("Use one matching GitHub.com fetch and push repository over HTTPS or SSH, without credentials.")
