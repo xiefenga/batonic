@@ -1,0 +1,336 @@
+package gitlab
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+)
+
+// ReviewSession belongs to a single serialized Reviewer run. Discard it on
+// restart, cancellation, or a change of revision or round.
+type ReviewSession struct {
+	reader    *Reader
+	pull      PullRequest
+	round     ReviewRound
+	reviewer  int64
+	token     string
+	requests  bool
+	proof     ApprovalProof
+	mrID      int64
+	attempted bool
+}
+
+var errReview = errors.New("cannot verify GitLab review evidence for this MR revision")
+
+func (r *Reader) openRevision(ctx context.Context, p PullRequest) (int64, error) {
+	m, err := r.pull(ctx, p)
+	if err != nil {
+		return 0, err
+	}
+	if m.State != "opened" {
+		return 0, ErrPullRequestUncertain
+	}
+	return m.ID, nil
+}
+
+type approver struct{ User account }
+
+func (s *ReviewSession) approvals(ctx context.Context) ([]int64, error) {
+	rows, err := collectPages(ctx, s.reader, fmt.Sprintf("merge_requests/%d/approvals", s.pull.Number), func(a *[]approver) any {
+		return &struct {
+			ApprovedBy *[]approver `json:"approved_by"`
+		}{a}
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read GitLab approvals: %w", err)
+	}
+	var ids []int64
+	for _, row := range rows {
+		if row.User.ID <= 0 || slices.Contains(ids, row.User.ID) {
+			return nil, errReview
+		}
+		ids = append(ids, row.User.ID)
+	}
+	slices.Sort(ids)
+	return ids, nil
+}
+
+// PrepareReview verifies the registered Reviewer, withdraws its retained
+// approval if necessary and checks absence before allowing a fresh review.
+// Set requests only for deployments supporting per-user change requests.
+func (r *Reader) PrepareReview(ctx context.Context, p PullRequest, round ReviewRound, b Binding, token string, requests bool) (*ReviewSession, error) {
+	if b.Project != r.binding.Project || b.ProjectID != r.binding.ProjectID || b.OwnerID != r.binding.OwnerID ||
+		b.Role != "Reviewer" || b.Bot.ID <= 0 || b.Bot.ID == b.OwnerID || b.Bot.ID == r.binding.Bot.ID ||
+		round.Number <= 0 || round.HeadSHA != p.HeadSHA || token == "" || strings.ContainsAny(token, " \r\n\t\x00") {
+		return nil, errReview
+	}
+	s := &ReviewSession{reader: r, pull: p, round: round, reviewer: b.Bot.ID, token: token, requests: requests}
+	var user account
+	if _, err := r.request(ctx, http.MethodGet, b.Host+"/api/v4/user", token, &user); err != nil {
+		return nil, err
+	}
+	if user.ID != b.Bot.ID || user.State != "active" {
+		return nil, errReview
+	}
+	id, err := r.openRevision(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	s.mrID = id
+	ids, err := s.approvals(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if slices.Contains(ids, s.reviewer) {
+		if err := s.write(ctx, "unapprove"); err != nil {
+			return nil, err
+		}
+		ids, err = s.approvals(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if slices.Contains(ids, s.reviewer) {
+			return nil, errors.New("GitLab Reviewer approval still present after withdrawal")
+		}
+	}
+	if current, err := r.openRevision(ctx, p); err != nil || current != s.mrID {
+		return nil, ErrPullRequestUncertain
+	}
+	return s, nil
+}
+
+func (s *ReviewSession) write(ctx context.Context, action string) error {
+	if current, err := s.reader.openRevision(ctx, s.pull); err != nil || current != s.mrID {
+		return ErrPullRequestUncertain
+	}
+	url := fmt.Sprintf("%s/api/v4/projects/%d/merge_requests/%d/%s", s.reader.binding.Host, s.reader.binding.ProjectID, s.pull.Number, action)
+	var result struct{ ID int64 }
+	if _, err := s.reader.request(ctx, http.MethodPost, url, s.token, &result); err != nil || result.ID != s.mrID {
+		return errors.New("verify GitLab approval write outcome before continuing")
+	}
+	return nil
+}
+
+// Approve submits an explicit Reviewer decision. Never call this merely
+// because a turn ended. A successful SHA-guarded write and a separate active
+// approval read are both required. Never retry ambiguous writes automatically.
+func (s *ReviewSession) Approve(ctx context.Context) error {
+	if s.attempted {
+		return errReview
+	}
+	ids, err := s.approvals(ctx)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(ids, s.reviewer) {
+		return errReview
+	}
+	s.attempted = true
+	if err := s.write(ctx, "approve?sha="+s.round.HeadSHA); err != nil {
+		return err
+	}
+	s.proof = ApprovalProof{s.reviewer, s.round}
+	return nil
+}
+
+type discussion struct {
+	ID    string
+	Notes []struct {
+		ID                           int64
+		Author                       account
+		Resolvable, Resolved, System *bool
+		Position                     *struct {
+			Head string `json:"head_sha"`
+		}
+		Suggestions []struct{ ID int64 }
+		Body        string
+	}
+}
+
+// discussionLabel accepts emphasis around the label, colon or entire
+// finding. Unpaired markers on a recognized label leave intent ambiguous.
+func discussionLabel(line string) (label, detail string, balanced bool) {
+	if strings.HasPrefix(line, "- ") || strings.HasPrefix(line, "* ") || strings.HasPrefix(line, "+ ") {
+		line = strings.TrimSpace(line[2:])
+	}
+	raw, detail, ok := strings.Cut(line, ":")
+	if !ok {
+		return "", "", true
+	}
+	plain := strings.TrimLeft(raw, "*_")
+	marker := raw[:len(raw)-len(plain)]
+	label = strings.TrimRight(plain, "*_")
+	switch {
+	case plain == label+marker:
+		return label, detail, true
+	case plain == label && strings.HasPrefix(detail, marker):
+		return label, strings.TrimPrefix(detail, marker), true
+	case plain == label && strings.HasSuffix(detail, marker):
+		return label, strings.TrimSuffix(detail, marker), true
+	default:
+		return label, detail, false
+	}
+}
+
+// GitLab resolvability describes thread state, not review intent. Only
+// explicit labels in Reviewer prose establish a required fix. Never treat
+// replacement code inside a suggestion as review instructions.
+func blockingFinding(body string, hasSuggestions bool) (bool, error) {
+	ambiguous := errors.New("cannot verify GitLab discussion intent: label the finding as blocking or optional")
+	if strings.TrimSpace(body) == "" {
+		return false, ambiguous
+	}
+	var prose, blocking, optional bool
+	var fence string
+	for line := range strings.SplitSeq(body, "\n") {
+		// Four spaces or a tab reach the first Markdown code column.
+		content := strings.TrimLeft(line, " ")
+		if len(line)-len(content) >= 4 || strings.HasPrefix(content, "\t") {
+			continue
+		}
+		line = strings.TrimSpace(content)
+		if line == "" {
+			continue
+		}
+		if fence != "" {
+			if strings.HasPrefix(line, fence) && strings.Trim(line, fence[:1]) == "" {
+				fence = ""
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			info := strings.TrimLeft(line, line[:1])
+			fence = line[:len(line)-len(info)]
+			if strings.HasPrefix(strings.TrimSpace(info), "suggestion") {
+				hasSuggestions = true
+			}
+			continue
+		}
+		prose = true
+		label, detail, balanced := discussionLabel(line)
+
+		switch strings.ToLower(label) {
+		case "blocking", "required fix":
+			if !balanced || strings.TrimSpace(detail) == "" {
+				return false, ambiguous
+			}
+			blocking = true
+		case "optional", "non-blocking", "suggestion", "question":
+			if !balanced {
+				return false, ambiguous
+			}
+			optional = true
+		}
+	}
+	if fence != "" || blocking && optional || hasSuggestions && prose && !blocking && !optional {
+		return false, ambiguous
+	}
+	return blocking, nil
+}
+
+func (s *ReviewSession) signals(ctx context.Context, e *ReviewEvidence) error {
+	path := fmt.Sprintf("merge_requests/%d/", s.pull.Number)
+	threads, err := pages[discussion](ctx, s.reader, path+"discussions")
+	if err != nil {
+		return fmt.Errorf("read GitLab discussions: %w", err)
+	}
+	seen := map[string]bool{}
+	for _, thread := range threads {
+		if thread.ID == "" || seen[thread.ID] || len(thread.Notes) == 0 {
+			return errReview
+		}
+		seen[thread.ID] = true
+		n := thread.Notes[0] // Replies cannot turn an unrelated thread into a finding.
+		if n.Resolvable == nil {
+			return errReview
+		}
+		if !*n.Resolvable {
+			continue
+		}
+		if n.Resolved == nil || n.Author.ID <= 0 || n.System == nil {
+			return errReview
+		}
+		if *n.Resolved || *n.System || n.Author.ID != s.reviewer {
+			continue
+		}
+		if n.ID <= 0 || n.Position == nil || !validRevision(s.pull.Target, s.pull.Branch, n.Position.Head) {
+			return errReview
+		}
+		if n.Position.Head != s.round.HeadSHA {
+			continue
+		}
+		blocking, err := blockingFinding(n.Body, len(n.Suggestions) > 0)
+		if err != nil {
+			return err
+		}
+		if blocking {
+			e.Notes = append(e.Notes, Note{AuthorID: n.Author.ID, Resolvable: true, Finding: true})
+		}
+	}
+	if !s.requests {
+		return nil
+	}
+	reviewers, err := pages[struct {
+		User  account
+		State string
+	}](ctx, s.reader, path+"reviewers")
+	if err != nil {
+		return fmt.Errorf("verify GitLab change requests: %w", err)
+	}
+	actors := map[int64]bool{}
+	for _, v := range reviewers {
+		if v.User.ID <= 0 || actors[v.User.ID] {
+			return errReview
+		}
+		actors[v.User.ID] = true
+		switch v.State {
+		case "requested_changes":
+			e.ActiveChangeRequests = append(e.ActiveChangeRequests, v.User.ID)
+		case "unreviewed", "review_started", "reviewed", "approved", "unapproved", "review_failed":
+		default:
+			return errReview
+		}
+	}
+	return nil
+}
+
+// Observe reads active review facts between matching MR and approval reads.
+// A missing proof leaves a retained approval in conflict in Verdict.
+func (s *ReviewSession) Observe(ctx context.Context) (ReviewEvidence, error) {
+	id, err := s.reader.openRevision(ctx, s.pull)
+	if err != nil {
+		return ReviewEvidence{}, err
+	}
+	if id != s.mrID {
+		return ReviewEvidence{}, ErrPullRequestUncertain
+	}
+	ids, err := s.approvals(ctx)
+	if err != nil {
+		return ReviewEvidence{}, err
+	}
+	e := ReviewEvidence{Observed: s.round, ApprovedBy: ids, SupportsChangeRequests: s.requests}
+	if !slices.Contains(ids, s.reviewer) {
+		s.proof = ApprovalProof{}
+	}
+	if err := s.signals(ctx, &e); err != nil {
+		return ReviewEvidence{}, err
+	}
+	after, err := s.approvals(ctx)
+	if err != nil {
+		return ReviewEvidence{}, err
+	}
+	if !slices.Contains(after, s.reviewer) {
+		s.proof = ApprovalProof{}
+	}
+	if !slices.Equal(ids, after) {
+		return ReviewEvidence{}, errReview
+	}
+	if current, err := s.reader.openRevision(ctx, s.pull); err != nil || current != s.mrID {
+		return ReviewEvidence{}, ErrPullRequestUncertain
+	}
+	e.Approval = s.proof
+	return e, nil
+}
