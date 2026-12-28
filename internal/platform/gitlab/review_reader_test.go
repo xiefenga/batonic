@@ -30,6 +30,8 @@ func TestReviewSession(t *testing.T) {
 		{"conflict", "CONFLICT", false, false},
 		{"suggestion", "", false, false},
 		{"mixed", "CONFLICT", false, false},
+		{"bold blocking", "CONFLICT", false, false},
+		{"indented example", "", false, false},
 		{"ambiguous", "", false, true},
 		{"question", "", false, false},
 		{"optional", "", false, false},
@@ -39,7 +41,7 @@ func TestReviewSession(t *testing.T) {
 		{"unknown position", "", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			approve := tc.name == "retained" || tc.name == "conflict" || tc.name == "mixed"
+			approve := tc.name == "retained" || tc.name == "conflict" || tc.name == "mixed" || tc.name == "bold blocking"
 			approved := approve || tc.name == "still present"
 			withdrawn, verified, observing := false, false, false
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -116,6 +118,10 @@ func TestReviewSession(t *testing.T) {
 						head = strings.Repeat("a", 40)
 					case "unknown position":
 						head = ""
+					case "bold blocking":
+						body = "**Blocking:** prevent data loss"
+					case "indented example":
+						body = "Example:\n\n    Blocking: sample"
 					case "question":
 						body = "Does this handle empty input?"
 					case "optional":
@@ -200,6 +206,14 @@ func TestBlockingFinding(t *testing.T) {
 		want, ambiguous bool
 	}{
 		{patch, false, false},
+		{"**Required fix**: save changes", true, false},
+		{"- __Blocking:__ save changes", true, false},
+		{"*Blocking:* save changes", true, false},
+		{"**Blocking:**", false, true},
+		{"**Blocking: incomplete emphasis", false, true},
+		{"\tBlocking: sample", false, false},
+		{"~~~go\nBlocking: sample\n~~~", false, false},
+		{"````\n```\nBlocking: sample\n````", false, false},
 		{patch + "\nBlocking: guard the write.", true, false},
 		{"Optional: rename this.\n" + patch, false, false},
 		{"Blocking: fix this.\nOptional: rename.", false, true},

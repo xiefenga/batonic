@@ -150,6 +150,31 @@ type discussion struct {
 	}
 }
 
+// discussionLabel accepts emphasis around the label, colon or entire
+// finding. Unpaired markers on a recognized label leave intent ambiguous.
+func discussionLabel(line string) (label, detail string, balanced bool) {
+	if strings.HasPrefix(line, "- ") || strings.HasPrefix(line, "* ") || strings.HasPrefix(line, "+ ") {
+		line = strings.TrimSpace(line[2:])
+	}
+	raw, detail, ok := strings.Cut(line, ":")
+	if !ok {
+		return "", "", true
+	}
+	plain := strings.TrimLeft(raw, "*_")
+	marker := raw[:len(raw)-len(plain)]
+	label = strings.TrimRight(plain, "*_")
+	switch {
+	case plain == label+marker:
+		return label, detail, true
+	case plain == label && strings.HasPrefix(detail, marker):
+		return label, strings.TrimPrefix(detail, marker), true
+	case plain == label && strings.HasSuffix(detail, marker):
+		return label, strings.TrimSuffix(detail, marker), true
+	default:
+		return label, detail, false
+	}
+}
+
 // GitLab resolvability describes thread state, not review intent. Only
 // explicit labels in Reviewer prose establish a required fix. Never treat
 // replacement code inside a suggestion as review instructions.
@@ -158,41 +183,49 @@ func blockingFinding(body string, hasSuggestions bool) (bool, error) {
 	if strings.TrimSpace(body) == "" {
 		return false, ambiguous
 	}
-	var prose, blocking, optional, inCode bool
+	var prose, blocking, optional bool
+	var fence string
 	for line := range strings.SplitSeq(body, "\n") {
-		line = strings.TrimSpace(line)
-		if inCode {
-			if line == "```" {
-				inCode = false
+		// Four spaces or a tab reach the first Markdown code column.
+		content := strings.TrimLeft(line, " ")
+		if len(line)-len(content) >= 4 || strings.HasPrefix(content, "\t") {
+			continue
+		}
+		line = strings.TrimSpace(content)
+		if line == "" {
+			continue
+		}
+		if fence != "" {
+			if strings.HasPrefix(line, fence) && strings.Trim(line, fence[:1]) == "" {
+				fence = ""
 			}
 			continue
 		}
-		if strings.HasPrefix(line, "```") {
-			inCode = true
-			if strings.HasPrefix(line, "```suggestion") {
+		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			info := strings.TrimLeft(line, line[:1])
+			fence = line[:len(line)-len(info)]
+			if strings.HasPrefix(strings.TrimSpace(info), "suggestion") {
 				hasSuggestions = true
 			}
 			continue
 		}
-		if line == "" {
-			continue
-		}
 		prose = true
-		label, detail, ok := strings.Cut(line, ":")
-		if !ok {
-			continue
-		}
+		label, detail, balanced := discussionLabel(line)
+
 		switch strings.ToLower(label) {
 		case "blocking", "required fix":
-			if strings.TrimSpace(detail) == "" {
+			if !balanced || strings.TrimSpace(detail) == "" {
 				return false, ambiguous
 			}
 			blocking = true
 		case "optional", "non-blocking", "suggestion", "question":
+			if !balanced {
+				return false, ambiguous
+			}
 			optional = true
 		}
 	}
-	if inCode || blocking && optional || hasSuggestions && prose && !blocking && !optional {
+	if fence != "" || blocking && optional || hasSuggestions && prose && !blocking && !optional {
 		return false, ambiguous
 	}
 	return blocking, nil
