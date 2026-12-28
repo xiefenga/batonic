@@ -52,3 +52,40 @@ func TestGitLabV4DefaultsToStrict(t *testing.T) {
 		t.Fatal("rotation broadened trust")
 	}
 }
+
+func TestGitLabV5AbsoluteDNSRotation(t *testing.T) {
+	ctx, home, path := t.Context(), t.TempDir(), t.TempDir()
+	const origin = "https://gitlab.example."
+	s := openStore(t, home)
+	if _, err := s.db.ExecContext(ctx, `ALTER TABLE gitlab_bots DROP COLUMN allow_http;
+ PRAGMA user_version=5;
+ INSERT INTO projects VALUES(1,?,?,'team/sub/demo',41,1,'alex','Alex','alex@example.org');
+ INSERT INTO gitlab_bots VALUES(1,2,'project_41_bot_a','a@example.org',3,'project_41_bot_b','b@example.org','original',1);`, path, origin); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = openStore(t, home)
+	p, err := s.FindGitLab(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Host != origin || p.AllowHTTP || !p.AllowAdvertisedOriginMismatch ||
+		p.Token("Coder").Reference() != "gitlab/https://gitlab.example./41/1/Coder/2/original" ||
+		p.Token("Reviewer").Reference() != "gitlab/https://gitlab.example./41/1/Reviewer/3/original" {
+		t.Fatal("migration changed the origin, transport policy or credential references")
+	}
+	p.Version = "replacement"
+	changed := p
+	changed.Host = "https://gitlab.example"
+	if _, err := s.RegisterGitLab(ctx, changed, "original"); err == nil {
+		t.Fatal("rotation dropped the DNS root dot")
+	}
+	if _, err := s.RegisterGitLab(ctx, p, "original"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.FindGitLab(ctx, path); err != nil || got != p {
+		t.Fatalf("rotation failed to preserve the original binding: %v", err)
+	}
+}

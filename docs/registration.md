@@ -66,6 +66,8 @@ Batonic saves the policy per project across restarts, token rotation and role st
 
 Use a lowercase DNS name (including a single label) or dotted decimal IPv4 address. An optional port from 1 to 65535 must have no leading zeros, as in `https://gitlab:8443`. Fetch and push must match the exact scheme, host, explicit port and full project path.
 
+If the registered HTTPS origin ends in a DNS root dot, as in `https://gitlab.example.`, keep that dot in both Git URLs and in `--host` during token rotation.
+
 **HTTP exposes tokens and code in cleartext and cannot authenticate the server.** Use the command below only if you accept that risk for this project. Pipe the tokens as above. Batonic warns before transmitting either token. Private addresses, repository settings, advertised clone URLs and redirects cannot authorize HTTP.
 
 ```sh

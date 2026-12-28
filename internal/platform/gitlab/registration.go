@@ -31,7 +31,7 @@ func (p Project) ValidOrigin() bool {
 	}
 	authority, ok := strings.CutPrefix(p.Host, scheme+"://")
 	host, port, explicit := strings.Cut(authority, ":")
-	if !ok || host == "github.com" || len(host) > 253 {
+	if !ok {
 		return false
 	}
 	if explicit {
@@ -42,6 +42,14 @@ func (p Project) ValidOrigin() bool {
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
 		return ip.Is4()
+	}
+	// Existing HTTPS registrations may use an absolute DNS name. Ignore
+	// one root dot only for DNS validation, never for IP parsing or binding.
+	if !p.AllowHTTP {
+		host = strings.TrimSuffix(host, ".")
+	}
+	if host == "github.com" || len(host) > 253 {
+		return false
 	}
 	label := regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	numeric := regexp.MustCompile(`^([0-9]+|0x[0-9a-f]+)$`)

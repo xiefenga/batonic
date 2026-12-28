@@ -201,3 +201,18 @@ func TestTransportPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestAbsoluteDNSOrigin(t *testing.T) {
+	for _, port := range []string{"", ":8443"} {
+		p := Project{Host: "https://gitlab.example." + port}
+		if p.RepositoryPath(p.Host+"/team/demo.git") != "team/demo" ||
+			p.RepositoryPath("https://gitlab.example"+port+"/team/demo.git") != "" {
+			t.Fatal("expected an exact absolute DNS origin match")
+		}
+	}
+	for _, host := range []string{".", "github.com.", "gitlab.example..", "127.0.0.1.", "127.1.", "0x7f.1.", "0177.0.0.1.", "2130706433."} {
+		if (Project{Host: "https://" + host}).ValidOrigin() {
+			t.Errorf("accepted %q", host)
+		}
+	}
+}

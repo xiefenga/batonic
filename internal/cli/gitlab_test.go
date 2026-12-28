@@ -16,10 +16,13 @@ import (
 )
 
 func TestGitLabRotation(t *testing.T) {
-	t.Run("https", func(t *testing.T) { testGitLabRotation(t, false) })
-	t.Run("http", func(t *testing.T) { testGitLabRotation(t, true) })
+	for _, host := range []string{"https://gitlab.example.org", "https://gitlab.example.", "http://192.0.2.10:8080"} {
+		t.Run(host, func(t *testing.T) { testGitLabRotation(t, host) })
+	}
 }
-func testGitLabRotation(t *testing.T, cleartext bool) {
+
+func testGitLabRotation(t *testing.T, host string) {
+	cleartext := strings.HasPrefix(host, "http://")
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
 	ctx := t.Context()
@@ -30,11 +33,7 @@ func testGitLabRotation(t *testing.T, cleartext bool) {
 	}
 	defer func() { _ = db.Close() }()
 	c := checkout{t.TempDir(), "team/sub/demo", "Alex", "alex@example.org"}
-	project := gitlab.Project{Host: "https://gitlab.example.org", Repository: c.repository, Owner: "alex", AllowAdvertisedOriginMismatch: true}
-	if cleartext {
-		project.Host = "http://192.0.2.10:8080"
-		project.AllowHTTP = true
-	}
+	project := gitlab.Project{Host: host, Repository: c.repository, Owner: "alex", AllowAdvertisedOriginMismatch: true, AllowHTTP: cleartext}
 	var guide bytes.Buffer
 	reviewerID := int64(3)
 	verify := func(project gitlab.Project, _ context.Context, role, token string) (gitlab.Binding, []string, error) {
