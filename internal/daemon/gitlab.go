@@ -153,7 +153,8 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 			return false
 		}
 		now, err := d.db.Task(request, p.ID, t.Issue)
-		return err == nil && now.RunID == t.RunID && now.Phase == t.Phase && now.HeadSHA == t.HeadSHA && now.Turns > 0 && !now.Paused && !now.Cancelled
+		return err == nil && now.RunID == t.RunID && now.Phase == t.Phase && now.PullRequest == t.PullRequest && now.HeadSHA == t.HeadSHA && now.Turns > 0 && !now.Paused && !now.Cancelled
 	}
-	return b.ManagedProcess(ctx, token, p.AuthorName, p.AuthorEmail, environment(d.cfg.Agents[t.Agent].Env), session, authorize)
+	scope := gitlab.RunScope{Purpose: purpose, PullRequest: t.PullRequest, Review: session, Authorize: authorize}
+	return b.ManagedProcess(ctx, token, p.AuthorName, p.AuthorEmail, environment(d.cfg.Agents[t.Agent].Env), scope)
 }

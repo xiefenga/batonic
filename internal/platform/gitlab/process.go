@@ -20,12 +20,11 @@ import (
 
 // ProcessEnv owns the private home for one role. Never log Env.
 type ProcessEnv struct {
-	Env       []string
-	dir       string
-	server    *http.Server
-	authorize func(context.Context) bool
-	review    *ReviewSession
-	remote    string
+	Env    []string
+	dir    string
+	server *http.Server
+	run    *RunScope
+	remote string
 }
 
 // String redacts credentials from diagnostics.
@@ -94,13 +93,40 @@ const credentialHelper = `!f() {
 }; f`
 
 func (b Binding) environment(ctx context.Context, token, name, email string, base []string, transport http.RoundTripper) (*ProcessEnv, error) {
-	return b.process(ctx, token, name, email, base, transport, nil, nil)
+	return b.process(ctx, token, name, email, base, transport, nil)
+}
+
+// RunScope binds managed writes to one foreground run and its assigned MR.
+// Only an implementation may start without a pull request.
+type RunScope struct {
+	Purpose     string
+	PullRequest int64
+	Review      *ReviewSession
+	Authorize   func(context.Context) bool
+}
+
+func (run RunScope) valid(b Binding, token string) bool {
+	if run.Authorize == nil {
+		return false
+	}
+	switch run.Purpose {
+	case "implement":
+		return b.Role == "Coder" && run.PullRequest == 0 && run.Review == nil
+	case "repair":
+		return b.Role == "Coder" && run.PullRequest > 0 && run.Review == nil
+	case "review":
+		s := run.Review
+		return b.Role == "Reviewer" && run.PullRequest > 0 && s != nil && s.pull.Number == run.PullRequest &&
+			s.reviewer == b.Bot.ID && s.token == token && s.reader.binding.Project == b.Project && s.reader.binding.ProjectID == b.ProjectID
+	default:
+		return false
+	}
 }
 
 // ManagedProcess verifies the registered role and keeps the project token
 // inside the local transport, including during the initial bare fetch.
-func (b Binding) ManagedProcess(ctx context.Context, token, name, email string, base []string, review *ReviewSession, authorize func(context.Context) bool) (*ProcessEnv, error) {
-	if authorize == nil || (b.Role == "Reviewer") != (review != nil) || review != nil && (review.reviewer != b.Bot.ID || review.token != token || review.reader.binding.Project != b.Project || review.reader.binding.ProjectID != b.ProjectID) {
+func (b Binding) ManagedProcess(ctx context.Context, token, name, email string, base []string, run RunScope) (*ProcessEnv, error) {
+	if !run.valid(b, token) {
 		return nil, errReview
 	}
 	client, err := b.client()
@@ -111,11 +137,11 @@ func (b Binding) ManagedProcess(ctx context.Context, token, name, email string, 
 	if err != nil || current != b || len(warnings) > 0 {
 		return nil, errors.New("verify GitLab role and branch protection")
 	}
-	return b.process(ctx, token, name, email, base, client.Transport, review, authorize)
+	return b.process(ctx, token, name, email, base, client.Transport, &run)
 }
 
-func (b Binding) process(ctx context.Context, token, name, email string, base []string, transport http.RoundTripper, review *ReviewSession, authorize func(context.Context) bool) (*ProcessEnv, error) {
-	managed := authorize != nil
+func (b Binding) process(ctx context.Context, token, name, email string, base []string, transport http.RoundTripper, run *RunScope) (*ProcessEnv, error) {
+	managed := run != nil
 	if !b.ValidRepository() || token == "" || (b.Role != "Coder" && b.Role != "Reviewer") {
 		return nil, errors.New("invalid GitLab role or origin")
 	}
@@ -172,7 +198,7 @@ func (b Binding) process(ctx context.Context, token, name, email string, base []
 	if !managed {
 		env = append(env, "BATONIC_GITLAB_TOKEN="+token)
 	}
-	p := &ProcessEnv{dir: dir, authorize: authorize, review: review, remote: b.Host + "/" + b.Repository + ".git"}
+	p := &ProcessEnv{dir: dir, run: run, remote: b.Host + "/" + b.Repository + ".git"}
 	gitSecret := rand.Text()
 	if err := p.configureProxy(ctx, origin, b, token, gitSecret, transport); err != nil {
 		_ = os.RemoveAll(dir)
@@ -212,7 +238,7 @@ exec git-remote-http batonic "$BATONIC_GIT_ENDPOINT"
 
 // Fetch pins one target through the Coder's private smart HTTP transport.
 func (p *ProcessEnv) Fetch(ctx context.Context, dir, target, ref string) error {
-	if p.authorize == nil || p.review != nil || !regexp.MustCompile(`^refs/batonic/baselines/[1-9][0-9]*$`).MatchString(ref) || target == "" || strings.ContainsAny(target, ":*") {
+	if p.run == nil || p.run.Purpose != "implement" || !regexp.MustCompile(`^refs/batonic/baselines/[1-9][0-9]*$`).MatchString(ref) || target == "" || strings.ContainsAny(target, ":*") {
 		return errors.New("invalid GitLab fetch")
 	}
 	cmd := exec.CommandContext(ctx, "git", "-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance", p.remote, "refs/heads/"+target+":"+ref)

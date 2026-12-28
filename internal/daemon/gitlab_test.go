@@ -158,6 +158,11 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			send(`[{"id":"thread","notes":[{"id":10,"author":{"id":3},"system":false,"resolvable":true,"resolved":false,"position":{"head_sha":"` + f.finding + `"},"body":"Blocking: bug"}]}]`)
 		}
 	case "merge_requests/7/discussions/thread/notes":
+		if f.head == "" {
+			f.t.Error("implementation reply reached upstream")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		if role != "Coder" || r.Method != "POST" || f.reply {
 			f.t.Error("unexpected reply")
 		}
@@ -208,9 +213,6 @@ func (p *labPeer) Open(ctx context.Context, prior *agent.Reference, save func(co
 }
 
 func (p *labPeer) post(ctx context.Context, path string) error {
-	if path != "" {
-		path = "/7/" + path
-	}
 	if exe, err := exec.LookPath("glab"); err == nil {
 		cmd := exec.CommandContext(ctx, exe, "api", "-X", "POST", "projects/41/merge_requests"+path)
 		cmd.Dir, cmd.Env = p.ref.Workspace, p.Env
@@ -276,6 +278,9 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 			t.Fatal(got)
 		}
 		if p.purpose == "implement" {
+			if p.post(ctx, "/7/discussions/thread/notes") == nil {
+				t.Error("implementation permitted a discussion reply")
+			}
 			if err := p.post(ctx, ""); err != nil {
 				t.Fatal(err)
 			}
@@ -284,19 +289,25 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 		f.head = fixtureGit(ctx, t, f.remote, "rev-parse", "topic")
 		f.mu.Unlock()
 		if p.purpose == "repair" {
-			if err := p.post(ctx, "discussions/thread/notes"); err != nil {
+			if p.post(ctx, "") == nil {
+				t.Error("repair permitted another MR")
+			}
+			if p.post(ctx, "/70/discussions/thread/notes") == nil {
+				t.Error("repair permitted a reply on another MR")
+			}
+			if err := p.post(ctx, "/7/discussions/thread/notes"); err != nil {
 				t.Fatal(err)
 			}
 		}
 	case "review":
-		if p.post(ctx, "approve?sha="+strings.Repeat("a", 40)) == nil {
+		if p.post(ctx, "/7/approve?sha="+strings.Repeat("a", 40)) == nil {
 			t.Fatal("accepted stale approval")
 		}
 		path := "discussions"
 		if p.task.RepairRounds > 0 || p.approve {
 			path = "approve?sha=" + p.task.HeadSHA
 		}
-		if err := p.post(ctx, path); err != nil {
+		if err := p.post(ctx, "/7/"+path); err != nil {
 			t.Fatal(path, err)
 		}
 	}
