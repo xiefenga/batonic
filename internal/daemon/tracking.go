@@ -17,38 +17,6 @@ type tracking interface {
 	ObserveCI(context.Context, string, string) (platform.CI, error)
 }
 
-// A foreground pass performs at most one agent run per issue. The slot is
-// released between observations, even when review and CI finish separately.
-func (d dispatcher) pass(ctx context.Context, number int64) ([]Result, error) {
-	tracked, err := d.db.ListTracked(ctx, d.p.ID)
-	if err != nil {
-		return nil, err
-	}
-	var results []Result
-	seen := make(map[int64]bool)
-	for _, t := range tracked {
-		if number != 0 && number != t.Issue {
-			continue
-		}
-		seen[t.Issue] = true
-		r, err := d.track(ctx, t)
-		if err != nil {
-			return results, err
-		}
-		results = append(results, r)
-	}
-	if seen[number] {
-		return results, nil
-	}
-	initial, err := d.poll(ctx, number)
-	for _, r := range initial {
-		if !seen[r.Issue] {
-			results = append(results, r)
-		}
-	}
-	return results, err
-}
-
 func (d dispatcher) revision(ctx context.Context, t store.Task) (platform.Revision, error) {
 	if d.lab != nil {
 		return d.lab.revision(ctx, t)

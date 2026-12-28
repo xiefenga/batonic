@@ -37,7 +37,7 @@ func (r *offlineTracking) ObserveCI(_ context.Context, repo, head string) (githu
 
 func reviewPass(t *testing.T, d dispatcher, phase string) Result {
 	t.Helper()
-	res, err := d.pass(t.Context(), 0)
+	res, err := d.run(t.Context(), 0, Resume{})
 	if err != nil || len(res) != 1 || res[0].Issue != 42 || res[0].PullRequest != 7 || res[0].Phase != phase {
 		t.Fatalf("expected %s, got %+v %v", phase, res, err)
 	}

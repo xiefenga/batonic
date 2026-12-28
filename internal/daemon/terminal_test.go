@@ -30,7 +30,7 @@ func TestTerminalObservation(t *testing.T) {
 			// no longer qualifies for new work.
 			src := d.source.(*offlineSource)
 			src.revoked = true
-			results, err := d.pass(ctx, 42)
+			results, err := d.run(ctx, 42, Resume{})
 			if err != nil || len(results) != 1 {
 				t.Fatal(err, results)
 			}

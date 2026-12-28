@@ -116,6 +116,9 @@ func (d dispatcher) resumeCoding(ctx context.Context, number, run int64, baselin
 func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, messages prompt.Coding, prior *agent.Reference) (out store.Outcome) {
 	repo, target, baseline := d.p.Repository, t.Target, t.BaselineSHA
 	tree := d.tree(i.Number)
+	if !d.active(ctx, *t) {
+		return blocked("interrupted")
+	}
 	server, err := d.start(ctx, *t)
 	if errors.Is(err, errWorkspace) {
 		return blocked("workspace")

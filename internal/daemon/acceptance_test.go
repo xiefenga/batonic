@@ -459,3 +459,8 @@ func checkCoderRoots(ctx context.Context, t *testing.T, env []string, path, repo
 		t.Fatal("incorrect coding roots")
 	}
 }
+
+// Replay only the issue feed, without polling tracked pull requests.
+func (d dispatcher) poll(ctx context.Context, number int64) ([]Result, error) {
+	return newScheduler(d.cfg.Scheduler.Global).scan(ctx, d, number, nil)
+}

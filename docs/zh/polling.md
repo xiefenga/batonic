@@ -8,7 +8,19 @@
 batonic project poll ./checkout --issue 42
 ```
 
-省略 `--issue 42` 可检查跟踪中的 PR 或 MR 并扫描所有打开的 Issue。注册本身不会启用轮询。前台进程按顺序处理符合条件的 Issue，输出任务状态和跳过原因后退出。任务受阻时返回非零退出码。后台调度与崩溃恢复仍在计划中。
+省略 `--issue 42` 可检查跟踪中的 PR 或 MR 并扫描所有打开的 Issue。注册本身不会启用轮询。前台进程按发现顺序输出任务状态和跳过原因后退出。任务受阻时返回非零退出码。
+
+## 前台并发限制
+
+一次命令只轮询一个项目。初次编码、独立评审、返修和显式恢复共用进程内的并发名额。全局设置 `scheduler.max_concurrent_runs` 默认为 4，`scheduler.max_concurrent_runs_per_project` 默认为 2，后者支持项目覆盖。单项目受两者中较小的值限制。不同 CLI 进程各自计数。
+
+同一调度器按轮转顺序为可运行的项目分配名额，按项目和 Issue 编号去重。每轮每个 Issue 最多运行一次代理。等待 CI 或人工合并时释放名额，后续轮询再检查。取消时移除排队任务，运行中的代理完成清理后才释放名额。
+
+可在源码根目录运行以下离线测试，验证三个 GitHub 和 GitLab 混合项目的调度。多项目前台 Daemon、持久启用、IPC、日志轮转和崩溃恢复仍待实现。
+
+```sh
+go test -race ./internal/daemon -run '^TestScheduler' -count=1
+```
 
 ## GitLab 前台轮询
 

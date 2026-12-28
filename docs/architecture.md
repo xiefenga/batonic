@@ -165,7 +165,7 @@ Apply general settings in order from **built-in defaults → global YAML → per
 
 **Prompts have exactly two sources, built-in templates and user-wide overrides.** For each role, use the matching file in the global `prompts/` directory if present, otherwise use the Markdown embedded in the binary. All projects share this choice. Project settings cannot supply prompt text, template paths or alternate directories. Batonic never scans projects for prompt files. Continuation prompts follow the same rules. Agents can follow existing project conventions in `AGENTS.md`, `CONTRIBUTING.md` and similar files. Issue and repository content cannot change Batonic launch arguments, credentials or permissions.
 
-The settings loader accepts the fields in the examples below. A missing project file inherits global values. The workspace defaults to `workspaces` and cleanup accepts `on_merge` or `never`. Both roles default to `codex-acp`. Each file must contain one YAML mapping. Project directories use positive numeric IDs. The loader tracks the source file of each setting. Scheduling and log rotation will consume these settings in later milestones.
+The settings loader accepts the fields in the examples below. A missing project file inherits global values. The workspace defaults to `workspaces` and cleanup accepts `on_merge` or `never`. Both roles default to `codex-acp`. Each file must contain one YAML mapping. Project directories use positive numeric IDs. The loader tracks the source file of each setting. Foreground polling uses both concurrency limits. Periodic polling and log rotation remain planned.
 
 ### Draft global configuration
 

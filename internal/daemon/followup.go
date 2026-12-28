@@ -170,6 +170,16 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup) 
 	if !f.prepare(ctx, *t) {
 		return "", "workspace"
 	}
+	// A fresh GitLab review checks retained approval and the exact MR
+	// in gitLabEnv before authorizing withdrawal.
+	if d.lab == nil || d.lab.freshRun != t.RunID {
+		if _, why := d.beforeTurn(ctx, *t, f); why != "" {
+			return "", why
+		}
+	}
+	if !d.active(ctx, *t) {
+		return "", "interrupted"
+	}
 	server, err := d.follow(ctx, *t, f.purpose, f.path)
 	if err != nil {
 		return "", stopReason(err)
