@@ -70,6 +70,11 @@ func CheckRemoteProxies(ctx context.Context, dir string) error {
 		return errors.New("cannot verify Git remote proxy settings")
 	}
 	for key := range strings.SplitSeq(names, "\x00") {
+		// Repository URL rewrites run before the private GitLab remote helper
+		// and could disguise the original repository or explicit port.
+		if strings.HasPrefix(key, "url.") && (strings.HasSuffix(key, ".insteadof") || strings.HasSuffix(key, ".pushinsteadof")) {
+			return errors.New("remove repository URL rewrites before using GitLab")
+		}
 		if strings.HasPrefix(key, "http.") {
 			switch key[strings.LastIndexByte(key, '.')+1:] {
 			case "sslcainfo", "sslcapath", "sslverify", "sslbackend", "schannelusesslcainfo", "schannelcheckrevoke":

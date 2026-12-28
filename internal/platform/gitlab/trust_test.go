@@ -141,7 +141,7 @@ func testRoleTLS(t *testing.T, addr, role string) {
 				w.WriteHeader(401)
 				return
 			}
-			if user != role || password != token {
+			if user != role || password != token || r.Header.Get("X-Batonic-Git") != "" {
 				t.Error("unexpected Git credential")
 			}
 			gitSeen.Store(true)
@@ -175,24 +175,29 @@ func testRoleTLS(t *testing.T, addr, role string) {
 	if roleGit(t, env, env.dir, "", "config", "--get-urlmatch", "http.sslCAInfo", b.Host+"/team/other.git").Run() == nil {
 		t.Fatal("Git trust escaped the project")
 	}
-	if err := roleGit(t, env, env.dir, "", "ls-remote", remote).Run(); err != nil || !gitSeen.Load() {
-		t.Errorf("Git TLS: %v", err)
+	for _, suffix := range []string{"", "/", ".git", ".git/"} {
+		gitSeen.Store(false)
+		if err := roleGit(t, env, env.dir, "", "ls-remote", b.Host+"/team/demo"+suffix).Run(); err != nil || !gitSeen.Load() {
+			t.Errorf("Git TLS with suffix %q: %v", suffix, err)
+		}
 	}
 	for _, bad := range []string{b.Host + "/team/other.git", strings.Replace(remote, "://", "://personal@", 1)} {
 		if roleGit(t, env, env.dir, "url="+bad+"\n\n", "credential", "fill").Run() == nil {
 			t.Error("credential escaped binding")
 		}
 	}
-	exe, err := exec.LookPath("glab")
-	if err != nil {
-		t.Skip("install glab to test TLS")
-	}
-	cmd := exec.CommandContext(t.Context(), exe, "api", "user")
-	cmd.Env = env.Env
-	cmd.Dir = t.TempDir()
-	if err := cmd.Run(); err != nil || !glabSeen.Load() {
-		t.Errorf("glab TLS: %v", err)
-	}
+	t.Run("glab", func(t *testing.T) {
+		exe, err := exec.LookPath("glab")
+		if err != nil {
+			t.Skip("install glab to test TLS")
+		}
+		cmd := exec.CommandContext(t.Context(), exe, "api", "user")
+		cmd.Env = env.Env
+		cmd.Dir = t.TempDir()
+		if err := cmd.Run(); err != nil || !glabSeen.Load() {
+			t.Errorf("glab TLS: %v", err)
+		}
+	})
 }
 
 func TestTrustSources(t *testing.T) {
@@ -271,14 +276,100 @@ func TestRoleRejectsUntrustedServer(t *testing.T) {
 	if roleGit(t, env, env.dir, "", "ls-remote", b.Host+"/team/demo.git").Run() == nil {
 		t.Fatal("Git trusted the wrong root")
 	}
-	exe, err := exec.LookPath("glab")
-	if err != nil {
-		t.Skip("install glab to test TLS")
+	t.Run("glab", func(t *testing.T) {
+		exe, err := exec.LookPath("glab")
+		if err != nil {
+			t.Skip("install glab to test TLS")
+		}
+		cmd := exec.CommandContext(t.Context(), exe, "api", "user")
+		cmd.Env = env.Env
+		cmd.Dir = t.TempDir()
+		if cmd.Run() == nil {
+			t.Fatal("glab trusted the wrong root")
+		}
+	})
+}
+
+// Keep both the registered origin and the explicit default port off the
+// network. A successful control proves the helper reaches the transport.
+func TestGitExactTrust(t *testing.T) {
+	server, ca := tlsFixture(t, "127.0.0.1:0", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/team/demo.git/info/refs" {
+			t.Error("unexpected Git request")
+		}
+		w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+		_, _ = fmt.Fprint(w, "001e# service=git-upload-pack\n00000000")
+	}), false, false, false)
+	for _, host := range []string{"https://gitlab", "https://gitlab:443"} {
+		b := Binding{Project: Project{Host: host, Repository: "team/demo", CAPEM: ca}, Role: "Reviewer", Bot: Bot{Username: "fixture"}}
+		var calls atomic.Int32
+		transport := gitFixtureTransport(func(req *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			if req.URL.Scheme+"://"+req.URL.Host != host {
+				t.Error("wrong origin")
+			}
+			req.URL.Host = server.Listener.Addr().String()
+			return server.Client().Transport.RoundTrip(req)
+		})
+		env, err := b.environment(t.Context(), "synthetic", "", "", os.Environ(), transport)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = env.Close() })
+		repo := host + "/team/demo"
+		if err := roleGit(t, env, env.dir, "", "ls-remote", repo+".git").Run(); err != nil || calls.Load() != 1 {
+			t.Fatalf("control failed: %v", err)
+		}
+		other := "https://gitlab:443"
+		if host == other {
+			other = "https://gitlab"
+		}
+		for _, bad := range []string{other + "/team/demo.git", repo + "/other.git", repo + ".git/nested.git", repo + "2.git", repo + "?query", repo + "#fragment", repo + "/../demo.git", "http://gitlab/team/demo.git"} {
+			if roleGit(t, env, env.dir, "", "config", "--get-urlmatch", "http.sslCAInfo", bad).Run() == nil {
+				t.Errorf("exposed CA to %s", bad)
+			}
+			if roleGit(t, env, env.dir, "", "ls-remote", bad).Run() == nil || calls.Load() != 1 {
+				t.Errorf("allowed %s", bad)
+			}
+		}
 	}
-	cmd := exec.CommandContext(t.Context(), exe, "api", "user")
-	cmd.Env = env.Env
-	cmd.Dir = t.TempDir()
-	if cmd.Run() == nil {
-		t.Fatal("glab trusted the wrong root")
+}
+
+type gitFixtureTransport func(*http.Request) (*http.Response, error)
+
+func (f gitFixtureTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestGitProxyRequests(t *testing.T) {
+	for _, role := range []string{"Reviewer", "Coder"} {
+		b := Binding{Role: role}
+		for _, tc := range []struct {
+			method, target string
+			allowed        bool
+		}{
+			{"GET", "/git/info/refs?service=git-upload-pack", true},
+			{"POST", "/git/git-upload-pack", true},
+			{"GET", "/git/info/refs?service=git-receive-pack", role == "Coder"},
+			{"POST", "/git/git-receive-pack", role == "Coder"},
+			{"GET", "/git/nested/info/refs?service=git-upload-pack", false},
+			{"POST", "/git/git-upload-pack?x", false},
+			{"GET", "/git/git-upload-pack", false},
+		} {
+			if b.gitRequest(httptest.NewRequestWithContext(t.Context(), tc.method, tc.target, nil)) != tc.allowed {
+				t.Errorf("%s %s %s", role, tc.method, tc.target)
+			}
+		}
+	}
+}
+
+func TestRepositoryCannotRewriteGitTransport(t *testing.T) {
+	dir := gitConfigFixture(t)
+	for _, key := range []string{"insteadOf", "pushInsteadOf"} {
+		config := "[url \"batonic::https://gitlab/team/demo.git\"]\n " + key + " = https://gitlab:443/team/demo.git\n"
+		if err := os.WriteFile(filepath.Join(dir, ".git", "config"), []byte(config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := workspace.CheckRemoteProxies(t.Context(), dir); err == nil || !strings.Contains(err.Error(), "URL rewrites") {
+			t.Errorf("expected %s rejection, got %v", key, err)
+		}
 	}
 }
