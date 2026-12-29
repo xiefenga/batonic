@@ -362,6 +362,10 @@ func TestResumeInterruptedCoding(t *testing.T) {
 	if err != nil || task.Reason != "interrupted" {
 		t.Fatal(task, err)
 	}
+	d = reopenPoll(t, d)
+	if got, err := d.run(ctx, 42, Resume{}); err != nil || len(got) != 1 || got[0].InterruptedRun != task.RunID {
+		t.Fatal(got, err)
+	}
 	reject := func(id int64, sha string) {
 		t.Helper()
 		if _, err := d.resumeCoding(ctx, 42, id, sha); err == nil {

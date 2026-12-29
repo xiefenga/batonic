@@ -70,8 +70,8 @@ func (s *Store) ListPoll(ctx context.Context, projectID int64) ([]Task, error) {
 	return s.listTasks(ctx, projectID, `t.phase!='Done' AND (
  a.kind IS NOT NULL OR r.status='running' OR t.pull_request>0 OR
  (t.phase='Blocked' AND (t.reason='termination_unconfirmed' OR
- EXISTS(SELECT 1 FROM run_recovery WHERE run_id=r.id AND
- (observed=1 OR exited=1 AND r.turns>0 AND r.reason IN ('agent','ambiguous','uncertain'))))))`)
+ EXISTS(SELECT 1 FROM run_recovery x WHERE x.run_id=r.id AND x.writer=r.writer
+ AND (x.observed=1 OR `+uncertainRun+`)))))`)
 }
 
 func (s *Store) listTasks(ctx context.Context, projectID int64, filter string) ([]Task, error) {

@@ -46,11 +46,16 @@ func (s *Store) Recovery(ctx context.Context, t Task) (Recovery, error) {
 	return readRecovery(ctx, s.db, t)
 }
 
+// Keep poll discovery and run inspection in sync. An interrupted prompt
+// can have completed a remote write before the execution deadline.
+const uncertainRun = `r.status='blocked' AND r.turns>0 AND coalesce(x.exited,0)
+ AND r.reason IN ('agent','uncertain','ambiguous','repair_unverified','interrupted')`
+
 func readRecovery(ctx context.Context, db reader, t Task) (Recovery, error) {
 	var r Recovery
 	err := db.QueryRowContext(ctx, `SELECT r.role,r.purpose,r.baseline_sha,r.pull_request,
  coalesce(x.exited,0),r.status='blocked' AND coalesce(x.observed,0),coalesce(x.verdict,''),
- r.status='blocked' AND r.turns>0 AND coalesce(x.exited,0) AND r.reason IN ('agent','uncertain','ambiguous','repair_unverified')
+ `+uncertainRun+`
  FROM runs r LEFT JOIN run_recovery x ON x.run_id=r.id AND x.writer=r.writer
  WHERE r.id=? AND r.task_id=? AND r.writer=?`, t.RunID, t.ID, t.writer).Scan(&r.Role, &r.Purpose, &r.Baseline, &r.PullRequest, &r.Exited, &r.Observed, &r.Verdict, &r.Uncertain)
 	return r, err

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
@@ -182,7 +183,7 @@ func TestCrashDuringImplementation(t *testing.T) {
 }
 
 func TestCrashDuringFollowup(t *testing.T) {
-	for name, action := range map[string]workflow.Action{"review": workflow.Review, "repair": workflow.Repair, "late repair": workflow.Repair} {
+	for name, action := range map[string]workflow.Action{"review": workflow.Review, "repair": workflow.Repair, "late repair": workflow.Repair, "interrupted review": workflow.Review, "interrupted repair": workflow.Repair} {
 		t.Run(name, func(t *testing.T) {
 			d, r := reviewFixture(t)
 			ctx := t.Context()
@@ -217,6 +218,11 @@ func TestCrashDuringFollowup(t *testing.T) {
 			}
 			if err = d.db.ConfirmExit(ctx, active); err != nil {
 				t.Fatal(err)
+			}
+			if name == "interrupted review" || name == "interrupted repair" {
+				if _, err = d.db.EndRun(ctx, active, "", "interrupted"); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if name == "late repair" {
 				if _, err = d.db.EndRun(ctx, active, "", "repair_unverified"); err != nil {
@@ -298,4 +304,87 @@ func TestLiveOwnerAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	check()
+}
+
+type emptyFeed struct{ *offlineSource }
+
+func (emptyFeed) PollIssues(context.Context, string, []string) ([]platform.Issue, error) {
+	return nil, nil
+}
+
+func TestDeadlineAfterCreation(t *testing.T) {
+	ctx := t.Context()
+	d, c := acceptanceFixture(t, "main")
+	task, _, err := d.db.Claim(ctx, d.p.ID, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.after = func(c *offlineCoder) { c.publish(); c.source.ambiguous = true }
+	out := d.implement(ctx, c.source.issue, &task)
+	expired, cancel := context.WithDeadline(ctx, time.Unix(1, 0))
+	defer cancel()
+	res, err := d.finishCoding(expired, task, out)
+	if err != nil || res.Reason != "interrupted" || res.PullRequest != 0 {
+		t.Fatal(res, err)
+	}
+	c.source.ambiguous = false
+	d.source = emptyFeed{c.source}
+	d.cfg.CI.Mode = "disabled"
+	d.remote = &gates{r: platform.Revision{HeadSHA: c.source.pr.HeadSHA, BaseSHA: task.BaselineSHA, Verdict: "APPROVED"}}
+	for _, phase := range []string{"Reviewing", "AwaitingMerge", "AwaitingMerge"} {
+		d = reopenPoll(t, d)
+		reviewPass(t, d, phase)
+		saved := recoveryTask(t, d)
+		if saved.RunID != task.RunID || saved.HeadSHA != c.source.pr.HeadSHA || c.starts != 1 || c.turns != 1 || c.writes != 1 {
+			t.Fatal(saved)
+		}
+	}
+}
+
+// Leave the repair commit exclusively in the managed tree. The platform
+// still reports the original revision, first open and then merged.
+func unpushedRepair(t *testing.T, d dispatcher) (store.Task, string) {
+	t.Helper()
+	ctx := t.Context()
+	task := recoveryTask(t, d)
+	active, err := d.db.BeginRun(ctx, task, "repair", d.cfg.Coding.Agent, task.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := d.db.Session(ctx, active, "Coder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	active, err = d.db.SaveSession(ctx, active, saved.ID, saved.Options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active, err = d.db.StartTurn(ctx, active)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acceptanceGit(t, task.Workspace, "commit", "--allow-empty", "-m", "local repair")
+	return active, acceptanceGit(t, task.Workspace, "rev-parse", "HEAD")
+}
+
+func checkRetainedRepair(t *testing.T, d dispatcher, active store.Task, local string) {
+	t.Helper()
+	saved := recoveryTask(t, d)
+	if saved.Phase != "Done" || saved.HeadSHA != active.HeadSHA || saved.RunID != active.RunID || saved.RepairRounds != 1 || local == saved.HeadSHA || acceptanceGit(t, saved.Workspace, "rev-parse", "HEAD") != local {
+		t.Fatal(saved)
+	}
+}
+
+func TestMergeBeforeRepairPush(t *testing.T) {
+	d, r := reviewFixture(t)
+	active, local := unpushedRepair(t, d)
+	d = reopenPoll(t, d)
+	reviewPass(t, d, "Blocked")
+	if recoveryTask(t, d).HeadSHA != active.HeadSHA {
+		t.Fatal("adopted local commit")
+	}
+	r.revision.Merged, r.revision.MergedByType = true, "User"
+	d = reopenPoll(t, d)
+	reviewPass(t, d, "Done")
+	checkRetainedRepair(t, d, active, local)
 }

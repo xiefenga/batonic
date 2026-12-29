@@ -141,6 +141,16 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 		var err error
 		rev, err = d.revision(ctx, expected)
 		matched = err == nil && rev.HeadSHA == expected.HeadSHA
+		// A local repair may never have reached the platform. GitHub can
+		// return the saved head and GitLab rejects the mismatched candidate.
+		// Only a confirmed merge can settle the run at the saved head.
+		if !matched && run.Purpose == "repair" && expected.HeadSHA != t.HeadSHA {
+			saved := t
+			saved.Phase = "Reviewing"
+			if prior, e := d.revision(ctx, saved); e == nil && prior.Merged && !prior.Closed && prior.HeadSHA == saved.HeadSHA {
+				expected, rev, matched = saved, prior, true
+			}
+		}
 		if matched {
 			o.IssueState, o.Verdict = rev.IssueState, rev.Verdict
 			if d.cfg.CI.Mode != "disabled" && !rev.Merged && !rev.Closed {
@@ -176,6 +186,11 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 	}
 	if o.HeadSHA == "" && expected.HeadSHA != t.HeadSHA {
 		o.CI, o.Verdict = "", ""
+	}
+	// With no verified effect, keep the exact interrupted session eligible
+	// for explicit resume. Resume rechecks authorization, trees and platform.
+	if t.Reason == "interrupted" && o.Reason != "" && o.HeadSHA == "" && !o.Merged {
+		o.Reason = "interrupted"
 	}
 	next, err := d.db.Reconcile(ctx, t, run, o)
 	if err != nil {

@@ -344,7 +344,7 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 func TestGitLabForeground(t *testing.T) {
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt"} {
+	for _, mode := range []string{"auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			remote, base := offlineRemote(t, "main")
@@ -580,6 +580,27 @@ func TestGitLabForeground(t *testing.T) {
 			}
 			if r := pass("Reviewing"); r.Verdict != "CHANGES_REQUESTED" || r.CI != "failed" {
 				t.Fatal(r)
+			}
+			if mode == "unpushed" {
+				db, err := store.Open(ctx, home)
+				if err != nil {
+					t.Fatal(err)
+				}
+				d := dispatcher{db: db, p: project{ID: p.ID}, cfg: cfg}
+				active, local := unpushedRepair(t, d)
+				if err = db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				f.mu.Lock()
+				f.merged = true
+				f.mu.Unlock()
+				pass("Done")
+				d = reopenPoll(t, dispatcher{home: home, p: d.p})
+				checkRetainedRepair(t, d, active, local)
+				if starts != 2 {
+					t.Fatal("extra launch")
+				}
+				return
 			}
 			f.mu.Lock()
 			f.failReads = 1
