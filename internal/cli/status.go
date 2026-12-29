@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -13,7 +14,7 @@ import (
 )
 
 func statusCommand() *cobra.Command {
-	var all bool
+	var all, once bool
 	var number string
 	cmd := &cobra.Command{
 		Use:   "status",
@@ -34,6 +35,13 @@ func statusCommand() *cobra.Command {
 			if err != nil {
 				return registrationFailure("Set BATONIC_HOME to an absolute directory.")
 			}
+			if term, ok := statusTerminal(cmd.InOrStdin(), cmd.OutOrStdout(), once); ok {
+				return runDashboard(cmd.Context(), term, dashboard{all: all || issue > 0, issue: issue}, func(ctx context.Context) update {
+					reply, ipcErr := controlEndpoint.Call(ctx, "status")
+					data, err := store.ReadDashboard(ctx, home, issue)
+					return update{data: data, online: ipcErr == nil, enabled: reply.Enabled, failed: err != nil, at: time.Now()}
+				})
+			}
 			tasks, err := store.ReadStatus(cmd.Context(), home, all, issue)
 			if err != nil {
 				return registrationFailure("Cannot read local status. Check BATONIC_HOME, database permissions and schema version.")
@@ -43,15 +51,18 @@ func statusCommand() *cobra.Command {
 		},
 	}
 	cmd.SetHelpTemplate(`Usage:
-  batonic status [--all] [--issue N]
+  batonic status [--once] [--all] [--issue N]
 
-Show unfinished tasks across registered projects, running first.
+Watch local progress every 2s on interactive terminals. Use 1/2/3 for
+Tasks/Projects/Runs, ? for help and q to quit. Redirect either stream
+or use --once for a single text snapshot.
 This local snapshot does not verify whether processes are alive.
 
 {{.LocalFlags.FlagUsages}}`)
 	cmd.SetFlagErrorFunc(func(*cobra.Command, error) error {
 		return registrationFailure("Check flags with 'batonic status --help'.")
 	})
+	cmd.Flags().BoolVar(&once, "once", false, "Print a single local snapshot")
 	cmd.Flags().BoolVar(&all, "all", false, "Include completed and cancelled tasks")
 	cmd.Flags().StringVar(&number, "issue", "", "Show all matches for issue `N`, including workspaces and native session IDs")
 	return cmd
@@ -80,38 +91,42 @@ func formatStatus(tasks []store.TaskStatus, all bool, issue int64) string {
 	var out strings.Builder
 	out.WriteString("Local snapshot. Process liveness has not been verified.\n")
 	for _, t := range tasks {
-		fmt.Fprintf(&out, "\n%s/%s#%d  %s", statusValue(t.Host), statusValue(t.Repository), t.Issue, statusValue(t.Phase))
-		if t.Cancelled {
-			out.WriteString(" (cancelled)")
-		} else if t.Paused {
-			out.WriteString(" (paused)")
-		}
-		if t.PullRequest > 0 {
-			label := "PR #"
-			if t.GitLab {
-				label = "MR !"
-			}
-			fmt.Fprintf(&out, "  %s%d", label, t.PullRequest)
-		}
-		fmt.Fprintf(&out, "  CI %s  repairs %d", statusValue(t.CIState), t.RepairRounds)
-		if t.Reason != "" {
-			fmt.Fprintf(&out, "  reason %s", t.Reason)
-		}
-		if t.RunID == 0 {
-			out.WriteString("\n  No runs recorded\n")
-		} else {
-			fmt.Fprintf(&out, "\n  Run %d  %s  %s  %s  started %s\n", t.RunID, statusValue(t.Role), statusValue(t.Agent), statusValue(t.Status), time.Unix(t.StartedAt, 0).UTC().Format(time.RFC3339))
-		}
-		if issue > 0 {
-			if store.StartupFailure(t.Reason) && t.Status == "blocked" && !t.Paused && !t.Cancelled {
-				flag := "--retry-review"
-				if t.Role == "Coder" {
-					flag = "--retry-coding"
-				}
-				fmt.Fprintf(&out, "  Startup retry: --issue %d %s %d.%d@%s\n", t.Issue, flag, t.RunID, t.Version, statusValue(t.Revision))
-			}
-			fmt.Fprintf(&out, "  Workspace: %s\n  Coder session: %s\n  Reviewer session: %s\n", statusValue(t.Workspace), statusValue(t.CoderSession), statusValue(t.ReviewerSession))
-		}
+		writeTask(&out, t, issue > 0)
 	}
 	return out.String()
+}
+
+func writeTask(out *strings.Builder, t store.TaskStatus, details bool) {
+	fmt.Fprintf(out, "\n%s/%s#%d  %s", statusValue(t.Host), statusValue(t.Repository), t.Issue, statusValue(t.Phase))
+	if t.Cancelled {
+		out.WriteString(" (cancelled)")
+	} else if t.Paused {
+		out.WriteString(" (paused)")
+	}
+	if t.PullRequest > 0 {
+		label := "PR #"
+		if t.GitLab {
+			label = "MR !"
+		}
+		fmt.Fprintf(out, "  %s%d", label, t.PullRequest)
+	}
+	fmt.Fprintf(out, "  CI %s  repairs %d", statusValue(t.CIState), t.RepairRounds)
+	if t.Reason != "" {
+		fmt.Fprintf(out, "  reason %s", statusValue(t.Reason))
+	}
+	if t.RunID == 0 {
+		out.WriteString("\n  No runs recorded\n")
+	} else {
+		fmt.Fprintf(out, "\n  Run %d  %s  %s  %s  started %s\n", t.RunID, statusValue(t.Role), statusValue(t.Agent), statusValue(t.Status), time.Unix(t.StartedAt, 0).UTC().Format(time.RFC3339))
+	}
+	if details {
+		if store.StartupFailure(t.Reason) && t.Status == "blocked" && !t.Paused && !t.Cancelled {
+			flag := "--retry-review"
+			if t.Role == "Coder" {
+				flag = "--retry-coding"
+			}
+			fmt.Fprintf(out, "  Startup retry: --issue %d %s %d.%d@%s\n", t.Issue, flag, t.RunID, t.Version, statusValue(t.Revision))
+		}
+		fmt.Fprintf(out, "  Workspace: %s\n  Coder session: %s\n  Reviewer session: %s\n", statusValue(t.Workspace), statusValue(t.CoderSession), statusValue(t.ReviewerSession))
+	}
 }

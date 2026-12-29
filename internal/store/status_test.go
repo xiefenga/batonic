@@ -63,8 +63,25 @@ func TestReadStatus(t *testing.T) {
 		tasks[0].Workspace != "work" || tasks[1].CoderSession != "original" || tasks[1].Phase != "Done" {
 		t.Fatalf("issue: %+v %v", tasks, err)
 	}
+	dashboard, err := ReadDashboard(ctx, home, 42)
+	if err != nil || len(dashboard.Tasks) != 2 || len(dashboard.Projects) != 2 || len(dashboard.Runs) != 5 || dashboard.Runs[0].ID != 5 || dashboard.Runs[1].EndedAt != 4 || dashboard.Tasks[0].CoderSession != "code-id" {
+		t.Fatalf("dashboard: %+v %v", dashboard, err)
+	}
 	if !bytes.Equal(before, read()) {
 		t.Fatal("status changed database")
+	}
+	if _, err := s.db.ExecContext(ctx, `WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<101)
+ INSERT INTO runs(task_id,writer,role,purpose,agent,baseline_sha,status,ended_at,started_at)
+ SELECT ?1,'private','Coder','implementation','codex','a','verified',i+1,i FROM seq`, pending.ID); err != nil {
+		t.Fatal(err)
+	}
+	history, err := ReadDashboard(ctx, home, 0)
+	if err != nil || len(history.Runs) != 100 || history.Runs[0].ID != 106 || history.Runs[99].ID != 7 {
+		t.Fatalf("recent history: %d %v", len(history.Runs), err)
+	}
+	filtered, err := ReadDashboard(ctx, home, 42)
+	if err != nil || len(filtered.Runs) != 5 {
+		t.Fatalf("filtered history: %d %v", len(filtered.Runs), err)
 	}
 	if _, err := s.db.ExecContext(ctx, "PRAGMA user_version=2"); err != nil {
 		t.Fatal(err)

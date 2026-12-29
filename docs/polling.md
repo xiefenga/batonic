@@ -46,7 +46,7 @@ batonic daemon tasks
 batonic daemon stop
 ```
 
-Status reports the startup count. Projects lists registrations by ID with platform and enabled state. Tasks shows recorded phases and flags by descending task ID. The daemon returns at most 256 rows per list and flags omissions. A live reply confirms daemon availability. Individual agent processes may have exited. With no verified reply the command fails. Use `batonic status [--all] [--issue N]` for a local database snapshot even when the daemon is stopped.
+Status reports the startup count. Projects lists registrations by ID with platform and enabled state. Tasks shows recorded phases and flags by descending task ID. The daemon returns at most 256 rows per list and flags omissions. A live reply confirms daemon availability. Individual agent processes may have exited. With no verified reply the command fails. Use `batonic status --once [--all] [--issue N]` for a local database snapshot even when the daemon is stopped.
 
 The endpoint follows the OS account across home overrides. Changing `BATONIC_HOME` changes the snapshot source but cannot select a different daemon. Stop acknowledges a shutdown request. Wait for the foreground process to join workers and exit before enabling or disabling a project. Start `batonic daemon` again to apply changes. If the reply times out, check the foreground process before trying again.
 
@@ -116,6 +116,7 @@ Open a second terminal in any directory with the same Batonic home.
 
 ```sh
 batonic status
+batonic status --once
 batonic status --all
 batonic status --issue 42
 ```
@@ -124,7 +125,11 @@ The default view lists unfinished tasks across registered projects, with runs ma
 
 Use `--all` to include completed and cancelled tasks. Use `--issue 42` to see every matching task, including finished work, across repositories. Check the repository before copying the workspace path or session ID. For a Codex thread, copy the exact ID beside `Coder session` or `Reviewer session`. Each role shows its latest saved ID even if a newer run has no ID yet.
 
-Each invocation reads a snapshot of the existing local database. It never creates or migrates the database, contacts a remote, requires credentials or starts an agent. A run can still say `running` after its process exits. Run the command again to refresh the snapshot.
+With interactive stdin and stdout, the read-only dashboard opens on Tasks and refreshes every two seconds. Use `1`, `2` and `3` for Tasks, saved project polling preferences and the latest 100 runs. `--issue` filters tasks and runs before the history limit. Move with arrows or `j` and `k`, press Enter for details and Esc to return. Press `/` to filter the current view, Enter to apply and Esc to clear. Use `a` to toggle finished tasks, Space to freeze or resume display refresh, `?` for help and `q` to quit. Freezing the display leaves the daemon running.
+
+The dashboard checks daemon connectivity over verified local IPC. It shows `OFFLINE` without a verified reply and keeps the last snapshot marked `STALE` on database errors. It retries on refresh. An asterisk marks recorded running work and an exclamation mark indicates a block. Elapsed time runs from the recorded start to the end or snapshot time. A run can still say `running` after its process exits.
+
+Use `--once` or redirect stdin or stdout to print one text snapshot without contacting the daemon. Both modes read the existing database without creating or migrating it. Neither requires credentials, contacts a remote, triggers polling or starts agents.
 
 ## Give the Coder access to managed Git metadata
 

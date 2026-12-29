@@ -29,6 +29,7 @@ func TestStatusCommand(t *testing.T) {
 	}
 	check("--help", false, "--issue")
 	check("", false, "No unfinished")
+	check("--once", false, "No unfinished")
 	check("--all", false, "No local tasks")
 	check("--issue 42", false, "#42")
 	for _, args := range []string{"secret", "--secret", "--issue secret", "--issue", "--issue -1", "--issue 0", "--issue 9223372036854775808"} {
