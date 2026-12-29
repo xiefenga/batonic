@@ -87,7 +87,7 @@ func (d dispatcher) beginCoding(ctx context.Context, i platform.Issue, t *store.
 	if t.CoderID != d.p.CoderID {
 		return blocked("authorization")
 	}
-	next, err := d.db.Begin(ctx, *t, d.cfg.Coding.Agent, path, baseline, target)
+	next, err := d.observations.commit(func() (store.Task, error) { return d.db.Begin(ctx, *t, d.cfg.Coding.Agent, path, baseline, target) })
 	if err != nil {
 		return blocked("interrupted")
 	}
@@ -158,7 +158,13 @@ func (d dispatcher) finishCoding(ctx context.Context, active store.Task, outcome
 	if interrupted(ctx, outcome.Reason) {
 		outcome = blocked("interrupted")
 	}
-	final, err := d.db.Finish(finish, active, outcome)
+	// Pending observations can be rediscovered. A reserved run must
+	// always record its outcome, even if its original policy expired.
+	policy := d.observations
+	if active.RunID != 0 {
+		policy = nil
+	}
+	final, err := policy.commit(func() (store.Task, error) { return d.db.Finish(finish, active, outcome) })
 	if errors.Is(err, store.ErrStale) && active.RunID > 0 {
 		final, err = d.db.FinishStopped(finish, active, controlledReason(outcome.Reason, launchReason, beforeLaunch), beforeLaunch)
 	}

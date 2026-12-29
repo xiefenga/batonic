@@ -5,17 +5,56 @@ import (
 	"errors"
 	"maps"
 	"reflect"
+	"sync"
 
 	"github.com/xiefenga/batonic/internal/config"
 	"github.com/xiefenga/batonic/internal/prompt"
 	"github.com/xiefenga/batonic/internal/store"
 )
 
+// One lifetime per accepted dispatch policy. A limits-only reload leaves
+// pending observations and their retry budgets intact.
+type observationPolicy struct {
+	mu      sync.RWMutex
+	expired chan struct{}
+}
+
+func (p *observationPolicy) done() <-chan struct{} {
+	if p == nil {
+		return nil
+	}
+	return p.expired
+}
+
+func (p *observationPolicy) stale() bool {
+	select {
+	case <-p.done():
+		return true
+	default:
+		return false
+	}
+}
+
+// Serialize only the local transaction with invalidation. Never hold the
+// lock over platform calls or process supervision. Manual polls already
+// hold the exclusive account lock and have no live policy.
+func (p *observationPolicy) commit(write func() (store.Task, error)) (store.Task, error) {
+	if p != nil {
+		p.mu.RLock()
+		defer p.mu.RUnlock()
+		if p.stale() {
+			return store.Task{}, store.ErrStale
+		}
+	}
+	return write()
+}
+
 type projectSettings struct {
-	cfg      config.Settings
-	versions map[string][32]byte
-	github   store.Project
-	gitlab   store.GitLabProject
+	observations *observationPolicy
+	cfg          config.Settings
+	versions     map[string][32]byte
+	github       store.Project
+	gitlab       store.GitLabProject
 }
 
 // Build the entire replacement outside admission. A reload cannot enable a
@@ -48,6 +87,7 @@ func readSettings(ctx context.Context, db *store.Store, home string, paths map[i
 			}
 		}
 		p.versions = versions[lab]
+		p.observations = &observationPolicy{expired: make(chan struct{})}
 		projects[id] = p
 	}
 	return projects, nil
@@ -77,8 +117,26 @@ func (s *scheduler) reload(ctx context.Context, db *store.Store, home string, pa
 	}
 	for id, p := range projects {
 		old := s.settings[id]
-		if old.github != p.github || old.gitlab != p.gitlab {
+		if old.observations == nil || old.github != p.github || old.gitlab != p.gitlab {
 			return false
+		}
+	}
+	for id, p := range projects {
+		old := s.settings[id]
+		if old.cfg.SamePolicy(p.cfg) && maps.Equal(old.versions, p.versions) {
+			p.observations = old.observations
+			projects[id] = p
+			continue
+		}
+		old.observations.mu.Lock()
+		close(old.observations.expired)
+		old.observations.mu.Unlock()
+		if q := s.projects[id]; q != nil {
+			for _, j := range q.pending {
+				j.err = store.ErrStale
+				s.finish(q, j)
+			}
+			q.pending = nil
 		}
 	}
 	logging(global)

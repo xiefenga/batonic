@@ -61,6 +61,12 @@ func (s *scheduler) submit(ctx context.Context, d dispatcher, items []candidate)
 	if len(items) == 0 || ctx.Err() != nil {
 		return nil
 	}
+	if p, ok := s.settings[d.p.ID]; ok {
+		if d.observations.stale() || !p.cfg.SamePolicy(d.cfg) {
+			return nil
+		}
+		d.observations = p.observations
+	}
 	q := s.projects[d.p.ID]
 	if q == nil {
 		limit := d.cfg.Scheduler.Project
@@ -180,11 +186,17 @@ func (s *scheduler) retry(q *projectQueue, j *job) {
 	j.attempt++
 	select {
 	case <-j.ctx.Done():
+	case <-j.d.observations.done():
 	case <-s.after(delay):
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if j.err = j.ctx.Err(); j.err != nil {
+		s.finish(q, j)
+		return
+	}
+	if j.d.observations.stale() {
+		j.err = store.ErrStale
 		s.finish(q, j)
 		return
 	}

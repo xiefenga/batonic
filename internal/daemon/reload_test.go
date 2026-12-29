@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/xiefenga/batonic/internal/config"
+	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
 	"github.com/zalando/go-keyring"
 )
@@ -262,6 +263,141 @@ func TestReloadWaitsForPass(t *testing.T) {
 	}
 	release <- struct{}{}
 	receive(t, entered)
+	cancel()
+	receive(t, done)
+}
+
+type heldRevision struct {
+	*gates
+	entered, release chan struct{}
+}
+
+func (h heldRevision) ObservePullRequest(ctx context.Context, repo string, issue, pr, reviewer int64, target, branch string) (platform.Revision, error) {
+	close(h.entered)
+	select {
+	case <-ctx.Done():
+		return platform.Revision{}, ctx.Err()
+	case <-h.release:
+	}
+	return h.gates.ObservePullRequest(ctx, repo, issue, pr, reviewer, target, branch)
+}
+
+func liveProject(t *testing.T, d dispatcher, settings string) (*scheduler, dispatcher, func(string)) {
+	t.Helper()
+	ctx := t.Context()
+	if err := d.db.SetEnabled(ctx, d.p.Path, true); err != nil {
+		t.Fatal(err)
+	}
+	paths := map[int64]string{d.p.ID: d.p.Path}
+	writeSetting(t, d.home, "config.yaml", settings)
+	global, err := config.Load(d.home, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newScheduler(global.Scheduler.Global)
+	s.settings, err = readSettings(ctx, d.db, d.home, paths, global)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.cfg = s.settings[d.p.ID].cfg
+	d.policy = s.policy(d.db, d.p.ID, d.p.Path, d.cfg)
+	return s, d, func(next string) {
+		t.Helper()
+		writeSetting(t, d.home, "config.yaml", next)
+		if !s.reload(ctx, d.db, d.home, paths, func(config.Settings) {}) {
+			t.Fatal("reload failed")
+		}
+	}
+}
+
+func TestReloadInvalidatesObservations(t *testing.T) {
+	const limit = "scheduler: {max_concurrent_runs: 1}\n"
+	for _, stage := range []string{"queued", "backoff", "observing", "repair limit"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			d, g, task := pollingTask(t)
+			s, d, reload := liveProject(t, d, limit+"ci: {mode: disabled}\nrepair: {max_rounds: 0}")
+			entered, release := make(chan struct{}), make(chan struct{})
+			var busy *job
+			switch stage {
+			case "queued":
+				other := d
+				other.source = queueSource{d.source.(*offlineSource)}
+				other.start = func(ctx context.Context, _ store.Task) (coder, error) {
+					close(entered)
+					select {
+					case <-ctx.Done():
+					case <-release:
+					}
+					return nil, errors.New("offline")
+				}
+				busy = s.submit(ctx, other, []candidate{queuedIssue(43)})[0]
+				receive(t, entered)
+			case "backoff":
+				d.remote = &flakyRevision{gates: g, failures: []error{platform.ErrTransient}}
+				s.after = func(time.Duration) <-chan time.Time { close(entered); return nil }
+			default:
+				if stage == "repair limit" {
+					g.r.Verdict = "CHANGES_REQUESTED"
+				}
+				d.remote = heldRevision{g, entered, release}
+			}
+			j := s.submit(ctx, d, []candidate{{issue: queuedIssue(42).issue, tracked: &task}})[0]
+			if busy == nil {
+				receive(t, entered)
+			}
+			reload(limit + "ci: {mode: required}")
+			close(release)
+			if busy != nil {
+				receive(t, busy.done)
+			}
+			receive(t, j.done)
+			if !errors.Is(j.err, store.ErrStale) || recoveryTask(t, d).Version != task.Version {
+				t.Fatal("obsolete observation persisted", j.result, j.err)
+			}
+			// A fresh pass owns the issue again and must wait for required CI.
+			d.remote = g
+			g.r.Verdict = "APPROVED"
+			g.ci.State = "pending"
+			current, _ := s.snapshot(d.p.ID)
+			d.cfg = current.cfg
+			d.policy = s.policy(d.db, d.p.ID, d.p.Path, d.cfg)
+			results, err := s.pass(ctx, d, 42, Resume{})
+			if err != nil || len(results) != 1 || results[0].Phase != "Reviewing" || g.calls != 1 {
+				t.Fatal(results, err, g.calls)
+			}
+		})
+	}
+}
+
+func TestReloadFailedLoadInterval(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d := offlineProject(t)
+	s, d, reload := liveProject(t, d, "scheduler: {poll_interval: 1s}")
+	delays := make(chan time.Duration, 1)
+	tick := make(chan time.Time)
+	s.after = func(delay time.Duration) <-chan time.Time { delays <- delay; return tick }
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.pollProject(ctx, d.p.ID, d.p.Path, time.Second, slog.New(slog.DiscardHandler), func(context.Context, int64, string) (dispatcher, error) {
+			return dispatcher{}, errors.New("verification unavailable")
+		})
+	}()
+	if delay := receive(t, delays); delay != 2*time.Second {
+		t.Fatal(delay)
+	}
+	writeSetting(t, d.home, "projects/1/config.yaml", "scheduler: {poll_interval: 1h}")
+	reload("scheduler: {poll_interval: 10s}")
+	if delay := receive(t, delays); delay != 2*time.Hour {
+		t.Fatal(delay)
+	}
+	tick <- time.Now()
+	if delay := receive(t, delays); delay != 4*time.Hour {
+		t.Fatal(delay)
+	}
 	cancel()
 	receive(t, done)
 }

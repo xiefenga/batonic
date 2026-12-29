@@ -37,7 +37,14 @@ func (d dispatcher) claimTask(ctx context.Context, number int64) (store.Task, bo
 	if !d.validPolicy(ctx, versions) {
 		return store.Task{}, false, store.ErrStale
 	}
-	return d.db.ClaimConfigured(ctx, d.p.ID, number, d.settingsDigest(versions))
+	digest := d.settingsDigest(versions)
+	var created bool
+	task, err := d.observations.commit(func() (store.Task, error) {
+		claimed, fresh, err := d.db.ClaimConfigured(ctx, d.p.ID, number, digest)
+		created = fresh
+		return claimed, err
+	})
+	return task, created, err
 }
 
 func (d dispatcher) validPolicy(ctx context.Context, versions map[string][32]byte) bool {

@@ -80,7 +80,7 @@ func (d dispatcher) executeFollowup(ctx context.Context, t store.Task, action wo
 	defer cancel()
 	f, reason := d.plan(ctx, t, action, failed)
 	if reason != "" {
-		return d.db.Transition(ctx, t, "Blocked", reason, "")
+		return d.transition(ctx, t, "Blocked", reason, "")
 	}
 	// A paused re-review may already have advanced its detached tree.
 	// Only the recorded unused reservation can account for that advance.
@@ -92,9 +92,9 @@ func (d dispatcher) executeFollowup(ctx context.Context, t store.Task, action wo
 		f.prepared = true
 	}
 	if !d.compatible(ctx, t) {
-		return d.db.Transition(ctx, t, "Blocked", "configuration", "")
+		return d.transition(ctx, t, "Blocked", "configuration", "")
 	}
-	active, err := d.db.BeginRun(ctx, t, f.purpose, f.name, f.path)
+	active, err := d.observations.commit(func() (store.Task, error) { return d.db.BeginRun(ctx, t, f.purpose, f.name, f.path) })
 	if err != nil {
 		return store.Task{}, err
 	}

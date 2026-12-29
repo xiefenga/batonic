@@ -97,6 +97,7 @@ func githubProject(p store.Project) project {
 }
 
 type dispatcher struct {
+	observations *observationPolicy
 	policy       func(context.Context, map[string][32]byte) bool
 	credentials  func() bool
 	prompts      *sync.Map
@@ -134,11 +135,18 @@ func (s *scheduler) pass(ctx context.Context, d dispatcher, number int64, resume
 }
 
 func (s *scheduler) scan(ctx context.Context, d dispatcher, number int64, items []candidate) ([]Result, error) {
+	accepted, _ := s.snapshot(d.p.ID)
+	if accepted.observations != nil && !accepted.cfg.SamePolicy(d.cfg) {
+		return nil, store.ErrStale
+	}
+	d.observations = accepted.observations
 	issues, scanErr := d.issues(ctx, number)
 	for attempt := 0; platform.Retryable(scanErr) && attempt < d.cfg.Execution.MaxRetries; attempt++ {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-d.observations.done():
+			return nil, store.ErrStale
 		case <-s.after(retryDelay(d.cfg.Execution.RetryInterval, attempt)):
 		}
 		issues, scanErr = d.issues(ctx, number)
@@ -161,6 +169,9 @@ func (s *scheduler) scan(ctx context.Context, d dispatcher, number int64, items 
 }
 
 func (d dispatcher) process(ctx context.Context, item *candidate, attempt int) (Result, error) {
+	if d.observations.stale() {
+		return Result{}, store.ErrStale
+	}
 	if d.lab != nil {
 		d = d.gitLabTask()
 	}
@@ -300,7 +311,7 @@ func (d dispatcher) recheck(ctx context.Context, i platform.Issue, t store.Task)
 	if pr == nil {
 		return result(t), nil
 	}
-	final, err := d.db.Confirm(ctx, t, pr.Number, pr.Branch, pr.HeadSHA)
+	final, err := d.observations.commit(func() (store.Task, error) { return d.db.Confirm(ctx, t, pr.Number, pr.Branch, pr.HeadSHA) })
 	return result(final), err
 }
 

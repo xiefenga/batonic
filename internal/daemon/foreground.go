@@ -117,7 +117,10 @@ func (s *scheduler) pollProject(ctx context.Context, id int64, path string, inte
 	delay := interval
 	failures := 0
 	for ctx.Err() == nil {
-		_, changed := s.snapshot(id)
+		accepted, changed := s.snapshot(id)
+		if accepted.cfg.Scheduler.Poll > 0 {
+			delay = accepted.cfg.Scheduler.Poll
+		}
 		log.Debug("daemon.poll_started", "project_id", uint64(id))
 		d, err := load(ctx, id, path)
 		if ctx.Err() != nil {
@@ -155,7 +158,7 @@ func (s *scheduler) pollProject(ctx context.Context, id int64, path string, inte
 			return
 		case <-changed:
 			failures = 0
-		case <-time.After(wait):
+		case <-s.after(wait):
 		}
 	}
 }
