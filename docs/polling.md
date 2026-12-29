@@ -21,7 +21,7 @@ batonic daemon
 
 Batonic snapshots enabled roots and the global limit at startup. Each project checks its registration, Git identity, remotes and settings before each pass. The first pass starts immediately. After it finishes, the project waits for `scheduler.poll_interval` (default `30s`, overridable per project). Failures double the delay up to 16 times the interval. A successful pass resets it. Other projects continue independently.
 
-Press Ctrl+C to cancel work and wait for workers to exit. On macOS and Linux you can also send SIGTERM. Stop polling before running `batonic project disable ./checkout`, enabling another project, changing global limits or using an explicit poll or resume. The OS releases the account lock on exit. Changing `HOME`, `USERPROFILE`, temporary directories or `BATONIC_HOME` does not allow a second poller.
+Press Ctrl+C to cancel work and wait for workers to exit. On macOS and Linux you can also send SIGTERM. Stop polling before running `batonic project disable ./checkout`, enabling another project, changing global limits or using an explicit project poll or run recovery. The OS releases the account lock on exit. Changing `HOME`, `USERPROFILE`, temporary directories or `BATONIC_HOME` does not allow a second poller.
 
 On macOS and Linux, Batonic locks `/tmp/batonic-<uid>.lock` using the effective user ID. Leave this file in place while polling. Windows uses a global named mutex keyed by the account SID across login sessions. Explicit polls work on disabled projects and leave the preference unchanged.
 
@@ -49,6 +49,21 @@ batonic daemon stop
 Status reports the startup count. Projects lists registrations by ID with platform and enabled state. Tasks shows recorded phases and flags by descending task ID. The daemon returns at most 256 rows per list and flags omissions. A live reply confirms daemon availability. Individual agent processes may have exited. With no verified reply the command fails. Use `batonic status [--all] [--issue N]` for a local database snapshot even when the daemon is stopped.
 
 The endpoint follows the OS account across home overrides. Changing `BATONIC_HOME` changes the snapshot source but cannot select a different daemon. Stop acknowledges a shutdown request. Wait for the foreground process to join workers and exit before enabling or disabling a project. Start `batonic daemon` again to apply changes. If the reply times out, check the foreground process before trying again.
+
+### Control one task
+
+Check the repository in `batonic status --issue 42` and copy the current `Control key` (project ID, issue number, task ID and version). Refresh it before each operation. The numbers below are examples. With polling stopped, run the command directly. With the foreground daemon running, add `--live` from the same OS account and `BATONIC_HOME`. You can also copy the key from `batonic daemon tasks`.
+
+```sh
+batonic status --issue 42
+batonic task pause 1.42.7.12
+batonic task resume 1.42.7.13
+batonic task cancel 1.42.7.14 --live
+```
+
+Pause and cancel persist across restarts and work even for disabled projects. Batonic removes queued work and requests shutdown of running work. The writer remains reserved until the process tree exits. Success acknowledges the recorded request. Recheck status, especially after a timeout. For `termination_unconfirmed`, inspect the original processes and worktrees manually. Cancellation is permanent and preserves branches and uncommitted edits. Completed and cancelled tasks reject further controls.
+
+Resume requires an enabled project and network access to check registration, issue authorization and any existing target, base, head and session bindings. It only clears the pause. Polling still checks native evidence and verifies sessions and permissions before prompting. Safety blocks remain in effect. For interrupted runs inspect remote writes and local edits before using the specific recovery steps below.
 
 ### Daemon diagnostics
 
@@ -149,7 +164,7 @@ Stop foreground polling. Fix the local startup problem, check that the old proce
 batonic status --issue 42
 ```
 
-Look for `startup_fetch` (baseline fetch), `startup_launch` (launch or initialization) or `startup_session` (opening the session). The `startup_resume_launch` and `startup_resume_session` variants require the exact prior Reviewer session and options. Use only the matching command below. Replace the example arguments after the checkout with the entire `Startup retry` value from status. It binds the issue, role, run ID, task version and full SHA.
+Look for `startup_fetch` (baseline fetch), `startup_launch` (launch or initialization) or `startup_session` (opening the session). For review, the `startup_resume_launch` and `startup_resume_session` variants require the exact prior Reviewer session and options. Use only the matching command below. Replace the example arguments after the checkout with the entire `Startup retry` value from status. It binds the issue, role, run ID, task version and full SHA.
 
 Batonic checks the fetch process group on macOS and Linux and the job object on Windows. An ordinary fetch failure allows a retry only after the group or job is empty. A timeout, cancellation, signal or unconfirmed cleanup records `termination_unconfirmed` and disables startup retry. Check for surviving Git processes and preserve the managed repository for inspection.
 
@@ -165,7 +180,13 @@ For review, the SHA identifies the unchanged PR or MR head. The clean detached r
 batonic project poll ./checkout --issue 42 --retry-review 28.11@89abcdef0123456789abcdef0123456789abcdef
 ```
 
-Batonic checks registration, issue triggers, target, revision and native evidence again. A retry reserves a new run once, preserves the failed record and starts a new process with the initial prompt for that revision. Poll normally afterward. Stop on stale arguments, an existing verdict, uncertain writes, unconfirmed exit or missing required sessions. Runs with a saved session or reserved prompt cannot use startup retry. See the separate recovery commands below.
+If a repair could not open the original Coder session (`startup_resume_session` or a legacy `session` record), use this separate command. It requires recorded process-tree exit, no session or prompt on the failed run and no ambiguous writes. Batonic checks the latest exact prior Coder session ID, agent, options, worktree, branch, base and head. It rechecks authorization, native review and CI. GitHub uses formal reviews at the current head. GitLab uses MR review receipts and discussions. The new run records `retry_repair` and spends a repair round only when reserving a prompt. It cannot switch writers.
+
+```sh
+batonic project poll ./checkout --issue 42 --retry-repair 31.16@89abcdef0123456789abcdef0123456789abcdef
+```
+
+Batonic checks registration, issue triggers, target, revision and native evidence again. A retry reserves a new run once, preserves the failed record and starts a new process with the initial prompt for that revision. Poll normally afterward. Stop on stale arguments, an existing verdict for a review retry, uncertain writes, unconfirmed exit or missing required sessions. Runs with a saved session or reserved prompt cannot use startup retry. See the separate recovery commands below.
 
 ## Recover an uncertain GitLab review
 

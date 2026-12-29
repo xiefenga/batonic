@@ -147,3 +147,40 @@ func TestStartupRefusesUnsafeFailures(t *testing.T) {
 		}
 	}
 }
+
+func TestRepairStartup(t *testing.T) {
+	d, r := reviewFixture(t)
+	ctx := t.Context()
+	d.follow = func(_ context.Context, run store.Task, _ string, path string) (coder, error) {
+		return &offlineFollowup{offlineTracking: r, run: run, ref: agent.Reference{Role: agent.Reviewer, Agent: run.Agent, Workspace: path, ID: "review"}}, nil
+	}
+	reviewPass(t, d, "Reviewing")
+	d.follow = func(context.Context, store.Task, string, string) (coder, error) { return failedOpen{}, nil }
+	reviewPass(t, d, "Blocked")
+	retry := failedStartup(t, d.home, store.StartupResumeSession)
+	rejectStartup(t, d, retry)
+	retry.Repair = true
+	retry.Coding = false
+	r.source.revoked = true
+	rejectStartup(t, d, retry)
+	r.source.revoked = false
+	r.revision.BaseSHA = retry.SHA
+	rejectStartup(t, d, retry)
+	r.revision.BaseSHA = r.source.baseline
+	r.revision.HeadSHA = r.source.baseline
+	rejectStartup(t, d, retry)
+	r.revision.HeadSHA = retry.SHA
+	d.follow = func(_ context.Context, run store.Task, purpose, path string) (coder, error) {
+		if purpose != "repair" || run.RepairRounds != 0 {
+			t.Fatal("changed writer or spent round")
+		}
+		p := &offlineFollowup{offlineTracking: r, run: run, restore: true, ref: agent.Reference{Role: agent.Coder, Agent: r.task.Agent, Workspace: r.task.Workspace, ID: "session-A", Options: map[string]string{"mode": "native"}}}
+		p.onRepair = p.publishRepair
+		return p, nil
+	}
+	out, err := d.run(ctx, 42, retry)
+	if err != nil || len(out) != 1 || out[0].Phase != "Reviewing" || out[0].Rounds != 1 {
+		t.Fatal(out, err)
+	}
+	rejectStartup(t, d, retry)
+}

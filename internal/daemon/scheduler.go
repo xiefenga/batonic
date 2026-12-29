@@ -13,7 +13,7 @@ import (
 )
 
 // Share one scheduler across concurrent project passes. Only admitted tasks
-// get goroutines. The mutex protects admission, never storage or remote calls.
+// get goroutines. The mutex serializes admission with short control updates.
 type scheduler struct {
 	mu                         sync.Mutex
 	after                      func(time.Duration) <-chan time.Time
@@ -25,6 +25,7 @@ type scheduler struct {
 type projectQueue struct {
 	limit, active, quarantined int
 	pending                    []*job
+	stops                      map[int64]context.CancelFunc
 	seen                       map[int64]bool // present while reserved, true when quarantined
 }
 
@@ -58,7 +59,7 @@ func (s *scheduler) submit(ctx context.Context, d dispatcher, items []candidate)
 	}
 	q := s.projects[d.p.ID]
 	if q == nil {
-		q = &projectQueue{limit: d.cfg.Scheduler.Project, seen: make(map[int64]bool)}
+		q = &projectQueue{limit: d.cfg.Scheduler.Project, seen: make(map[int64]bool), stops: make(map[int64]context.CancelFunc)}
 		s.projects[d.p.ID] = q
 	}
 	var jobs []*job
@@ -87,6 +88,7 @@ func (s *scheduler) submit(ctx context.Context, d dispatcher, items []candidate)
 			close(j.done)
 			continue
 		}
+		j.ctx, q.stops[item.issue.Number] = context.WithCancel(ctx)
 		q.seen[item.issue.Number] = false
 		s.enqueue(q, j)
 	}
@@ -186,6 +188,8 @@ func (s *scheduler) retry(q *projectQueue, j *job) {
 // counters and the task reservation for the lifetime of this scheduler.
 // Fail queues that can never make progress instead of stranding callers.
 func (s *scheduler) quarantine(q *projectQueue, j *job) {
+	q.stops[j.issue.Number]()
+	delete(q.stops, j.issue.Number)
 	q.seen[j.issue.Number] = true
 	q.quarantined++
 	s.quarantined++
@@ -204,6 +208,8 @@ func (s *scheduler) quarantine(q *projectQueue, j *job) {
 }
 
 func (s *scheduler) finish(q *projectQueue, j *job) {
+	q.stops[j.issue.Number]()
+	delete(q.stops, j.issue.Number)
 	delete(q.seen, j.issue.Number)
 	if len(q.seen) == 0 {
 		delete(s.projects, j.d.p.ID)

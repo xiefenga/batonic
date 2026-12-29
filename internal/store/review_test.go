@@ -239,6 +239,18 @@ func TestConcurrentRunAndCancellation(t *testing.T) {
 		}
 	}
 	checkTracked(t, s, task.ProjectID)
+	owner := s
+	if started.task.writer != s.writer {
+		owner = other
+	}
+	var active int
+	if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM runs WHERE id=? AND ended_at IS NULL", cancelled.RunID).Scan(&active); err != nil || active != 1 {
+		t.Fatal("writer released before exit")
+	}
+	if err := owner.ConfirmExit(ctx, started.task); err != nil {
+		t.Fatal(err)
+	}
+	ok(owner.FinishStopped(ctx, started.task, "interrupted"))
 	var status string
 	if err := s.db.QueryRowContext(ctx, "SELECT status FROM runs WHERE id=?", cancelled.RunID).Scan(&status); err != nil || status != "cancelled" {
 		t.Fatal("cancelled review still active")

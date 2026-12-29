@@ -36,11 +36,12 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 	if err != nil {
 		return err
 	}
+	s := newScheduler(cfg.Scheduler.Global)
 	done := make(chan error, 1)
-	go func() { done <- server.Serve(ctx, cancel, db, len(paths)) }()
+
 	log.Info("daemon.started")
 	defer log.Info("daemon.stopped")
-	newScheduler(cfg.Scheduler.Global).runProjects(ctx, paths, cfg.Scheduler.Poll, log, func(ctx context.Context, id int64, path string) (dispatcher, error) {
+	load := func(ctx context.Context, id int64, path string) (dispatcher, error) {
 		target, err := prepare(ctx, db, home, path)
 		if err != nil {
 			return dispatcher{}, err
@@ -59,7 +60,12 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 			return githubDispatcher(db, p, home, settings)
 		}
 		return dispatcher{}, errors.New("registration changed")
+	}
+	server.SetControl(home, func(request context.Context, c ipc.Control) error {
+		return s.control(request, db, c, load)
 	})
+	go func() { done <- server.Serve(ctx, cancel, db, len(paths)) }()
+	s.runProjects(ctx, paths, cfg.Scheduler.Poll, log, load)
 	cancel()
 	return <-done
 }

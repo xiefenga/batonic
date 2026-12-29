@@ -290,13 +290,16 @@ func (s *Store) StartTurn(ctx context.Context, t Task) (Task, error) {
 // invalidates earlier snapshots. A cancellation cannot be undone.
 func (s *Store) SetControls(ctx context.Context, t Task, paused, cancelled bool) (Task, error) {
 	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
+		if current.Phase == "Done" || paused && cancelled || !cancelled && (current.Paused == paused || !paused && (current.running() || current.Reason == "termination_unconfirmed")) {
+			return ErrStale
+		}
 		current.Paused, current.Cancelled = paused, cancelled
 		if cancelled && current.Pending {
 			return consume(ctx, tx, current)
 		}
-		if cancelled && current.running() {
-			_, err := tx.ExecContext(ctx, `UPDATE runs SET status='cancelled',ended_at=unixepoch() WHERE id=?`, current.RunID)
-			return err
+		if current.running() {
+			// Keep the writer reservation until its supervisor proves exit.
+			current.Reason = "termination_unconfirmed"
 		}
 		return nil
 	})
@@ -389,4 +392,43 @@ func (s *Store) ResumeCoding(ctx context.Context, t Task) (Task, error) {
 		c.Phase, c.Reason, c.Turns, c.writer = "Coding", "", 0, s.writer
 		return nil
 	})
+}
+
+// FinishStopped seals only a controlled run owned by this process. A stale
+// worker may record its exit, never apply its superseded workflow decision.
+func (s *Store) FinishStopped(ctx context.Context, t Task, reason string) (Task, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Task{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	c, err := readTask(ctx, tx, t.ProjectID, t.Issue)
+	if err != nil {
+		return Task{}, err
+	}
+	if c.ID != t.ID || c.RunID != t.RunID || c.writer != s.writer || !c.running() || !c.Paused && !c.Cancelled || c.Reason != "termination_unconfirmed" {
+		return Task{}, ErrStale
+	}
+	proof, err := readRecovery(ctx, tx, c)
+	if err != nil {
+		return Task{}, err
+	}
+	if !proof.Exited || reason == "termination_unconfirmed" {
+		return c, nil
+	}
+	status := "blocked"
+	if c.Cancelled {
+		status = "cancelled"
+	}
+	if reason == "" || !safeReason(reason) {
+		reason = "interrupted"
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE runs SET status=?,reason=?,ended_at=unixepoch(),head_sha=? WHERE id=? AND status='running'`, status, reason, c.HeadSHA, c.RunID); err != nil {
+		return Task{}, err
+	}
+	c.Phase, c.Reason = "Blocked", reason
+	if err = tx.QueryRowContext(ctx, `UPDATE tasks SET phase='Blocked',reason=?,version=version+1 WHERE id=? RETURNING version`, reason, c.ID).Scan(&c.Version); err != nil {
+		return Task{}, err
+	}
+	return c, tx.Commit()
 }

@@ -26,7 +26,7 @@ func (s *Store) ConfirmExit(ctx context.Context, t Task) error {
 	err := s.db.QueryRowContext(ctx, `INSERT INTO run_recovery(run_id,writer,exited)
  SELECT r.id,r.writer,1 FROM runs r JOIN tasks t ON t.id=r.task_id
  WHERE r.id=? AND t.id=? AND r.writer=? AND r.status='running' AND r.ended_at IS NULL
- AND t.version=? AND t.cancelled=0 AND t.paused=0
+ AND (t.version=? OR ((t.paused OR t.cancelled) AND t.reason='termination_unconfirmed'))
  ON CONFLICT DO NOTHING RETURNING run_id`, t.RunID, t.ID, s.writer, t.Version).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrStale
@@ -40,6 +40,9 @@ type Recovery struct {
 	PullRequest                      int64
 	Exited, Observed, Uncertain      bool
 }
+
+// IsRepair identifies both original and explicitly retried repair runs.
+func (r Recovery) IsRepair() bool { return r.Purpose == "repair" || r.Purpose == "retry_repair" }
 
 // Recovery reads the process proof bound to this exact run and writer.
 func (s *Store) Recovery(ctx context.Context, t Task) (Recovery, error) {
@@ -97,7 +100,7 @@ func (s *Store) Reconcile(ctx context.Context, t Task, r Recovery, o Observation
 		}
 		if o.HeadSHA != "" && o.HeadSHA != c.HeadSHA {
 			if r.Role != "Coder" || c.Turns == 0 || c.SessionID == "" ||
-				c.PullRequest > 0 && (r.Purpose != "repair" || r.Baseline != c.HeadSHA) ||
+				c.PullRequest > 0 && (!r.IsRepair() || r.Baseline != c.HeadSHA) ||
 				o.Branch == "" || o.Branch == c.Target || c.Branch != "" && c.Branch != o.Branch {
 				return ErrStale
 			}
@@ -135,7 +138,7 @@ func (s *Store) Reconcile(ctx context.Context, t Task, r Recovery, o Observation
 		} else if c.Reason == "" {
 			if c.PullRequest <= 0 || c.SessionID == "" || c.Turns == 0 ||
 				r.Role == "Reviewer" && o.Verdict != "APPROVED" && o.Verdict != "CHANGES_REQUESTED" ||
-				r.Purpose == "repair" && c.HeadSHA == r.Baseline {
+				r.IsRepair() && c.HeadSHA == r.Baseline {
 				return ErrStale
 			}
 			c.Phase, status = "Reviewing", "verified"

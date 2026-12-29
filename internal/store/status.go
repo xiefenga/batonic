@@ -11,12 +11,12 @@ import (
 // TaskStatus contains local progress without credentials, session options or writer metadata.
 // RunID is zero if no run has started.
 type TaskStatus struct {
-	Host, Repository, Phase, CIState, Reason string
-	Issue, PullRequest, RepairRounds         int64
-	GitLab, Paused, Cancelled                bool
-	RunID, StartedAt, Version                int64
-	Role, Agent, Status, Revision            string
-	Workspace, CoderSession, ReviewerSession string
+	Host, Repository, Phase, CIState, Reason        string
+	ID, ProjectID, Issue, PullRequest, RepairRounds int64
+	GitLab, Paused, Cancelled, RetryRepair          bool
+	RunID, StartedAt, Version                       int64
+	Role, Agent, Status, Revision                   string
+	Workspace, CoderSession, ReviewerSession        string
 }
 
 // ReadStatus reads an existing database without opening a writer or migrating.
@@ -42,10 +42,17 @@ func ReadStatus(ctx context.Context, home string, all bool, issue int64) ([]Task
 	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || (version < 8 || version > currentSchemaVersion) {
 		return nil, errors.New("cannot read current batonic.db schema")
 	}
+	// Older read-only snapshots have no supervisor exit certificates.
+	repairProof := "0"
+	if version >= 10 {
+		repairProof = `EXISTS(SELECT 1 FROM run_recovery x WHERE x.run_id=r.id AND x.writer=r.writer AND x.exited=1 AND x.observed=0
+ AND r.purpose IN ('repair','retry_repair') AND r.turns=0 AND r.session_id='' AND r.ended_at IS NOT NULL AND r.reason=t.reason
+ AND r.reason IN ('session','startup_resume_session'))`
+	}
 	rows, err := db.QueryContext(ctx, `
- SELECT p.host,p.repository,b.project_id IS NOT NULL,t.issue,t.phase,t.pull_request,
+ SELECT t.id,t.project_id,p.host,p.repository,b.project_id IS NOT NULL,t.issue,t.phase,t.pull_request,
  t.ci_state,t.repair_rounds,t.reason,t.paused,t.cancelled,
- t.version,coalesce(r.baseline_sha,''),coalesce(r.id,0),coalesce(r.role,''),coalesce(r.agent,''),coalesce(r.status,''),coalesce(r.started_at,0),
+ `+repairProof+`,t.version,coalesce(r.baseline_sha,''),coalesce(r.id,0),coalesce(r.role,''),coalesce(r.agent,''),coalesce(r.status,''),coalesce(r.started_at,0),
  CASE WHEN ?1>0 THEN t.workspace ELSE '' END,
  CASE WHEN ?1>0 THEN coalesce((SELECT session_id FROM runs
  WHERE task_id=t.id AND role='Coder' AND session_id<>'' ORDER BY id DESC LIMIT 1),'') ELSE '' END,
@@ -63,12 +70,12 @@ func ReadStatus(ctx context.Context, home string, all bool, issue int64) ([]Task
 	var tasks []TaskStatus
 	for rows.Next() {
 		var t TaskStatus
-		if err := rows.Scan(&t.Host, &t.Repository, &t.GitLab, &t.Issue, &t.Phase, &t.PullRequest,
+		if err := rows.Scan(&t.ID, &t.ProjectID, &t.Host, &t.Repository, &t.GitLab, &t.Issue, &t.Phase, &t.PullRequest,
 			&t.CIState, &t.RepairRounds, &t.Reason, &t.Paused, &t.Cancelled,
-			&t.Version, &t.Revision, &t.RunID, &t.Role, &t.Agent, &t.Status, &t.StartedAt, &t.Workspace, &t.CoderSession, &t.ReviewerSession); err != nil {
+			&t.RetryRepair, &t.Version, &t.Revision, &t.RunID, &t.Role, &t.Agent, &t.Status, &t.StartedAt, &t.Workspace, &t.CoderSession, &t.ReviewerSession); err != nil {
 			return nil, err
 		}
-		if t.Phase != "Blocked" {
+		if t.Phase != "Blocked" && t.Reason != "termination_unconfirmed" {
 			t.Reason = ""
 		} else if !safeReason(t.Reason) {
 			t.Reason = "unknown"

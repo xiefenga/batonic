@@ -18,6 +18,7 @@ Usage:
   batonic help                       Show this message
   batonic version                    Print the build version
   batonic status [--all] [--issue N] Show recorded local task and run progress
+  batonic task pause|resume|cancel   Control an exact task snapshot
   batonic project register <path>    Register a trusted GitHub checkout
   batonic project register-gitlab    Register a trusted GitLab checkout
   batonic daemon                     Poll enabled projects in the foreground
@@ -55,7 +56,7 @@ func execute(ctx context.Context, args []string, version string, out, errOut io.
 
 func run(ctx context.Context, args []string, version string, out, errOut io.Writer) error {
 	// Preserve the standalone help and version forms outside the project tree.
-	if len(args) > 1 && args[0] != "project" && args[0] != "status" && args[0] != "daemon" {
+	if len(args) > 1 && args[0] != "project" && args[0] != "status" && args[0] != "daemon" && args[0] != "task" {
 		return errInvalidArguments
 	}
 	if len(args) == 1 {
@@ -94,7 +95,7 @@ func newRoot(version string, out, errOut io.Writer) *cobra.Command {
 		SilenceErrors: true,
 		SilenceUsage:  true,
 	}
-	root.AddCommand(newProjectCommand(), statusCommand(), daemonCommand())
+	root.AddCommand(newProjectCommand(), statusCommand(), daemonCommand(), taskCommand())
 	root.SetOut(out)
 	root.SetErr(errOut)
 	root.SetHelpTemplate(help)

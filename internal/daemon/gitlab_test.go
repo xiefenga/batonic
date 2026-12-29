@@ -344,7 +344,7 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 func TestGitLabForeground(t *testing.T) {
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed"} {
+	for _, mode := range []string{"auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			remote, base := offlineRemote(t, "main")
@@ -410,6 +410,9 @@ func TestGitLabForeground(t *testing.T) {
 				}
 				d.lab.launch = func(d dispatcher, ctx context.Context, task store.Task, purpose, path string) (coder, error) {
 					starts++
+					if mode == "repair_startup" && purpose == "repair" && starts == 3 {
+						return failedOpen{}, nil
+					}
 					if purpose == "review" && (mode == "missing" || mode == "startup") {
 						if mode == "startup" && starts == 2 {
 							cfg := d.cfg.Agents[task.Agent]
@@ -580,6 +583,25 @@ func TestGitLabForeground(t *testing.T) {
 			}
 			if r := pass("Reviewing"); r.Verdict != "CHANGES_REQUESTED" || r.CI != "failed" {
 				t.Fatal(r)
+			}
+			if mode == "repair_startup" {
+				if r := pass("Blocked"); r.Reason != store.StartupResumeSession || r.Rounds != 0 {
+					t.Fatal(r)
+				}
+				resume = failedStartup(t, home, store.StartupResumeSession)
+				resume.Coding, resume.Repair = false, true
+				f.mu.Lock()
+				f.approved = true
+				f.mu.Unlock()
+				pass("rejected")
+				f.mu.Lock()
+				f.approved = false
+				f.mu.Unlock()
+				if r := pass("Reviewing"); r.Rounds != 1 || !f.reply || starts != 4 || f.withdrawals != 1 {
+					t.Fatal(r, starts)
+				}
+				pass("rejected")
+				return
 			}
 			if mode == "unpushed" {
 				db, err := store.Open(ctx, home)

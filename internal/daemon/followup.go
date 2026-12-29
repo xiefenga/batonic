@@ -140,6 +140,9 @@ func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f fol
 		reason = "interrupted"
 	}
 	final, err := d.db.EndRun(finish, active, head, reason)
+	if errors.Is(err, store.ErrStale) && active.RunID > 0 {
+		final, err = d.db.FinishStopped(finish, active, reason)
+	}
 	if reason == terminationUnconfirmed {
 		err = errors.Join(err, agent.ErrTerminationUnconfirmed)
 	}
@@ -211,7 +214,7 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup) 
 	}
 	ref, err := server.Open(ctx, f.prior, save)
 	if err != nil {
-		if f.purpose == "review" && !t.Reviewed && t.SessionID == "" {
+		if (f.purpose == "repair" || !t.Reviewed) && t.SessionID == "" {
 			return "", startupReason(err, true, f.prior != nil)
 		}
 		if f.prior != nil && stopReason(err) == "agent" {
@@ -221,6 +224,9 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup) 
 	}
 	if f.prior != nil {
 		if !sameSession(ref, *f.prior) || save(ctx, ref) != nil {
+			if f.purpose == "repair" {
+				return "", "permission"
+			}
 			return "", "session"
 		}
 	}

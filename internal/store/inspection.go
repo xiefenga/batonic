@@ -10,9 +10,9 @@ type ProjectSummary struct {
 
 // TaskSummary contains only public progress fields for local inspection.
 type TaskSummary struct {
-	ID, ProjectID, Issue int64
-	Phase                string
-	Paused, Cancelled    bool
+	ID, ProjectID, Issue, Version int64
+	Phase                         string
+	Paused, Cancelled             bool
 }
 
 // Projects lists registrations in ID order, bounded at the query.
@@ -38,7 +38,7 @@ LEFT JOIN enabled_projects e ON e.project_id=p.id ORDER BY p.id LIMIT ?`, limit)
 
 // Tasks lists recent tasks first without reading sessions, reasons or paths.
 func (s *Store) Tasks(ctx context.Context, limit int) ([]TaskSummary, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT id,project_id,issue,phase,paused,cancelled FROM tasks ORDER BY id DESC LIMIT ?", limit)
+	rows, err := s.db.QueryContext(ctx, "SELECT id,project_id,issue,version,phase,paused,cancelled FROM tasks ORDER BY id DESC LIMIT ?", limit)
 	if err != nil {
 		return nil, err
 	}
@@ -46,7 +46,7 @@ func (s *Store) Tasks(ctx context.Context, limit int) ([]TaskSummary, error) {
 	var result []TaskSummary
 	for rows.Next() {
 		var t TaskSummary
-		if err := rows.Scan(&t.ID, &t.ProjectID, &t.Issue, &t.Phase, &t.Paused, &t.Cancelled); err != nil {
+		if err := rows.Scan(&t.ID, &t.ProjectID, &t.Issue, &t.Version, &t.Phase, &t.Paused, &t.Cancelled); err != nil {
 			return nil, err
 		}
 		result = append(result, t)

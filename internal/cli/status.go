@@ -103,10 +103,18 @@ func formatStatus(tasks []store.TaskStatus, all bool, issue int64) string {
 			fmt.Fprintf(&out, "\n  Run %d  %s  %s  %s  started %s\n", t.RunID, statusValue(t.Role), statusValue(t.Agent), statusValue(t.Status), time.Unix(t.StartedAt, 0).UTC().Format(time.RFC3339))
 		}
 		if issue > 0 {
-			if store.StartupFailure(t.Reason) && t.Status == "blocked" && !t.Paused && !t.Cancelled {
+			fmt.Fprintf(&out, "  Control key %d.%d.%d.%d\n", t.ProjectID, t.Issue, t.ID, t.Version)
+			retry := store.StartupFailure(t.Reason)
+			if t.Role == "Coder" && t.PullRequest > 0 {
+				retry = t.RetryRepair
+			}
+			if retry && t.Status == "blocked" && !t.Paused && !t.Cancelled {
 				flag := "--retry-review"
 				if t.Role == "Coder" {
 					flag = "--retry-coding"
+					if t.PullRequest > 0 {
+						flag = "--retry-repair"
+					}
 				}
 				fmt.Fprintf(&out, "  Startup retry: --issue %d %s %d.%d@%s\n", t.Issue, flag, t.RunID, t.Version, statusValue(t.Revision))
 			}

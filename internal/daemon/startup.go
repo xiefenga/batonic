@@ -46,16 +46,39 @@ func (d dispatcher) registered(ctx context.Context) bool {
 		return err == nil && p == d.lab.project
 	}
 	p, err := d.db.Find(ctx, d.p.Path)
-	return err == nil && githubProject(p) == d.p
+	return err == nil && githubProject(p) == d.p && (d.registration == nil || *d.registration == p)
 }
 
 func (d dispatcher) retryStartup(ctx context.Context, number int64, r Resume) (Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
 	defer cancel()
 	t, err := d.db.Task(ctx, d.p.ID, number)
-	if err != nil || t.Version != r.Version || t.RunID != r.Run || t.Phase != "Blocked" || !store.StartupFailure(t.Reason) ||
+	if err != nil || t.Version != r.Version || t.RunID != r.Run || t.Phase != "Blocked" || (!store.StartupFailure(t.Reason) && (!r.Repair || t.Reason != "session")) ||
 		t.Turns != 0 || t.SessionID != "" || t.Paused || t.Cancelled || t.CoderID != d.p.CoderID || !d.registered(ctx) {
 		return Result{}, store.ErrStale
+	}
+	if r.Repair {
+		if r.Coding || t.PullRequest <= 0 || t.HeadSHA != r.SHA || t.Agent != d.cfg.Coding.Agent || t.RepairRounds >= d.cfg.Repair.MaxRounds {
+			return Result{}, store.ErrStale
+		}
+		f, why := d.plan(ctx, t, workflow.Repair, d.cfg.CI.Mode != "disabled" && t.CIState == "failed")
+		if why != "" || f.prior == nil || f.path != t.RunWorkspace {
+			return Result{}, store.ErrStale
+		}
+		// GitLab must consult the current revision's review receipt even
+		// though the failed run left the task blocked.
+		observed := t
+		observed.Phase = "Repairing"
+		if _, why = d.beforeTurn(ctx, observed, f); why != "" || !d.registered(ctx) {
+			return Result{}, store.ErrStale
+		}
+		active, err := d.db.RetryRepair(ctx, t, store.Session{ID: f.prior.ID, Agent: f.prior.Agent, Workspace: f.prior.Workspace, Options: f.prior.Options})
+		if err != nil {
+			return Result{}, err
+		}
+		f.prepared = true
+		next, err := d.finishFollowup(ctx, active, f)
+		return result(next), err
 	}
 	if r.Coding {
 		if t.PullRequest != 0 || r.SHA != t.BaselineSHA || t.Agent != d.cfg.Coding.Agent {

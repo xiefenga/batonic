@@ -118,6 +118,9 @@ func (d dispatcher) finishCoding(ctx context.Context, active store.Task, outcome
 		outcome = blocked("interrupted")
 	}
 	final, err := d.db.Finish(finish, active, outcome)
+	if errors.Is(err, store.ErrStale) && active.RunID > 0 {
+		final, err = d.db.FinishStopped(finish, active, outcome.Reason)
+	}
 	if outcome.Reason == terminationUnconfirmed {
 		err = errors.Join(err, agent.ErrTerminationUnconfirmed)
 	}
