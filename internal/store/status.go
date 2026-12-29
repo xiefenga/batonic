@@ -39,7 +39,7 @@ func ReadStatus(ctx context.Context, home string, all bool, issue int64) ([]Task
 	}
 	defer func() { _ = db.Close() }()
 	var version int
-	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || (version != 8 && version != currentSchemaVersion) {
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || (version < 8 || version > currentSchemaVersion) {
 		return nil, errors.New("cannot read current batonic.db schema")
 	}
 	rows, err := db.QueryContext(ctx, `

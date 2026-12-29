@@ -138,7 +138,7 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 		return blocked(stopReason(err))
 	}
 	defer func() {
-		if err := server.Close(); err != nil {
+		if err := d.closeRun(ctx, *t, server); err != nil {
 			out = blocked(closeReason(err))
 		}
 	}()

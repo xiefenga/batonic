@@ -21,6 +21,7 @@ import (
 	"github.com/xiefenga/batonic/internal/config"
 	"github.com/xiefenga/batonic/internal/platform/gitlab"
 	"github.com/xiefenga/batonic/internal/store"
+	"github.com/xiefenga/batonic/internal/workflow"
 	"github.com/zalando/go-keyring"
 )
 
@@ -343,7 +344,7 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 func TestGitLabForeground(t *testing.T) {
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"auto", "disabled", "missing", "retry_limit", "recover", "startup"} {
+	for _, mode := range []string{"auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			remote, base := offlineRemote(t, "main")
@@ -451,6 +452,20 @@ func TestGitLabForeground(t *testing.T) {
 					}
 					return &labPeer{env, f, agent.Reference{Role: role, Agent: task.Agent, Workspace: path, ID: id}, task, purpose, mode == "disabled"}, nil
 				}
+				if phase == "lost MR" {
+					task, created, err := db.Claim(ctx, p.ID, 42)
+					if err != nil || !created {
+						t.Fatal(err)
+					}
+					i, err := d.source.RecheckIssue(ctx, p.Repository, 42, d.labels())
+					if err != nil {
+						t.Fatal(err)
+					}
+					if out := d.gitLabTask().implement(ctx, i, &task); out.PullRequest != 7 {
+						t.Fatal(out)
+					}
+					return Result{}
+				}
 				var issue int64
 				if resume.Run != 0 {
 					issue = 42
@@ -466,6 +481,61 @@ func TestGitLabForeground(t *testing.T) {
 					t.Fatalf("expected %s, got %+v %v", phase, res, err)
 				}
 				return res[0]
+			}
+			if mode == "crash" || mode == "receipt" {
+				pass("lost MR")
+				pass("Reviewing")
+				db, err := store.Open(ctx, home)
+				if err != nil {
+					t.Fatal(err)
+				}
+				d, err := gitLabDispatcher(ctx, db, p, home, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				task := recoveryTask(t, d)
+				follow, why := d.plan(ctx, task, workflow.Review, false)
+				if why != "" || !follow.prepare(ctx, task) {
+					t.Fatal(why)
+				}
+				active, err := db.BeginRun(ctx, task, "review", follow.name, follow.path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				active, err = db.SaveSession(ctx, active, "review-session", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				active, err = db.StartTurn(ctx, active)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if mode == "receipt" {
+					if err = db.RecordApproval(ctx, active, 73, p.Reviewer.ID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err = db.ConfirmExit(ctx, active); err != nil {
+					t.Fatal(err)
+				}
+				if err = db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "receipt" {
+					if got := pass("Reviewing"); got.Verdict != "APPROVED" {
+						t.Fatal(got)
+					}
+				} else {
+					for range 2 {
+						if got := pass("Blocked"); got.Verdict == "APPROVED" {
+							t.Fatal(got)
+						}
+					}
+				}
+				if starts != 1 || f.withdrawals != 0 || f.approvals != 0 {
+					t.Fatal("replayed remote write")
+				}
+				return
 			}
 			pass("Reviewing")
 			if mode == "disabled" {

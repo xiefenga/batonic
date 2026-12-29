@@ -46,6 +46,15 @@ func validCommit(sha string) bool {
 // non-default targets. Empty branch and SHA request preflight. Only (nil,
 // nil) indicates that no candidate was found.
 func (r *Reader) DiscoverPullRequest(ctx context.Context, issue int64, target, branch, sha string) (*PullRequest, error) {
+	return r.discover(ctx, issue, target, branch, sha, false)
+}
+
+// RecoverPullRequest permits a merged MR with reciprocal links and a deleted branch.
+func (r *Reader) RecoverPullRequest(ctx context.Context, issue int64, target, branch, sha string) (*PullRequest, error) {
+	return r.discover(ctx, issue, target, branch, sha, true)
+}
+
+func (r *Reader) discover(ctx context.Context, issue int64, target, branch, sha string, recovery bool) (*PullRequest, error) {
 	if issue <= 0 || target == "" || (branch != "" || sha != "") && !validRevision(target, branch, sha) {
 		return nil, ErrPullRequestUncertain
 	}
@@ -73,11 +82,12 @@ func (r *Reader) DiscoverPullRequest(ctx context.Context, issue int64, target, b
 	}
 	candidate := closing[0]
 	p := PullRequest{Number: candidate.IID, Branch: branch, Target: target, HeadSHA: sha}
-	if p.Number <= 0 || branch == "" || !r.matches(candidate, p) || candidate.State != "opened" {
+	merged := recovery && candidate.State == "merged"
+	if p.Number <= 0 || branch == "" || !r.matches(candidate, p) || !merged && candidate.State != "opened" {
 		return nil, ErrPullRequestUncertain
 	}
 	for _, m := range related {
-		if m.ID != candidate.ID || !r.matches(m, p) || m.State != "opened" {
+		if m.ID != candidate.ID || !r.matches(m, p) || m.State != candidate.State {
 			return nil, ErrPullRequestUncertain
 		}
 	}
@@ -101,24 +111,26 @@ func (r *Reader) DiscoverPullRequest(ctx context.Context, issue int64, target, b
 			found = true
 		}
 	}
-	if !found || row.State != "opened" {
+	if !found || row.State != "opened" && (!merged || row.State != "closed") {
 		return nil, ErrPullRequestUncertain
 	}
-	var head struct {
-		Name   string
-		Commit struct{ ID string }
-	}
-	if _, err := r.get(ctx, "repository/branches/"+url.PathEscape(branch), &head); err != nil {
-		return nil, err
-	}
-	if head.Name != branch || head.Commit.ID != sha {
-		return nil, ErrPullRequestUncertain
+	if !merged {
+		var head struct {
+			Name   string
+			Commit struct{ ID string }
+		}
+		if _, err := r.get(ctx, "repository/branches/"+url.PathEscape(branch), &head); err != nil {
+			return nil, err
+		}
+		if head.Name != branch || head.Commit.ID != sha {
+			return nil, ErrPullRequestUncertain
+		}
 	}
 	m, err := r.pull(ctx, p)
 	if err != nil {
 		return nil, err
 	}
-	if m.ID != candidate.ID || m.State != "opened" {
+	if m.ID != candidate.ID || m.State != candidate.State {
 		return nil, ErrPullRequestUncertain
 	}
 	return &p, nil

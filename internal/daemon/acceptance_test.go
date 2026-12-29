@@ -53,6 +53,10 @@ func (s *offlineSource) DiscoverPullRequest(_ context.Context, _ string, issue i
 	return s.pr, nil
 }
 
+func (s *offlineSource) RecoverPullRequest(ctx context.Context, repo string, issue int64, target, branch, sha string) (*github.PullRequest, error) {
+	return s.DiscoverPullRequest(ctx, repo, issue, target, branch, sha)
+}
+
 type offlineCoder struct {
 	t                             *testing.T
 	source                        *offlineSource

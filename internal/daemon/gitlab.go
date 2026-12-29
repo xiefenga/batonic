@@ -64,6 +64,10 @@ func (s *gitLabSource) DiscoverPullRequest(ctx context.Context, _ string, number
 	return s.Reader.DiscoverPullRequest(ctx, number, target, branch, sha)
 }
 
+func (s *gitLabSource) RecoverPullRequest(ctx context.Context, _ string, number int64, target, branch, sha string) (*platform.PullRequest, error) {
+	return s.Reader.RecoverPullRequest(ctx, number, target, branch, sha)
+}
+
 func labPull(t store.Task) platform.PullRequest {
 	return platform.PullRequest{Number: t.PullRequest, Branch: t.Branch, Target: t.Target, HeadSHA: t.HeadSHA}
 }
@@ -97,7 +101,7 @@ func (s *gitLabSource) revision(ctx context.Context, t store.Task) (platform.Rev
 	}
 	r.Verdict = evidence.Verdict(round, reviewer)
 	r.OpenThreads = len(evidence.Notes)
-	if r.Verdict == "APPROVED" && t.Phase == "RunningReview" {
+	if r.Verdict == "APPROVED" && t.Phase == "RunningReview" && s.run == t.RunID && s.review != nil {
 		err = s.db.RecordApproval(ctx, t, id, reviewer)
 	}
 	return r, err

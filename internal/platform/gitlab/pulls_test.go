@@ -75,3 +75,17 @@ func TestIncompleteStates(t *testing.T) {
 		t.Fatalf("%s %s %v", m, i, err)
 	}
 }
+
+func TestRecoverMergedMR(t *testing.T) {
+	f := responses()
+	for _, key := range []string{"issues/2/closed_by", "issues/2/related_merge_requests", "merge_requests/3"} {
+		f[key] = strings.ReplaceAll(f[key], "opened", "merged")
+	}
+	f["merge_requests"] = "[]"
+	f["issues/2"] = strings.ReplaceAll(fixtureIssue, "opened", "closed")
+	delete(f, "repository/branches/fix/2")
+	pr, err := f.reader(t).RecoverPullRequest(t.Context(), 2, "release", "fix/2", fixtureSHA)
+	if err != nil || pr == nil || pr.Number != 3 {
+		t.Fatal(pr, err)
+	}
+}

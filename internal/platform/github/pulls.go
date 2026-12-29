@@ -22,6 +22,19 @@ var ErrPullRequestUncertain = errors.New("verify GitHub issue links, Coder, repo
 // cannot establish a match, so any related PR requires manual reconciliation.
 // Only (nil, nil) means no candidate was found.
 func (s *TokenSource) DiscoverPullRequest(ctx context.Context, repo string, issue int64, target, branch, sha string) (*PullRequest, error) {
+	return s.discover(ctx, repo, issue, target, branch, sha, false)
+}
+
+// RecoverPullRequest also checks for a merge before the first local PR save.
+func (s *TokenSource) RecoverPullRequest(ctx context.Context, repo string, issue int64, target, branch, sha string) (*PullRequest, error) {
+	pr, err := s.DiscoverPullRequest(ctx, repo, issue, target, branch, sha)
+	if err != nil || pr != nil || branch == "" {
+		return pr, err
+	}
+	return s.discover(ctx, repo, issue, target, branch, sha, true)
+}
+
+func (s *TokenSource) discover(ctx context.Context, repo string, issue int64, target, branch, sha string, merged bool) (*PullRequest, error) {
 	if _, err := repoName(repo); err != nil {
 		return nil, err
 	}
@@ -39,7 +52,13 @@ func (s *TokenSource) DiscoverPullRequest(ctx context.Context, repo string, issu
 	var defaultBranch string
 	var pages pullPages
 	for {
-		result, err := s.pullQuery(ctx, listPulls, map[string]any{"after": pages.cursor}, repo)
+		query, state := listPulls, "OPEN"
+		params := map[string]any{"after": pages.cursor}
+		if merged {
+			query, state = listMerged, "MERGED"
+			params["branch"] = branch
+		}
+		result, err := s.pullQuery(ctx, query, params, repo)
 		if err != nil {
 			return nil, err
 		}
@@ -48,7 +67,7 @@ func (s *TokenSource) DiscoverPullRequest(ctx context.Context, repo string, issu
 		}
 		defaultBranch = result.DefaultBranchRef.Name
 		for _, node := range result.PullRequests.Nodes {
-			if node.Number <= 0 || node.State != "OPEN" || node.Body == nil {
+			if node.Number <= 0 || node.State != state || node.Body == nil {
 				return nil, ErrPullRequestUncertain
 			}
 			if prev, ok := seen[node.Number]; ok && prev != node.pullIdentity {
@@ -94,7 +113,7 @@ func (s *TokenSource) DiscoverPullRequest(ctx context.Context, repo string, issu
 func (pr pullIdentity) matches(binding Binding, target, sha string) bool {
 	return pr.Author.Kind == "Bot" && pr.Author.DatabaseID == binding.BotID &&
 		pr.BaseRepository.DatabaseID == binding.RepositoryID && pr.BaseRefName == target &&
-		pr.HeadRefOID == sha && pr.HeadRef.Target.OID == sha
+		pr.HeadRefOID == sha && (pr.State == "MERGED" || pr.HeadRef.Target.OID == sha)
 }
 
 // Require a complete local shorthand, qualified name or GitHub issue URL.

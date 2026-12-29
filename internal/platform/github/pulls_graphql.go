@@ -35,6 +35,18 @@ const listPulls = `query OpenPulls($owner: String!, $name: String!, $after: Stri
   }
 }`
 
+const listMerged = `query MergedPulls($owner: String!, $name: String!, $branch: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    databaseId nameWithOwner defaultBranchRef { name }
+    pullRequests(states: [MERGED], headRefName: $branch, first: 8, after: $after) {
+      nodes {` + pullFields + `
+        closingIssuesReferences(first: 50) ` + issueLinks + `
+      }
+      pageInfo { endCursor hasNextPage }
+    }
+  }
+}`
+
 const moreLinks = `query ClosingIssues($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
   repository(owner: $owner, name: $name) {
     databaseId nameWithOwner defaultBranchRef { name }

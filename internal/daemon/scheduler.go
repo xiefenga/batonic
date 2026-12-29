@@ -69,6 +69,19 @@ func (s *scheduler) submit(ctx context.Context, d dispatcher, items []candidate)
 		}
 		j := &job{candidate: item, ctx: ctx, d: d, done: make(chan struct{})}
 		jobs = append(jobs, j)
+		if held && item.tracked != nil && item.tracked.Reason == terminationUnconfirmed {
+			// Borrow the quarantined reservation for reads only. The task
+			// remains excluded from dispatch even after observing a merge.
+			q.seen[item.issue.Number] = false
+			go func() {
+				j.result, j.err = d.process(ctx, item, 0)
+				s.mu.Lock()
+				q.seen[item.issue.Number] = true
+				close(j.done)
+				s.mu.Unlock()
+			}()
+			continue
+		}
 		if held {
 			j.err = agent.ErrTerminationUnconfirmed
 			close(j.done)
