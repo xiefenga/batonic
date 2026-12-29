@@ -246,6 +246,15 @@ func TestTargetAncestry(t *testing.T) {
 	}
 }
 
+func TestClosedIssueDuringPagination(t *testing.T) {
+	first := strings.ReplaceAll(revisionJSON(reviewJSON("old", "APPROVED", 1), unresolvedThread), `"hasNextPage":false`, `"hasNextPage":true`)
+	closed := strings.Replace(strings.Replace(revisionJSON("", ""), "OPEN", "CLOSED", 1), "MERGEABLE", "UNKNOWN", 1)
+	got, err := observe(t, reviewStep{"", "", first}, reviewStep{"r", "t", closed})
+	if !errors.Is(err, ErrMergeabilityPending) || got != (Revision{IssueState: "CLOSED"}) {
+		t.Fatal(got, err)
+	}
+}
+
 func TestPendingMergeability(t *testing.T) {
 	page := strings.Replace(revisionJSON("", ""), "MERGEABLE", "UNKNOWN", 1)
 	got, err := observe(t, reviewStep{response: page})

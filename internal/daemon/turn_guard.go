@@ -61,11 +61,12 @@ func (g *turnGuard) allowToken(ctx context.Context) bool {
 		}
 	} else {
 		r, err := g.revision(ctx, *t)
-		if err != nil {
-			return g.deny(ctx, err)
-		}
+		// A validated closure survives failures in subsequent PR or MR reads.
 		if strings.EqualFold(r.IssueState, "closed") {
 			return g.deny(ctx, nil)
+		}
+		if err != nil {
+			return g.deny(ctx, err)
 		}
 		if r.Merged || r.Closed || r.Conflict || r.BaseSHA != t.BaselineSHA || t.Phase == "RunningReview" && r.Verdict != "" {
 			return false

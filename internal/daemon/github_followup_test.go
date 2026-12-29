@@ -4,8 +4,10 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xiefenga/batonic/internal/agent"
+	"github.com/xiefenga/batonic/internal/platform/github"
 	"github.com/xiefenga/batonic/internal/store"
 )
 
@@ -60,5 +62,69 @@ func TestRewindDuringPrompt(t *testing.T) {
 				t.Fatal("unexpected credential or write")
 			}
 		})
+	}
+}
+
+type reopeningPull struct {
+	*gates
+	reads int
+}
+
+func (r *reopeningPull) ObservePullRequest(ctx context.Context, repo string, issue, pr, reviewer int64, target, branch string) (github.Revision, error) {
+	r.reads++
+	if r.reads == 1 {
+		return github.Revision{IssueState: "CLOSED"}, github.ErrMergeabilityPending
+	}
+	return r.gates.ObservePullRequest(ctx, repo, issue, pr, reviewer, target, branch)
+}
+
+func TestClosedIssueStopsMergeabilityRetry(t *testing.T) {
+	t.Parallel()
+	d, g, task := gatedTask(t)
+	ctx := t.Context()
+	run, err := d.db.BeginRun(ctx, task, "review", d.cfg.Review.Agent, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err = d.db.SaveSession(ctx, run, "review-A", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err = d.db.StartTurn(ctx, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.r.Verdict = ""
+	remote := &reopeningPull{gates: g}
+	d.remote = remote
+	d.cfg.Execution.MaxRetries = 1
+	d.cfg.Execution.RetryInterval = time.Millisecond
+	guard := &turnGuard{d: d, run: run}
+	guard.turn.Store(&run)
+	for _, state := range []string{"closed", "reopened"} {
+		if guard.allowToken(ctx) || remote.reads != 1 {
+			t.Fatal(state, "retried or authorized after closure", remote.reads)
+		}
+	}
+	saved, err := d.db.Task(ctx, run.ProjectID, run.Issue)
+	if err != nil || !saved.Revoked {
+		t.Fatal(saved, err)
+	}
+}
+
+func TestClosedIssueStopsPollRetry(t *testing.T) {
+	t.Parallel()
+	d, g, _ := gatedTask(t)
+	remote := &reopeningPull{gates: g}
+	d.remote = remote
+	d.cfg.Execution.MaxRetries = 1
+	d.cfg.Execution.RetryInterval = time.Millisecond
+	for range 2 {
+		if got := reviewPass(t, d, "Blocked"); got.Reason != "authorization" {
+			t.Fatal(got)
+		}
+	}
+	if remote.reads != 2 {
+		t.Fatal("unexpected retry", remote.reads)
 	}
 }

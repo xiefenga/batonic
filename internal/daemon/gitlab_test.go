@@ -34,6 +34,7 @@ type labFixture struct {
 	remote, base, head, finding                string
 	approved, merged, reply                    bool
 	recoverReview, conflict, revoke, revoked   bool
+	closeIssue                                 bool
 	approvals, withdrawals, ciReads, failReads int
 }
 
@@ -78,7 +79,9 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	send := func(body string) { _, _ = io.WriteString(w, body) }
 	issue := `{"id":100,"iid":42,"project_id":41,"state":"opened","title":"task","updated_at":"2026-12-01T12:00:00Z","assignees":[{"id":1,"username":"alex"}],"labels":["implement"]}`
-	if f.revoked {
+	if f.revoked && f.closeIssue {
+		issue = strings.Replace(issue, "opened", "closed", 1)
+	} else if f.revoked {
 		issue = strings.Replace(issue, `"labels":["implement"]`, `"labels":[]`, 1)
 	}
 	state := "opened"
@@ -116,6 +119,10 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "members/all/1":
 		send(`{"id":1,"access_level":30,"state":"active"}`)
 	case "issues/42/closed_by", "issues/42/related_merge_requests", "merge_requests":
+		if f.revoked && f.closeIssue && strings.HasSuffix(path, "/closed_by") {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		if r.Method == "POST" {
 			if path != "projects/41/merge_requests" || role != "Coder" || f.head != "" {
 				f.t.Error("unexpected MR creation")
@@ -324,9 +331,9 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 		}
 	case "review":
 		if f.revoke {
-			for _, removed := range []bool{true, false} {
+			for _, revoked := range []bool{true, false} {
 				f.mu.Lock()
-				f.revoked = removed
+				f.revoked = revoked
 				f.mu.Unlock()
 				if p.post(ctx, "/7/approve?sha="+p.task.HeadSHA) == nil {
 					t.Fatal("revoked review wrote to GitLab")
@@ -359,11 +366,11 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 func TestGitLabForeground(t *testing.T) {
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"revoke", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
+	for _, mode := range []string{"revoke", "close-reopen", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			remote, base := offlineRemote(t, "main")
-			f := &labFixture{t: t, remote: remote, base: base, approved: true, recoverReview: mode == "recover", revoke: mode == "revoke"}
+			f := &labFixture{t: t, remote: remote, base: base, approved: true, recoverReview: mode == "recover", revoke: mode == "revoke" || mode == "close-reopen", closeIssue: mode == "close-reopen"}
 			action, stage, _ := strings.Cut(mode, "/")
 			control := action == "pause" || action == "cancel"
 			f.approved = stage != "start"
@@ -633,7 +640,7 @@ func TestGitLabForeground(t *testing.T) {
 				}
 				return
 			}
-			if mode == "revoke" {
+			if f.revoke {
 				for range 2 {
 					if r := pass("Blocked"); r.Reason != "authorization" || f.approvals != 0 || starts != 2 {
 						t.Fatal(r, starts, f.approvals)

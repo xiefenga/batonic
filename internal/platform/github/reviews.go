@@ -25,6 +25,7 @@ var ErrReviewUncertain = errors.New("cannot verify GitHub pull request revision 
 // ObservePullRequest reads the current head, not the last locally recorded
 // one. The caller can therefore verify the result of a repair. An empty
 // verdict means no formal review by the designated Reviewer on this head.
+// On failure, only a verified issue closure survives an incomplete read.
 func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue, number, reviewerID int64, target, branch string) (Revision, error) {
 	name, err := repoName(repo)
 	if err != nil {
@@ -42,6 +43,7 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 	reviews := make(map[string]formalReview)
 	threads := make(map[string]bool)
 	readReviews, readThreads := true, true
+	var partial Revision
 	for readReviews || readThreads {
 		page, err := s.readReviewPage(ctx, map[string]any{
 			"owner": owner, "name": name, "issue": issue, "number": number,
@@ -49,33 +51,38 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 			"reviewCursor": reviewPages.cursor, "threadCursor": threadPages.cursor,
 		})
 		if err != nil {
-			return Revision{}, err
+			return partial, err
 		}
 		pr := page.PullRequest
 		if page.DatabaseID != s.binding.RepositoryID || !strings.EqualFold(page.NameWithOwner, repo) ||
-			page.Issue.Number != issue || (page.Issue.State != "OPEN" && page.Issue.State != "CLOSED") ||
-			pr.Number != number || !pr.valid(s.binding, target, branch) {
-			return Revision{}, ErrReviewUncertain
+			page.Issue.Number != issue || (page.Issue.State != "OPEN" && page.Issue.State != "CLOSED") {
+			return partial, ErrReviewUncertain
+		}
+		if page.Issue.State == "CLOSED" {
+			partial.IssueState = page.Issue.State
+		}
+		if pr.Number != number || !pr.valid(s.binding, target, branch) {
+			return partial, ErrReviewUncertain
 		}
 		// Mergeability can settle between pages. Discard this read before
 		// comparing snapshots so a retry starts with both cursors empty.
 		if pr.State == "OPEN" && pr.Mergeable == "UNKNOWN" {
-			return Revision{}, ErrMergeabilityPending
+			return partial, ErrMergeabilityPending
 		}
 		// Never combine pages from different heads or a concurrent merge.
 		if snapshot.Number != 0 && (snapshot != pr.reviewSnapshot || issueState != page.Issue.State) {
-			return Revision{}, ErrReviewUncertain
+			return partial, ErrReviewUncertain
 		}
 		snapshot = pr.reviewSnapshot
 		issueState = page.Issue.State
 		if readReviews {
 			readReviews, err = pr.Reviews.advance(&reviewPages)
 			if err != nil {
-				return Revision{}, ErrReviewUncertain
+				return partial, ErrReviewUncertain
 			}
 			for _, review := range pr.Reviews.Nodes {
 				if prev, ok := reviews[review.ID]; review.ID == "" || ok && prev != review {
-					return Revision{}, ErrReviewUncertain
+					return partial, ErrReviewUncertain
 				}
 				reviews[review.ID] = review
 			}
@@ -83,11 +90,11 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 		if readThreads {
 			readThreads, err = pr.ReviewThreads.advance(&threadPages)
 			if err != nil {
-				return Revision{}, ErrReviewUncertain
+				return partial, ErrReviewUncertain
 			}
 			for _, thread := range pr.ReviewThreads.Nodes {
 				if prev, ok := threads[thread.ID]; thread.ID == "" || thread.IsResolved == nil || ok && prev != *thread.IsResolved {
-					return Revision{}, ErrReviewUncertain
+					return partial, ErrReviewUncertain
 				}
 				threads[thread.ID] = *thread.IsResolved
 			}
@@ -95,7 +102,7 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 	}
 	verdict, err := effectiveVerdict(reviews, reviewerID, snapshot.HeadRefOID)
 	if err != nil {
-		return Revision{}, err
+		return partial, err
 	}
 	result := Revision{
 		HeadSHA: snapshot.HeadRefOID, BaseSHA: snapshot.BaseRefOID, TargetSHA: snapshot.BaseRef.Target.OID, Verdict: verdict, IssueState: issueState,

@@ -23,7 +23,7 @@ type tracking interface {
 func (d dispatcher) revision(ctx context.Context, t store.Task) (platform.Revision, error) {
 	for attempt := 0; ; attempt++ {
 		r, err := d.readRevision(ctx, t)
-		if !errors.Is(err, github.ErrMergeabilityPending) || attempt >= d.cfg.Execution.MaxRetries {
+		if strings.EqualFold(r.IssueState, "closed") || !errors.Is(err, github.ErrMergeabilityPending) || attempt >= d.cfg.Execution.MaxRetries {
 			return r, err
 		}
 		select {
@@ -46,9 +46,14 @@ func (d dispatcher) readRevision(ctx context.Context, t store.Task) (platform.Re
 	if err != nil || r.Closed {
 		return r, err
 	}
+	// Later linkage or ancestry failures must not erase a confirmed closure.
+	var partial platform.Revision
+	if strings.EqualFold(r.IssueState, "closed") {
+		partial.IssueState = r.IssueState
+	}
 	if r.HeadSHA != t.HeadSHA {
 		if r.Merged {
-			return platform.Revision{}, github.ErrReviewUncertain
+			return partial, github.ErrReviewUncertain
 		}
 		return r, nil
 	}
@@ -56,19 +61,19 @@ func (d dispatcher) readRevision(ctx context.Context, t store.Task) (platform.Re
 		return r, nil
 	}
 	if err = d.remote.VerifyTarget(ctx, d.p.Repository, t.BaselineSHA, previous, r.BaseSHA, r.TargetSHA); err != nil {
-		return platform.Revision{}, err
+		return partial, err
 	}
 	if t.Paused || r.TargetSHA != t.BaselineSHA || t.Phase == "RunningReview" || t.Phase == "Repairing" {
 		pr, err := d.source.DiscoverPullRequest(ctx, d.p.Repository, t.Issue, t.Target, t.Branch, t.HeadSHA)
 		if err != nil {
-			return platform.Revision{}, err
+			return partial, err
 		}
 		if pr == nil || pr.Number != t.PullRequest || pr.HeadSHA != t.HeadSHA || pr.Branch != t.Branch || pr.Target != t.Target {
-			return platform.Revision{}, github.ErrReviewUncertain
+			return partial, github.ErrReviewUncertain
 		}
 		if previous != r.TargetSHA {
 			if err = d.db.AdvanceGitHubTarget(ctx, t, previous, r.TargetSHA); err != nil {
-				return platform.Revision{}, err
+				return partial, err
 			}
 		}
 	}
@@ -174,6 +179,13 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		return result(t), nil
 	}
 	r, ci, err := d.observe(ctx, t, attempt)
+	if err != nil && strings.EqualFold(r.IssueState, "closed") {
+		if t.Phase == "Blocked" {
+			return result(t), nil
+		}
+		blocked, e := d.db.Transition(ctx, t, "Blocked", "authorization", r.IssueState)
+		return result(blocked), e
+	}
 	if errors.Is(err, github.ErrMergeabilityPending) {
 		if attempt < d.cfg.Execution.MaxRetries {
 			return Result{}, errRetryObservation
