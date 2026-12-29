@@ -1,0 +1,73 @@
+# M8 release readiness
+
+[简体中文](zh/readiness.md) · [Roadmap](roadmap.md) · [Acceptance criteria](requirements.md)
+
+**No-go.** [#140](https://github.com/xiefenga/batonic/issues/140) tracks the remaining native and live evidence. Keep M8 open. **Live GitLab CI is on hold.** Do not enable pipelines or provision runners for this checklist.
+
+## Reproduce offline
+
+Use Go 1.25+, Git and cached modules on each target. Run from a trusted source tree with no personal credentials, opt-in test variables or integration tags. See [local checks](../README.md#local-checks) for lint, race and vulnerability tooling. The vulnerability database may require network access.
+
+```sh
+go test -count=1 ./...
+go test -count=1 -v ./internal/daemon ./internal/cli -run 'Test(SameIssueAcrossProjects|OpenIssueAfterReleaseMerge|ServiceLifecycle)$'
+go test -count=1 -v ./internal/platform/github -run '^TestApprovalWithNullDecision$'
+```
+
+## Scenario matrix
+
+Rows follow the requirements in order. Shared tests cover common rules. Provider columns identify additional fixtures, including dispatcher tests with synthetic platform facts. A dash means no separate test cited. N/A excludes that host. Temporary SQLite stores, local repositories, mock APIs and scripted ACP peers cannot prove live authorization, model behavior or service startup. See [recovery checks](polling.md) for crash boundaries.
+
+| # | Scenario | Shared | GitHub | GitLab | Remaining check |
+|---|---|---|---|---|---|
+| 1 | Ten polls, one writer and PR/MR | `TestConcurrentClaimsAndWriters` | `TestOfflineIssueToPullRequest` | `TestTriggerEvidence`, `TestGitLabForeground` | Repeat with competing owners and count MRs. |
+| 2 | Missing label, ambiguous owner or authorization | `TestPickup` | `TestRejectInvalidEvidence` | `TestAssignmentOrder`, `TestLabelRemoval` | Check skip diagnostics and zero launches. |
+| 3 | Dirty checkouts, same #42 | `TestIndependentWorktrees` | `TestSameIssueAcrossProjects` | — | Repeat with GitLab and mixed registrations. |
+| 4 | Normal end without PR/MR | `TestCoding` (workflow) | `TestOfflineStopConditions` | — | Verify same run, turn limit and zero repairs on GitLab. |
+| 5 | Crash after creation | — | `TestCrashDuringImplementation/creation` | `TestRecoverMergedMR`, `TestGitLabForeground/crash` | Kill at the creation boundary and check for duplicates. |
+| 6 | Stale page finding plus failed CI | `TestEvaluation` | `TestOfflineCombinedRepair` | `TestGitLabForeground/auto` | Verify original Coder reads both sources and repairs once with real failures. |
+| 7 | Session B intervenes before restart | `TestRestoreExactSession`, `TestIndependentReviews` | `TestResumeInterruptedReview` | `TestGitLabForeground/recover` | Check both Reviewer policies with each adapter. |
+| 8 | Late A approval after B | `TestEvaluation` | `TestReviewVerdicts` | `TestPipelineRace` | Inject late review and CI together, count repairs. |
+| 9 | Aggregate approval only | — | N/A | `TestVerdict`, `TestApprovalPostconditions` | Require the designated bot on this revision across editions. |
+| 10 | Null decision and outdated thread | — | `TestApprovalWithNullDecision` | N/A | Check merge restrictions separately from the verdict. |
+| 11 | Expiry or actor drift | `TestCredentialRotation` | `TestRejectedPollingToken`, `TestRejectCredentialMismatch` | `TestVerifyProject` | Span expiry and confirm same actor or safe stop. |
+| 12 | Author, committer, pusher and PR/MR author | — | `TestManagedAttribution` | `TestGitLabProcesses` | Verify authenticated activity and linked accounts on host. |
+| 13 | Second-line repair, reply and independent verdict | — | `TestOfflineCombinedRepair` | `TestGitLabForeground` | Check blame, thread and numeric actors together. |
+| 14 | Late, absent or required CI | `TestCIObservationWindow`, `TestEvaluation` | `TestCIOutcomes` | `TestPipelineEvidence` | Measure wait, confirmed skip and required timeout. |
+| 15 | Three failed repairs | `TestEvaluation/fourth repair` | — | — | Run through three rounds and restart blocked with no fourth writer. |
+| 16 | Conflict, lost session or human input | `TestRefuseUnsafeRestoration`, `TestTurnBlocks`, `TestControlsPreserveBlocks` | — | — | Inspect CLI reason and unchanged permissions and session ID. |
+| 17 | Local or branch prompt override | `TestInvalidSettings`, `TestRevisionPrompts` | — | — | Plant branch config and check rendered prompt and local error. |
+| 18 | Non-default merge, issue open | — | `TestOpenIssueAfterReleaseMerge` | `TestGitLabForeground` (main) | Repeat on GitLab release branch, verify no reclaim or close. |
+
+## Native and live evidence
+
+Apply every applicable row above to every cell. Each cell still needs full acceptance. Historical runs cover only parts of a cell.
+
+| Host | macOS | Windows | Linux |
+|---|---|---|---|
+| GitHub | Partial on arm64, rows 1, 6, 12–13 | Pending | Pending |
+| GitLab | Full matrix pending | Full matrix pending | Full matrix pending |
+
+GitHub [PR #4](decisions.md#private-sandbox-experiment) was standalone. Batonic verified [PR #5 attribution](github-validation.md), [ten polls](issue-validation.md) and [PR #11 review and repair](review-validation.md). Pi ran scripted commands and the failed CI observation was injected. [GitLab CE 19.7](gitlab-validation.md) verified bot rotation, attribution, repair and human merge without pipelines. Keep this deployment evidence separate from OS certification.
+
+## Operator guide
+
+1. Follow [distribution](distribution.md) for unsigned snapshots with GoReleaser 2.20.7. Verify trusted digests, help and version. Use a private home and the same ordinary login throughout. Install Git and gh or glab on the service PATH. [Probes](decisions.md) used gh 2.108.0 and glab 1.141.0. These observations establish no minimum CLI or OS version.
+2. Follow [registration](registration.md) for two repository-scoped GitHub Apps or distinct GitLab project bots. Verify numeric identities, author and branch protections including bypass rules. Keep keys in the system store and Reviewer Git access read-only. GitLab api scope still allows broad writes. Enforce branch protections separately. Worktrees allow native command execution. Trust the project and trigger actors before enabling writes. Keep prompt overrides global.
+3. For authorized work, start with `batonic project poll ./checkout --issue 42`. Each pass can write remotely. Inspect `batonic status --issue 42 --once` before opting into [per-user startup](services.md). Use `batonic daemon status` for liveness and `batonic status --history --limit 10` for redacted history.
+4. For rotation, drain runs, stop the daemon and confirm exit. Re-register GitLab with both current tokens and unchanged bot IDs. GitHub registration reuses stored App keys by ID. If a key is lost or compromised, revoke it at the provider and keep polling stopped until the original bindings and replacement key are verified. No automatic private-key replacement is assumed. Never substitute a personal token.
+5. If startup fails, compare login, PATH, home, IPC ownership and unlocked credential store. For blocked work inspect the saved run, session, head, remote activity and local edits. Preserve trees and follow only the [recovery instructions](polling.md) matching that run. Never replay uncertain writes. Before upgrading, stop automatic startup and back up stopped state including SQLite sidecars. Schema 13 excludes older writers. Restore only compatible binaries and state after reconciliation.
+
+### ACP v1 compatibility
+
+[Standalone probes](decisions.md#experiments-and-limitations) and [Batonic adapter tests](agent-validation.md) have different scope. The latter used macOS arm64 and a local fixture. Codex ACP 2.18.0 with CLI 0.180.0 and Claude Agent ACP 0.120.1 with SDK 0.3.355 resumed by ID. Pi ACP 0.0.36 with Pi 1.11.0 used load with replay. All three exercised tools, permission cancellation and interruption. Antigravity CLI 1.6.4 stopped at authentication before session creation. Its advertised restoration remains unverified. Check real models, long sessions and other operating systems separately.
+
+## Release checklist
+
+Future checks require separate authorization and disposable accounts. Offline reproduction requires none of them.
+
+- [ ] In [#140](https://github.com/xiefenga/batonic/issues/140) record each row, host, OS build, architecture, revision, tool versions, date, expected and observed results, redacted evidence and skips. Include amd64 and arm64. Verify install, paths with spaces, upgrade, migration, rollback and removal.
+- [ ] Pair LaunchAgent with Keychain, Task Scheduler with Credential Manager and systemd user service with Secret Service. Follow [service checks](services.md) and the [native credential test](decisions.md) under a dedicated login. Verify synthetic write/read/delete, locked-store failure, login, sleep/wake, same-user IPC, cross-user denial, single writer, child cleanup and restart recovery.
+- [ ] For [#23](https://github.com/xiefenga/batonic/issues/23) check organization approval, installation reuse and expiry. Repeat the two-line repair. Compare `git log --format=fuller`, default `git blame`, linked accounts, push events, PR/MR author, reply and independent Reviewer ID at the exact head on both hosts.
+- [ ] For [#72](https://github.com/xiefenga/batonic/issues/72) rerun dedicated GitHub acceptance. Check GitLab edition-specific approvals, discussions and merge enforcement. Keep branch, MR and merged-results pipelines and combined CI repair pending until the live GitLab CI hold is explicitly lifted.
+- [ ] Require human review of all six cells, supported versions, skips, security restrictions and unresolved failures. Keep release blocked while required evidence is missing or a hold remains. Batonic never merges.

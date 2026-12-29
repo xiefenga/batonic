@@ -12,7 +12,7 @@ From the trusted repository root use a clean POSIX shell with an absolute truste
 set -eu
 work=$(mktemp -d)
 mkdir "$work/home" "$work/tmp"
-modules=$(go env GOMODCACHE)
+modcache=$(go env GOMODCACHE)
 for label in local1 local2; do
   mkdir "$work/$label"
   cp -R .goreleaser.yaml cmd internal go.mod go.sum README.md LICENSE "$work/$label/"
@@ -20,7 +20,7 @@ for label in local1 local2; do
     cd "$work/$label"
     run_snapshot_tool() {
       env -i HOME="$work/home" TMPDIR="$work/tmp" PATH="$PATH" \
-        GOMODCACHE="$modules" GOCACHE="$work/cache" GOPROXY=off \
+        GOMODCACHE="$modcache" GOCACHE="$work/cache" GOPROXY=off \
         BATONIC_REVISION="$label" "$GR" "$@"
     }
     run_snapshot_tool --version | grep -E '^GitVersion: +2\.20\.7$'
@@ -48,4 +48,6 @@ Select `batonic_<version>_<os>_<arch>.zip` for the host. Inspect the three names
 
 ## Evidence
 
-Normal Go tests check the package configuration and CLI offline. The [optional test](../cmd/batonic/distribution_test.go) executes trusted binaries. With Go 1.27.5 on macOS arm64 it checked both sets of six SHA-256 digests, ZIP contents, embedded version strings and Go target metadata. It installed, upgraded, restored and removed the native binary under a temporary `Tools & Agents` directory and checked help and version at each installed stage. The other five targets were cross-built only. Native checks there, manager integration, credential access, database migrations and live upgrades remain unverified. M8 remains open.
+Normal Go tests check the package configuration and CLI offline. The [optional test](../cmd/batonic/distribution_test.go) executes trusted binaries. With Go 1.27.5 on macOS arm64 it checked both sets of six SHA-256 digests, ZIP contents, embedded version strings and Go target metadata. It installed, upgraded, restored and removed the native binary under a temporary `Tools & Agents` directory and checked help and version at each installed stage.
+
+For [#139](https://github.com/xiefenga/batonic/pull/139) at `98d8f8e`, the operator used GoReleaser 2.20.7 and verified all 12 ZIP digests and `TestSnapshotUpgrade`. In a network-disabled Debian bookworm-slim container on Docker arm64, Linux arm64 and emulated amd64 passed install, replacement, rollback and removal with help and version checks at each installed stage. This was a container smoke test only. Native checks outside macOS arm64, service integration, credential access, schema compatibility and live upgrades remain open in [#140](https://github.com/xiefenga/batonic/issues/140).

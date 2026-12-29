@@ -12,7 +12,7 @@
 set -eu
 work=$(mktemp -d)
 mkdir "$work/home" "$work/tmp"
-modules=$(go env GOMODCACHE)
+modcache=$(go env GOMODCACHE)
 for label in local1 local2; do
   mkdir "$work/$label"
   cp -R .goreleaser.yaml cmd internal go.mod go.sum README.md LICENSE "$work/$label/"
@@ -20,7 +20,7 @@ for label in local1 local2; do
     cd "$work/$label"
     run_snapshot_tool() {
       env -i HOME="$work/home" TMPDIR="$work/tmp" PATH="$PATH" \
-        GOMODCACHE="$modules" GOCACHE="$work/cache" GOPROXY=off \
+        GOMODCACHE="$modcache" GOCACHE="$work/cache" GOPROXY=off \
         BATONIC_REVISION="$label" "$GR" "$@"
     }
     run_snapshot_tool --version | grep -E '^GitVersion: +2\.20\.7$'
@@ -48,4 +48,6 @@ printf '%s\n' "$work"
 
 ## 验证记录
 
-常规 Go 测试离线检查打包配置与 CLI。[可选测试](../../cmd/batonic/distribution_test.go)会执行可信程序。在 macOS arm64 上使用 Go 1.27.5 验证了两组各六个包的 SHA-256 摘要、ZIP 内容、内嵌版本字符串和 Go 构建目标元数据。在临时 `Tools & Agents` 目录安装、升级、回滚并卸载本机程序，每次安装或恢复后检查帮助与版本。其余五个目标仅完成交叉构建。对应原生验证、服务管理器集成、凭据访问、数据库迁移和实际运行环境升级仍待验证。M8 尚未完成。
+常规 Go 测试离线检查打包配置与 CLI。[可选测试](../../cmd/batonic/distribution_test.go)会执行可信程序。在 macOS arm64 上使用 Go 1.27.5 验证了两组各六个包的 SHA-256 摘要、ZIP 内容、内嵌版本字符串和 Go 构建目标元数据。在临时 `Tools & Agents` 目录安装、升级、回滚并卸载本机程序，每次安装或恢复后检查帮助与版本。
+
+操作员在 [#139](https://github.com/xiefenga/batonic/pull/139) 的 `98d8f8e` 上使用 GoReleaser 2.20.7，核对全部 12 个 ZIP 摘要并通过 `TestSnapshotUpgrade`。在 Docker arm64 的断网 Debian bookworm-slim 容器中，Linux arm64 和模拟运行的 amd64 完成安装、替换、回滚和卸载，每次安装或恢复后检查帮助与版本。这仅是容器冒烟测试。除 macOS arm64 外的原生安装验证、服务集成、凭据访问、数据库结构兼容性和实际环境升级仍由 [#140](https://github.com/xiefenga/batonic/issues/140) 跟踪。

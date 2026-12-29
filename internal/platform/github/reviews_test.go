@@ -320,3 +320,12 @@ func TestForbiddenRateLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestApprovalWithNullDecision(t *testing.T) {
+	response := revisionJSON(reviewJSON("approved", "APPROVED", 1), `{"id":"old","isResolved":false,"isOutdated":true}`)
+	response = strings.Replace(response, `"reviewDecision":"APPROVED"`, `"reviewDecision":null`, 1)
+	got, err := observe(t, reviewStep{response: response})
+	if err != nil || got.Verdict != "APPROVED" || got.HeadSHA != workspaceSHA || got.OpenThreads != 1 {
+		t.Fatalf("result %+v, error %v", got, err)
+	}
+}

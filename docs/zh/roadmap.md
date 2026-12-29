@@ -106,11 +106,12 @@ M0-1 可独立推进。M0-3 和 M0-4 依赖 M0-2，M0-5 依赖 M0-4。
 ## M8 · 分发与首版发布
 
 - [x] [#133](https://github.com/xiefenga/batonic/issues/133) · 减少[离线守护进程测试](decisions.md#离线守护进程测试性能分析)中重复的 Git 初始化（[#134](https://github.com/xiefenga/batonic/pull/134)）。
-- [ ] 验证 Windows CI 耗时改善情况。
+- [x] 已对比 Windows CI 耗时。配对的[基线](https://github.com/xiefenga/batonic/actions/runs/52548018688/job/162613179391) 与 [#134](https://github.com/xiefenga/batonic/actions/runs/52553104773/job/162613160502) 作业相隔两秒启动。守护进程测试分别耗时 407.637 s 和 317.585 s，作业总耗时分别为 817 s 和 794 s。运行波动使提速幅度无法保证。
 - [x] [#135](https://github.com/xiefenga/batonic/issues/135) · 提供[用户级启动模板及离线生命周期测试](services.md)。
 - [ ] 逐平台验证登录、睡眠和后台服务安装、IPC、系统凭据、空格路径、进程回收和重启恢复。
 - [x] [#136](https://github.com/xiefenga/batonic/issues/136) · [构建 GoReleaser 快照并离线验证升级](distribution.md)。
 - [ ] 在其余目标上原生验证安装和升级，并检查服务与数据库结构兼容性。
-- [ ] [#137](https://github.com/xiefenga/batonic/issues/137) · 检查发布准备情况，提供接入、安全、故障排查和 Agent 兼容性指南。
+- [x] [#137](https://github.com/xiefenga/batonic/issues/137) · 完成[发布准备指南](readiness.md)并补充离线验收测试。
+- [ ] [#140](https://github.com/xiefenga/batonic/issues/140) · 在三个操作系统上完成两个平台的原生与真实环境验收。继续暂停真实 GitLab CI 验证。
 
 **验收** — 在 macOS、Windows、Linux 上对两个平台执行[验收场景](requirements.md)。发布前记录已验证版本和限制。
