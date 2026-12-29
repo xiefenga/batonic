@@ -109,7 +109,8 @@ M0-1 可独立推进。M0-3 和 M0-4 依赖 M0-2，M0-5 依赖 M0-4。
 - [ ] 验证 Windows CI 耗时改善情况。
 - [x] [#135](https://github.com/xiefenga/batonic/issues/135) · 提供[用户级启动模板及离线生命周期测试](services.md)。
 - [ ] 逐平台验证登录、睡眠和后台服务安装、IPC、系统凭据、空格路径、进程回收和重启恢复。
-- [ ] [#136](https://github.com/xiefenga/batonic/issues/136) · 使用 GoReleaser 构建支持架构的快照并测试升级。
+- [x] [#136](https://github.com/xiefenga/batonic/issues/136) · [构建 GoReleaser 快照并离线验证升级](distribution.md)。
+- [ ] 在其余目标上原生验证安装和升级，并检查服务与数据库结构兼容性。
 - [ ] [#137](https://github.com/xiefenga/batonic/issues/137) · 检查发布准备情况，提供接入、安全、故障排查和 Agent 兼容性指南。
 
 **验收** — 在 macOS、Windows、Linux 上对两个平台执行[验收场景](requirements.md)。发布前记录已验证版本和限制。

@@ -109,7 +109,8 @@ M0-1 is independent. M0-3 and M0-4 follow M0-2. M0-5 follows M0-4.
 - [ ] Verify Windows CI timing.
 - [x] [#135](https://github.com/xiefenga/batonic/issues/135) · Provide [per-user startup templates and offline lifecycle tests](services.md).
 - [ ] Verify login, sleep and background service setup, IPC, system credentials, paths with spaces, process cleanup and restart recovery on each OS.
-- [ ] [#136](https://github.com/xiefenga/batonic/issues/136) · Build GoReleaser snapshots for supported architectures and test upgrades.
+- [x] [#136](https://github.com/xiefenga/batonic/issues/136) · Build [GoReleaser snapshots and verify offline upgrades](distribution.md).
+- [ ] Verify native installation and upgrades on remaining targets, including service and schema compatibility.
 - [ ] [#137](https://github.com/xiefenga/batonic/issues/137) · Check release readiness and publish setup, security, troubleshooting and agent compatibility guidance.
 
 **Exit** — Run the [acceptance scenarios](requirements.md) across both platforms on macOS, Windows and Linux. Record verified versions and any limitations before publishing.

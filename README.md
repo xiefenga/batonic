@@ -19,6 +19,8 @@ go build -o bin/batonic ./cmd/batonic
 
 On Windows, build with `go build -o bin/batonic.exe ./cmd/batonic` and run `.\bin\batonic.exe --help`.
 
+For local snapshots, see [distribution and upgrades](docs/distribution.md).
+
 ## Local checks
 
 Pull requests and pushes to `main` use Linux, Windows and Intel macOS runners. Run CI manually in GitHub Actions to test Apple silicon while the hosted arm64 pool has limited capacity.
