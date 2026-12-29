@@ -102,3 +102,35 @@ func TestReadStatus(t *testing.T) {
 		t.Fatal("status accepted or migrated old schema")
 	}
 }
+
+func TestHistoryProjection(t *testing.T) {
+	ctx, home := t.Context(), t.TempDir()
+	s := openStore(t, home)
+	id := register(t, s)
+	blocked := claim(t, s, id, 42)
+	other := claim(t, s, id, 43)
+	_, err := s.db.ExecContext(ctx, `
+ UPDATE tasks SET phase='Blocked',reason='uncertain',workspace='secret',repair_rounds=1 WHERE id=?1;
+ INSERT INTO runs(task_id,writer,role,purpose,agent,baseline_sha,session_id,status,ended_at,reason,turns) VALUES
+ (?1,'secret','secret','secret','secret','secret','secret','blocked',5,'secret',0),
+ (?1,'secret','Coder','retry_repair','secret','secret','secret','blocked',6,'uncertain',1);
+ WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<101)
+ INSERT INTO runs(task_id,writer,role,purpose,agent,baseline_sha,status,ended_at)
+ SELECT ?2,'secret','Reviewer','retry_review','secret','secret','blocked',i FROM seq`, blocked.ID, other.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, limit := range []int{-1, 0, 101} {
+		if _, err := ReadHistory(ctx, home, 0, limit); err == nil {
+			t.Fatal("accepted invalid limit", limit)
+		}
+	}
+	all, err := ReadHistory(ctx, home, 0, 100)
+	if err != nil || len(all) != 100 || all[0].ID != 103 || all[99].ID != 4 {
+		t.Fatal("unbounded or unordered history", err)
+	}
+	rows, err := ReadHistory(ctx, home, 42, 2)
+	if err != nil || len(rows) != 2 || rows[0].ID != 2 || rows[0].Purpose != "retry_repair" || rows[0].Rounds != 1 || rows[0].Turns != 1 || rows[0].Block != "uncertain" || rows[1].Purpose != "unknown" || rows[1].Role != "unknown" || rows[1].Reason != "unknown" {
+		t.Fatalf("unexpected history %+v %v", rows, err)
+	}
+}

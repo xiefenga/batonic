@@ -14,7 +14,8 @@ import (
 )
 
 func statusCommand() *cobra.Command {
-	var all, once bool
+	var all, once, history bool
+	var limit int
 	var number string
 	cmd := &cobra.Command{
 		Use:   "status",
@@ -35,6 +36,20 @@ func statusCommand() *cobra.Command {
 			if err != nil {
 				return registrationFailure("Set BATONIC_HOME to an absolute directory.")
 			}
+			if history {
+				if all || limit < 1 || limit > 100 {
+					return registrationFailure("Use --history with --limit 1 to 100 and omit --all.")
+				}
+				entries, err := store.ReadHistory(cmd.Context(), home, issue, limit)
+				if err != nil {
+					return registrationFailure("Cannot read local run history. Check BATONIC_HOME, database permissions and schema version.")
+				}
+				_, err = fmt.Fprint(cmd.OutOrStdout(), formatHistory(entries))
+				return err
+			}
+			if cmd.Flags().Changed("limit") {
+				return registrationFailure("Use --limit with --history.")
+			}
 			if term, ok := statusTerminal(cmd.InOrStdin(), cmd.OutOrStdout(), once); ok {
 				return runDashboard(cmd.Context(), term, dashboard{theme: terminalTheme(), all: all || issue > 0, issue: issue}, func(ctx context.Context) update {
 					data, err := store.ReadDashboard(ctx, home, issue)
@@ -52,6 +67,7 @@ func statusCommand() *cobra.Command {
 	}
 	cmd.SetHelpTemplate(`Usage:
   batonic status [--once] [--all] [--issue N]
+  batonic status --history [--issue N] [--limit N]
 
 Watch local progress every 2s on interactive terminals. Use 1/2/3 for
 Tasks/Projects/Runs, ? for help and q to quit. Redirect either stream
@@ -63,9 +79,11 @@ Single snapshots do not verify whether processes are alive.
 	cmd.SetFlagErrorFunc(func(*cobra.Command, error) error {
 		return registrationFailure("Check flags with 'batonic status --help'.")
 	})
+	cmd.Flags().BoolVar(&history, "history", false, "Print redacted local run history, including finished tasks")
+	cmd.Flags().IntVar(&limit, "limit", 20, "Maximum history rows (1 to 100)")
 	cmd.Flags().BoolVar(&once, "once", false, "Print a single local snapshot")
 	cmd.Flags().BoolVar(&all, "all", false, "Include completed and cancelled tasks")
-	cmd.Flags().StringVar(&number, "issue", "", "Show control commands, workspaces and native session IDs for issue `N`")
+	cmd.Flags().StringVar(&number, "issue", "", "Filter by issue (outside history, include control commands, workspaces and native session IDs) `N`")
 	return cmd
 }
 
@@ -119,6 +137,9 @@ func writeTask(out *strings.Builder, t store.TaskStatus, details bool) {
 		out.WriteString("\n  No runs recorded\n")
 	} else {
 		fmt.Fprintf(out, "\n  Run %d  %s  %s  %s  started %s\n", t.RunID, statusValue(t.Role), statusValue(t.Agent), statusValue(t.Status), time.Unix(t.StartedAt, 0).UTC().Format(time.RFC3339))
+	}
+	if t.Reason != "" || t.Paused || t.Cancelled {
+		fmt.Fprintf(out, "  %s\n", nextStep(t.Reason, t.Paused, t.Cancelled, t.GitLab))
 	}
 	if details {
 		retry := store.StartupFailure(t.Reason)
