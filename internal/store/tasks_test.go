@@ -311,3 +311,35 @@ func TestMigrateRegistrations(t *testing.T) {
 	}
 	claim(t, openStore(t, home), id, 1)
 }
+
+func TestTaskSettingsMigration(t *testing.T) {
+	ctx, home := t.Context(), t.TempDir()
+	db := openStore(t, home)
+	task := trackedPR(t, db)
+	pending := claim(t, db, task.ProjectID, task.Issue+1)
+	if _, err := db.db.ExecContext(ctx, "DROP TABLE task_settings; PRAGMA user_version=11"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadDashboard(ctx, home, task.Issue); err != nil {
+		t.Fatal(err)
+	}
+	db = openStore(t, home)
+	checkTask(t, db, task)
+	digest := strings.Repeat("a", 64)
+	old, created, err := db.ClaimConfigured(ctx, task.ProjectID, task.Issue, digest)
+	if err != nil || created || old.SettingsDigest != "" {
+		t.Fatal("legacy run acquired new settings")
+	}
+	pending.SettingsDigest = digest
+	active, err := db.Begin(ctx, pending, "codex", t.TempDir(), baseline, "main")
+	if err != nil || active.SettingsDigest != digest {
+		t.Fatal(err)
+	}
+	replay, created, err := db.ClaimConfigured(ctx, pending.ProjectID, pending.Issue, strings.Repeat("b", 64))
+	if err != nil || created || replay.SettingsDigest != digest {
+		t.Fatal("replay replaced settings")
+	}
+}

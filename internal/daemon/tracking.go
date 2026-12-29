@@ -309,6 +309,8 @@ func (d dispatcher) terminal(ctx context.Context, t store.Task, r platform.Revis
 	if r.Merged && t.Phase == "Done" {
 		if unreaped {
 			out.Cleanup = "worktrees retained (process termination unconfirmed)"
+		} else if !d.compatible(ctx, t) {
+			out.Cleanup = "worktrees retained (configuration changed)"
 		} else if r.MergedByType == "User" {
 			out.Cleanup = d.cleanup(ctx, t, r)
 		} else {

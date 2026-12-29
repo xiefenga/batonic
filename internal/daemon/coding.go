@@ -64,6 +64,16 @@ func (d dispatcher) baseline(ctx context.Context, i platform.Issue) (string, str
 }
 
 func (d dispatcher) beginCoding(ctx context.Context, i platform.Issue, t *store.Task, target, baseline string) store.Outcome {
+	if t.SettingsDigest == "" && t.Pending && t.RunID == 0 {
+		versions, err := prompt.Versions(d.home, d.lab != nil)
+		if err != nil {
+			return blocked("configuration")
+		}
+		t.SettingsDigest = d.settingsDigest(versions)
+	}
+	if !d.compatible(ctx, *t) {
+		return blocked("configuration")
+	}
 	repo := d.p.Repository
 	messages, err := d.codingPrompt(i.Number, target)
 	if err != nil {
@@ -123,6 +133,9 @@ func (d dispatcher) resumeCoding(ctx context.Context, number, run int64, baselin
 		return Result{}, err
 	}
 	ref := agent.Reference{Agent: t.Agent, Role: agent.Coder, Workspace: path, ID: t.SessionID, Options: t.Options}
+	if !d.compatible(ctx, t) || !d.messageMatches(t, "coding", messages) {
+		return Result{}, store.ErrStale
+	}
 	active, err := d.db.ResumeCoding(ctx, t)
 	if err != nil {
 		return Result{}, err
@@ -158,6 +171,9 @@ func (d dispatcher) finishCoding(ctx context.Context, active store.Task, outcome
 func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, messages prompt.Coding, prior *agent.Reference) (out store.Outcome) {
 	repo, target, baseline := d.p.Repository, t.Target, t.BaselineSHA
 	tree := d.tree(i.Number)
+	if !d.compatible(ctx, *t) || !d.messageMatches(*t, "coding", messages) {
+		return store.Outcome{Reason: "configuration", BeforeLaunch: true}
+	}
 	if !d.active(ctx, *t) {
 		return store.Outcome{Reason: "interrupted", BeforeLaunch: true}
 	}
@@ -227,6 +243,9 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 			}
 			return store.Outcome{PullRequest: pr.Number, Branch: pr.Branch, HeadSHA: pr.HeadSHA}
 		case workflow.Prompt:
+			if !d.compatible(ctx, *t) {
+				return blocked("configuration")
+			}
 			text := messages.Initial
 			if t.Turns > 0 {
 				text = messages.Continue

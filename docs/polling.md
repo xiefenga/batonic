@@ -2,7 +2,7 @@
 
 [Registration](registration.md) · [Roadmap](roadmap.md) · [简体中文](zh/polling.md)
 
-Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. Older builds cannot open schema version 11.
+Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. Older builds cannot open schema version 12.
 
 ```sh
 batonic project poll ./checkout --issue 42
@@ -21,7 +21,7 @@ batonic daemon
 
 Batonic snapshots enabled roots and the global limit at startup. Each project checks its registration, Git identity, remotes and settings before each pass. The first pass starts immediately. After it finishes, the project waits for `scheduler.poll_interval` (default `30s`, overridable per project). Failures double the delay up to 16 times the interval. A successful pass resets it. Other projects continue independently.
 
-Press Ctrl+C to cancel work and wait for workers to exit. On macOS and Linux you can also send SIGTERM. Stop polling before running `batonic project disable ./checkout`, enabling another project, changing global limits or using an explicit project poll or run recovery. The OS releases the account lock on exit. Changing `HOME`, `USERPROFILE`, temporary directories or `BATONIC_HOME` does not allow a second poller.
+Press Ctrl+C to cancel work and wait for workers to exit. On macOS and Linux you can also send SIGTERM. Stop polling before running `batonic project disable ./checkout`, enabling another project or using an explicit project poll or run recovery. The OS releases the account lock on exit. Changing `HOME`, `USERPROFILE`, temporary directories or `BATONIC_HOME` does not allow a second poller.
 
 On macOS and Linux, Batonic locks `/tmp/batonic-<uid>.lock` using the effective user ID. Leave this file in place while polling. Windows uses a global named mutex keyed by the account SID across login sessions. Explicit polls work on disabled projects and leave the preference unchanged.
 
@@ -66,6 +66,14 @@ Status reports the startup count. Projects lists registrations by ID with platfo
 
 The endpoint follows the OS account across home overrides. Changing `BATONIC_HOME` changes the snapshot source but cannot select a different daemon. Stop acknowledges a shutdown request. Wait for the foreground process to join workers and exit before enabling or disabling a project. Start `batonic daemon` again to apply changes. If the reply times out, check the foreground process before trying again.
 
+### Reload settings
+
+After editing `config.yaml`, `projects/<id>/config.yaml` or global templates, run `batonic daemon reload` from the same OS account and Batonic home. The daemon validates global settings, permitted overrides for every enabled project and both renderings of each relevant prompt. Rejection keeps the previous limits and logging policy. Correct the files and reload again. Invalid or unaccepted policy changes can prevent dispatch even while status remains available. An unconfirmed reply leaves the outcome unknown. Check foreground diagnostics before retrying.
+
+A successful reload wakes each project after its current pass. Lower limits let running jobs finish and hold new admissions until both limits allow them. Reload never adds projects, clears a block or retries a failed run. A manual project poll still reads current files with the daemon stopped.
+
+At claim time Batonic saves a digest covering the registration, workspace root, both agent definitions and models, review session policy and platform prompt versions. The digest contains no prompt text or credentials. Keep secrets out of ACP options. Batonic checks current settings, role credentials and authorization before use. Incompatible choices block further execution. Restore the original settings before a permitted retry. A missing session cannot be replaced by reloading. Legacy claims with no run acquire settings at first dispatch. Older runs without a digest remain observable but cannot launch another agent or clean up worktrees automatically.
+
 ### Control one task
 
 Press Enter on a task in the read-only dashboard or run `batonic status --once --issue 42` for a snapshot. Both show the applicable control commands. Run them in a separate terminal.
@@ -95,7 +103,7 @@ For a linked GitHub PR, resume checks the issue link and head and accepts a targ
 
 ### Daemon diagnostics
 
-`batonic daemon` writes readable events to stderr and private JSON Lines files under `$BATONIC_HOME/logs/` (default `~/.batonic/logs/`). Stdout stays available for command results. Only the daemon writes log files. The global `config.yaml` settings apply to both outputs after restart.
+`batonic daemon` writes readable events to stderr and private JSON Lines files under `$BATONIC_HOME/logs/` (default `~/.batonic/logs/`). Stdout stays available for command results. Only the daemon writes log files. The global `config.yaml` settings apply to both outputs on startup and reload.
 
 ```yaml
 logging:
@@ -105,7 +113,7 @@ logging:
 
 Choose `debug`, `info`, `warn` or `error`. INFO includes `daemon.started` and `daemon.stopped`. DEBUG adds `daemon.poll_started` with a numeric project ID. Even at DEBUG, events omit raw errors, paths, credentials, issue content, prompts and session details.
 
-Each start creates a new `daemon-<UTC timestamp>-<random suffix>.jsonl` file. Batonic rotates before a record would exceed 20 MiB and keeps at most five backups. Files expire by creation time after the configured number of 24-hour days. Batonic checks retention at startup, on rotation and hourly while running.
+Each start creates a new `daemon-<UTC timestamp>-<random suffix>.jsonl` file. Batonic rotates before a record would exceed 20 MiB and keeps at most five backups. Files expire by creation time after the configured number of 24-hour days. Batonic checks retention at startup, on reload, on rotation and hourly while running.
 
 If stderr reports `daemon.log_failed`, polling continues with stderr alone. Check free space and ownership of the logs directory. Use a private directory (0700 with files at 0600 on macOS and Linux, an account-only ACL on Windows). File logging stops if the logs directory or any ancestor is a link. Set `BATONIC_HOME` to the physical path of the same home directory and restart to retry file logging.
 

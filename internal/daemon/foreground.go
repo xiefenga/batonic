@@ -22,7 +22,7 @@ type Target struct {
 
 // Serve polls a snapshot of enabled projects until cancellation. The caller
 // holds the user lock and supplies the same local checks as explicit polling.
-func Serve(ctx context.Context, db *store.Store, home string, cfg config.Settings, log *slog.Logger, endpoint ipc.Endpoint, prepare func(context.Context, *store.Store, string, string) (Target, error)) error {
+func Serve(ctx context.Context, db *store.Store, home string, cfg config.Settings, log *slog.Logger, endpoint ipc.Endpoint, logging func(config.Settings), prepare func(context.Context, *store.Store, string, string) (Target, error)) error {
 	paths, err := db.Enabled(ctx)
 	if err != nil {
 		return err
@@ -32,11 +32,24 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	s := newScheduler(cfg.Scheduler.Global)
+	s.settings, err = readSettings(ctx, db, home, paths, cfg)
+	if err != nil {
+		return err
+	}
 	server, err := endpoint.Listen(ctx)
 	if err != nil {
 		return err
 	}
-	s := newScheduler(cfg.Scheduler.Global)
+	server.SetReload(home, func(request context.Context) bool {
+		ok := s.reload(request, db, home, paths, logging)
+		if ok {
+			log.Info("daemon.reloaded")
+		} else {
+			log.Error("daemon.reload_failed")
+		}
+		return ok
+	})
 	var active sync.Map
 	server.Active = func() []string { return activePrompts(&active) }
 	done := make(chan error, 1)
@@ -49,19 +62,21 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 			return dispatcher{}, err
 		}
 		settings := target.Settings
-		if settings.Scheduler.Global != cfg.Scheduler.Global {
-			return dispatcher{}, errors.New("global limit changed")
+		accepted, _ := s.snapshot(id)
+		if !accepted.matches(target) {
+			return dispatcher{}, errors.New("registration or settings changed")
 		}
 		if p := target.GitLab; p.ID == id && p.Path == path {
 			if p.AllowHTTP {
 				log.Warn("daemon.gitlab_http", "project_id", uint64(id))
 			}
 			d, err := gitLabDispatcher(ctx, db, p, home, settings)
+			d.policy = s.policy(db, id, path, settings)
 			d.prompts = &active
 			return d, err
 		}
 		if p := target.GitHub; p.ID == id && p.Path == path {
-			return githubDispatcher(db, p, home, settings, &active)
+			return githubDispatcher(db, p, home, settings, &active, s.policy(db, id, path, settings))
 		}
 		return dispatcher{}, errors.New("registration changed")
 	}
@@ -102,6 +117,7 @@ func (s *scheduler) pollProject(ctx context.Context, id int64, path string, inte
 	delay := interval
 	failures := 0
 	for ctx.Err() == nil {
+		_, changed := s.snapshot(id)
 		log.Debug("daemon.poll_started", "project_id", uint64(id))
 		d, err := load(ctx, id, path)
 		if ctx.Err() != nil {
@@ -137,6 +153,8 @@ func (s *scheduler) pollProject(ctx context.Context, id int64, path string, inte
 		select {
 		case <-ctx.Done():
 			return
+		case <-changed:
+			failures = 0
 		case <-time.After(wait):
 		}
 	}

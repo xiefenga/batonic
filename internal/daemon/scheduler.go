@@ -16,6 +16,9 @@ import (
 // Share one scheduler across concurrent project passes. Only admitted tasks
 // get goroutines. The mutex serializes admission with short control updates.
 type scheduler struct {
+	reloadMu                   sync.Mutex
+	settings                   map[int64]projectSettings
+	changed                    chan struct{}
 	mu                         sync.Mutex
 	after                      func(time.Duration) <-chan time.Time
 	limit, active, quarantined int
@@ -47,7 +50,7 @@ type job struct {
 }
 
 func newScheduler(global int) *scheduler {
-	return &scheduler{after: time.After, limit: global, projects: make(map[int64]*projectQueue)}
+	return &scheduler{changed: make(chan struct{}), after: time.After, limit: global, projects: make(map[int64]*projectQueue)}
 }
 
 // submit admits a batch atomically so repeated pages and overlapping polls
@@ -60,7 +63,11 @@ func (s *scheduler) submit(ctx context.Context, d dispatcher, items []candidate)
 	}
 	q := s.projects[d.p.ID]
 	if q == nil {
-		q = &projectQueue{limit: d.cfg.Scheduler.Project, seen: make(map[int64]bool), stops: make(map[int64]context.CancelFunc)}
+		limit := d.cfg.Scheduler.Project
+		if p, ok := s.settings[d.p.ID]; ok {
+			limit = p.cfg.Scheduler.Project
+		}
+		q = &projectQueue{limit: limit, seen: make(map[int64]bool), stops: make(map[int64]context.CancelFunc)}
 		s.projects[d.p.ID] = q
 	}
 	var jobs []*job
@@ -98,7 +105,7 @@ func (s *scheduler) submit(ctx context.Context, d dispatcher, items []candidate)
 }
 
 func (s *scheduler) enqueue(q *projectQueue, j *job) {
-	if s.quarantined == s.limit || q.quarantined == q.limit {
+	if s.quarantined >= s.limit || q.quarantined >= q.limit {
 		j.err = agent.ErrTerminationUnconfirmed
 		s.finish(q, j)
 		return
@@ -195,6 +202,10 @@ func (s *scheduler) quarantine(q *projectQueue, j *job) {
 	q.quarantined++
 	s.quarantined++
 	close(j.done)
+	s.drainQuarantined()
+}
+
+func (s *scheduler) drainQuarantined() {
 	for _, p := range s.projects {
 		if s.quarantined < s.limit && p.quarantined < p.limit {
 			continue
@@ -239,7 +250,10 @@ func (s *scheduler) cancelPending(project int64) {
 }
 
 func (s *scheduler) schedule(ctx context.Context, d dispatcher, items []candidate) ([]Result, error) {
-	if s.limit < 1 || d.cfg.Scheduler.Project < 1 {
+	s.mu.Lock()
+	limit := s.limit
+	s.mu.Unlock()
+	if limit < 1 || d.cfg.Scheduler.Project < 1 {
 		return nil, errors.New("scheduler limits must be positive")
 	}
 	return s.wait(ctx, d.p.ID, s.submit(ctx, d, items))

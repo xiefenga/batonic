@@ -3,6 +3,7 @@ package prompt
 
 import (
 	"bytes"
+	"crypto/sha256"
 	_ "embed"
 	"errors"
 	"io/fs"
@@ -60,7 +61,36 @@ func followup(home, name, source string, r Revision) (Coding, error) {
 }
 
 // Coding is an immutable pair of prompts for a single run.
-type Coding struct{ Initial, Continue string }
+type Coding struct {
+	Initial, Continue string
+	Version           [32]byte
+}
+
+// Versions validates both renderings and identifies the exact template sources
+// for one platform, independent of issue data or local project files.
+func Versions(home string, gitlab bool) (map[string][32]byte, error) {
+	r := Revision{Repository: "org/repo", ProjectID: 1, Issue: 1, PullRequest: 2, Target: "main", Branch: "topic", HeadSHA: strings.Repeat("a", 40), Round: 1}
+	versions := make(map[string][32]byte)
+	for _, name := range []string{"coding", "review", "repair"} {
+		var pair Coding
+		var err error
+		switch {
+		case gitlab:
+			pair, err = GitLab(home, name, r)
+		case name == "coding":
+			pair, err = Load(home, r.Repository, r.Issue, r.Target)
+		case name == "review":
+			pair, err = Review(home, r)
+		default:
+			pair, err = Repair(home, r)
+		}
+		if err != nil {
+			return nil, err
+		}
+		versions[name] = pair.Version
+	}
+	return versions, nil
+}
 
 // Load renders a snapshot before dispatch. Only verified identifiers enter
 // templates. The agent reads the issue directly through its scoped gh command.
@@ -88,7 +118,7 @@ func render(home, name, source string, r Revision) (Coding, error) {
 	if err != nil {
 		return Coding{}, errors.New("invalid template in prompts/" + filename)
 	}
-	var pair Coding
+	pair := Coding{Version: sha256.Sum256([]byte(source))}
 	for _, dest := range []*string{&pair.Initial, &pair.Continue} {
 		var b bytes.Buffer
 		data := struct {

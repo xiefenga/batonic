@@ -25,6 +25,9 @@ type followup struct {
 }
 
 func (d dispatcher) plan(ctx context.Context, t store.Task, action workflow.Action, failed bool) (followup, string) {
+	if !d.compatible(ctx, t) {
+		return followup{}, "configuration"
+	}
 	r := prompt.Revision{Repository: d.p.Repository, Issue: t.Issue, PullRequest: t.PullRequest, Branch: t.Branch, Target: t.Target, HeadSHA: t.HeadSHA, Round: t.RepairRounds + 1, CIFailed: failed}
 	f := followup{tree: d.tree(t.Issue)}
 	var err error
@@ -49,7 +52,7 @@ func (d dispatcher) plan(ctx context.Context, t store.Task, action workflow.Acti
 	} else {
 		f.messages, err = prompt.Review(d.home, r)
 	}
-	if err != nil {
+	if err != nil || !d.messageMatches(t, f.purpose, f.messages) {
 		return f, "configuration"
 	}
 	saved, err := d.db.Session(ctx, t, string(role))
@@ -88,6 +91,9 @@ func (d dispatcher) executeFollowup(ctx context.Context, t store.Task, action wo
 		}
 		f.prepared = true
 	}
+	if !d.compatible(ctx, t) {
+		return d.db.Transition(ctx, t, "Blocked", "configuration", "")
+	}
 	active, err := d.db.BeginRun(ctx, t, f.purpose, f.name, f.path)
 	if err != nil {
 		return store.Task{}, err
@@ -118,6 +124,9 @@ func (d dispatcher) resumeReview(ctx context.Context, number, run int64, head st
 		if err != nil {
 			return Result{}, err
 		}
+		if !d.compatible(ctx, t) {
+			return Result{}, store.ErrStale
+		}
 		active, err := d.db.FreshGitLabReview(ctx, t)
 		if err != nil {
 			return Result{}, err
@@ -131,6 +140,9 @@ func (d dispatcher) resumeReview(ctx context.Context, number, run int64, head st
 	}
 	r, err := d.revision(ctx, t)
 	if err != nil || strings.EqualFold(r.IssueState, "closed") || r.Merged || r.Closed || r.Conflict || r.BaseSHA != t.BaselineSHA || r.HeadSHA != head || r.Verdict != "" {
+		return Result{}, store.ErrStale
+	}
+	if !d.compatible(ctx, t) {
 		return Result{}, store.ErrStale
 	}
 	active, err := d.db.ResumeReview(ctx, t)
@@ -207,6 +219,9 @@ func stopReason(err error) string {
 }
 
 func (d dispatcher) prepareFollowup(ctx context.Context, t store.Task, f followup) string {
+	if !d.compatible(ctx, t) {
+		return "configuration"
+	}
 	if !f.prepared && !f.prepare(ctx, t) {
 		return "workspace"
 	}
@@ -216,6 +231,9 @@ func (d dispatcher) prepareFollowup(ctx context.Context, t store.Task, f followu
 		if _, why := d.beforeTurn(ctx, t, f); why != "" {
 			return why
 		}
+	}
+	if !d.compatible(ctx, t) {
+		return "configuration"
 	}
 	if !d.active(ctx, t) {
 		return "interrupted"
@@ -273,6 +291,9 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 			return t.HeadSHA, ""
 		} else if why != "" {
 			return "", why
+		}
+		if !d.compatible(ctx, *t) {
+			return "", "configuration"
 		}
 		text := f.messages.Initial
 		if t.Turns > 0 {

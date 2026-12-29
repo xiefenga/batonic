@@ -159,7 +159,7 @@ func verifySession(ctx context.Context, tx *sql.Tx, t Task, id string, options m
 	if reused || restore && prior.ID != id {
 		return ErrStale
 	}
-	if prior.ID == id && (prior.Agent != t.Agent || !maps.Equal(prior.Options, options)) {
+	if prior.ID != "" && (prior.Agent != t.Agent || !maps.Equal(prior.Options, options)) {
 		return ErrStale
 	}
 	return nil
