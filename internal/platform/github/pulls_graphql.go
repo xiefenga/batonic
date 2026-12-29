@@ -121,21 +121,20 @@ func (c pullConnection[T]) advance(p *pullPages) (bool, error) {
 }
 
 func (s *TokenSource) pullQuery(ctx context.Context, query string, variables map[string]any, repo string) (pullRepository, error) {
-	token, err := s.PollingToken(ctx)
-	if err != nil {
-		return pullRepository{}, err
-	}
 	variables["owner"], variables["name"], _ = strings.Cut(repo, "/")
 	request := map[string]any{"query": query, "variables": variables}
 	var response struct {
 		Data   struct{ Repository pullRepository }
 		Errors []json.RawMessage
 	}
-	if err := s.api.request(ctx, http.MethodPost, "/graphql", token, request, &response); err != nil {
+	if err := s.read(ctx, http.MethodPost, "/graphql", request, &response, nil); err != nil {
 		return pullRepository{}, fmt.Errorf("read GitHub pull requests: %w", err)
 	}
 	r := response.Data.Repository
-	if len(response.Errors) > 0 || r.DatabaseID != s.binding.RepositoryID || !strings.EqualFold(r.NameWithOwner, repo) || r.DefaultBranchRef.Name == "" {
+	if len(response.Errors) > 0 {
+		return pullRepository{}, graphFailure(response.Errors, ErrPullRequestUncertain)
+	}
+	if r.DatabaseID != s.binding.RepositoryID || !strings.EqualFold(r.NameWithOwner, repo) || r.DefaultBranchRef.Name == "" {
 		return pullRepository{}, ErrPullRequestUncertain
 	}
 	return r, nil

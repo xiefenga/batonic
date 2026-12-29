@@ -13,7 +13,7 @@ const reviewQuery = `query Revision($owner: String!, $name: String!, $issue: Int
     databaseId nameWithOwner
     issue(number: $issue) { number state }
     pullRequest(number: $number) {
-      number state updatedAt mergedBy { __typename }
+      number state mergeable updatedAt mergedBy { __typename }
       headRefName headRefOid headRef { target { oid } } headRepository { databaseId }
       baseRefName baseRefOid baseRef { target { oid } } baseRepository { databaseId }
       author { __typename ... on Bot { databaseId } }
@@ -52,20 +52,16 @@ type reviewThread struct {
 }
 
 func (s *TokenSource) readReviewPage(ctx context.Context, variables map[string]any) (reviewPage, error) {
-	token, err := s.PollingToken(ctx)
-	if err != nil {
-		return reviewPage{}, err
-	}
 	request := map[string]any{"query": reviewQuery, "variables": variables}
 	var response struct {
 		Data   struct{ Repository reviewPage }
 		Errors []json.RawMessage
 	}
-	if err := s.api.request(ctx, http.MethodPost, "/graphql", token, request, &response); err != nil {
+	if err := s.read(ctx, http.MethodPost, "/graphql", request, &response, nil); err != nil {
 		return reviewPage{}, fmt.Errorf("read GitHub review evidence: %w", err)
 	}
 	if len(response.Errors) != 0 {
-		return reviewPage{}, ErrReviewUncertain
+		return reviewPage{}, graphFailure(response.Errors, ErrReviewUncertain)
 	}
 	return response.Data.Repository, nil
 }

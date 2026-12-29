@@ -89,3 +89,20 @@ func TestRecoverMergedMR(t *testing.T) {
 		t.Fatal(pr, err)
 	}
 }
+
+func TestConflictEvidence(t *testing.T) {
+	for _, field := range []string{"", `"has_conflicts":true,`, `"detailed_merge_status":"conflict",`} {
+		f := responses()
+		f["merge_requests/3"] = "{" + field + fixtureMR[1:]
+		f["repository/branches/release"] = `{"name":"release","commit":{"id":"` + fixtureSHA + `"}}`
+		r := f.reader(t)
+		p := PullRequest{Number: 3, Target: "release", Branch: "fix/2", HeadSHA: fixtureSHA}
+		v, _, err := r.Revision(t.Context(), p, 2, 8)
+		if err != nil || v.Conflict != (field != "") {
+			t.Fatal(v, err)
+		}
+		if _, err := r.openRevision(t.Context(), p); (err != nil) != (field != "") {
+			t.Fatal(err)
+		}
+	}
+}

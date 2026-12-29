@@ -27,9 +27,10 @@ type CI struct {
 
 // Revision contains observed platform facts.
 type Revision struct {
-	HeadSHA, BaseSHA    string
-	Verdict, IssueState string
-	MergedByType        string
-	Merged, Closed      bool
-	OpenThreads         int
+	HeadSHA, BaseSHA       string
+	Verdict, IssueState    string
+	MergedByType           string
+	Merged, Closed         bool
+	Conflict, MergePending bool
+	OpenThreads            int
 }

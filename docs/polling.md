@@ -201,6 +201,20 @@ Target branch: release/1.5
 
 Use a simple branch name with ASCII letters, digits, underscores, dots, slashes or hyphens. Duplicate or invalid directives block work. The Coder chooses a separate development branch. On GitHub, default targets require the repository's native closing relationship. Other targets require a matching issue reference in the PR body. Both paths check the repository, numeric Coder identity, branches and exact head commit.
 
+## Authorization changes and retries
+
+Batonic uses one task per project and issue number. Before pickup, a reopened issue or a reapplied label can qualify through the usual assignment, label history and actor checks. Batonic blocks new work if the registered owner is no longer the sole assignee, a required label disappears, authorization fails or the issue closes. Reopening or restoring a label does not clear that block or create a second writer. Changes between observations may be invisible. A completed task stays complete.
+
+Keep the selected target, including any explicit non-default branch. An unexpected head, a moved base or a confirmed merge conflict stops dispatch. GitHub reports conflicts through `mergeable`. While GitHub returns `UNKNOWN`, poll again for the same revision. GitLab uses `has_conflicts` or a `conflict` value in `detailed_merge_status` when available. Batonic does not rebase or discard edits.
+
+For issue discovery, pending claims and tracked observations, temporary network failures, HTTP 408, 429, 500, 502, 503 and 504 can trigger up to `execution.max_retries` additional attempts. GitHub also signals limits with GraphQL `RATE_LIMITED` or a 403 with zero remaining requests or a retry header. The delay starts at `execution.retry_interval` and doubles up to 16 times that interval. Backoff holds no run slot and consumes no repair round. After exhaustion, inspect the scan error or blocked task. Permission denials and identity changes require intervention.
+
+The GitHub helper uses read-only credentials until a prompt is reserved. Managed GitHub credential requests and GitLab writes recheck the run, trigger and revision. After a repair push, the Coder can reply on the new head only if it matches the clean managed branch and descends from the previous head. These checks cannot recall a request already sent.
+
+A rejected GitHub polling token permits one renewal for the same verified App, role, installation and repository. GitLab project tokens cannot renew this way. Restore the credential for the registered bot and verify the binding before continuing. Neither provider falls back to a personal account.
+
+Paused and cancelled tasks cannot dispatch or accept late work. A timeout does not authorize replay. Polling can reconcile a late PR, MR, review or repair only against the original run and exact revision. A matching merge can finish a blocked task without restarting an agent. A different merged head cannot complete it. Preserve uncommitted work and inspect uncertain outcomes before intervening.
+
 ## Prompts and results
 
 The GitHub [embedded template](../internal/prompt/templates/coding.md) can be replaced by `prompts/coding.md` under the global Batonic home. The Go template receives `.Repository`, `.Issue`, `.Target` and `.Continuation`. Both renderings must be nonempty. Agent options and explicit environment values belong in the global configuration. Keep secrets out of templates. The managed Git and gh helpers use scoped App credentials.

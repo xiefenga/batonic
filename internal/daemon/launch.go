@@ -11,6 +11,7 @@ import (
 
 	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/credential"
+	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/platform/github"
 	"github.com/xiefenga/batonic/internal/store"
 	"github.com/xiefenga/batonic/internal/workspace"
@@ -87,6 +88,12 @@ func (d dispatcher) launchRun(ctx context.Context, t store.Task, id github.Proce
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, err
+	}
+	id.Authorize = func(request context.Context) (bool, bool) {
+		if ctx.Err() != nil {
+			return false, false
+		}
+		return d.runAccess(request, t)
 	}
 	env, err := id.Start(ctx, exe, environment(d.cfg.Agents[t.Agent].Env), tokens)
 	if err != nil {
@@ -172,4 +179,53 @@ func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, pat
 		return nil, errWorkspace
 	}
 	return append(env, "BATONIC_MANAGED_GIT_DIR="+bare, "BATONIC_CODER_GIT_DIR="+admin), nil
+}
+
+// GitHub needs read-only access to fetch the baseline before a prompt.
+// Release write credentials only for a reserved turn of the original run.
+func (d dispatcher) runAccess(ctx context.Context, t store.Task) (allowed, write bool) {
+	if !d.registered(ctx) || !d.authorized(ctx, t) || !d.currentRevision(ctx, t) {
+		return false, false
+	}
+	now, err := d.db.Task(ctx, d.p.ID, t.Issue)
+	if err != nil || now.ID != t.ID || now.RunID != t.RunID || now.Phase != t.Phase || now.PullRequest != t.PullRequest || now.HeadSHA != t.HeadSHA || now.Paused || now.Cancelled {
+		return false, false
+	}
+	return true, now.Turns > 0
+}
+
+// A repair may reply after pushing its own clean descendant. No other
+// change to the remote head authorizes another write.
+func (d dispatcher) currentRevision(ctx context.Context, t store.Task) bool {
+	if t.PullRequest == 0 {
+		base, err := d.source.BranchSHA(ctx, d.p.Repository, t.Target)
+		return err == nil && base == t.BaselineSHA
+	}
+	var r platform.Revision
+	var err error
+	if d.lab != nil {
+		// Avoid entering the approval session from its own write guard.
+		p := labPull(t)
+		if t.Phase == "Repairing" {
+			p.HeadSHA, err = d.source.BranchSHA(ctx, d.p.Repository, t.Branch)
+			if err != nil {
+				return false
+			}
+		}
+		r, _, err = d.lab.Revision(ctx, p, t.Issue, d.p.ReviewerID)
+	} else {
+		r, err = d.revision(ctx, t)
+	}
+	if err != nil || r.Conflict || r.Closed || r.Merged || r.BaseSHA != t.BaselineSHA || strings.EqualFold(r.IssueState, "closed") {
+		return false
+	}
+	if r.HeadSHA == t.HeadSHA {
+		return true
+	}
+	if t.Phase != "Repairing" {
+		return false
+	}
+	tree := d.tree(t.Issue)
+	local, err := tree.Inspect(ctx, t.BaselineSHA)
+	return err == nil && local.Branch == t.Branch && local.SHA == r.HeadSHA && tree.Advances(ctx, t.HeadSHA, local.SHA)
 }

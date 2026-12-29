@@ -313,7 +313,7 @@ func (s *Store) Finish(ctx context.Context, t Task, result Outcome) (Task, error
 		if result.PullRequest <= 0 || result.Branch == "" || !fullSHA(result.HeadSHA) {
 			return Task{}, errors.New("expected a verified pull request, branch and head SHA")
 		}
-	case StartupFetch, StartupLaunch, StartupSession, "permission", "authentication", "authorization", "workspace", "ambiguous", "agent", "turn_limit", "uncertain", "interrupted", "termination_unconfirmed", "configuration":
+	case "rate_limit", "retry_exhausted", StartupFetch, StartupLaunch, StartupSession, "permission", "authentication", "authorization", "workspace", "ambiguous", "agent", "turn_limit", "uncertain", "interrupted", "termination_unconfirmed", "configuration":
 		if result.PullRequest != 0 || result.HeadSHA != "" && !fullSHA(result.HeadSHA) {
 			return Task{}, errors.New("invalid blocked outcome")
 		}

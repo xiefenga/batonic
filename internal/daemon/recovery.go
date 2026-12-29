@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"strings"
 	"time"
 
 	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
+	"github.com/xiefenga/batonic/internal/workflow"
 	"github.com/xiefenga/batonic/internal/workspace"
 )
 
@@ -17,7 +19,7 @@ func (d dispatcher) closeRun(ctx context.Context, t store.Task, server coder, re
 	err := server.Close()
 	// Do not publish a standalone exit proof before persisting a permission
 	// block. A crash in that gap would let recovery advance a stopped turn.
-	if reason == "permission" && (err == nil || errors.Is(err, errEnvironmentCleanup)) {
+	if workflow.WriteStopped(reason) && (err == nil || errors.Is(err, errEnvironmentCleanup)) {
 		return nil
 	}
 	if err != nil {
@@ -40,15 +42,18 @@ func (d dispatcher) pollTask(ctx context.Context, t store.Task, attempt int) (Re
 		}
 		i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
 		if err != nil {
-			return Result{}, err
+			if platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
+				return Result{}, errRetryObservation
+			}
+			if ctx.Err() != nil {
+				return Result{}, ctx.Err()
+			}
+			return d.finishCoding(ctx, t, blocked(failureReason(err)))
 		}
 		if !i.Eligible || i.Number != t.Issue || t.CoderID != d.p.CoderID {
 			return d.finishCoding(ctx, t, blocked("authorization"))
 		}
-		ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
-		defer cancel()
-		outcome := d.implement(ctx, i, &t)
-		return d.finishCoding(ctx, t, outcome)
+		return d.pending(ctx, i, t, attempt)
 	}
 	switch t.Phase {
 	case "Coding", "RunningReview", "Repairing", "Blocked":
@@ -137,7 +142,7 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 	}
 	local, clean := d.inspectRun(ctx, t, run)
 	exact := d.exactRun(ctx, t, run)
-	authorized := d.authorized(ctx, t)
+	authorized, authErr := d.authority(ctx, t)
 	expected := d.recoverHead(ctx, t, run, local, clean)
 	o := store.Observation{Outcome: blocked("uncertain")}
 	var rev platform.Revision
@@ -176,17 +181,27 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 		if clean && exact {
 			o.Outcome = linked
 		}
+	case matched && rev.Merged && !rev.Closed && exact && clean:
+		o.Merged, o.Outcome = true, linked
+	case workflow.WriteStopped(t.Reason):
+		o.Reason = t.Reason
+	case (authErr == nil && !authorized) || (matched && strings.EqualFold(rev.IssueState, "closed")):
+		o.Reason = "authorization"
 	case !exact:
 		o.Reason = "session"
 	case !clean:
 		o.Reason = "workspace"
-	case matched && rev.Merged && !rev.Closed:
-		o.Merged, o.Outcome = true, linked
-	case !authorized:
-		o.Reason = "authorization"
+	case authErr != nil:
+		o.Reason = failureReason(authErr)
 	case expected.PullRequest == 0:
 		o.Branch, o.HeadSHA = expected.Branch, expected.HeadSHA
-	case matched && !rev.Closed && !rev.Merged && rev.BaseSHA == t.BaselineSHA:
+	case matched && rev.Closed:
+		o.Reason = "closed_unmerged"
+	case matched && rev.Conflict:
+		o.Reason = "merge_conflict"
+	case matched && rev.BaseSHA != t.BaselineSHA:
+		o.Reason = "base_changed"
+	case matched && !rev.MergePending:
 		if run.Role != "Reviewer" || rev.Verdict == "APPROVED" || rev.Verdict == "CHANGES_REQUESTED" {
 			o.Outcome = linked
 		}
@@ -196,7 +211,7 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 	}
 	// With no verified effect, keep the exact interrupted session eligible
 	// for explicit resume. Resume rechecks authorization, trees and platform.
-	if t.Reason == "interrupted" && o.Reason != "" && o.HeadSHA == "" && !o.Merged {
+	if t.Reason == "interrupted" && (o.Reason == "uncertain" || o.Reason == "workspace") && o.HeadSHA == "" && !o.Merged {
 		o.Reason = "interrupted"
 	}
 	next, err := d.db.Reconcile(ctx, t, run, o)

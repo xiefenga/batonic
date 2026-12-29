@@ -128,6 +128,14 @@ func (s *scheduler) pass(ctx context.Context, d dispatcher, number int64, resume
 
 func (s *scheduler) scan(ctx context.Context, d dispatcher, number int64, items []candidate) ([]Result, error) {
 	issues, scanErr := d.issues(ctx, number)
+	for attempt := 0; platform.Retryable(scanErr) && attempt < d.cfg.Execution.MaxRetries; attempt++ {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-s.after(retryDelay(d.cfg.Execution.RetryInterval, attempt)):
+		}
+		issues, scanErr = d.issues(ctx, number)
+	}
 	if scanErr == nil {
 		seen := make(map[int64]bool)
 		for _, item := range items {
@@ -145,7 +153,7 @@ func (s *scheduler) scan(ctx context.Context, d dispatcher, number int64, items 
 	return results, errors.Join(err, scanErr)
 }
 
-func (d dispatcher) process(ctx context.Context, item candidate, attempt int) (Result, error) {
+func (d dispatcher) process(ctx context.Context, item *candidate, attempt int) (Result, error) {
 	if d.lab != nil {
 		d = d.gitLabTask()
 	}
@@ -169,7 +177,7 @@ func (d dispatcher) process(ctx context.Context, item candidate, attempt int) (R
 		}
 		return d.pollTask(ctx, t, attempt)
 	}
-	return d.dispatch(ctx, item.issue)
+	return d.claim(ctx, item)
 }
 
 func (d dispatcher) issues(ctx context.Context, number int64) ([]platform.Issue, error) {
@@ -193,7 +201,8 @@ func result(t store.Task) Result {
 	return Result{InterruptedRun: interrupted, Issue: t.Issue, PullRequest: t.PullRequest, Phase: t.Phase, Reason: t.Reason, Rounds: t.RepairRounds}
 }
 
-func (d dispatcher) dispatch(ctx context.Context, i platform.Issue) (Result, error) {
+func (d dispatcher) claim(ctx context.Context, item *candidate) (Result, error) {
+	i := item.issue
 	if !i.Eligible {
 		return Result{Issue: i.Number, Phase: "Skipped", Reason: i.SkipReason}, nil
 	}
@@ -204,10 +213,8 @@ func (d dispatcher) dispatch(ctx context.Context, i platform.Issue) (Result, err
 	if workflow.Pickup(i.Eligible, !created, t.Paused || t.Cancelled).Action != workflow.Claim {
 		return d.recheck(ctx, i, t)
 	}
-	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
-	defer cancel()
-	outcome := d.implement(ctx, i, &t)
-	return d.finishCoding(ctx, t, outcome)
+	item.tracked = &t
+	return d.pending(ctx, i, t, 0)
 }
 
 // A standalone target directive selects an existing branch. Reject malformed
@@ -235,21 +242,26 @@ func targetBranch(body, def string) (string, error) {
 }
 
 func (d dispatcher) current(ctx context.Context, i platform.Issue, t store.Task) bool {
+	ok, err := d.checkCurrent(ctx, i, t)
+	return ok && err == nil
+}
+
+func (d dispatcher) checkCurrent(ctx context.Context, i platform.Issue, t store.Task) (bool, error) {
 	now, err := d.source.RecheckIssue(ctx, d.p.Repository, i.Number, d.labels())
 	if err != nil || !now.Eligible || now.Number != i.Number || now.ID != i.ID ||
 		(t.Turns == 0 && !now.UpdatedAt.Equal(i.UpdatedAt)) || now.Title != i.Title || now.Body != i.Body {
-		return false
+		return false, err
 	}
 	def, err := d.source.DefaultBranch(ctx, d.p.Repository)
 	if err != nil {
-		return false
+		return false, err
 	}
 	target, err := targetBranch(now.Body, def)
 	if err != nil || target != t.Target {
-		return false
+		return false, err
 	}
 	sha, err := d.source.BranchSHA(ctx, d.p.Repository, target)
-	return err == nil && sha == t.BaselineSHA
+	return err == nil && sha == t.BaselineSHA, err
 }
 
 func (d dispatcher) tree(issue int64) workspace.Tree {
@@ -264,6 +276,13 @@ func (d dispatcher) tree(issue int64) workspace.Tree {
 func (d dispatcher) recheck(ctx context.Context, i platform.Issue, t store.Task) (Result, error) {
 	if t.PullRequest != 0 || t.Phase != "Blocked" || t.Paused || t.Cancelled || t.Turns == 0 || t.CoderID != d.p.CoderID ||
 		(t.Reason != "ambiguous" && t.Reason != "uncertain") {
+		return result(t), nil
+	}
+	run, err := d.db.Recovery(ctx, t)
+	if err != nil {
+		return Result{}, err
+	}
+	if !run.Exited || !d.exactRun(ctx, t, run) || !d.registered(ctx) {
 		return result(t), nil
 	}
 	pr := d.lateEvidence(ctx, i, t)

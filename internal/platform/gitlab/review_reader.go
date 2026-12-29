@@ -33,7 +33,7 @@ func (r *Reader) openRevision(ctx context.Context, p PullRequest) (int64, error)
 	if err != nil {
 		return 0, err
 	}
-	if m.State != "opened" {
+	if m.State != "opened" || m.HasConflicts || m.DetailedStatus == "conflict" {
 		return 0, ErrPullRequestUncertain
 	}
 	return m.ID, nil

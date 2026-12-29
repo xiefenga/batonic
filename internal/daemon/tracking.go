@@ -3,11 +3,10 @@ package daemon
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/xiefenga/batonic/internal/platform"
-	"github.com/xiefenga/batonic/internal/platform/github"
-	"github.com/xiefenga/batonic/internal/platform/gitlab"
 	"github.com/xiefenga/batonic/internal/store"
 	"github.com/xiefenga/batonic/internal/workflow"
 )
@@ -49,39 +48,59 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 	}()
 	r, err := d.revision(ctx, t)
 	<-done
-	if err == nil && (r.Merged || r.Closed || r.HeadSHA != t.HeadSHA || r.BaseSHA != t.BaselineSHA) {
+	if err == nil && (r.Merged || r.Closed || r.Conflict || r.MergePending || strings.EqualFold(r.IssueState, "closed") || r.HeadSHA != t.HeadSHA || r.BaseSHA != t.BaselineSHA) {
 		return r, ci, nil
 	}
-	// A pending review does not have to wait through CI retries.
-	if err == nil && r.Verdict == "" && !t.Reviewed {
-		if ciErr != nil {
-			ci = platform.CI{HeadSHA: t.HeadSHA, State: "infrastructure"}
-		}
-		return r, ci, nil
-	}
-	if err == nil && ciErr == nil && ci.State != "infrastructure" {
-		return r, ci, nil
-	}
-	if errors.Is(err, github.ErrReviewUncertain) || errors.Is(err, gitlab.ErrPullRequestUncertain) || attempt >= d.cfg.Execution.MaxRetries {
-		if ciErr != nil {
-			ci = platform.CI{HeadSHA: t.HeadSHA, State: "infrastructure"}
-		}
+	if err != nil {
 		return r, ci, err
 	}
-	return platform.Revision{}, platform.CI{}, errRetryObservation
+	if ciErr != nil {
+		if !platform.Retryable(ciErr) {
+			return r, ci, ciErr
+		}
+		ci = platform.CI{HeadSHA: t.HeadSHA, State: "infrastructure"}
+	}
+	// Runner outages do not delay an independent first review.
+	if ci.State == "infrastructure" && (r.Verdict != "" || t.Reviewed || ciErr != nil) && attempt < d.cfg.Execution.MaxRetries {
+		return r, ci, errRetryObservation
+	}
+	if errors.Is(ciErr, platform.ErrRateLimit) {
+		return r, ci, ciErr
+	}
+	return r, ci, nil
+}
+
+func failureReason(err error) string {
+	switch {
+	case errors.Is(err, platform.ErrPermission):
+		return "permission"
+	case errors.Is(err, platform.ErrCredential):
+		return "authentication"
+	case errors.Is(err, platform.ErrRateLimit):
+		return "rate_limit"
+	case platform.Retryable(err):
+		return "retry_exhausted"
+	default:
+		return "uncertain"
+	}
 }
 
 func (d dispatcher) authorized(ctx context.Context, t store.Task) bool {
+	ok, err := d.authority(ctx, t)
+	return ok && err == nil
+}
+
+func (d dispatcher) authority(ctx context.Context, t store.Task) (bool, error) {
 	i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
 	if err != nil || !i.Eligible || i.Number != t.Issue || t.CoderID != d.p.CoderID {
-		return false
+		return false, err
 	}
 	def, err := d.source.DefaultBranch(ctx, d.p.Repository)
 	if err != nil {
-		return false
+		return false, err
 	}
 	target, err := targetBranch(i.Body, def)
-	return err == nil && target == t.Target
+	return err == nil && target == t.Target, nil
 }
 
 func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Result, error) {
@@ -89,17 +108,25 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		return result(t), nil
 	}
 	r, ci, err := d.observe(ctx, t, attempt)
-	if errors.Is(err, errRetryObservation) {
-		return Result{}, err
+	var allowed bool
+	if err == nil && !r.Merged && !r.Closed && t.Phase != "Blocked" && r.HeadSHA == t.HeadSHA && r.BaseSHA == t.BaselineSHA && !r.Conflict && !strings.EqualFold(r.IssueState, "closed") {
+		allowed, err = d.authority(ctx, t)
+	}
+	if errors.Is(err, errRetryObservation) || platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
+		return Result{}, errRetryObservation
+	}
+	if ctx.Err() != nil {
+		return Result{}, ctx.Err()
 	}
 	if err != nil {
-		if ctx.Err() != nil {
-			return Result{}, ctx.Err()
-		}
 		if t.Phase == "Blocked" {
 			return result(t), nil
 		}
-		b, e := d.db.Transition(ctx, t, "Blocked", "uncertain", "")
+		b, e := d.db.Transition(ctx, t, "Blocked", failureReason(err), "")
+		return result(b), e
+	}
+	if r.HeadSHA != t.HeadSHA && t.Phase != "Blocked" {
+		b, e := d.db.Transition(ctx, t, "Blocked", "head_changed", r.IssueState)
 		return result(b), e
 	}
 	if r.Merged || r.Closed || t.Phase == "Blocked" {
@@ -114,7 +141,7 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	}
 	elapsed := time.Since(time.Unix(t.CIStarted, 0))
 	facts := workflow.Evaluation{Head: t.HeadSHA, ObservedHead: r.HeadSHA, Base: t.BaselineSHA, ObservedBase: r.BaseSHA,
-		Authorized: d.authorized(ctx, t), Verdict: r.Verdict, Reviewed: t.Reviewed, Mode: d.cfg.CI.Mode, CI: t.CIState, CIHead: ci.HeadSHA,
+		Authorized: allowed, Conflict: r.Conflict, MergePending: r.MergePending, Verdict: r.Verdict, Reviewed: t.Reviewed, Mode: d.cfg.CI.Mode, CI: t.CIState, CIHead: ci.HeadSHA,
 		AbsenceConfirmed: !first && elapsed >= min(30*time.Second, d.cfg.CI.Timeout/2), TimedOut: elapsed >= d.cfg.CI.Timeout,
 		Rounds: t.RepairRounds, MaxRounds: d.cfg.Repair.MaxRounds}
 	step := facts.Decide()
@@ -163,7 +190,7 @@ func (d dispatcher) terminal(ctx context.Context, t store.Task, r platform.Revis
 	unreaped := t.Reason == terminationUnconfirmed
 	var err error
 	switch {
-	case r.Merged:
+	case r.Merged && r.HeadSHA == t.HeadSHA:
 		t, err = d.db.Transition(ctx, t, "Done", "", r.IssueState)
 	case r.Closed && t.Phase != "Blocked":
 		t, err = d.db.Transition(ctx, t, "Blocked", "closed_unmerged", r.IssueState)
@@ -174,7 +201,7 @@ func (d dispatcher) terminal(ctx context.Context, t store.Task, r platform.Revis
 	out := result(t)
 	out.IssueState = r.IssueState
 	out.OpenThreads = r.OpenThreads
-	if r.Merged {
+	if r.Merged && t.Phase == "Done" {
 		if unreaped {
 			out.Cleanup = "worktrees retained (process termination unconfirmed)"
 		} else if r.MergedByType == "User" {

@@ -367,3 +367,28 @@ func TestScopedBaselineFetch(t *testing.T) {
 		t.Fatal("changed developer refs")
 	}
 }
+
+func (r *rotatingCredentials) PollingToken(ctx context.Context) (string, error) {
+	return "synthetic-read-only", ctx.Err()
+}
+
+func TestRunCredentialScope(t *testing.T) {
+	id := testIdentity()
+	var stage atomic.Int32
+	id.Authorize = func(context.Context) (bool, bool) {
+		n := stage.Load()
+		return n < 2, n == 1
+	}
+	env, source := startProcess(t, t.Context(), id)
+	dir := t.TempDir()
+	for i, want := range []string{"synthetic-read-only", "synthetic-Coder-1", ""} {
+		stage.Store(int32(i))
+		out, err := tool(t, env, dir, "", "gh", "pr", "view")
+		if (err != nil) != (want == "") || !strings.HasSuffix(out, want) {
+			t.Fatal(i, out, err)
+		}
+	}
+	if source.count.Load() != 1 {
+		t.Fatal("unexpected write token")
+	}
+}

@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -74,7 +75,7 @@ func (s *scheduler) submit(ctx context.Context, d dispatcher, items []candidate)
 			// remains excluded from dispatch even after observing a merge.
 			q.seen[item.issue.Number] = false
 			go func() {
-				j.result, j.err = d.process(ctx, item, 0)
+				j.result, j.err = d.process(ctx, &item, 0)
 				s.mu.Lock()
 				q.seen[item.issue.Number] = true
 				close(j.done)
@@ -128,7 +129,7 @@ func (s *scheduler) fill() {
 func (s *scheduler) execute(q *projectQueue, j *job) {
 	defer s.complete(q, j)
 	if j.err = j.ctx.Err(); j.err == nil {
-		j.result, j.err = j.d.process(j.ctx, j.candidate, j.attempt)
+		j.result, j.err = j.d.process(j.ctx, &j.candidate, j.attempt)
 	}
 }
 
@@ -166,7 +167,7 @@ func (s *scheduler) complete(q *projectQueue, j *job) {
 }
 
 func (s *scheduler) retry(q *projectQueue, j *job) {
-	delay := j.d.cfg.Execution.RetryInterval * time.Duration(1<<min(j.attempt, 4))
+	delay := retryDelay(j.d.cfg.Execution.RetryInterval, j.attempt)
 	j.attempt++
 	select {
 	case <-j.ctx.Done():
@@ -261,4 +262,9 @@ func (s *scheduler) wait(ctx context.Context, projectID int64, jobs []*job) ([]R
 		return results, ctx.Err()
 	}
 	return results, errors.Join(errs...)
+}
+
+func retryDelay(interval time.Duration, attempt int) time.Duration {
+	shift := min(attempt, 4)
+	return min(interval, time.Duration(math.MaxInt64)>>shift) << shift
 }

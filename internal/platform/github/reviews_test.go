@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 const (
@@ -203,5 +205,33 @@ func TestObservedRepairHead(t *testing.T) {
 	got, err := observe(t, reviewStep{response: body})
 	if err != nil || got.HeadSHA != newHead || got.Verdict != "" {
 		t.Fatalf("result %+v, error %v", got, err)
+	}
+}
+
+func TestMergeabilityAndLimits(t *testing.T) {
+	for _, v := range []string{"UNKNOWN", "CONFLICTING", "MERGEABLE"} {
+		response := strings.Replace(revisionJSON("", ""), `"reviewDecision"`, `"mergeable":"`+v+`","reviewDecision"`, 1)
+		r, err := observe(t, reviewStep{response: response})
+		if err != nil || r.Conflict != (v == "CONFLICTING") || r.MergePending != (v == "UNKNOWN") {
+			t.Fatal(r, err)
+		}
+	}
+	if _, err := observe(t, reviewStep{response: `{"errors":[{"type":"RATE_LIMITED"}]}`}); !errors.Is(err, platform.ErrRateLimit) {
+		t.Fatal(err)
+	}
+}
+
+func TestForbiddenRateLimit(t *testing.T) {
+	for _, header := range []string{"Retry-After", "X-RateLimit-Remaining", ""} {
+		s := pollSource(t, func(w http.ResponseWriter, _ *http.Request) {
+			if header != "" {
+				w.Header().Set(header, "0")
+			}
+			w.WriteHeader(403)
+		})
+		_, err := s.RecheckIssue(t.Context(), "org/repo", 42, []string{"ready"})
+		if errors.Is(err, platform.ErrRateLimit) != (header != "") || errors.Is(err, platform.ErrPermission) != (header == "") {
+			t.Fatal(err)
+		}
 	}
 }

@@ -91,6 +91,7 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 	}
 	result := Revision{
 		HeadSHA: snapshot.HeadRefOID, BaseSHA: snapshot.BaseRefOID, Verdict: verdict, IssueState: issueState,
+		Conflict: snapshot.Mergeable == "CONFLICTING", MergePending: snapshot.Mergeable == "UNKNOWN",
 		Merged: snapshot.State == "MERGED", Closed: snapshot.State == "CLOSED", MergedByType: snapshot.MergedBy.Kind,
 	}
 	for _, resolved := range threads {
@@ -103,6 +104,7 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 
 type reviewSnapshot struct {
 	pullIdentity
+	Mergeable  string
 	BaseRefOID string
 	BaseRef    struct{ Target struct{ OID string } }
 	MergedBy   struct {

@@ -460,7 +460,7 @@ func TestPermissionAfterPublication(t *testing.T) {
 				after = cancel
 			}
 			d, c := publishThenBlock(t, tc.err, after)
-			initial, err := d.dispatch(run, c.source.issue)
+			initial, err := d.claim(run, &candidate{issue: c.source.issue})
 			if err != nil {
 				t.Fatal(err)
 			}

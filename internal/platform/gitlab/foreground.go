@@ -66,8 +66,12 @@ func (r *Reader) Revision(ctx context.Context, p PullRequest, issue, reviewer in
 	case "closed":
 		v.Closed = true
 	case "opened":
+		v.Conflict = m.HasConflicts || m.DetailedStatus == "conflict"
 		found, err := r.DiscoverPullRequest(ctx, issue, p.Target, p.Branch, p.HeadSHA)
-		if err != nil || found == nil || *found != p {
+		if err != nil {
+			return v, 0, err
+		}
+		if found == nil || *found != p {
 			return v, 0, ErrPullRequestUncertain
 		}
 		v.BaseSHA, err = r.BranchSHA(ctx, "", p.Target)

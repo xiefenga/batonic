@@ -22,17 +22,13 @@ func ciPages[T interface{ identity() ciRecord }](ctx context.Context, s *TokenSo
 	seen := make(map[ciRecord]bool)
 	var rows []T
 	for page := 1; ; page++ {
-		token, err := s.PollingToken(ctx)
-		if err != nil {
-			return nil, err
-		}
 		target := fmt.Sprintf("%s?per_page=100&page=%d", path, page)
 		if filters != "" {
 			target += "&" + filters
 		}
 		var data map[string]json.RawMessage
 		var headers http.Header
-		if err := s.api.requestWithHeaders(ctx, http.MethodGet, target, token, nil, &data, &headers); err != nil {
+		if err := s.read(ctx, http.MethodGet, target, nil, &data, &headers); err != nil {
 			return nil, err
 		}
 		var items []T

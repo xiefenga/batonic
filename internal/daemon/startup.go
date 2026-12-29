@@ -13,7 +13,7 @@ import (
 // Preserve a timed-out startup only after cleanup has confirmed exit.
 // Cancellation must not turn a permission block into a resumable run.
 func interrupted(ctx context.Context, reason string) bool {
-	if ctx.Err() == nil || reason == terminationUnconfirmed || reason == "permission" {
+	if ctx.Err() == nil || reason == terminationUnconfirmed || workflow.WriteStopped(reason) {
 		return false
 	}
 	return !errors.Is(ctx.Err(), context.DeadlineExceeded) || !store.StartupFailure(reason)

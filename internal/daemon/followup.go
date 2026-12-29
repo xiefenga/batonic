@@ -3,9 +3,11 @@ package daemon
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/xiefenga/batonic/internal/agent"
+	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/platform/github"
 	"github.com/xiefenga/batonic/internal/platform/gitlab"
 	"github.com/xiefenga/batonic/internal/prompt"
@@ -119,7 +121,7 @@ func (d dispatcher) resumeReview(ctx context.Context, number, run int64, head st
 		return Result{}, store.ErrStale
 	}
 	r, err := d.revision(ctx, t)
-	if err != nil || r.Merged || r.Closed || r.BaseSHA != t.BaselineSHA || r.HeadSHA != head || r.Verdict != "" {
+	if err != nil || r.Merged || r.Closed || r.Conflict || r.MergePending || r.BaseSHA != t.BaselineSHA || r.HeadSHA != head || r.Verdict != "" {
 		return Result{}, store.ErrStale
 	}
 	active, err := d.db.ResumeReview(ctx, t)
@@ -167,7 +169,9 @@ func stopReason(err error) string {
 		return "uncertain"
 	case errors.Is(err, errWorkspace):
 		return "workspace"
-	case errors.Is(err, agent.ErrAuthentication):
+	case errors.Is(err, platform.ErrPermission):
+		return "permission"
+	case errors.Is(err, platform.ErrCredential), errors.Is(err, agent.ErrAuthentication):
 		return "authentication"
 	case errors.Is(err, agent.ErrPermission), errors.Is(err, agent.ErrOptions):
 		return "permission"
@@ -253,6 +257,9 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup) 
 		if err != nil || r.Closed || r.Merged {
 			return "", "uncertain"
 		}
+		if r.Conflict {
+			return "", "merge_conflict"
+		}
 		if r.HeadSHA != t.HeadSHA {
 			return "", "head_changed"
 		}
@@ -289,6 +296,15 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f followup) (b
 	}
 	r, err := d.revision(ctx, t)
 	if err != nil || r.Closed || r.Merged {
+		return false, "uncertain"
+	}
+	if strings.EqualFold(r.IssueState, "closed") {
+		return false, "authorization"
+	}
+	if r.Conflict {
+		return false, "merge_conflict"
+	}
+	if r.MergePending {
 		return false, "uncertain"
 	}
 	if r.HeadSHA != t.HeadSHA {
@@ -331,7 +347,7 @@ func (d dispatcher) verifyRepair(ctx context.Context, t store.Task) (string, str
 	}
 	t.HeadSHA = rev.SHA
 	r, err := d.revision(ctx, t)
-	if err != nil || r.Merged || r.Closed || r.HeadSHA != rev.SHA || r.BaseSHA != t.BaselineSHA {
+	if err != nil || r.Merged || r.Closed || r.Conflict || r.HeadSHA != rev.SHA || r.BaseSHA != t.BaselineSHA {
 		return "", "repair_unverified"
 	}
 	if !d.authorized(ctx, t) {

@@ -18,7 +18,7 @@ type Evaluation struct {
 	Head, ObservedHead, Base, ObservedBase string
 	Merged, Closed, Stopped, Authorized    bool
 	Verdict                                string
-	Reviewed                               bool
+	Reviewed, Conflict, MergePending       bool
 	Mode, CIHead, CI                       string
 	AbsenceConfirmed, TimedOut             bool
 	Rounds, MaxRounds                      int
@@ -30,16 +30,20 @@ func (e Evaluation) Decide() Decision {
 	switch {
 	case e.Stopped:
 		return Decision{Action: Skip}
+	case e.Head == "" || e.Head != e.ObservedHead:
+		return Decision{Block, "head_changed"}
 	case e.Merged:
 		return Decision{Action: Complete}
 	case e.Closed:
 		return Decision{Block, "closed_unmerged"}
-	case e.Head == "" || e.Head != e.ObservedHead:
-		return Decision{Block, "head_changed"}
+	case e.Conflict:
+		return Decision{Block, "merge_conflict"}
 	case e.Base == "" || e.Base != e.ObservedBase:
 		return Decision{Block, "base_changed"}
 	case !e.Authorized:
 		return Decision{Block, "authorization"}
+	case e.MergePending:
+		return Decision{Action: Wait}
 	}
 	switch e.Verdict {
 	case "":
@@ -84,4 +88,13 @@ func (e Evaluation) Decide() Decision {
 		return Decision{Action: Repair}
 	}
 	return Decision{Action: AwaitMerge}
+}
+
+// WriteStopped identifies safety blocks a restored trigger cannot clear.
+func WriteStopped(reason string) bool {
+	switch reason {
+	case "permission", "authentication", "authorization", "merge_conflict", "base_changed", "head_changed", "closed_unmerged":
+		return true
+	}
+	return false
 }
