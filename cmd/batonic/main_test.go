@@ -25,15 +25,19 @@ Foreground polling only. A human decides when to merge.
 `
 
 func TestRun(t *testing.T) {
+	wantHelp := help
+	if version != "dev" {
+		wantHelp += "\nVersion: " + version + "\n"
+	}
 	for _, tc := range []struct {
 		input string
 		code  int
 		want  string
 	}{
-		{"", 0, help},
-		{"help", 0, help},
-		{"--help", 0, help},
-		{"-h", 0, help},
+		{"", 0, wantHelp},
+		{"help", 0, wantHelp},
+		{"--help", 0, wantHelp},
+		{"-h", 0, wantHelp},
 		{"version", 0, "batonic " + version + "\n"},
 		{"--version", 0, "batonic " + version + "\n"},
 		{"__complete", 2, ""},

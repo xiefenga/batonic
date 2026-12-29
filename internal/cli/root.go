@@ -98,15 +98,14 @@ func newRoot(version string, out, errOut io.Writer) *cobra.Command {
 	root.AddCommand(newProjectCommand(), statusCommand(), daemonCommand(), taskCommand())
 	root.SetOut(out)
 	root.SetErr(errOut)
-	root.SetHelpTemplate(help)
+	root.Version = version
+	root.SetVersionTemplate("batonic {{.Version}}\n")
+	root.SetHelpTemplate(help + `{{if ne .Root.Version "dev"}}
+Version: {{.Root.Version}}
+{{end}}`)
 	root.CompletionOptions.DisableDefaultCmd = true
-	versionFlag := root.Flags().Bool("version", false, "Print the build version")
-	root.RunE = func(cmd *cobra.Command, args []string) error {
-		if *versionFlag {
-			return showVersion(cmd, args)
-		}
-		return showHelp(cmd, args)
-	}
+	root.Flags().Bool("version", false, "Print the build version")
+	root.RunE = showHelp
 	root.SetHelpCommand(&cobra.Command{Use: "help", Args: cobra.NoArgs, RunE: showHelp})
 	root.AddCommand(&cobra.Command{Use: "version", Args: cobra.NoArgs, RunE: showVersion})
 	return root
