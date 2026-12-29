@@ -10,6 +10,7 @@ func TestTerminalObservation(t *testing.T) {
 	t.Parallel()
 	for _, scenario := range []string{"closed issue", "open issue", "closed unmerged", "unverified merger", "merged after block"} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			d, g, task := gatedTask(t)
 			ctx := t.Context()
 			g.r.Merged, g.r.MergedByType = true, "User"

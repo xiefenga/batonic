@@ -28,20 +28,43 @@ func (d dispatcher) codingPrompt(number int64, target string) (prompt.Coding, er
 
 func blocked(reason string) store.Outcome { return store.Outcome{Reason: reason} }
 
-func (d dispatcher) implement(ctx context.Context, i platform.Issue, t *store.Task) (out store.Outcome) {
-	repo := d.p.Repository
-	def, err := d.source.DefaultBranch(ctx, repo)
+// Retry only before Begin. The scheduler reloads the same pending claim
+// and rechecks the trigger before another attempt.
+func (d dispatcher) pending(ctx context.Context, i platform.Issue, t store.Task, attempt int) (Result, error) {
+	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
+	defer cancel()
+	target, baseline, err := d.baseline(ctx, i)
 	if err != nil {
-		return blocked("uncertain")
+		if platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
+			return Result{}, errRetryObservation
+		}
+		reason := failureReason(err)
+		if errors.Is(err, errTarget) {
+			reason = "configuration"
+		}
+		return d.finishCoding(ctx, t, blocked(reason))
+	}
+	out := d.beginCoding(ctx, i, &t, target, baseline)
+	return d.finishCoding(ctx, t, out)
+}
+
+var errTarget = errors.New("invalid target directive")
+
+func (d dispatcher) baseline(ctx context.Context, i platform.Issue) (string, string, error) {
+	def, err := d.source.DefaultBranch(ctx, d.p.Repository)
+	if err != nil {
+		return "", "", err
 	}
 	target, err := targetBranch(i.Body, def)
 	if err != nil {
-		return blocked("configuration")
+		return "", "", errTarget
 	}
-	baseline, err := d.source.BranchSHA(ctx, repo, target)
-	if err != nil {
-		return blocked("uncertain")
-	}
+	sha, err := d.source.BranchSHA(ctx, d.p.Repository, target)
+	return target, sha, err
+}
+
+func (d dispatcher) beginCoding(ctx context.Context, i platform.Issue, t *store.Task, target, baseline string) store.Outcome {
+	repo := d.p.Repository
 	messages, err := d.codingPrompt(i.Number, target)
 	if err != nil {
 		return blocked("configuration")
@@ -59,7 +82,10 @@ func (d dispatcher) implement(ctx context.Context, i platform.Issue, t *store.Ta
 		return blocked("interrupted")
 	}
 	*t = next
-	if !d.current(ctx, i, *t) {
+	if ok, err := d.checkCurrent(ctx, i, *t); !ok {
+		if err != nil && ctx.Err() != nil {
+			return store.Outcome{Reason: "interrupted", BeforeLaunch: true}
+		}
 		return store.Outcome{Reason: "authorization", BeforeLaunch: true}
 	}
 	if pr, err := d.source.DiscoverPullRequest(ctx, repo, i.Number, target, "", ""); err != nil || pr != nil {
@@ -168,13 +194,20 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 			branch, sha = "", ""
 		}
 		pr, lookupErr := d.source.DiscoverPullRequest(ctx, repo, i.Number, target, branch, sha)
+		if errors.Is(lookupErr, platform.ErrTriggerRevoked) {
+			return blocked("authorization")
+		}
 		if inspectErr != nil {
 			return blocked("workspace")
 		}
 		if turnErr != nil {
 			return blocked("agent")
 		}
-		authorized := d.current(ctx, i, *t)
+		authorized, authErr := d.checkCurrent(ctx, i, *t)
+		if platform.Retryable(authErr) && t.Turns > 0 {
+			// A write may already have landed. Only a later observation can settle it.
+			return store.Outcome{Reason: "ambiguous", Branch: branch, HeadSHA: sha}
+		}
 		// The process remains alive during the network checks. Do not use
 		// the earlier observation if a tool moved HEAD in the meantime.
 		if after, err := tree.Inspect(ctx, baseline); err != nil || after != rev {

@@ -17,15 +17,17 @@ type PullRequest = platform.PullRequest
 var ErrPullRequestUncertain = errors.New("verify GitLab closing links, project, Coder, branches and revision before retrying")
 
 type mergeRequest struct {
-	ID, IID    int64
-	Project    int64  `json:"project_id"`
-	Source     int64  `json:"source_project_id"`
-	Target     int64  `json:"target_project_id"`
-	Branch     string `json:"source_branch"`
-	Base       string `json:"target_branch"`
-	Author     account
-	MergeUser  account `json:"merge_user"`
-	SHA, State string
+	ID, IID        int64
+	Project        int64  `json:"project_id"`
+	Source         int64  `json:"source_project_id"`
+	Target         int64  `json:"target_project_id"`
+	Branch         string `json:"source_branch"`
+	Base           string `json:"target_branch"`
+	Author         account
+	MergeUser      account `json:"merge_user"`
+	SHA, State     string
+	HasConflicts   bool   `json:"has_conflicts"`
+	DetailedStatus string `json:"detailed_merge_status"`
 }
 
 func (r *Reader) matches(m mergeRequest, p PullRequest) bool {
@@ -99,41 +101,55 @@ func (r *Reader) discover(ctx context.Context, issue int64, target, branch, sha 
 	if err != nil {
 		return nil, err
 	}
+	// Preserve trigger loss even when later linkage checks fail. A fully
+	// verified merge still settles the task after automatic issue closure.
+	err = r.verifyLink(ctx, p, candidate, row, links)
+	if revoked := r.revocation(row); revoked != nil && (!merged || err != nil) {
+		return nil, errors.Join(err, revoked)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+func (r *Reader) verifyLink(ctx context.Context, p PullRequest, candidate mergeRequest, row issueRow, links []issueRow) error {
+	merged := candidate.State == "merged"
 	found := false
 	for _, link := range links {
 		if link.ID <= 0 || link.IID <= 0 || link.ProjectID <= 0 {
-			return nil, ErrPullRequestUncertain
+			return ErrPullRequestUncertain
 		}
-		if link.ID == row.ID || link.ProjectID == row.ProjectID && link.IID == issue {
-			if found || link.ID != row.ID || link.ProjectID != row.ProjectID || link.IID != issue {
-				return nil, ErrPullRequestUncertain
+		if link.ID == row.ID || link.ProjectID == row.ProjectID && link.IID == row.IID {
+			if found || link.ID != row.ID || link.ProjectID != row.ProjectID || link.IID != row.IID {
+				return ErrPullRequestUncertain
 			}
 			found = true
 		}
 	}
 	if !found || row.State != "opened" && (!merged || row.State != "closed") {
-		return nil, ErrPullRequestUncertain
+		return ErrPullRequestUncertain
 	}
 	if !merged {
 		var head struct {
 			Name   string
 			Commit struct{ ID string }
 		}
-		if _, err := r.get(ctx, "repository/branches/"+url.PathEscape(branch), &head); err != nil {
-			return nil, err
+		if _, err := r.get(ctx, "repository/branches/"+url.PathEscape(p.Branch), &head); err != nil {
+			return err
 		}
-		if head.Name != branch || head.Commit.ID != sha {
-			return nil, ErrPullRequestUncertain
+		if head.Name != p.Branch || head.Commit.ID != p.HeadSHA {
+			return ErrPullRequestUncertain
 		}
 	}
 	m, err := r.pull(ctx, p)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if m.ID != candidate.ID || m.State != candidate.State {
-		return nil, ErrPullRequestUncertain
+		return ErrPullRequestUncertain
 	}
-	return &p, nil
+	return nil
 }
 
 func (r *Reader) pull(ctx context.Context, p PullRequest) (mergeRequest, error) {

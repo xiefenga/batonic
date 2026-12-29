@@ -21,7 +21,7 @@ func (batchSource) PollIssues(context.Context, string, []string) ([]platform.Iss
 func TestForegroundMixedProjects(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	a, g, _ := gatedTask(t)
+	a, g, _ := pollingTask(t)
 	g.ci.State = "pending"
 	a.cfg.Scheduler.Poll = time.Millisecond
 	a.cfg.Scheduler.Global, a.cfg.Scheduler.Project = 4, 2

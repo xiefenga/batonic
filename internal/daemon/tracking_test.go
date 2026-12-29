@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -33,20 +34,32 @@ func (g *gates) ObserveCI(context.Context, string, string) (github.CI, error) {
 func gatedTask(t *testing.T) (dispatcher, *gates, store.Task) {
 	t.Helper()
 	d, c := acceptanceFixture(t, "main")
-	c.after = (*offlineCoder).publish
-	if _, err := d.poll(t.Context(), 42); err != nil {
-		t.Fatal(err)
-	}
-	task, err := d.db.Task(t.Context(), d.p.ID, 42)
+	return withGates(d, seedReview(t.Context(), t, d, c))
+}
+
+// Observation-only tests exercise real reservations, exit proof and durable
+// state. They need no checkout, fetch or commit to supply platform facts.
+func pollingTask(t *testing.T) (dispatcher, *gates, store.Task) {
+	t.Helper()
+	d := offlineProject(t)
+	src := &offlineSource{target: "main", baseline: strings.Repeat("a", 40), issue: github.Issue{ID: 100, Number: 42, Eligible: true, Title: "Implement change"},
+		pr: &github.PullRequest{Number: 7, Branch: "topic", Target: "main", HeadSHA: strings.Repeat("b", 40)}}
+	d.source = src
+	path, err := d.tree(42).CodingPath(t.Context(), src.baseline)
 	if err != nil {
 		t.Fatal(err)
 	}
+	task := recordImplementation(t.Context(), t, d, &offlineCoder{t: t, source: src}, path)
+	return withGates(d, task)
+}
+
+func withGates(d dispatcher, task store.Task) (dispatcher, *gates, store.Task) {
 	g := &gates{r: github.Revision{BaseSHA: task.BaselineSHA, HeadSHA: task.HeadSHA, Verdict: "APPROVED", IssueState: "OPEN"}, ci: github.CI{State: "absent", HeadSHA: task.HeadSHA}}
 	d.remote = g
 	return d, g, task
 }
 func TestCIObservationWindow(t *testing.T) {
-	d, g, task := gatedTask(t)
+	d, g, task := pollingTask(t)
 	ctx := t.Context()
 	pass := func(want string) {
 		t.Helper()
@@ -71,7 +84,7 @@ func TestCIObservationWindow(t *testing.T) {
 	}
 }
 func TestDisabledCI(t *testing.T) {
-	d, g, task := gatedTask(t)
+	d, g, task := pollingTask(t)
 	d.cfg.CI.Mode = "disabled"
 	g.r.OpenThreads = 2
 	out, err := d.track(t.Context(), task, 0)

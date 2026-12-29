@@ -21,6 +21,15 @@ func RunFetch(cmd *exec.Cmd) error {
 	}
 	defer tree.release()
 	waitErr := cmd.Wait()
+	// A successful Git process can exit just before its helpers are reaped.
+	// Require positive proof of an empty group before permitting launch.
+	if waitErr == nil {
+		if tree.waitEmpty() {
+			return nil
+		}
+		_ = tree.kill()
+		return ErrTerminationUnconfirmed
+	}
 	empty, err := tree.empty()
 	if err != nil || !empty {
 		_ = tree.kill()
@@ -29,8 +38,5 @@ func RunFetch(cmd *exec.Cmd) error {
 	if cmd.ProcessState == nil || !cmd.ProcessState.Exited() {
 		return ErrTerminationUnconfirmed
 	}
-	if waitErr != nil {
-		return errors.New("baseline fetch failed")
-	}
-	return nil
+	return errors.New("baseline fetch failed")
 }

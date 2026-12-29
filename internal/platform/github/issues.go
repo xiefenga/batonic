@@ -56,7 +56,11 @@ func (s *TokenSource) PollIssues(ctx context.Context, repo string, labels []stri
 				return errors.New("ambiguous GitHub issue page")
 			}
 			seen[row.Number] = true
-			issues = append(issues, s.checkIssue(ctx, repo, labels, row))
+			i, err := s.checkIssue(ctx, repo, labels, row)
+			if err != nil {
+				return err
+			}
+			issues = append(issues, i)
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -79,27 +83,23 @@ func (s *TokenSource) RecheckIssue(ctx context.Context, repo string, number int6
 	if err != nil {
 		return Issue{}, err
 	}
-	token, err := s.PollingToken(ctx)
-	if err != nil {
-		return Issue{}, err
-	}
 	var row issueSnapshot
-	if err := s.api.request(ctx, http.MethodGet, fmt.Sprintf("%s/%d", path, number), token, nil, &row); err != nil {
+	if err := s.read(ctx, http.MethodGet, fmt.Sprintf("%s/%d", path, number), nil, &row, nil); err != nil {
 		return Issue{}, fmt.Errorf("refresh GitHub issue: %w", err)
 	}
 	if row.Number != number {
 		return Issue{}, errors.New("GitHub returned a different issue number")
 	}
-	result := s.checkIssue(ctx, repo, labels, row)
+	result, err := s.checkIssue(ctx, repo, labels, row)
 	if ctx.Err() != nil {
 		return Issue{}, ctx.Err()
 	}
-	return result, nil
+	return result, err
 }
 
-func (s *TokenSource) checkIssue(ctx context.Context, repo string, labels []string, row issueSnapshot) Issue {
+func (s *TokenSource) checkIssue(ctx context.Context, repo string, labels []string, row issueSnapshot) (Issue, error) {
 	out := Issue{Number: row.Number, ID: row.ID, UpdatedAt: row.UpdatedAt}
-	skip := func(reason string) Issue { out.SkipReason = reason; return out }
+	skip := func(reason string) (Issue, error) { out.SkipReason = reason; return out, nil }
 	if row.PullRequest != nil || row.State != "open" {
 		return skip("Not an open issue.")
 	}
@@ -119,6 +119,9 @@ func (s *TokenSource) checkIssue(ctx context.Context, repo string, labels []stri
 	evidence := triggerEvidence{ownerID: s.binding.OwnerID, labels: required}
 	path := fmt.Sprintf("/repos/%s/issues/%d/timeline", repo, row.Number)
 	if err := issuePages(ctx, s, path, "", evidence.observe); err != nil {
+		if platform.Retryable(err) || errors.Is(err, platform.ErrCredential) || errors.Is(err, platform.ErrPermission) {
+			return Issue{}, err
+		}
 		return skip("Cannot verify the complete issue timeline.")
 	}
 	if evidence.assigner.ID <= 0 {
@@ -130,17 +133,21 @@ func (s *TokenSource) checkIssue(ctx context.Context, repo string, labels []stri
 		}
 	}
 	checked := make(map[actor]bool)
-	if !s.authorized(ctx, repo, evidence.assigner, checked) {
+	if ok, err := s.authorized(ctx, repo, evidence.assigner, checked); err != nil {
+		return Issue{}, err
+	} else if !ok {
 		return skip("Cannot verify the assignment actor's write permission.")
 	}
 	for _, a := range required {
-		if !s.authorized(ctx, repo, a, checked) {
+		if ok, err := s.authorized(ctx, repo, a, checked); err != nil {
+			return Issue{}, err
+		} else if !ok {
 			return skip("Cannot verify a label actor's write permission.")
 		}
 	}
 	out.Eligible = true
 	out.Title, out.Body = row.Title, row.Body
-	return out
+	return out, nil
 }
 
 type issueEvent struct {
@@ -200,34 +207,33 @@ func (e *triggerEvidence) observe(events []issueEvent) error {
 	return nil
 }
 
-func (s *TokenSource) authorized(ctx context.Context, repo string, a actor, checked map[actor]bool) bool {
+func (s *TokenSource) authorized(ctx context.Context, repo string, a actor, checked map[actor]bool) (bool, error) {
 	if checked[a] {
-		return true
+		return true, nil
 	}
 	if a.ID <= 0 || !validAccount(a.Login) {
-		return false
-	}
-	token, err := s.PollingToken(ctx)
-	if err != nil {
-		return false
+		return false, nil
 	}
 	var permission struct {
 		Permission string
 		User       actor
 	}
 	path := "/repos/" + repo + "/collaborators/" + url.PathEscape(a.Login) + "/permission"
-	if err := s.api.request(ctx, http.MethodGet, path, token, nil, &permission); err != nil {
-		return false
+	if err := s.read(ctx, http.MethodGet, path, nil, &permission, nil); err != nil {
+		if errors.Is(err, platform.ErrPermission) || errors.Is(err, statusError(http.StatusNotFound)) {
+			return false, nil
+		}
+		return false, err
 	}
 	if permission.User.ID != a.ID || !strings.EqualFold(permission.User.Login, a.Login) {
-		return false
+		return false, nil
 	}
 	switch permission.Permission {
 	case "admin", "maintain", "write":
 		checked[a] = true
-		return true
+		return true, nil
 	default:
-		return false
+		return false, nil
 	}
 }
 
@@ -239,16 +245,12 @@ func (s *TokenSource) BranchSHA(ctx context.Context, repo, branch string) (strin
 	if _, err := s.DefaultBranch(ctx, repo); err != nil {
 		return "", err
 	}
-	token, err := s.PollingToken(ctx)
-	if err != nil {
-		return "", err
-	}
 	var result struct {
 		Name   string
 		Commit struct{ SHA string }
 	}
 	path := "/repos/" + repo + "/branches/" + url.PathEscape(branch)
-	if err := s.api.request(ctx, http.MethodGet, path, token, nil, &result); err != nil {
+	if err := s.read(ctx, http.MethodGet, path, nil, &result, nil); err != nil {
 		return "", fmt.Errorf("read GitHub target branch: %w", err)
 	}
 	valid, _ := regexp.MatchString(`^[0-9a-f]{40}$`, result.Commit.SHA)

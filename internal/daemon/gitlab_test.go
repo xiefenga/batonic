@@ -33,7 +33,9 @@ type labFixture struct {
 	t                                          *testing.T
 	remote, base, head, finding                string
 	approved, merged, reply                    bool
-	recoverReview, conflict                    bool
+	recoverReview, conflict, revoke, revoked   bool
+	revocation                                 string
+	revokedReads                               int
 	approvals, withdrawals, ciReads, failReads int
 }
 
@@ -77,7 +79,19 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/v4/")
 	w.Header().Set("Content-Type", "application/json")
 	send := func(body string) { _, _ = io.WriteString(w, body) }
-	const issue = `{"id":100,"iid":42,"project_id":41,"state":"opened","title":"task","updated_at":"2026-12-01T12:00:00Z","assignees":[{"id":1,"username":"alex"}],"labels":["implement"]}`
+	issue := `{"id":100,"iid":42,"project_id":41,"state":"opened","title":"task","updated_at":"2026-12-01T12:00:00Z","assignees":[{"id":1,"username":"alex"}],"labels":["implement"]}`
+	if f.revoked && path == "projects/41/issues/42" {
+		f.revokedReads++
+		// The guard reads the issue twice. Recovery first checks authority.
+		switch {
+		case f.revocation == "close-reopen", f.revocation == "nested-close" && f.revokedReads == 2, f.revocation == "recovery-close" && f.revokedReads == 3:
+			issue = strings.Replace(issue, "opened", "closed", 1)
+		case f.revocation == "revoke", f.revocation == "label-503", f.revocation == "nested-label" && f.revokedReads == 2:
+			issue = strings.Replace(issue, `"labels":["implement"]`, `"labels":[]`, 1)
+		case f.revocation == "nested-assignee" && f.revokedReads == 2:
+			issue = strings.Replace(issue, `"id":1,"username":"alex"`, `"id":9,"username":"other"`, 1)
+		}
+	}
 	state := "opened"
 	if f.merged {
 		state = "merged"
@@ -113,6 +127,10 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "members/all/1":
 		send(`{"id":1,"access_level":30,"state":"active"}`)
 	case "issues/42/closed_by", "issues/42/related_merge_requests", "merge_requests":
+		if f.revoked && (f.revocation == "close-reopen" || f.revocation == "label-503") && strings.HasSuffix(path, "/closed_by") {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		if r.Method == "POST" {
 			if path != "projects/41/merge_requests" || role != "Coder" || f.head != "" {
 				f.t.Error("unexpected MR creation")
@@ -124,6 +142,10 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			send("[" + mr + "]")
 		}
 	case "merge_requests/7/closes_issues":
+		if f.revoked && f.revocation == "nested-label" {
+			send("[]")
+			return
+		}
 		send("[" + issue + "]")
 	case "merge_requests/7":
 		send(mr)
@@ -320,6 +342,17 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 			}
 		}
 	case "review":
+		if f.revoke {
+			for _, revoked := range []bool{true, false} {
+				f.mu.Lock()
+				f.revoked = revoked
+				f.mu.Unlock()
+				if p.post(ctx, "/7/approve?sha="+p.task.HeadSHA) == nil {
+					t.Fatal("revoked review wrote to GitLab")
+				}
+			}
+			return agent.Turn{StopReason: "end_turn"}, nil
+		}
 		if p.post(ctx, "/7/approve?sha="+strings.Repeat("a", 40)) == nil {
 			t.Fatal("accepted stale approval")
 		}
@@ -345,11 +378,10 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 func TestGitLabForeground(t *testing.T) {
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
+	for _, mode := range []string{"revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
-			remote, base := offlineRemote(t, "main")
-			f := &labFixture{t: t, remote: remote, base: base, approved: true, recoverReview: mode == "recover"}
+			f := &labFixture{t: t, approved: true, recoverReview: mode == "recover", revoke: mode == "revoke" || mode == "close-reopen" || mode == "label-503" || strings.HasPrefix(mode, "nested-"), revocation: mode}
 			action, stage, _ := strings.Cut(mode, "/")
 			control := action == "pause" || action == "cancel"
 			f.approved = stage != "start"
@@ -385,6 +417,10 @@ func TestGitLabForeground(t *testing.T) {
 			// Populate the process-wide mock keyring serially. Once the
 			// parent returns, all independent servers only read the map.
 			t.Parallel()
+			remote, base := offlineRemote(t, "main")
+			f.mu.Lock()
+			f.remote, f.base = remote, base
+			f.mu.Unlock()
 			db, err := store.Open(ctx, home)
 			if err != nil {
 				t.Fatal(err)
@@ -432,6 +468,20 @@ func TestGitLabForeground(t *testing.T) {
 				d, err := gitLabDispatcher(ctx, db, saved, home, cfg)
 				if err != nil {
 					t.Fatal(err)
+				}
+				// These cases interrupt review preparation. Seed the same completed
+				// run and real managed checkout without replaying an HTTP push and
+				// MR creation for every control boundary. Other modes exercise both.
+				if control {
+					c := &offlineCoder{t: t, remote: f.remote, source: &offlineSource{baseline: f.base, target: "main"}}
+					task := seedReview(ctx, t, d, c)
+					if task.Phase != phase || task.Issue != 42 || task.PullRequest != 7 {
+						t.Fatal(task)
+					}
+					f.mu.Lock()
+					f.head = task.HeadSHA
+					f.mu.Unlock()
+					return result(task)
 				}
 				d.lab.launch = func(d dispatcher, ctx context.Context, task store.Task, purpose, path string) (coder, error) {
 					starts++
@@ -510,7 +560,7 @@ func TestGitLabForeground(t *testing.T) {
 				}
 				return res[0]
 			}
-			if mode == "crash" || mode == "receipt" {
+			if mode == "crash" || mode == "receipt" || mode == "recovery-close" {
 				pass("lost MR")
 				pass("Reviewing")
 				db, err := store.Open(ctx, home)
@@ -538,7 +588,7 @@ func TestGitLabForeground(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if mode == "receipt" {
+				if mode != "crash" {
 					if err = db.RecordApproval(ctx, active, 73, p.Reviewer.ID); err != nil {
 						t.Fatal(err)
 					}
@@ -549,11 +599,22 @@ func TestGitLabForeground(t *testing.T) {
 				if err = db.Close(); err != nil {
 					t.Fatal(err)
 				}
-				if mode == "receipt" {
+				switch mode {
+				case "recovery-close":
+					for _, revoked := range []bool{true, false, false} {
+						f.mu.Lock()
+						f.revoked = revoked
+						f.mu.Unlock()
+						got := pass("Blocked")
+						if got.Reason != "authorization" || revoked && (got.Verdict != "" || got.IssueState != "closed") {
+							t.Fatal(got)
+						}
+					}
+				case "receipt":
 					if got := pass("Reviewing"); got.Verdict != "APPROVED" {
 						t.Fatal(got)
 					}
-				} else {
+				default:
 					for range 2 {
 						if got := pass("Blocked"); got.Verdict == "APPROVED" {
 							t.Fatal(got)
@@ -616,6 +677,14 @@ func TestGitLabForeground(t *testing.T) {
 				}
 				if f.approvals != 0 || f.withdrawals != wantWithdrawals {
 					t.Fatal("changed remote approval")
+				}
+				return
+			}
+			if f.revoke {
+				for range 2 {
+					if r := pass("Blocked"); r.Reason != "authorization" || f.approvals != 0 || starts != 2 || strings.HasPrefix(mode, "nested-") && f.revokedReads != 2 {
+						t.Fatal(r, starts, f.approvals)
+					}
 				}
 				return
 			}

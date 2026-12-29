@@ -243,3 +243,52 @@ func TestRequestFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestRejectedPollingToken(t *testing.T) {
+	key := testKey(t)
+	for _, mode := range []string{"renew", "changed bot", "still rejected"} {
+		t.Run(mode, func(t *testing.T) {
+			s, err := NewTokenSource(testBinding(Coder), key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			s.poller = credential{"expired", now.Add(time.Hour)}
+			s.agent = credential{"writer", now.Add(time.Hour)}
+			reads, mints := 0, 0
+			s.api = mockAPI(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/repos/org/repo":
+					reads++
+					if reads == 1 || mode == "still rejected" {
+						w.WriteHeader(401)
+						return
+					}
+					if r.Header.Get("Authorization") != "Bearer renewed" {
+						t.Error("wrong token")
+					}
+					_, _ = fmt.Fprint(w, `{"id":5,"full_name":"org/repo","default_branch":"main"}`)
+				case "/app":
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": 2, "owner": map[string]int{"id": 1}, "slug": "test", "permissions": Coder.permissions(false)})
+				case "/users/test[bot]":
+					id := 3
+					if mode == "changed bot" {
+						id++
+					}
+					_, _ = fmt.Fprintf(w, `{"id":%d,"login":"test[bot]","type":"Bot"}`, id)
+				case "/app/installations/4":
+					_, _ = fmt.Fprint(w, `{"id":4,"app_id":2,"repository_selection":"selected"}`)
+				case "/app/installations/4/access_tokens":
+					mints++
+					_ = json.NewEncoder(w).Encode(map[string]any{"token": "renewed", "expires_at": now.Add(time.Hour), "repositories": []map[string]int{{"id": 5}}, "permissions": Coder.permissions(true)})
+				default:
+					t.Fatal(r.URL.Path)
+				}
+			})
+			branch, err := s.DefaultBranch(t.Context(), "org/repo")
+			if (err == nil) != (mode == "renew") || (branch == "main") != (mode == "renew") || s.agent.token != "writer" || reads != 1+mints || mints > 1 || (mints == 0) != (mode == "changed bot") {
+				t.Fatal(mode, branch, err, reads, mints)
+			}
+		})
+	}
+}

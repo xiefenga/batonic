@@ -70,7 +70,7 @@ type Task struct {
 	CIStarted                                    int64
 	CIState, ReviewSHA, IssueState, RunWorkspace string
 	Reviewed                                     bool
-	Pending, Paused, Cancelled                   bool
+	Pending, Paused, Cancelled, Revoked          bool
 	writer                                       string
 }
 
@@ -132,7 +132,7 @@ const taskQuery = `SELECT t.id,t.project_id,t.issue,t.coder_id,t.version,t.phase
  t.workspace,t.target,t.branch,t.head_sha,t.pull_request,t.reason,coalesce(a.kind='implement',0),
  t.repair_rounds,t.ci_started,t.ci_state,t.review_sha,t.issue_state,coalesce(r.workspace,''),
  coalesce(r.id,0),coalesce(r.writer,''),coalesce(r.agent,''),coalesce((SELECT baseline_sha FROM runs WHERE task_id=t.id ORDER BY id LIMIT 1),''),
- coalesce(r.session_id,''),coalesce(r.options,'{}'),coalesce(r.turns,0)
+ coalesce(r.session_id,''),coalesce(r.options,'{}'),coalesce(r.turns,0),coalesce(r.status='running' AND r.reason='authorization',0)
  FROM tasks t LEFT JOIN pending_actions a ON a.task_id=t.id
  LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE task_id=t.id)
 `
@@ -148,7 +148,7 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 		&task.ID, &task.ProjectID, &task.Issue, &task.CoderID, &task.Version, &task.Phase, &task.Paused, &task.Cancelled,
 		&task.Workspace, &task.Target, &task.Branch, &task.HeadSHA, &task.PullRequest, &task.Reason, &task.Pending,
 		&task.RepairRounds, &task.CIStarted, &task.CIState, &task.ReviewSHA, &task.IssueState, &task.RunWorkspace,
-		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns)
+		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked)
 	if err != nil {
 		return Task{}, err
 	}
@@ -269,10 +269,19 @@ func (s *Store) SaveSession(ctx context.Context, t Task, sessionID string, optio
 	})
 }
 
+// RevokeRun denies further prompts and credentials without ending a running
+// process or invalidating the supervisor's version for exit certification.
+func (s *Store) RevokeRun(ctx context.Context, t Task) error {
+	var id int64
+	return s.db.QueryRowContext(ctx, `UPDATE runs SET reason='authorization'
+ WHERE id=? AND task_id=? AND writer=? AND status='running' AND ended_at IS NULL
+ AND reason IN ('','authorization') RETURNING id`, t.RunID, t.ID, s.writer).Scan(&id)
+}
+
 // StartTurn counts a single authorized prompt before dispatch.
 func (s *Store) StartTurn(ctx context.Context, t Task) (Task, error) {
 	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
-		if !s.owns(current) || current.SessionID == "" {
+		if !s.owns(current) || current.Revoked || current.SessionID == "" {
 			return ErrStale
 		}
 		if current.Turns == 0 {
@@ -317,7 +326,7 @@ func (s *Store) Finish(ctx context.Context, t Task, result Outcome) (Task, error
 		if result.PullRequest <= 0 || result.Branch == "" || !fullSHA(result.HeadSHA) {
 			return Task{}, errors.New("expected a verified pull request, branch and head SHA")
 		}
-	case StartupFetch, StartupLaunch, StartupSession, "permission", "authentication", "authorization", "workspace", "ambiguous", "agent", "turn_limit", "uncertain", "interrupted", "termination_unconfirmed", "configuration":
+	case "rate_limit", "retry_exhausted", StartupFetch, StartupLaunch, StartupSession, "permission", "authentication", "authorization", "workspace", "ambiguous", "agent", "turn_limit", "uncertain", "interrupted", "termination_unconfirmed", "configuration":
 		if result.PullRequest != 0 || result.HeadSHA != "" && !fullSHA(result.HeadSHA) {
 			return Task{}, errors.New("invalid blocked outcome")
 		}
@@ -335,6 +344,9 @@ func (s *Store) Finish(ctx context.Context, t Task, result Outcome) (Task, error
 			}
 		} else if current.Phase != "Coding" || !s.owns(current) {
 			return ErrStale
+		}
+		if current.Revoked && result.Reason != "termination_unconfirmed" {
+			result = Outcome{Reason: "authorization"}
 		}
 		current.Phase, current.Reason = "Blocked", result.Reason
 		current.PullRequest, current.Branch, current.HeadSHA = result.PullRequest, result.Branch, result.HeadSHA
@@ -440,6 +452,9 @@ func sealControlled(ctx context.Context, tx *sql.Tx, c Task, proof Recovery, rea
 	status := "blocked"
 	if c.Cancelled {
 		status = "cancelled"
+	}
+	if c.Revoked {
+		reason = "authorization"
 	}
 	if reason == "" || !safeReason(reason) {
 		reason = "interrupted"

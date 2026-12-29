@@ -167,17 +167,22 @@ func (s *Server) supervise(ctx context.Context, cmd *exec.Cmd, tree processTree,
 	_ = writer.Close()
 	<-s.conn.Done()
 	defer tree.release()
+	if !tree.waitEmpty() {
+		s.cleanupErr = ErrTerminationUnconfirmed
+	}
+}
+
+func (tree processTree) waitEmpty() bool {
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		empty, err := tree.empty()
 		// A terminating process group can briefly report an error while
 		// descendants are being reaped. Only positive confirmation is safe.
 		if err == nil && empty {
-			return
+			return true
 		}
 		if time.Now().After(deadline) {
-			s.cleanupErr = ErrTerminationUnconfirmed
-			return
+			return false
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

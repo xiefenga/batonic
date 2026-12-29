@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -22,7 +24,22 @@ func rpcError(id, code int) {
 	fmt.Printf(`{"jsonrpc":"2.0","id":%d,"error":{"code":%d,"message":"private-token"}}`+"\n", id, code)
 }
 
-func serveSessions(scanner *bufio.Scanner, mode string, id int) {
+func serveSessions(ctx context.Context, scanner *bufio.Scanner, mode string, id int) {
+	// Establish the trace before replying to initialize. The cancellation
+	// peer must be able to receive both kinds of cancellation without opening
+	// or closing a file during the supervisor's bounded grace period.
+	var trace io.WriteCloser
+	var err error
+	if addr := os.Getenv("BATONIC_TEST_TRACE"); addr != "" {
+		dialer := net.Dialer{Timeout: time.Second}
+		trace, err = dialer.DialContext(ctx, "tcp", addr)
+	} else {
+		trace, err = os.OpenFile("trace", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	}
+	if err != nil {
+		os.Exit(1)
+	}
+	defer func() { _ = trace.Close() }()
 	capabilities := `{"loadSession":true,"sessionCapabilities":{"resume":{}}}`
 	switch mode {
 	case "session-load":
@@ -43,12 +60,9 @@ func serveSessions(scanner *bufio.Scanner, mode string, id int) {
 		if json.Unmarshal(msg.Params, &params) != nil {
 			os.Exit(1)
 		}
-		f, err := os.OpenFile("trace", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-		if err != nil {
+		if _, err := fmt.Fprintln(trace, msg.Method, params.SessionID); err != nil {
 			os.Exit(1)
 		}
-		_, _ = fmt.Fprintln(f, msg.Method, params.SessionID)
-		_ = f.Close()
 		switch msg.Method {
 		case "session/prompt":
 			servePrompt(scanner, mode, msg.ID, params.SessionID)
@@ -61,7 +75,7 @@ func serveSessions(scanner *bufio.Scanner, mode string, id int) {
 			}
 			continue
 		case "session/cancel":
-			os.Exit(0)
+			return
 		case "$/cancel_request":
 			continue
 		}

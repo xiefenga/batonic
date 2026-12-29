@@ -157,6 +157,9 @@ func (s *Store) Reconcile(ctx context.Context, t Task, r Recovery, o Observation
 		}
 		c.Phase, c.Reason = "Blocked", o.Reason
 		status := "blocked"
+		if c.Revoked {
+			c.Reason = "authorization"
+		}
 		if !r.Exited {
 			c.Reason = "termination_unconfirmed"
 		}
@@ -223,7 +226,7 @@ func recoverControlled(ctx context.Context, tx *sql.Tx) error {
 		}
 		if reason == "" {
 			reason = "interrupted"
-		} else if !StartupFailure(reason) || reason == StartupFetch || t.Turns != 0 || t.SessionID != "" {
+		} else if !t.Revoked && (!StartupFailure(reason) || reason == StartupFetch || t.Turns != 0 || t.SessionID != "") {
 			continue
 		}
 		if _, err = sealControlled(ctx, tx, t, proof, reason, false); err != nil {

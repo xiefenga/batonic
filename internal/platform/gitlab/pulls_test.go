@@ -1,8 +1,11 @@
 package gitlab
 
 import (
+	"errors"
 	"strings"
 	"testing"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 func TestClosingMergeRequest(t *testing.T) {
@@ -87,5 +90,55 @@ func TestRecoverMergedMR(t *testing.T) {
 	pr, err := f.reader(t).RecoverPullRequest(t.Context(), 2, "release", "fix/2", fixtureSHA)
 	if err != nil || pr == nil || pr.Number != 3 {
 		t.Fatal(pr, err)
+	}
+}
+
+func TestConflictEvidence(t *testing.T) {
+	for _, field := range []string{"", `"has_conflicts":true,`, `"detailed_merge_status":"conflict",`} {
+		f := responses()
+		f["merge_requests/3"] = "{" + field + fixtureMR[1:]
+		f["repository/branches/release"] = `{"name":"release","commit":{"id":"` + fixtureSHA + `"}}`
+		r := f.reader(t)
+		p := PullRequest{Number: 3, Target: "release", Branch: "fix/2", HeadSHA: fixtureSHA}
+		v, _, err := r.Revision(t.Context(), p, 2, 8)
+		if err != nil || v.Conflict != (field != "") {
+			t.Fatal(v, err)
+		}
+		if _, err := r.openRevision(t.Context(), p); (err != nil) != (field != "") {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRevokedTriggerDuringDiscovery(t *testing.T) {
+	for _, tc := range []struct {
+		name, issue string
+		revoked     bool
+	}{
+		{"eligible", fixtureIssue, false},
+		{"omitted", `{"id":42,"iid":2,"project_id":1,"state":"opened"}`, false},
+		{"label removed", strings.Replace(fixtureIssue, `,"ready"`, "", 1), true},
+		{"unassigned", strings.Replace(fixtureIssue, `{"id":7,"username":"alex"}`, "", 1), true},
+		{"reassigned", strings.Replace(fixtureIssue, `"id":7`, `"id":9`, 1), true},
+		{"closed", strings.Replace(fixtureIssue, "opened", "closed", 1), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := responses()
+			f["issues/2"] = tc.issue
+			f["repository/branches/fix/2"] = "limit"
+			r := f.reader(t)
+			r.labels = []string{"implement", "ready"}
+			pr, err := r.RecoverPullRequest(t.Context(), 2, "release", "fix/2", fixtureSHA)
+			if pr != nil || errors.Is(err, platform.ErrTriggerRevoked) != tc.revoked || platform.Retryable(err) == tc.revoked {
+				t.Fatal(pr, err)
+			}
+			if tc.name == "closed" {
+				if !errors.Is(err, platform.ErrIssueClosed) || !errors.Is(err, ErrPullRequestUncertain) {
+					t.Fatal(err)
+				}
+			} else if !errors.Is(err, platform.ErrRateLimit) {
+				t.Fatal(err)
+			}
+		})
 	}
 }
