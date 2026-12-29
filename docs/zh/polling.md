@@ -143,7 +143,7 @@ batonic status --issue 42
 
 检查原因是否为 `startup_fetch`（获取基线）、`startup_launch`（启动或初始化）或 `startup_session`（打开会话）。`startup_resume_launch` 和 `startup_resume_session` 要求恢复原 Reviewer 会话和选项。只执行下方对应的命令。将检出目录之后的示例参数替换为状态输出中的完整 `Startup retry` 值，其中包含议题、角色、运行 ID、任务版本和完整 SHA。
 
-如果获取基线时超时或被取消，Batonic 无法确认所有子进程均已退出，会记录 `termination_unconfirmed` 并禁用启动重试。请检查是否仍有 Git 进程在运行，并保留托管仓库以供排查。
+如果获取基线时超时、被取消或进程被信号终止，Batonic 无法确认所有子进程均已退出，会记录 `termination_unconfirmed` 并禁用启动重试。请检查是否仍有 Git 进程在运行，并保留托管仓库以供排查。
 
 初次编码使用原目标分支提交的 SHA。准备完成前编码工作树可能尚不存在。已有工作树必须干净且分离在该提交上，并且不能有匹配的 PR 或 MR。
 

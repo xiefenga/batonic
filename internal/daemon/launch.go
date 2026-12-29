@@ -6,6 +6,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"strings"
 
 	"github.com/xiefenga/batonic/internal/agent"
@@ -148,7 +149,9 @@ func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, pat
 			if err := fetch(dir, ref); err != nil {
 				// CommandContext waits for the direct process only. A killed
 				// helper can leave Git or a transport writing to the bare repo.
-				if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				var exit *exec.ExitError
+				interrupted := ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+				if interrupted || errors.As(err, &exit) && !exit.Exited() {
 					return errors.Join(errBaselineFetch, agent.ErrTerminationUnconfirmed)
 				}
 				return errors.Join(errBaselineFetch, err)

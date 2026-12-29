@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -61,7 +62,16 @@ func TestStartupBeforeCodingTree(t *testing.T) {
 	c.source.ambiguous = false
 	// A subsequent read-only fetch can also fail before tree creation.
 	d.start = func(ctx context.Context, task store.Task) (coder, error) {
-		_, err := d.workspaceEnv(ctx, task, "implement", task.Workspace, nil, func(string, string) error { return errors.New("private transport error") })
+		_, err := d.workspaceEnv(ctx, task, "implement", task.Workspace, nil, func(string, string) error {
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFetchHelper$", "--", "fetch-error")
+			cmd.Env = []string{}
+			err := cmd.Run()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 128 {
+				t.Errorf("expected a completed fetch with exit code 128, got %v", err)
+			}
+			return err
+		})
 		return nil, err
 	}
 	if _, err := d.run(ctx, 42, r); err != nil {
