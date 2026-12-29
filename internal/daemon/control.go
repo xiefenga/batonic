@@ -1,0 +1,152 @@
+package daemon
+
+import (
+	"context"
+
+	"github.com/xiefenga/batonic/internal/ipc"
+	"github.com/xiefenga/batonic/internal/store"
+	"github.com/xiefenga/batonic/internal/workspace"
+)
+
+// Control applies an offline request under the caller's exclusive polling lock.
+func Control(ctx context.Context, db *store.Store, home string, c ipc.Control, prepare func(context.Context, *store.Store, string, string) (Target, error)) error {
+	return newScheduler(1).control(ctx, db, c, func(ctx context.Context, id int64, path string) (dispatcher, error) {
+		t, err := prepare(ctx, db, home, path)
+		if err != nil {
+			return dispatcher{}, err
+		}
+		if t.GitLab.ID == id && t.GitLab.Path == path {
+			return gitLabDispatcher(ctx, db, t.GitLab, home, t.Settings)
+		}
+		if t.GitHub.ID == id && t.GitHub.Path == path {
+			return githubDispatcher(db, t.GitHub, home, t.Settings)
+		}
+		return dispatcher{}, store.ErrStale
+	})
+}
+
+func (s *scheduler) control(ctx context.Context, db *store.Store, c ipc.Control, load projectLoader) error {
+	t, err := db.Task(ctx, c.Project, c.Issue)
+	if err != nil || t.ID != c.Task || t.Version != c.Version || t.Cancelled || t.Phase == "Done" {
+		return store.ErrStale
+	}
+	switch c.Action {
+	case "pause", "cancel":
+	case "resume":
+		if !t.Paused || t.Reason == terminationUnconfirmed {
+			return store.ErrStale
+		}
+		paths, err := db.Enabled(ctx)
+		if err != nil || paths[c.Project] == "" {
+			return store.ErrStale
+		}
+		d, err := load(ctx, c.Project, paths[c.Project])
+		if err != nil || !d.canResume(ctx, t) || !d.registered(ctx) {
+			return store.ErrStale
+		}
+	default:
+		return store.ErrStale
+	}
+	// Serialize the CAS and cancellation with admission. Long-running
+	// observations above are speculative and cannot authorize a stale write.
+	s.mu.Lock()
+	q := s.projects[c.Project]
+	if q != nil && c.Action == "resume" {
+		if _, held := q.seen[c.Issue]; held {
+			s.mu.Unlock()
+			return store.ErrStale
+		}
+	}
+	_, err = db.SetControls(ctx, t, c.Action == "pause", c.Action == "cancel")
+	if err == nil && q != nil && q.stops[c.Issue] != nil {
+		q.stops[c.Issue]()
+	}
+	s.mu.Unlock()
+	if err == nil && c.Action != "resume" {
+		s.cancelPending(c.Project)
+	}
+	return err
+}
+
+// Clearing a pause never changes phase, starts an agent or clears a block.
+func (d dispatcher) canResume(ctx context.Context, t store.Task) bool {
+	if !d.registered(ctx) || d.p.ID != t.ProjectID || t.CoderID != d.p.CoderID {
+		return false
+	}
+	i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
+	if err != nil || !i.Eligible || i.Number != t.Issue {
+		return false
+	}
+	if t.Pending {
+		return t.Phase == "Pending" && t.RunID == 0
+	}
+	// Linked GitHub PRs prove target ancestry in revision below. Initial
+	// coding and GitLab still require the original branch tip.
+	if t.PullRequest > 0 && d.lab == nil {
+		if !d.authorized(ctx, t) {
+			return false
+		}
+	} else if !d.current(ctx, i, t) {
+		return false
+	}
+	if t.Phase == "Blocked" {
+		legacyRepair := t.Reason == "session" && t.PullRequest > 0 && t.RunWorkspace == t.Workspace && t.Turns == 0
+		if t.Reason != "interrupted" && !store.StartupFailure(t.Reason) && !legacyRepair {
+			return false
+		}
+		if t.RunWorkspace == t.Workspace && t.PullRequest > 0 && t.Reason != "interrupted" {
+			r, err := d.db.Recovery(ctx, t)
+			if err != nil || !r.IsRepair() || !r.Exited || r.Observed || t.SessionID != "" || t.Turns != 0 {
+				return false
+			}
+		}
+		if t.Reason == "interrupted" {
+			r, err := d.db.Recovery(ctx, t)
+			if err != nil || !r.Exited || !d.exactRun(ctx, t, r) {
+				return false
+			}
+		}
+	} else if t.Phase != "Reviewing" && t.Phase != "AwaitingMerge" {
+		return false
+	} else if t.Turns == 0 && t.RunID > 0 {
+		prior, err := d.db.Recovery(ctx, t)
+		if err != nil {
+			return false
+		}
+		switch prior.Purpose {
+		case "unstarted_review":
+			if t.Agent != d.cfg.Review.Agent {
+				return false
+			}
+		case "unstarted_repair":
+			if t.Agent != d.cfg.Coding.Agent || t.RunWorkspace != t.Workspace {
+				return false
+			}
+		}
+	}
+	tree := d.tree(t.Issue)
+	if t.PullRequest == 0 {
+		if t.Agent != d.cfg.Coding.Agent || t.RunWorkspace != t.Workspace {
+			return false
+		}
+		pr, err := d.source.DiscoverPullRequest(ctx, d.p.Repository, t.Issue, t.Target, "", "")
+		return err == nil && pr == nil && (store.StartupFailure(t.Reason) || tree.Verify(ctx, t.Workspace, workspace.Revision{SHA: t.BaselineSHA}) == nil)
+	}
+	r, err := d.revision(ctx, t)
+	if err != nil || r.Merged || r.Closed || r.HeadSHA != t.HeadSHA || r.BaseSHA != t.BaselineSHA || tree.Verify(ctx, t.Workspace, workspace.Revision{SHA: t.HeadSHA, Branch: t.Branch}) != nil {
+		return false
+	}
+	coder, err := d.db.Session(ctx, t, "Coder")
+	if err != nil || coder.ID == "" || coder.Agent != d.cfg.Coding.Agent || coder.Workspace != t.Workspace {
+		return false
+	}
+	if t.ReviewSHA != "" && d.cfg.Review.Session != "fresh" {
+		reviewer, err := d.db.Session(ctx, t, "Reviewer")
+		tree.Role = workspace.Review
+		path, e := tree.ReviewPath(ctx, t.HeadSHA)
+		if err != nil || e != nil || reviewer.ID == "" || reviewer.Agent != d.cfg.Review.Agent || reviewer.Workspace != path {
+			return false
+		}
+	}
+	return true
+}

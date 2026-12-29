@@ -14,6 +14,10 @@ import (
 	acp "github.com/coder/acp-go-sdk"
 )
 
+// ErrInitializationStopped means initialization failed after launch and
+// the supervisor confirmed the process tree was empty before returning.
+var ErrInitializationStopped = errors.New("ACP initialization stopped and process tree reaped")
+
 // ErrTerminationUnconfirmed means a descendant may still be running after cleanup.
 var ErrTerminationUnconfirmed = errors.New("cannot confirm ACP process tree termination")
 
@@ -105,13 +109,20 @@ func Start(ctx context.Context, command Command) (*Server, error) {
 		if cause == nil {
 			cause = errors.New("ACP initialization failed")
 		}
-		return nil, errors.Join(cause, s.Close())
+		return nil, s.stopInitialization(cause)
 	}
 	if response.ProtocolVersion != acp.ProtocolVersionNumber {
-		return nil, errors.Join(errors.New("server does not support ACP v1"), s.Close())
+		return nil, s.stopInitialization(errors.New("server does not support ACP v1"))
 	}
 	s.caps = response.AgentCapabilities
 	return s, nil
+}
+
+func (s *Server) stopInitialization(cause error) error {
+	if err := s.Close(); err != nil {
+		return errors.Join(cause, err)
+	}
+	return errors.Join(cause, ErrInitializationStopped)
 }
 
 // Capabilities reports the negotiated ACP capabilities.

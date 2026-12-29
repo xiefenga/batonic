@@ -77,6 +77,7 @@ type Task struct {
 // Outcome records a verified pull request or a fixed blocking reason.
 // Never pass agent responses, command output or diagnostic text.
 type Outcome struct {
+	BeforeLaunch            bool // The owner confirmed no process or remote mutation started.
 	PullRequest             int64
 	Branch, HeadSHA, Reason string
 }
@@ -290,13 +291,16 @@ func (s *Store) StartTurn(ctx context.Context, t Task) (Task, error) {
 // invalidates earlier snapshots. A cancellation cannot be undone.
 func (s *Store) SetControls(ctx context.Context, t Task, paused, cancelled bool) (Task, error) {
 	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
+		if current.Phase == "Done" || paused && cancelled || !cancelled && (current.Paused == paused || !paused && (current.running() || current.Reason == "termination_unconfirmed")) {
+			return ErrStale
+		}
 		current.Paused, current.Cancelled = paused, cancelled
 		if cancelled && current.Pending {
 			return consume(ctx, tx, current)
 		}
-		if cancelled && current.running() {
-			_, err := tx.ExecContext(ctx, `UPDATE runs SET status='cancelled',ended_at=unixepoch() WHERE id=?`, current.RunID)
-			return err
+		if current.running() {
+			// Keep the writer reservation until its supervisor proves exit.
+			current.Reason = "termination_unconfirmed"
 		}
 		return nil
 	})
@@ -389,4 +393,65 @@ func (s *Store) ResumeCoding(ctx context.Context, t Task) (Task, error) {
 		c.Phase, c.Reason, c.Turns, c.writer = "Coding", "", 0, s.writer
 		return nil
 	})
+}
+
+// FinishStopped seals only a controlled run owned by this process. A stale
+// worker may record its exit, never apply its superseded workflow decision.
+func (s *Store) FinishStopped(ctx context.Context, t Task, reason string, beforeLaunch bool) (Task, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Task{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	c, err := readTask(ctx, tx, t.ProjectID, t.Issue)
+	if err != nil {
+		return Task{}, err
+	}
+	if c.ID != t.ID || c.RunID != t.RunID || c.writer != s.writer || !c.running() || !c.Paused && !c.Cancelled || c.Reason != "termination_unconfirmed" {
+		return Task{}, ErrStale
+	}
+	proof, err := readRecovery(ctx, tx, c)
+	if err != nil {
+		return Task{}, err
+	}
+	// Only the reserving dispatcher can attest that it never started a
+	// process or remote mutation. Zero turns alone cannot prove exit.
+	if beforeLaunch {
+		if t.writer != s.writer || c.Turns != 0 || c.SessionID != t.SessionID || proof.Exited || proof.Observed {
+			return Task{}, ErrStale
+		}
+		if c.Paused && c.Phase == "Coding" && c.SessionID == "" && reason == "interrupted" {
+			// Explicit retry will recheck the baseline, issue and absence of a PR.
+			reason = StartupLaunch
+		}
+	}
+	if !beforeLaunch && !proof.Exited || reason == "termination_unconfirmed" {
+		return c, nil
+	}
+	status := "blocked"
+	if c.Cancelled {
+		status = "cancelled"
+	}
+	if reason == "" || !safeReason(reason) {
+		reason = "interrupted"
+	}
+	purpose := proof.Purpose
+	c.Phase, c.Reason = "Blocked", reason
+	// Retire only unused ordinary reservations from the revision_run index.
+	// Explicit retries and continuations must never become automatic work.
+	if beforeLaunch && c.Paused && reason == "interrupted" && c.SessionID == "" && (purpose == "review" || purpose == "repair") {
+		purpose = "unstarted_" + purpose
+		reason = "not_launched"
+		c.Phase, c.Reason = "Reviewing", ""
+		if err := track(ctx, tx, c); err != nil {
+			return Task{}, err
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE runs SET purpose=?,status=?,reason=?,ended_at=unixepoch(),head_sha=? WHERE id=? AND status='running'`, purpose, status, reason, c.HeadSHA, c.RunID); err != nil {
+		return Task{}, err
+	}
+	if err = tx.QueryRowContext(ctx, `UPDATE tasks SET phase=?,reason=?,version=version+1 WHERE id=? RETURNING version`, c.Phase, c.Reason, c.ID).Scan(&c.Version); err != nil {
+		return Task{}, err
+	}
+	return c, tx.Commit()
 }

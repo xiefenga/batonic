@@ -65,3 +65,20 @@ func TestStartupArguments(t *testing.T) {
 		}
 	}
 }
+
+func TestRepairRetryArguments(t *testing.T) {
+	sha := strings.Repeat("b", 40)
+	task := store.TaskStatus{Role: "Coder", PullRequest: 7, Issue: 42, RunID: 9, Version: 13, Revision: sha, Reason: "session", Status: "blocked", Phase: "Blocked"}
+	if strings.Contains(formatStatus([]store.TaskStatus{task}, false, 42), "--retry-") {
+		t.Fatal("missing exit proof")
+	}
+	task.RetryRepair = true
+	out := formatStatus([]store.TaskStatus{task}, false, 42)
+	if !strings.Contains(out, "--issue 42 --retry-repair 9.13@"+sha) {
+		t.Fatal(out)
+	}
+	got, err := parseRecovery("retry-repair", "9.13@"+sha, 42)
+	if err != nil || got != (daemon.Resume{Run: 9, Version: 13, SHA: sha, Repair: true}) {
+		t.Fatal(got, err)
+	}
+}

@@ -21,7 +21,7 @@ batonic daemon
 
 Batonic 启动时读取已启用项目的根目录和全局并发上限。每个项目每轮都会检查注册绑定、Git 身份、远端和配置。第一轮立即开始，每轮结束后等待 `scheduler.poll_interval`（默认 `30s`，可按项目覆盖）。失败后等待时间逐次翻倍，最多为轮询间隔的 16 倍，成功后恢复。其他项目独立运行。
 
-按 Ctrl+C 取消工作并等待所有执行进程退出。macOS 和 Linux 也可发送 SIGTERM。请先停止轮询，再运行 `batonic project disable ./checkout`、启用其他项目、更改全局并发上限或手动轮询和恢复任务。进程退出时系统会释放账户锁。更改 `HOME`、`USERPROFILE`、临时目录或 `BATONIC_HOME` 也无法启动第二个轮询进程。
+按 Ctrl+C 取消工作并等待所有执行进程退出。macOS 和 Linux 也可发送 SIGTERM。请先停止轮询，再运行 `batonic project disable ./checkout`、启用其他项目、更改全局并发上限或手动轮询和恢复运行。进程退出时系统会释放账户锁。更改 `HOME`、`USERPROFILE`、临时目录或 `BATONIC_HOME` 也无法启动第二个轮询进程。
 
 在 macOS 和 Linux 上，Batonic 根据有效用户 ID 锁定 `/tmp/batonic-<uid>.lock`。轮询期间请保留该文件。Windows 使用按账户 SID 命名的全局互斥量，覆盖该账户的所有登录会话。手动轮询可用于未启用的项目，不改变启用状态。
 
@@ -65,6 +65,31 @@ batonic daemon stop
 状态命令显示启动时已启用的项目数。项目列表按 ID 显示已注册项目的平台和启用状态。任务列表按任务 ID 降序显示记录的阶段和标志。每个列表最多返回 256 行，超出时会提示。收到在线响应表明 Daemon 可用，单个代理进程可能已经退出。无法验证响应时命令会失败。即使 Daemon 已停止，也可用 `batonic status --once [--all] [--issue N]` 读取本机数据库快照。
 
 端点由操作系统账户决定。更改 `BATONIC_HOME` 会改变快照来源，无法选择另一个 Daemon。停止命令确认已收到关闭请求。请等待前台进程回收所有工作线程并退出，再启用或禁用项目。重新启动 `batonic daemon` 使变更生效。响应超时时，请先检查前台进程再重试。
+
+### 控制单个任务
+
+在只读仪表盘的任务列表中按 Enter，或运行 `batonic status --once --issue 42` 查看快照。两处都会显示当前可用的控制命令。请在另一终端执行命令。
+
+核对仓库并复制最新的 `Control key`（项目 ID、议题编号、任务 ID、版本）。每次操作前都要重新读取，以下数字仅为示例。停止轮询后直接执行命令。前台 Daemon 运行时，在同一系统账户和同一 `BATONIC_HOME` 下加上 `--live`，也可从 `batonic daemon tasks` 获取键。
+
+```sh
+batonic status --once --issue 42
+batonic task pause 1.42.7.12
+batonic task resume 1.42.7.13
+batonic task cancel 1.42.7.14 --live
+```
+
+暂停和取消会持久化，停用项目后仍可执行。队列中的任务会移除。运行中的任务会收到停止请求，只有确认进程树退出后才释放写入者。命令成功表示已记录请求。请重新查看状态，尤其是在响应超时后。出现 `termination_unconfirmed` 时，先人工检查原进程和工作树。取消永久生效，保留分支和未提交的编辑。已完成或取消的任务拒绝后续操作。
+
+如果在 Batonic 预留首次编码运行之后、启动 Coder 之前暂停，调度方可以结束未使用的预留。恢复后，请用 `batonic status --issue 42` 查看显式重试命令 `--retry-coding`。这也适用于在验证 GitHub 身份期间暂停的情况。提示次数为零本身无法证明进程未启动。
+
+如果调度方确认常规评审或返修从未启动，它会结束未使用的预留，任务保持暂停并回到 `Reviewing`。恢复后的下一轮轮询会重新核对当前提交、评审和 CI。只有 Coder 预留提示时才会消耗返修轮次。
+
+如果进程已经启动，在 ACP 初始化、创建新会话或恢复已有会话期间暂停时，Batonic 会等待监管方确认清理完成。恢复后，请使用 `batonic status --issue 42` 显示的启动重试命令。无法确认进程退出时，仍会保留写入者。
+
+恢复需要项目已启用，并会联网检查注册、议题授权和已有版本的目标分支、基线、头提交及会话绑定。恢复只解除暂停。轮询时仍需检查平台证据，发送提示前仍需验证会话和权限。安全阻塞不会消失。若运行中断，请检查远端写入和本地修改，再按下文的专用恢复步骤操作。
+
+对于已关联的 GitHub PR，恢复时会核对议题关联和头提交，只有经过验证的目标分支快进才会被接受，编码基线保持不变。首次编码和 GitLab MR 仍要求目标分支指向原基线。
 
 ### Daemon 诊断
 
@@ -170,7 +195,7 @@ batonic status --issue 42
 batonic status --issue 42
 ```
 
-检查原因是否为 `startup_fetch`（获取基线）、`startup_launch`（启动或初始化）或 `startup_session`（打开会话）。`startup_resume_launch` 和 `startup_resume_session` 要求恢复原 Reviewer 会话和选项。只执行下方对应的命令。将检出目录之后的示例参数替换为状态输出中的完整 `Startup retry` 值，其中包含议题、角色、运行 ID、任务版本和完整 SHA。
+检查原因是否为 `startup_fetch`（获取基线）、`startup_launch`（启动或初始化）或 `startup_session`（打开会话）。评审时，`startup_resume_launch` 和 `startup_resume_session` 要求恢复原 Reviewer 会话和选项。只执行下方对应的命令。将检出目录之后的示例参数替换为状态输出中的完整 `Startup retry` 值，其中包含议题、角色、运行 ID、任务版本和完整 SHA。
 
 Batonic 在 macOS 和 Linux 上检查获取基线的进程组，在 Windows 上检查作业对象。普通获取失败后，只有确认组内或作业内的进程均已退出，才允许重试。超时、取消、进程被信号终止或无法确认清理完成时，Batonic 会记录 `termination_unconfirmed` 并禁用启动重试。请检查是否仍有 Git 进程在运行，并保留托管仓库以供排查。
 
@@ -186,7 +211,13 @@ batonic project poll ./checkout --issue 42 --retry-coding 17.3@0123456789abcdef0
 batonic project poll ./checkout --issue 42 --retry-review 28.11@89abcdef0123456789abcdef0123456789abcdef
 ```
 
-Batonic 会重新检查注册信息、议题触发条件、目标分支、提交和平台原生证据。一次重试只预留一次新运行，保留失败记录，并启动新进程，使用该版本的首次提示。随后正常轮询。参数过期、已有评审结论、写入结果未明、无法确认进程退出或缺失必需会话时请停止。已保存会话或已预留提示的运行不能使用启动重试。其他恢复命令见下文。
+若返修时 ACP 初始化失败（`startup_resume_launch`）或无法打开原 Coder 会话（`startup_resume_session`，旧记录为 `session`），请使用以下独立命令。必须有原进程树退出记录，失败的运行没有会话和提示，且没有结果未明的写入。Batonic 会核对原 Coder 最近一次有效会话的 ID、代理、选项、工作树、分支、基线和头提交，并重新检查授权、原生评审和 CI。只有当前 CI 策略允许返修时，Batonic 才会预留重试运行。例如，从 `auto` 切换到 `required` 后，缺少检查时不能重试。GitHub 使用当前提交的正式评审，GitLab 使用 MR 的评审记录和讨论。新运行记为 `retry_repair`，只在预留提示时计入返修轮次。禁止切换写入者。
+
+```sh
+batonic project poll ./checkout --issue 42 --retry-repair 31.16@89abcdef0123456789abcdef0123456789abcdef
+```
+
+Batonic 会重新检查注册信息、议题触发条件、目标分支、提交和平台原生证据。一次重试只预留一次新运行，保留失败记录，并启动新进程，使用该版本的首次提示。随后正常轮询。参数过期、重试评审时已有结论、写入结果未明、无法确认进程退出或缺失必需会话时请停止。已保存会话或已预留提示的运行不能使用启动重试。其他恢复命令见下文。
 
 ## 恢复结果不确定的 GitLab 评审
 

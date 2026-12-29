@@ -30,14 +30,31 @@ func StartupFailure(reason string) bool {
 // The failed run remains intact. The unique active_run index also excludes
 // writers from other store handles. A restored review must keep its binding.
 func (s *Store) RetryStartup(ctx context.Context, t Task, coding bool, prior Session) (Task, error) {
+	return s.retryStartup(ctx, t, coding, false, prior)
+}
+
+// RetryRepair reserves only the exact original Coder after failed initialization or session open.
+func (s *Store) RetryRepair(ctx context.Context, t Task, prior Session) (Task, error) {
+	return s.retryStartup(ctx, t, false, true, prior)
+}
+
+func (s *Store) retryStartup(ctx context.Context, t Task, coding, repair bool, prior Session) (Task, error) {
 	return s.change(ctx, t, func(tx *sql.Tx, c *Task) error {
-		if c.Phase != "Blocked" || c.Paused || c.Pending || c.Turns != 0 || c.SessionID != "" || !StartupFailure(c.Reason) ||
+		if c.Phase != "Blocked" || c.Paused || c.Pending || c.Turns != 0 || c.SessionID != "" || (!StartupFailure(c.Reason) && (!repair || c.Reason != "session")) ||
 			c.Reason != t.Reason || c.Agent != t.Agent || c.RunWorkspace != t.RunWorkspace || c.PullRequest != t.PullRequest || c.CoderID != t.CoderID || c.Target != t.Target || c.Branch != t.Branch {
 			return ErrStale
 		}
 		role, phase, original, purpose, sha := "Reviewer", "RunningReview", "review", "retry_review", c.HeadSHA
 		restore := c.Reason == StartupResumeLaunch || c.Reason == StartupResumeSession
-		if coding {
+		if repair {
+			proof, err := readRecovery(ctx, tx, *c)
+			if err != nil || !proof.Exited || proof.Observed || proof.Uncertain || !restore && c.Reason != "session" ||
+				c.PullRequest <= 0 || c.RunWorkspace != c.Workspace || !branchName(c.Branch) || c.Branch == c.Target {
+				return ErrStale
+			}
+			role, phase, original, purpose = "Coder", "Repairing", "repair", "retry_repair"
+			restore = true
+		} else if coding {
 			if restore || c.PullRequest != 0 || c.HeadSHA != "" || c.Branch != "" || c.RunWorkspace != c.Workspace {
 				return ErrStale
 			}
@@ -57,10 +74,17 @@ func (s *Store) RetryStartup(ctx context.Context, t Task, coding bool, prior Ses
 				return err
 			}
 			// Never fall back to an older conversation if the previous
-			// prompted review has lost its session binding.
+			// prompted run has lost its session binding.
 			var exact bool
-			err = tx.QueryRowContext(ctx, `SELECT baseline_sha=? AND session_id=? FROM runs
+			if repair {
+				err = tx.QueryRowContext(ctx, `SELECT session_id=? AND agent=? AND workspace=? AND head_sha=? AND pull_request=?
+ AND status='verified' AND ended_at IS NOT NULL AND reason='' AND turns>0
+ FROM runs WHERE task_id=? AND role='Coder' AND id<? AND (turns>0 OR session_id<>'')
+ ORDER BY id DESC LIMIT 1`, prior.ID, c.Agent, c.Workspace, c.HeadSHA, c.PullRequest, c.ID, c.RunID).Scan(&exact)
+			} else {
+				err = tx.QueryRowContext(ctx, `SELECT baseline_sha=? AND session_id=? FROM runs
  WHERE task_id=? AND role='Reviewer' AND turns>0 ORDER BY id DESC LIMIT 1`, c.ReviewSHA, prior.ID, c.ID).Scan(&exact)
+			}
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}

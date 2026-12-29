@@ -115,7 +115,7 @@ func controlCommand(action string) *cobra.Command {
 		case "tasks":
 			out.WriteString("Live daemon task records\n")
 			for _, t := range r.Tasks {
-				fmt.Fprintf(&out, "Task %d  project %d  issue #%d  %s  paused=%t  cancelled=%t\n", t.ID, t.ProjectID, t.Issue, t.Phase, t.Paused, t.Cancelled)
+				fmt.Fprintf(&out, "Task %d  project %d  issue #%d  %s  paused=%t  cancelled=%t  key %d.%d.%d.%d\n", t.ID, t.ProjectID, t.Issue, t.Phase, t.Paused, t.Cancelled, t.ProjectID, t.Issue, t.ID, t.Version)
 			}
 		}
 		if r.More {

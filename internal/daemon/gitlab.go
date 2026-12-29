@@ -128,7 +128,7 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 	}
 	token, err := p.Token(role).Get()
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(errBeforeLaunch, err)
 	}
 	b := p.Binding(role)
 	var session *gitlab.ReviewSession
@@ -178,7 +178,12 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 		return err == nil && now.RunID == t.RunID && now.Phase == t.Phase && now.PullRequest == t.PullRequest && now.HeadSHA == t.HeadSHA && now.Turns > 0 && !now.Paused && !now.Cancelled
 	}
 	scope := gitlab.RunScope{Purpose: purpose, PullRequest: t.PullRequest, Review: session, Authorize: authorize}
-	return b.ManagedProcess(ctx, token, p.AuthorName, p.AuthorEmail, environment(d.cfg.Agents[t.Agent].Env), scope)
+	env, err := b.ManagedProcess(ctx, token, p.AuthorName, p.AuthorEmail, environment(d.cfg.Agents[t.Agent].Env), scope)
+	// Reviewer setup may already have changed remote approval state.
+	if err != nil && role == "Coder" {
+		return nil, errors.Join(errBeforeLaunch, err)
+	}
+	return env, err
 }
 
 // freshRevision permits a retained approval only for withdrawal. Check

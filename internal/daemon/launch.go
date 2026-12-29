@@ -83,10 +83,14 @@ func (d dispatcher) launch(ctx context.Context, t store.Task, id github.ProcessI
 	return d.launchRun(ctx, t, id, tokens, "implement", t.Workspace)
 }
 
+// Only read-only setup before any fetch, agent or remote mutation may
+// attest that the reservation is unused.
+var errBeforeLaunch = errors.New("stopped before process launch")
+
 func (d dispatcher) launchRun(ctx context.Context, t store.Task, id github.ProcessIdentity, tokens *github.TokenSource, purpose, path string) (coder, error) {
 	exe, err := os.Executable()
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(errBeforeLaunch, err)
 	}
 	var guard *githubFollowup
 	if purpose == "review" || purpose == "repair" {
@@ -95,7 +99,7 @@ func (d dispatcher) launchRun(ctx context.Context, t store.Task, id github.Proce
 	}
 	env, err := id.Start(ctx, exe, environment(d.cfg.Agents[t.Agent].Env), tokens)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(errBeforeLaunch, err)
 	}
 	server, err := d.startAgent(ctx, t, purpose, path, env, env.Env, func(dir, ref string) error {
 		return env.Fetch(ctx, dir, id.Repository, t.Target, ref)

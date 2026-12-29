@@ -20,9 +20,9 @@ func (s *Store) AdvanceGitHubTarget(ctx context.Context, t Task, previous, tip s
 	}
 	var id int64
 	err := s.db.QueryRowContext(ctx, `INSERT INTO github_targets(task_id,tip)
- SELECT id,? FROM tasks WHERE id=? AND version=? AND paused=0 AND cancelled=0
+ SELECT id,? FROM tasks WHERE id=? AND version=? AND paused=? AND cancelled=0
  AND coalesce((SELECT tip FROM github_targets WHERE task_id=tasks.id),?)=?
- ON CONFLICT(task_id) DO UPDATE SET tip=excluded.tip RETURNING task_id`, tip, t.ID, t.Version, t.BaselineSHA, previous).Scan(&id)
+ ON CONFLICT(task_id) DO UPDATE SET tip=excluded.tip RETURNING task_id`, tip, t.ID, t.Version, t.Paused, t.BaselineSHA, previous).Scan(&id)
 	if err == sql.ErrNoRows {
 		return ErrStale
 	}

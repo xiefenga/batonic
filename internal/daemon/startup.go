@@ -19,6 +19,15 @@ func interrupted(ctx context.Context, reason string) bool {
 	return !errors.Is(ctx.Err(), context.DeadlineExceeded) || !store.StartupFailure(reason)
 }
 
+// A controlled stop can retain a failed launch or session reason only after
+// FinishStopped verifies the owning supervisor's exit certificate.
+func controlledReason(reason, original string, beforeLaunch bool) string {
+	if !beforeLaunch && store.StartupFailure(original) && original != store.StartupFetch {
+		return original
+	}
+	return reason
+}
+
 // Startup reasons are positive evidence, never inferred from a zero counter.
 // Close errors override them before the run can be persisted.
 func startupReason(err error, opening, restoring bool) string {
@@ -46,16 +55,39 @@ func (d dispatcher) registered(ctx context.Context) bool {
 		return err == nil && p == d.lab.project
 	}
 	p, err := d.db.Find(ctx, d.p.Path)
-	return err == nil && githubProject(p) == d.p
+	return err == nil && githubProject(p) == d.p && (d.registration == nil || *d.registration == p)
 }
 
 func (d dispatcher) retryStartup(ctx context.Context, number int64, r Resume) (Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
 	defer cancel()
 	t, err := d.db.Task(ctx, d.p.ID, number)
-	if err != nil || t.Version != r.Version || t.RunID != r.Run || t.Phase != "Blocked" || !store.StartupFailure(t.Reason) ||
+	if err != nil || t.Version != r.Version || t.RunID != r.Run || t.Phase != "Blocked" || (!store.StartupFailure(t.Reason) && (!r.Repair || t.Reason != "session")) ||
 		t.Turns != 0 || t.SessionID != "" || t.Paused || t.Cancelled || t.CoderID != d.p.CoderID || !d.registered(ctx) {
 		return Result{}, store.ErrStale
+	}
+	if r.Repair {
+		if r.Coding || t.PullRequest <= 0 || t.HeadSHA != r.SHA || t.Agent != d.cfg.Coding.Agent || t.RepairRounds >= d.cfg.Repair.MaxRounds {
+			return Result{}, store.ErrStale
+		}
+		f, why := d.plan(ctx, t, workflow.Repair, d.cfg.CI.Mode != "disabled" && t.CIState == "failed")
+		if why != "" || f.prior == nil || f.path != t.RunWorkspace {
+			return Result{}, store.ErrStale
+		}
+		// GitLab must consult the current revision's review receipt even
+		// though the failed run left the task blocked.
+		observed := t
+		observed.Phase = "Repairing"
+		if _, why = d.beforeTurn(ctx, observed, f); why != "" || !d.registered(ctx) {
+			return Result{}, store.ErrStale
+		}
+		active, err := d.db.RetryRepair(ctx, t, store.Session{ID: f.prior.ID, Agent: f.prior.Agent, Workspace: f.prior.Workspace, Options: f.prior.Options})
+		if err != nil {
+			return Result{}, err
+		}
+		f.prepared = true
+		next, err := d.finishFollowup(ctx, active, f)
+		return result(next), err
 	}
 	if r.Coding {
 		if t.PullRequest != 0 || r.SHA != t.BaselineSHA || t.Agent != d.cfg.Coding.Agent {
@@ -70,7 +102,12 @@ func (d dispatcher) retryStartup(ctx context.Context, number int64, r Resume) (R
 	if why != "" || f.path != t.RunWorkspace || !f.clean(ctx, t) {
 		return Result{}, store.ErrStale
 	}
-	if _, why := d.beforeTurn(ctx, t, f); why != "" {
+	observed := t
+	if d.lab == nil {
+		// Recheck GitHub issue linkage even at an unchanged target.
+		observed.Phase = "RunningReview"
+	}
+	if _, why := d.beforeTurn(ctx, observed, f); why != "" || !d.registered(ctx) {
 		return Result{}, store.ErrStale
 	}
 	if d.lab != nil {
@@ -114,7 +151,7 @@ func (d dispatcher) retryImplementation(ctx context.Context, t store.Task) (Resu
 		return Result{}, store.ErrStale
 	}
 	pr, err := d.source.DiscoverPullRequest(ctx, d.p.Repository, t.Issue, t.Target, "", "")
-	if err != nil || pr != nil {
+	if err != nil || pr != nil || !d.registered(ctx) {
 		return Result{}, store.ErrStale
 	}
 	messages, err := d.codingPrompt(t.Issue, t.Target)

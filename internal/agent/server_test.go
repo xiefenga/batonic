@@ -138,6 +138,9 @@ func TestStartFailure(t *testing.T) {
 			if strings.Contains(err.Error(), "private-token") {
 				t.Fatal("unredacted error")
 			}
+			if !errors.Is(err, ErrInitializationStopped) || errors.Is(err, ErrTerminationUnconfirmed) {
+				t.Fatal("missing initialization cleanup confirmation", err)
+			}
 			if errors.Is(err, context.DeadlineExceeded) != (mode == "timeout") {
 				t.Fatal(err)
 			}
