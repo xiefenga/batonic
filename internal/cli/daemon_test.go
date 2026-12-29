@@ -60,9 +60,7 @@ func TestDaemonCommands(t *testing.T) {
 	}
 	defer func() { _ = db.Close() }()
 	// Deliberately mismatched origin keeps this test entirely offline.
-	p := store.Project{Path: root, Host: "github.com", Repository: "alex/other", RepositoryID: 1, OwnerID: 2, OwnerLogin: "alex", AuthorName: "Alex Tester", AuthorEmail: "alex@example.test",
-		Coder:    store.App{AppID: 3, BotID: 4, InstallationID: 5, Slug: "coder", BotLogin: "coder[bot]", KeyRef: "github.com/2/3/Coder"},
-		Reviewer: store.App{AppID: 6, BotID: 7, InstallationID: 8, Slug: "reviewer", BotLogin: "reviewer[bot]", KeyRef: "github.com/2/6/Reviewer"}}
+	p := offlineProject(root)
 	if _, err = db.Register(ctx, p); err != nil {
 		t.Fatal(err)
 	}
@@ -199,3 +197,9 @@ func TestMain(m *testing.M) {
 type testLock string
 
 func (l testLock) Close() error { return os.Remove(string(l)) }
+
+func offlineProject(root string) store.Project {
+	return store.Project{Path: root, Host: "github.com", Repository: "alex/other", RepositoryID: 1, OwnerID: 2, OwnerLogin: "alex", AuthorName: "Alex Tester", AuthorEmail: "alex@example.test",
+		Coder:    store.App{AppID: 3, BotID: 4, InstallationID: 5, Slug: "coder", BotLogin: "coder[bot]", KeyRef: "github.com/2/3/Coder"},
+		Reviewer: store.App{AppID: 6, BotID: 7, InstallationID: 8, Slug: "reviewer", BotLogin: "reviewer[bot]", KeyRef: "github.com/2/6/Reviewer"}}
+}

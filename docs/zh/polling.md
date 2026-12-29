@@ -25,7 +25,7 @@ Batonic 启动时读取已启用项目的根目录和全局并发上限。每个
 
 在 macOS 和 Linux 上，Batonic 根据有效用户 ID 锁定 `/tmp/batonic-<uid>.lock`。轮询期间请保留该文件。Windows 使用按账户 SID 命名的全局互斥量，覆盖该账户的所有登录会话。手动轮询可用于未启用的项目，不改变启用状态。
 
-轮询期间可运行 `batonic status`。诊断信息写入标准错误。出现 `daemon.poll_failed` 时，按项目 ID 检查配置、工作目录、凭据和网络。出现 `daemon.task_blocked` 时，先查看任务状态再重试。Daemon 仅在前台运行。系统服务注册仍待实现。
+轮询期间可运行 `batonic status`。诊断信息写入标准错误。出现 `daemon.poll_failed` 时，按项目 ID 检查配置、工作目录、凭据和网络。出现 `daemon.task_blocked` 时，先查看任务状态再重试。可手动配置[用户级启动项](services.md)运行前台 Daemon。
 
 ### 崩溃或唤醒后
 

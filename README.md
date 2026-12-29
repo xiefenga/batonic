@@ -77,6 +77,7 @@ Enable only trusted projects. Authorized teammates can trigger work on your mach
 
 | English | 简体中文 |
 |---|---|
+| [Per-user startup](docs/services.md) | [用户级启动](docs/zh/services.md) |
 | [Project registration](docs/registration.md) | [项目注册](docs/zh/registration.md) |
 | [Foreground polling](docs/polling.md) | [前台轮询](docs/zh/polling.md) |
 | [Requirements and acceptance criteria](docs/requirements.md) | [需求与验收标准](docs/zh/requirements.md) |

@@ -1,0 +1,13 @@
+[Unit]
+Description=Batonic per-user daemon
+
+[Service]
+Type=simple
+Environment="BATONIC_HOME=/home/alex/Batonic State"
+Environment="PATH=/home/alex/Tools & Agents:/usr/local/bin:/usr/bin:/bin"
+ExecStart="/home/alex/Tools & Agents/batonic" daemon
+Restart=no
+UMask=0077
+
+[Install]
+WantedBy=default.target

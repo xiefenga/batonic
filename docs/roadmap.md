@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [Requirements](requirements.md) · [Architecture](architecture.md) · [Decisions and validation](decisions.md) · [简体中文](zh/roadmap.md)
 
-**Current position — M0, M1, M3 and M4 complete.** M2 still needs [#23](https://github.com/xiefenga/batonic/issues/23). M5 is in progress. M6 implementation is complete with live and cross-platform validation pending. M7 is complete with offline recovery verified. M8 is planned. Standalone [integration experiments](decisions.md) inform the design. A milestone passes when Batonic itself meets its exit criteria.
+**Current position — M0, M1, M3 and M4 complete.** M2 still needs [#23](https://github.com/xiefenga/batonic/issues/23). M5 is in progress. M6 implementation is complete with live and cross-platform validation pending. M7 is complete with offline recovery verified. M8 is in progress. Standalone [integration experiments](decisions.md) inform the design. A milestone passes when Batonic itself meets its exit criteria.
 
 M1 and M2 can proceed in parallel after M0. M3 uses both implementations. Its sandbox results do not establish M2 branch protection or organization approval. Run the first GitHub workflow in the foreground for one project. Add GitLab before scaling to a global daemon. Cover macOS, Windows and Linux throughout development.
 
@@ -105,8 +105,11 @@ M0-1 is independent. M0-3 and M0-4 follow M0-2. M0-5 follows M0-4.
 
 ## M8 · Distribution and first release
 
-- [ ] [#133](https://github.com/xiefenga/batonic/issues/133) · Verify the Windows CI improvement after reducing repeated Git setup in [offline daemon tests](decisions.md#profiling-offline-daemon-tests).
-- [ ] Verify background service setup, IPC, system credentials, paths with spaces, process cleanup and restart recovery on each OS.
-- [ ] Package supported architectures, test installation and upgrades, and publish setup, security, troubleshooting and agent compatibility guidance.
+- [x] [#133](https://github.com/xiefenga/batonic/issues/133) · Reduce repeated Git setup in [offline daemon tests](decisions.md#profiling-offline-daemon-tests) via [#134](https://github.com/xiefenga/batonic/pull/134).
+- [ ] Verify Windows CI timing.
+- [x] [#135](https://github.com/xiefenga/batonic/issues/135) · Provide [per-user startup templates and offline lifecycle tests](services.md).
+- [ ] Verify login, sleep and background service setup, IPC, system credentials, paths with spaces, process cleanup and restart recovery on each OS.
+- [ ] [#136](https://github.com/xiefenga/batonic/issues/136) · Build GoReleaser snapshots for supported architectures and test upgrades.
+- [ ] [#137](https://github.com/xiefenga/batonic/issues/137) · Check release readiness and publish setup, security, troubleshooting and agent compatibility guidance.
 
 **Exit** — Run the [acceptance scenarios](requirements.md) across both platforms on macOS, Windows and Linux. Record verified versions and any limitations before publishing.
