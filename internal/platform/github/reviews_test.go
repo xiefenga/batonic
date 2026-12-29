@@ -156,6 +156,7 @@ func TestConflictingReviewPages(t *testing.T) {
 	for _, second := range []string{
 		revisionJSON(reviewJSON("b", "CHANGES_REQUESTED", 1), ""),
 		revisionJSON(reviewJSON("a", "DISMISSED", 2), ""),
+		strings.NewReplacer("MERGEABLE", "UNKNOWN", `"databaseId":3`, `"databaseId":4`).Replace(revisionJSON("", "")),
 		strings.ReplaceAll(revisionJSON("", ""), workspaceSHA, reviewBaseSHA),
 		strings.ReplaceAll(revisionJSON("", ""), reviewBaseSHA, workspaceSHA),
 		first,
@@ -249,5 +250,32 @@ func TestPendingMergeability(t *testing.T) {
 	got, err := observe(t, reviewStep{response: page})
 	if !errors.Is(err, ErrMergeabilityPending) || got != (Revision{}) {
 		t.Fatal(got, err)
+	}
+}
+
+func TestPendingMergeabilityRestartsPagination(t *testing.T) {
+	first := strings.ReplaceAll(revisionJSON(reviewJSON("comment", "COMMENTED", 1), resolvedThread), `"hasNextPage":false`, `"hasNextPage":true`)
+	pending := strings.Replace(first, "MERGEABLE", "UNKNOWN", 1)
+	stale := strings.ReplaceAll(revisionJSON(reviewJSON("old", "CHANGES_REQUESTED", 3), unresolvedThread), `"hasNextPage":false`, `"hasNextPage":true`)
+	last := revisionJSON(reviewJSON("new", "APPROVED", 2), "")
+	for _, tc := range []struct {
+		name  string
+		pages []reviewStep
+	}{
+		{"first page", []reviewStep{{"", "", pending}}},
+		{"later page", []reviewStep{{"", "", stale}, {"r", "t", pending}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := reviewSource(t, append(tc.pages, reviewStep{"", "", first}, reviewStep{"r", "t", last})...)
+			read := func() (Revision, error) {
+				return s.ObservePullRequest(t.Context(), "test/project", 42, 7, 8, "main", "work")
+			}
+			if got, err := read(); !errors.Is(err, ErrMergeabilityPending) || got != (Revision{}) {
+				t.Fatalf("incomplete read: %+v %v", got, err)
+			}
+			if got, err := read(); err != nil || got.Verdict != "APPROVED" || got.OpenThreads != 0 {
+				t.Fatalf("fresh read: %+v %v", got, err)
+			}
+		})
 	}
 }

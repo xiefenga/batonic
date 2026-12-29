@@ -57,6 +57,11 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 			pr.Number != number || !pr.valid(s.binding, target, branch) {
 			return Revision{}, ErrReviewUncertain
 		}
+		// Mergeability can settle between pages. Discard this read before
+		// comparing snapshots so a retry starts with both cursors empty.
+		if pr.State == "OPEN" && pr.Mergeable == "UNKNOWN" {
+			return Revision{}, ErrMergeabilityPending
+		}
 		// Never combine pages from different heads or a concurrent merge.
 		if snapshot.Number != 0 && (snapshot != pr.reviewSnapshot || issueState != page.Issue.State) {
 			return Revision{}, ErrReviewUncertain
@@ -87,9 +92,6 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 				threads[thread.ID] = *thread.IsResolved
 			}
 		}
-	}
-	if snapshot.State == "OPEN" && snapshot.Mergeable == "UNKNOWN" {
-		return Revision{}, ErrMergeabilityPending
 	}
 	verdict, err := effectiveVerdict(reviews, reviewerID, snapshot.HeadRefOID)
 	if err != nil {
