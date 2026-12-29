@@ -13,7 +13,7 @@ const reviewQuery = `query Revision($owner: String!, $name: String!, $issue: Int
     databaseId nameWithOwner
     issue(number: $issue) { number state }
     pullRequest(number: $number) {
-      number state updatedAt mergedBy { __typename }
+      number state updatedAt mergeable mergedBy { __typename }
       headRefName headRefOid headRef { target { oid } } headRepository { databaseId }
       baseRefName baseRefOid baseRef { target { oid } } baseRepository { databaseId }
       author { __typename ... on Bot { databaseId } }

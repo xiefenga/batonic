@@ -13,6 +13,7 @@ import (
 )
 
 type tracking interface {
+	VerifyTarget(context.Context, string, string, string, string, string) error
 	ObservePullRequest(context.Context, string, int64, int64, int64, string, string) (platform.Revision, error)
 	ObserveCI(context.Context, string, string) (platform.CI, error)
 }
@@ -21,7 +22,44 @@ func (d dispatcher) revision(ctx context.Context, t store.Task) (platform.Revisi
 	if d.lab != nil {
 		return d.lab.revision(ctx, t)
 	}
-	return d.remote.ObservePullRequest(ctx, d.p.Repository, t.Issue, t.PullRequest, d.p.ReviewerID, t.Target, t.Branch)
+	previous, err := d.db.GitHubTarget(ctx, t)
+	if err != nil {
+		return platform.Revision{}, err
+	}
+	r, err := d.remote.ObservePullRequest(ctx, d.p.Repository, t.Issue, t.PullRequest, d.p.ReviewerID, t.Target, t.Branch)
+	if err != nil || r.Closed {
+		return r, err
+	}
+	if r.HeadSHA != t.HeadSHA {
+		if r.Merged {
+			return platform.Revision{}, github.ErrReviewUncertain
+		}
+		return r, nil
+	}
+	if r.Merged {
+		return r, nil
+	}
+	if err = d.remote.VerifyTarget(ctx, d.p.Repository, t.BaselineSHA, previous, r.BaseSHA, r.TargetSHA); err != nil {
+		return platform.Revision{}, err
+	}
+	if r.TargetSHA != t.BaselineSHA {
+		pr, err := d.source.DiscoverPullRequest(ctx, d.p.Repository, t.Issue, t.Target, t.Branch, t.HeadSHA)
+		if err != nil {
+			return platform.Revision{}, err
+		}
+		if pr == nil || pr.Number != t.PullRequest || pr.HeadSHA != t.HeadSHA || pr.Branch != t.Branch || pr.Target != t.Target {
+			return platform.Revision{}, github.ErrReviewUncertain
+		}
+		if previous != r.TargetSHA {
+			if err = d.db.AdvanceGitHubTarget(ctx, t, previous, r.TargetSHA); err != nil {
+				return platform.Revision{}, err
+			}
+		}
+	}
+	// Present the proven coding baseline to the shared workflow. The live
+	// target remains available separately and never replaces the workspace SHA.
+	r.BaseSHA = t.BaselineSHA
+	return r, nil
 }
 
 func (d dispatcher) ci(ctx context.Context, t store.Task) (platform.CI, error) {
@@ -101,6 +139,10 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		}
 		b, e := d.db.Transition(ctx, t, "Blocked", "uncertain", "")
 		return result(b), e
+	}
+	if d.lab == nil && t.Phase == "Blocked" && t.Reason == "uncertain" && !r.Merged && !r.Closed &&
+		r.HeadSHA == t.HeadSHA && r.TargetSHA != t.BaselineSHA && r.Verdict == "" && t.ReviewSHA == "" && t.RepairRounds == 0 {
+		return d.recoverFirstReview(ctx, t, r.TargetSHA)
 	}
 	if r.Merged || r.Closed || t.Phase == "Blocked" {
 		return d.terminal(ctx, t, r)
