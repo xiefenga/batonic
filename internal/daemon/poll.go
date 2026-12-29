@@ -145,6 +145,9 @@ func (s *scheduler) scan(ctx context.Context, d dispatcher, number int64, items 
 			seen[item.issue.Number] = true
 		}
 		for _, i := range issues {
+			if seen[i.Number] || !i.Eligible {
+				_ = d.db.SaveTitle(ctx, d.p.ID, i.Number, i.Title)
+			}
 			if seen[i.Number] {
 				continue
 			}
@@ -213,6 +216,7 @@ func (d dispatcher) claim(ctx context.Context, item *candidate) (Result, error) 
 	if err != nil {
 		return Result{}, err
 	}
+	_ = d.db.SaveTitle(ctx, d.p.ID, i.Number, i.Title)
 	if workflow.Pickup(i.Eligible, !created, t.Paused || t.Cancelled).Action != workflow.Claim {
 		return d.recheck(ctx, i, t)
 	}
@@ -251,6 +255,9 @@ func (d dispatcher) current(ctx context.Context, i platform.Issue, t store.Task)
 
 func (d dispatcher) checkCurrent(ctx context.Context, i platform.Issue, t store.Task) (bool, error) {
 	now, err := d.source.RecheckIssue(ctx, d.p.Repository, i.Number, d.labels())
+	if err == nil && now.Number == i.Number && now.ID == i.ID && now.Title != i.Title {
+		_ = d.db.SaveTitle(ctx, t.ProjectID, t.Issue, now.Title)
+	}
 	if err != nil || !now.Eligible || now.Number != i.Number || now.ID != i.ID ||
 		(t.Turns == 0 && !now.UpdatedAt.Equal(i.UpdatedAt)) || now.Title != i.Title || now.Body != i.Body {
 		return false, err

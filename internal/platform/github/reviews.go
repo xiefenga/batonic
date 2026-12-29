@@ -38,7 +38,7 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 	}
 	owner, _, _ := strings.Cut(repo, "/")
 	var snapshot reviewSnapshot
-	var issueState string
+	var issueState, title string
 	var reviewPages, threadPages pullPages
 	reviews := make(map[string]formalReview)
 	threads := make(map[string]bool)
@@ -75,6 +75,7 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 		}
 		snapshot = pr.reviewSnapshot
 		issueState = page.Issue.State
+		title = page.Issue.Title
 		if readReviews {
 			readReviews, err = pr.Reviews.advance(&reviewPages)
 			if err != nil {
@@ -104,7 +105,7 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 	if err != nil {
 		return partial, err
 	}
-	result := Revision{
+	result := Revision{IssueTitle: title, ReviewObserved: true,
 		HeadSHA: snapshot.HeadRefOID, BaseSHA: snapshot.BaseRefOID, TargetSHA: snapshot.BaseRef.Target.OID, Verdict: verdict, IssueState: issueState,
 		Conflict: snapshot.Mergeable == "CONFLICTING",
 		Merged:   snapshot.State == "MERGED", Closed: snapshot.State == "CLOSED", MergedByType: snapshot.MergedBy.Kind,

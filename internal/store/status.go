@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +14,10 @@ import (
 // TaskStatus contains local progress without credentials, session options or writer metadata.
 // RunID is zero if no run has started.
 type TaskStatus struct {
+	Title, Review                                         string
+	Passed, Total                                         int
+	HasFailure                                            bool
+	Events                                                []StatusEvent
 	HeadSHA, Activity                                     string
 	ID, ProjectID, EndedAt                                int64
 	Host, Repository, Phase, CIState, Reason              string
@@ -21,6 +26,12 @@ type TaskStatus struct {
 	RunID, StartedAt, Version                             int64
 	Role, Agent, Status, Revision                         string
 	Workspace, CoderSession, ReviewerSession              string
+}
+
+// StatusEvent is a local observation in Unix seconds.
+type StatusEvent struct {
+	At   int64
+	Fact string
 }
 
 // ReadStatus reads an existing database without opening a writer or migrating.
@@ -78,9 +89,18 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
  AND r.turns=0 AND r.session_id<>'' AND r.ended_at IS NOT NULL AND r.reason=t.reason AND r.reason='interrupted'
  AND r.purpose IN ('implementation','retry_coding','repair','retry_repair','review','retry_review','retry_fresh_review'))`
 	}
+	fields, join := "'','',0,0,0,t.ci_state,'[]'", ""
+	if version >= 12 {
+		join = ` LEFT JOIN task_display d ON d.task_id=t.id
+ LEFT JOIN project_apps v ON v.project_id=t.project_id AND v.role='Reviewer'`
+		fields = `coalesce(d.title,''),CASE WHEN d.head=t.head_sha AND d.reviewer=coalesce(b.reviewer_id,v.bot_id) THEN d.review ELSE '' END,
+ coalesce(d.passed,0),coalesce(d.total,0),coalesce(d.failure,0),
+ CASE WHEN d.head=t.head_sha THEN d.ci ELSE t.ci_state END,
+ CASE WHEN ?3 THEN (SELECT json_group_array(json_object('At',at,'Fact',fact) ORDER BY at,id) FROM task_events WHERE task_id=t.id) ELSE '[]' END`
+	}
 	rows, err := db.QueryContext(ctx, `
  SELECT t.id,t.project_id,coalesce(r.ended_at,0),p.host,p.repository,b.project_id IS NOT NULL,t.issue,t.phase,t.pull_request,
- t.ci_state,t.repair_rounds,t.reason,t.paused,t.cancelled,
+ `+fields+`,t.repair_rounds,t.reason,t.paused,t.cancelled,
  `+recoveryFlags+`, t.head_sha,CASE WHEN ?3 AND r.status='running' AND r.reason!='authorization' THEN r.writer ELSE '' END,t.version,coalesce(r.baseline_sha,''),coalesce(r.id,0),coalesce(r.role,''),coalesce(r.agent,''),coalesce(r.status,''),coalesce(r.started_at,0),
  CASE WHEN ?3 THEN t.workspace ELSE '' END,
  CASE WHEN ?3 THEN coalesce((SELECT session_id FROM runs
@@ -88,7 +108,7 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
  CASE WHEN ?3 THEN coalesce((SELECT session_id FROM runs
  WHERE task_id=t.id AND role='Reviewer' AND session_id<>'' ORDER BY id DESC LIMIT 1),'') ELSE '' END
  FROM tasks t JOIN projects p ON p.id=t.project_id
- LEFT JOIN gitlab_bots b ON b.project_id=p.id
+ LEFT JOIN gitlab_bots b ON b.project_id=p.id `+join+`
  LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE task_id=t.id)
  WHERE (?1=0 OR t.issue=?1) AND (?2 OR t.phase!='Done' AND t.cancelled=0)
  ORDER BY CASE WHEN r.status='running' THEN 0 ELSE 1 END,p.host,p.repository,t.issue`, issue, all || issue > 0, details)
@@ -99,10 +119,13 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 	var tasks []TaskStatus
 	for rows.Next() {
 		var t TaskStatus
-		var writer string
+		var writer, events string
 		if err := rows.Scan(&t.ID, &t.ProjectID, &t.EndedAt, &t.Host, &t.Repository, &t.GitLab, &t.Issue, &t.Phase, &t.PullRequest,
-			&t.CIState, &t.RepairRounds, &t.Reason, &t.Paused, &t.Cancelled,
+			&t.Title, &t.Review, &t.Passed, &t.Total, &t.HasFailure, &t.CIState, &events, &t.RepairRounds, &t.Reason, &t.Paused, &t.Cancelled,
 			&t.RetryRepair, &t.ResumeSession, &t.HeadSHA, &writer, &t.Version, &t.Revision, &t.RunID, &t.Role, &t.Agent, &t.Status, &t.StartedAt, &t.Workspace, &t.CoderSession, &t.ReviewerSession); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(events), &t.Events); err != nil {
 			return nil, err
 		}
 		if writer != "" {

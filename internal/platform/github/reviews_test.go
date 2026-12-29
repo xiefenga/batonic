@@ -26,7 +26,7 @@ func reviewJSON(id, state string, second int) string {
 
 func revisionJSON(reviews, threads string) string {
 	return fmt.Sprintf(`{"data":{"repository":{"databaseId":5,"nameWithOwner":"test/project",
-		"issue":{"number":42,"state":"OPEN"},
+		"issue":{"number":42,"state":"OPEN","title":"Updated title"},
 		"pullRequest":{"number":7,"state":"OPEN","updatedAt":"2026-12-27T01:00:00Z",
 		"mergeable":"MERGEABLE","reviewDecision":"APPROVED","mergedBy":null,
 		"author":{"__typename":"Bot","databaseId":3},
@@ -106,7 +106,7 @@ func TestReviewVerdicts(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := observe(t, reviewStep{response: revisionJSON(tc.reviews, unresolvedThread+","+resolvedThread)})
-			want := Revision{HeadSHA: workspaceSHA, BaseSHA: reviewBaseSHA, TargetSHA: reviewBaseSHA, Verdict: tc.want, IssueState: "OPEN", OpenThreads: 1}
+			want := Revision{IssueTitle: "Updated title", ReviewObserved: true, HeadSHA: workspaceSHA, BaseSHA: reviewBaseSHA, TargetSHA: reviewBaseSHA, Verdict: tc.want, IssueState: "OPEN", OpenThreads: 1}
 			if err != nil || got != want {
 				t.Fatalf("result %+v, error %v", got, err)
 			}

@@ -245,12 +245,19 @@ func (d *dashboard) details(width, n int) []string {
 		if r.task != nil {
 			t := *r.task
 			t.CIState = d.ui(ci(t))
+			if t.Title != "" {
+				content = store.DisplayTitle(t.Title) + "\n"
+			}
 			if t.Status == "running" && !d.live(t) {
 				t.Status = "running (unverified)"
 			}
 			var b strings.Builder
 			writeTask(&b, t, true)
-			content = strings.TrimSpace(b.String()) + "\n  Review: " + d.ui(review(t)) + "\n  Head: " + statusValue(t.HeadSHA)
+			verdict := d.ui(review(t))
+			if verdict == "Changes" {
+				verdict = "Changes requested"
+			}
+			content += strings.TrimSpace(b.String()) + "\n  Review: " + verdict + "\n  Head: " + statusValue(t.HeadSHA)
 		}
 	}
 	var body []string
@@ -359,7 +366,7 @@ func (d *dashboard) lines(width, height int) []string {
 			add(bg, line)
 			if twoLines {
 				t := r.task
-				add(bg, fmt.Sprintf("  P%d %s", t.ProjectID, project(t.Host, t.Repository)))
+				add(bg, "  "+d.issueTitle(*t))
 			}
 		}
 		if len(summary) > 0 {

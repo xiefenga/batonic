@@ -104,6 +104,11 @@ func TestCIOutcomes(t *testing.T) {
 		{"pending", "pending", map[string]string{runsPath: ciList("workflow_runs", queued)}},
 		{"skipped only", "empty", map[string]string{runsPath: ciList("workflow_runs", strings.Replace(ciRun, "success", "skipped", 1))}},
 		{"new attempt wins", "passed", map[string]string{runsPath: ciList("workflow_runs", ciRun, old), checkPath: ciList("check_runs", matched)}},
+		{"mixed progress", "pending", map[string]string{
+			runsPath:   ciList("workflow_runs", queued, old),
+			statusPath: ciList("statuses", ciStatus, strings.NewReplacer("tests", "TESTS", "success", "failure", `"id":11`, `"id":10`).Replace(ciStatus)),
+			checkPath:  ciList("check_runs", matched, strings.NewReplacer("success", "skipped", `"id":17`, `"id":42`).Replace(ciCheck)),
+		}},
 		{"independent triggers", "pending", map[string]string{runsPath: ciList("workflow_runs", ciRun, strings.NewReplacer(`"id":8`, `"id":7`, "pull_request", "push", `"check_suite_id":9`, `"check_suite_id":6`).Replace(queued))}},
 		{"code failure", "failed", map[string]string{runsPath: ciList("workflow_runs", failed), jobsPath: ciList("jobs", ciJob), checkPath: ciList("check_runs", matched)}},
 		{"setup failure", "infrastructure", map[string]string{runsPath: ciList("workflow_runs", failed), jobsPath: ciList("jobs", strings.Replace(ciJob, "Run go test ./...", "Set up test environment", 1))}},
@@ -119,6 +124,20 @@ func TestCIOutcomes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := pollSource(t, ciHandler(t, tc.results))
 			v, err := s.ObserveCI(t.Context(), "org/repo", ciSHA)
+			switch tc.name {
+			case "wait even after failure":
+				if !v.HasFailure || v.Total != 2 {
+					t.Fatal(v)
+				}
+			case "independent triggers", "mixed progress":
+				if v.Total != 2 || v.Passed != 1 || v.HasFailure {
+					t.Fatal(v)
+				}
+			case "check before run", "external before Actions":
+				if v.Total != 0 {
+					t.Fatal(v)
+				}
+			}
 			if err != nil || v.State != tc.want || v.HeadSHA != ciSHA {
 				t.Fatalf("got %+v %v, want %s", v, err, tc.want)
 			}

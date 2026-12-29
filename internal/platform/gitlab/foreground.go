@@ -49,6 +49,7 @@ func (r *Reader) Revision(ctx context.Context, p PullRequest, issue, reviewer in
 	if err != nil {
 		return v, 0, err
 	}
+	v.IssueTitle = row.Title
 	v.HeadSHA, v.IssueState = m.SHA, row.State
 	if row.State == "opened" {
 		v.IssueState = "open"

@@ -58,6 +58,10 @@ func TestPipelineEvidence(t *testing.T) {
 				f[key] = `[{"id":1,"project_id":1,"ref":"refs/merge-requests/3/head","sha":"` + stale + `","status":"failed"}]`
 				f[key+":2"] = `[{"id":2,"project_id":1,"ref":"` + ref + `","sha":"` + sha + `","status":"` + tc.status + `"}]`
 			}
+			if tc.name == "running" {
+				f[mr] = f[key+":2"]
+				f[mr+":2"] = strings.NewReplacer(`"id":2`, `"id":3`, "running", "success").Replace(f[mr])
+			}
 			if tc.name == "incomplete" {
 				f[mr] = "incomplete"
 			}
@@ -66,6 +70,9 @@ func TestPipelineEvidence(t *testing.T) {
 				f["pipelines/2/jobs:2"] = `[{"id":2,"pipeline":{"id":2,"sha":"` + sha + `"},"status":"failed","allow_failure":false,"failure_reason":"` + tc.reason + `"}]`
 			}
 			ci, err := f.reader(t).ObserveCI(t.Context(), revision())
+			if tc.name == "running" && (ci.Total != 2 || ci.Passed != 1) {
+				t.Fatal(ci, err)
+			}
 			if tc.want == "error" {
 				if err == nil || ci.State != "infrastructure" {
 					t.Fatalf("%+v %v", ci, err)

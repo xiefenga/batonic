@@ -99,7 +99,8 @@ func (s *TokenSource) ObserveCI(ctx context.Context, repo, sha string) (CI, erro
 	if err := context.Cause(scan); err != nil {
 		return result, err
 	}
-	outcome, err := s.ciResult(ctx, base, sha, checks, statuses, runs)
+	var counts progress
+	outcome, err := s.ciResult(ctx, base, sha, checks, statuses, runs, &counts)
 	if err != nil {
 		return result, err
 	}
@@ -120,6 +121,7 @@ func (s *TokenSource) ObserveCI(ctx context.Context, repo, sha string) (CI, erro
 				result.State = "empty"
 				if len(checks)+len(statuses) > 0 {
 					result.State = "pending"
+					result.HasFailure = counts.failed
 				}
 				return result, nil
 			}
@@ -129,24 +131,30 @@ func (s *TokenSource) ObserveCI(ctx context.Context, repo, sha string) (CI, erro
 			return result, nil
 		}
 	}
+	if outcome == ciPending {
+		result.HasFailure = counts.failed
+		if !counts.incomplete {
+			result.Passed, result.Total = counts.passed, counts.total
+		}
+	}
 	result.State = [...]string{"empty", "passed", "failed", "pending", "infrastructure"}[outcome]
 	return result, nil
 }
 
-func (s *TokenSource) ciResult(ctx context.Context, base, sha string, checks []checkRun, statuses []commitStatus, runs []actionRun) (ciOutcome, error) {
-	outcome, err := statusOutcome(statuses)
+func (s *TokenSource) ciResult(ctx context.Context, base, sha string, checks []checkRun, statuses []commitStatus, runs []actionRun, counts *progress) (ciOutcome, error) {
+	outcome, err := statusOutcome(statuses, counts)
 	if err != nil {
 		return ciInfrastructure, err
 	}
-	actions, suites, err := s.actionOutcomes(ctx, base, sha, runs)
+	actions, suites, err := s.actionOutcomes(ctx, base, sha, runs, counts)
 	if err != nil {
 		return ciInfrastructure, err
 	}
-	checksOutcome, err := checkOutcomes(checks, sha, suites)
+	checksOutcome, err := checkOutcomes(checks, sha, suites, counts)
 	return max(outcome, actions, checksOutcome), err
 }
 
-func statusOutcome(statuses []commitStatus) (ciOutcome, error) {
+func statusOutcome(statuses []commitStatus, counts *progress) (ciOutcome, error) {
 	// The combined status endpoint returns the latest result per context.
 	latestStatus := make(map[string]commitStatus)
 	for _, st := range statuses {
@@ -162,10 +170,13 @@ func statusOutcome(statuses []commitStatus) (ciOutcome, error) {
 	for _, st := range latestStatus {
 		switch st.State {
 		case "pending":
+			counts.add(ciPending)
 			outcome = max(outcome, ciPending)
 		case "success":
+			counts.add(ciPassed)
 			outcome = max(outcome, ciPassed)
 		case "failure":
+			counts.add(ciFailed)
 			outcome = max(outcome, ciFailed)
 		default:
 			outcome = ciInfrastructure
@@ -174,7 +185,7 @@ func statusOutcome(statuses []commitStatus) (ciOutcome, error) {
 	return outcome, nil
 }
 
-func (s *TokenSource) actionOutcomes(ctx context.Context, base, sha string, runs []actionRun) (ciOutcome, map[int64]actionRun, error) {
+func (s *TokenSource) actionOutcomes(ctx context.Context, base, sha string, runs []actionRun, counts *progress) (ciOutcome, map[int64]actionRun, error) {
 	outcome := ciEmpty
 	// Reruns retain the run ID and advance run_attempt. Independent triggers
 	// (for example push and pull_request) can share a workflow and head.
@@ -211,12 +222,13 @@ func (s *TokenSource) actionOutcomes(ctx context.Context, base, sha string, runs
 				return ciInfrastructure, nil, err
 			}
 		}
+		counts.add(state)
 		outcome = max(outcome, state)
 	}
 	return outcome, suites, nil
 }
 
-func checkOutcomes(checks []checkRun, sha string, suites map[int64]actionRun) (ciOutcome, error) {
+func checkOutcomes(checks []checkRun, sha string, suites map[int64]actionRun, counts *progress) (ciOutcome, error) {
 	outcome := ciEmpty
 	// A workflow run covers the associated job checks, including superseded
 	// attempts. Do not count those checks a second time as independent CI.
@@ -234,6 +246,7 @@ func checkOutcomes(checks []checkRun, sha string, suites map[int64]actionRun) (c
 				// A new attempt may start while its predecessor still supplies the workflow result.
 				switch checkOutcome(check.Status, check.Conclusion) {
 				case ciPending:
+					counts.incomplete = true
 					outcome = max(outcome, ciPending)
 				case ciFailed, ciInfrastructure:
 					if run.Attempt == 1 {
@@ -244,6 +257,7 @@ func checkOutcomes(checks []checkRun, sha string, suites map[int64]actionRun) (c
 			continue
 		}
 		if check.App.Slug == "github-actions" {
+			counts.incomplete = true
 			outcome = max(outcome, ciPending)
 			continue
 		}
@@ -257,9 +271,29 @@ func checkOutcomes(checks []checkRun, sha string, suites map[int64]actionRun) (c
 		if state == ciFailed && !codeStep(check.Name) {
 			state = ciInfrastructure
 		}
+		counts.add(state)
 		outcome = max(outcome, state)
 	}
 	return outcome, nil
+}
+
+type progress struct {
+	passed, total      int
+	failed, incomplete bool
+}
+
+func (p *progress) add(state ciOutcome) {
+	switch state {
+	case ciEmpty:
+		return
+	case ciPassed:
+		p.passed++
+	case ciFailed:
+		p.failed = true
+	case ciInfrastructure:
+		p.incomplete = true
+	}
+	p.total++
 }
 
 func checkOutcome(status, conclusion string) ciOutcome {

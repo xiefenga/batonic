@@ -731,6 +731,10 @@ func TestGitLabForeground(t *testing.T) {
 			if r := pass("Reviewing"); r.Verdict != "CHANGES_REQUESTED" || r.CI != "failed" {
 				t.Fatal(r)
 			}
+			view, err := store.ReadDashboard(ctx, home, 42)
+			if err != nil || len(view.Tasks) != 1 || view.Tasks[0].Title != "task" || view.Tasks[0].Review != "changes requested" || view.Tasks[0].CIState != "failed" {
+				t.Fatal(view, err)
+			}
 			if mode == "repair_startup" {
 				if r := pass("Blocked"); r.Reason != store.StartupResumeSession || r.Rounds != 0 {
 					t.Fatal(r)

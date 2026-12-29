@@ -24,6 +24,7 @@ func (d dispatcher) revision(ctx context.Context, t store.Task) (platform.Revisi
 	for attempt := 0; ; attempt++ {
 		r, err := d.readRevision(ctx, t)
 		if strings.EqualFold(r.IssueState, "closed") || !errors.Is(err, github.ErrMergeabilityPending) || attempt >= d.cfg.Execution.MaxRetries {
+			d.recordStatus(ctx, t, r, err, nil)
 			return r, err
 		}
 		select {
@@ -90,6 +91,17 @@ func (d dispatcher) ci(ctx context.Context, t store.Task) (platform.CI, error) {
 	return d.remote.ObserveCI(ctx, d.p.Repository, t.HeadSHA)
 }
 
+// Status is best effort. Projection failures must never affect dispatch.
+func (d dispatcher) recordStatus(ctx context.Context, t store.Task, r platform.Revision, err error, ci *platform.CI) {
+	if err != nil {
+		r = platform.Revision{}
+	}
+	if r.IssueTitle != "" {
+		_ = d.db.SaveTitle(ctx, t.ProjectID, t.Issue, r.IssueTitle)
+	}
+	_ = d.db.ObserveStatus(ctx, t, d.p.ReviewerID, r, ci)
+}
+
 var errRetryObservation = errors.New("retry platform observation")
 
 // Retry reads only. A failed or ambiguous remote write is never replayed.
@@ -108,6 +120,13 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 	}()
 	r, err := d.readRevision(ctx, t)
 	<-done
+	if ciErr != nil {
+		d.recordStatus(ctx, t, r, err, &platform.CI{})
+	} else if t.Phase == "Blocked" {
+		d.recordStatus(ctx, t, r, err, nil)
+	} else {
+		d.recordStatus(ctx, t, r, err, &ci)
+	}
 	if err == nil && (r.Merged || r.Closed || r.Conflict || strings.EqualFold(r.IssueState, "closed") || r.HeadSHA != t.HeadSHA || r.BaseSHA != t.BaselineSHA) {
 		return r, ci, nil
 	}
@@ -152,6 +171,9 @@ func (d dispatcher) authorized(ctx context.Context, t store.Task) bool {
 
 func (d dispatcher) authority(ctx context.Context, t store.Task) (bool, error) {
 	i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
+	if err == nil && i.Number == t.Issue {
+		_ = d.db.SaveTitle(ctx, t.ProjectID, t.Issue, i.Title)
+	}
 	if err != nil || !i.Eligible || i.Number != t.Issue || t.CoderID != d.p.CoderID {
 		return false, err
 	}

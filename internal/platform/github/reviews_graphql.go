@@ -11,7 +11,7 @@ const reviewQuery = `query Revision($owner: String!, $name: String!, $issue: Int
   $reviewCursor: String, $threadCursor: String, $readReviews: Boolean!, $readThreads: Boolean!) {
   repository(owner: $owner, name: $name) {
     databaseId nameWithOwner
-    issue(number: $issue) { number state }
+    issue(number: $issue) { number state title }
     pullRequest(number: $number) {
       number state updatedAt mergeable mergedBy { __typename }
       headRefName headRefOid headRef { target { oid } } headRepository { databaseId }
@@ -36,8 +36,8 @@ type reviewPage struct {
 	DatabaseID    int64
 	NameWithOwner string
 	Issue         struct {
-		Number int64
-		State  string
+		Number       int64
+		State, Title string
 	}
 	PullRequest struct {
 		reviewSnapshot

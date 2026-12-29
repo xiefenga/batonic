@@ -49,8 +49,11 @@ func (d *dashboard) phase(t store.TaskStatus) phase {
 	case t.Status == "running" || t.Phase == "RunningReview" || t.Phase == "Coding" || t.Phase == "Repairing":
 		return phase{"?", "Unverified", "unverified", "Recorded " + statusValue(t.Phase) + d.ui(" · liveness unknown"), muted}
 	case t.Phase == "Reviewing":
-		if ci(t) == "Pending" {
+		if t.CIState == "pending" && t.HeadSHA != "" {
 			return phase{"◷", "Waiting CI", "waiting", "Waiting for checks", amber}
+		}
+		if t.Review == "changes requested" {
+			return phase{"◷", "Changes", "waiting", "Reviewer requested changes", amber}
 		}
 		return phase{"◷", "Wait review", "waiting", "Waiting for review evidence", amber}
 	default:
@@ -66,6 +69,12 @@ func ci(t store.TaskStatus) string {
 		case "failed":
 			return "Fail"
 		case "pending":
+			if t.HasFailure {
+				return "Fail…"
+			}
+			if t.Total > 0 && t.Passed >= 0 && t.Passed < t.Total && t.Total <= 999 {
+				return fmt.Sprintf("%d/%d", t.Passed, t.Total)
+			}
 			return "Pending"
 		case "infrastructure":
 			return "Error"
@@ -80,8 +89,15 @@ func ci(t store.TaskStatus) string {
 
 func review(t store.TaskStatus) string {
 	// review_sha records a turn reservation, not a verdict.
-	if t.HeadSHA != "" && t.Phase == "AwaitingMerge" {
-		return "Approved"
+	if t.HeadSHA != "" && t.Reason != "head_changed" {
+		switch t.Review {
+		case "approved":
+			return "Approved"
+		case "changes requested":
+			return "Changes"
+		case "dismissed", "pending":
+			return "Pending"
+		}
 	}
 	return "—"
 }
@@ -167,7 +183,7 @@ func (d *dashboard) table() string {
 		}
 		p := d.phase(*t)
 		search := fmt.Sprintf("#%d %s %s %s %s %s %s %s %s %s %s", t.Issue, project(t.Host, t.Repository), t.Phase, p.label, t.Status, t.Reason, t.Agent, t.Role, change(*t), review(*t), ci(*t))
-		if add(dashboardRow{id: t.ID, task: t, state: p}, search) {
+		if add(dashboardRow{id: t.ID, task: t, state: p}, search+" "+t.Title+" "+t.Review+" "+t.CIState) {
 			counts[p.group]++
 		}
 	}
@@ -182,28 +198,41 @@ func (d *dashboard) table() string {
 	return strings.Join(totals, "  ")
 }
 
+func (d *dashboard) issueTitle(t store.TaskStatus) string {
+	title := store.DisplayTitle(t.Title)
+	if title == "" {
+		title = project(t.Host, t.Repository)
+	}
+	if len(d.data.Projects) > 1 {
+		return fmt.Sprintf("P%d %s", t.ProjectID, title)
+	}
+	return title
+}
+
 func (d *dashboard) taskLine(r dashboardRow, w int, selected bool) string {
 	id, title, label, pr, verdict, checks, age := "ID", "ISSUE", "PHASE", "PR/MR", "REVIEW", "CI", "RUN TIME"
 	if r.task != nil {
 		t := *r.task
 		id = fmt.Sprintf("#%d", t.Issue)
-		title = project(t.Host, t.Repository)
-		if len(d.data.Projects) > 1 {
-			title = fmt.Sprintf("P%d %s", t.ProjectID, title)
-		}
+		title = d.issueTitle(t)
 
 		label = d.paint(r.state.color, d.ui(r.state.glyph)+" "+r.state.label)
 		pr, verdict, checks = d.ui(change(t)), d.ui(review(t)), d.ui(ci(t))
 		switch checks {
 		case "Pass":
 			checks = d.paint(mint, checks)
-		case "Fail", "Error":
+		case "Fail", "Error", d.ui("Fail…"):
 			checks = d.paint(rose, checks)
-		case "Pending":
-			checks = d.paint(amber, checks)
+		default:
+			if t.CIState == "pending" {
+				checks = d.paint(amber, checks)
+			}
 		}
-		if verdict == "Approved" {
+		switch verdict {
+		case "Approved":
 			verdict = d.paint(mint, verdict)
+		case "Changes":
+			verdict = d.paint(rose, verdict)
 		}
 		now := d.at
 		if r.state.group == "running" {
@@ -231,7 +260,7 @@ func (d *dashboard) taskLine(r dashboardRow, w int, selected bool) string {
 	}
 	if w < 48 {
 		if r.task == nil {
-			return d.ui("ID / PROJECT   PHASE · RUN TIME")
+			return d.ui("ID / ISSUE   PHASE · RUN TIME")
 		}
 		return align(pad(id, 8)+label, age, w)
 	}
@@ -255,11 +284,17 @@ func (d *dashboard) events(t store.TaskStatus) []string {
 	slices.Reverse(rows)
 	event(t.StartedAt, t.Role, "started")
 	event(t.EndedAt, t.Role, "ended")
+	if len(t.Events) > 0 {
+		rows = nil
+		for _, e := range t.Events {
+			rows = append(rows, time.Unix(e.At, 0).UTC().Format("15:04:05")+d.ui("  │ ")+statusValue(e.Fact))
+		}
+	}
 	if n := len(rows); n > 0 {
 		rows[n-1] = strings.Replace(rows[n-1], d.ui("│"), d.ui("└"), 1)
 		rows = rows[max(0, n-3):]
 	}
-	return append([]string{d.ui("RECENT EVENTS · UTC")}, rows...)
+	return append([]string{d.ui("RECENT EVENTS · OBSERVED UTC")}, rows...)
 }
 
 func (d *dashboard) summary(r dashboardRow, w int, stack bool) []string {
@@ -275,7 +310,7 @@ func (d *dashboard) summary(r dashboardRow, w int, stack bool) []string {
 		}
 		meta = fmt.Sprintf(d.ui("Run %d · %s / %s · %.7s"), t.RunID, statusValue(t.Role), statusValue(t.Agent), statusValue(sha))
 	}
-	left := []string{d.paint(muted, "SELECTED TASK"), d.bold(fmt.Sprintf("#%d %s", t.Issue, project(t.Host, t.Repository))), d.paint(muted, meta), d.paint(r.state.color, d.ui("→ ")+r.state.next)}
+	left := []string{d.paint(muted, "SELECTED TASK"), d.bold(fmt.Sprintf("#%d %s", t.Issue, d.issueTitle(t))), d.paint(muted, meta), d.paint(r.state.color, d.ui("→ ")+r.state.next)}
 	right := d.events(t)
 	if w >= 90 && w < 108 {
 		left[0] += d.paint(muted, d.ui(" · Review ")+d.ui(review(t)))

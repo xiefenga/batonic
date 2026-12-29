@@ -92,3 +92,28 @@ func TestDisabledCI(t *testing.T) {
 		t.Fatal(out, err)
 	}
 }
+
+func TestPollDashboardEvidence(t *testing.T) {
+	d, g, task := pollingTask(t)
+	ctx := t.Context()
+	g.ci = github.CI{HeadSHA: task.HeadSHA, State: "pending", Passed: 2, Total: 3}
+	for _, title := range []string{"Initial", "Renamed"} {
+		d.source.(*offlineSource).issue.Title = title
+		if _, err := d.track(ctx, task, 0); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		task, err = d.db.Task(ctx, d.p.ID, task.Issue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		view, err := store.ReadDashboard(ctx, d.home, task.Issue)
+		if err != nil || len(view.Tasks) != 1 {
+			t.Fatal(err)
+		}
+		got := view.Tasks[0]
+		if got.Title != title || got.Review != "approved" || got.Passed != 2 || got.Total != 3 || got.Phase != "Reviewing" {
+			t.Fatal(got)
+		}
+	}
+}
