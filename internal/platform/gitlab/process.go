@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/credential"
 	"github.com/xiefenga/batonic/internal/workspace"
 )
@@ -243,5 +244,5 @@ func (p *ProcessEnv) Fetch(ctx context.Context, dir, target, ref string) error {
 	}
 	cmd := exec.CommandContext(ctx, "git", "-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance", p.remote, "refs/heads/"+target+":"+ref)
 	cmd.Dir, cmd.Env = dir, p.Env
-	return cmd.Run()
+	return agent.RunFetch(cmd)
 }

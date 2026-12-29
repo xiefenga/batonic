@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"runtime"
 	"testing"
 	"time"
 
@@ -20,9 +19,15 @@ func TestFetchHelper(t *testing.T) {
 	switch os.Args[len(os.Args)-1] {
 	case "fetch-error":
 		os.Exit(128)
-	case "fetch-helper":
+	case "fetch-helper", "fetch-orphan":
 		child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestFetchHelper$", "--", "fetch-child")
 		child.Stdin, child.Stdout = os.Stdin, os.Stdout
+		if os.Args[len(os.Args)-1] == "fetch-orphan" {
+			if err := child.Start(); err != nil {
+				t.Fatal(err)
+			}
+			os.Exit(128)
+		}
 		if err := child.Run(); err != nil {
 			t.Fatal(err)
 		}
@@ -36,12 +41,7 @@ func TestFetchHelper(t *testing.T) {
 
 func TestInterruptedFetchBlocksReplacement(t *testing.T) {
 	t.Run("deadline", func(t *testing.T) { checkInterruptedFetch(t, false) })
-	t.Run("signal", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("Windows does not report Unix signal exits")
-		}
-		checkInterruptedFetch(t, true)
-	})
+	t.Run("independent_kill", func(t *testing.T) { checkInterruptedFetch(t, true) })
 }
 
 func checkInterruptedFetch(t *testing.T, killHelper bool) {
@@ -82,8 +82,8 @@ func checkInterruptedFetch(t *testing.T, killHelper bool) {
 			killErr := cmd.Process.Kill()
 			waitErr := cmd.Wait()
 			var exit *exec.ExitError
-			if writeErr != nil || readErr != nil || ack[0] != 'a' || killErr != nil || ctx.Err() != nil || !errors.As(waitErr, &exit) || exit.Exited() {
-				t.Errorf("expected a signal exit with a live context: %v %v %v %v %v", writeErr, readErr, killErr, waitErr, ctx.Err())
+			if writeErr != nil || readErr != nil || ack[0] != 'a' || killErr != nil || ctx.Err() != nil || !errors.As(waitErr, &exit) {
+				t.Errorf("expected a killed helper with a live context: %v %v %v %v %v", writeErr, readErr, killErr, waitErr, ctx.Err())
 			}
 			return waitErr
 		})
@@ -116,5 +116,22 @@ func checkInterruptedFetch(t *testing.T, killHelper bool) {
 	reply, err := io.ReadAll(recv)
 	if err != nil || string(reply) != "x" {
 		t.Fatal("expected a surviving fetch child", err)
+	}
+}
+
+// The helper exits with the same status as a completed Git failure, but a
+// child still holds the input pipe. The supervisor must check the whole tree.
+func TestFetchExitWithLiveChild(t *testing.T) {
+	input, send, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = send.Close(); _ = input.Close() }()
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestFetchHelper$", "--", "fetch-orphan")
+	cmd.Env = []string{}
+	cmd.Stdin = input
+	err = agent.RunFetch(cmd)
+	if !errors.Is(err, agent.ErrTerminationUnconfirmed) || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 128 {
+		t.Fatal(cmd.ProcessState, err)
 	}
 }

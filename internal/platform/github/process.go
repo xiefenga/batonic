@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/xiefenga/batonic/internal/agent"
 )
 
 // ProcessIdentity holds a verified repository and the role's Git attribution.
@@ -232,5 +234,5 @@ func (p *ProcessEnv) Fetch(ctx context.Context, dir, repo, target, ref string) e
 		"https://github.com/"+repo+".git", "refs/heads/"+target+":"+ref)
 	cmd.Dir = dir
 	cmd.Env = p.Env
-	return cmd.Run()
+	return agent.RunFetch(cmd)
 }

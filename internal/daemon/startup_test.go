@@ -65,9 +65,8 @@ func TestStartupBeforeCodingTree(t *testing.T) {
 		_, err := d.workspaceEnv(ctx, task, "implement", task.Workspace, nil, func(string, string) error {
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFetchHelper$", "--", "fetch-error")
 			cmd.Env = []string{}
-			err := cmd.Run()
-			var exit *exec.ExitError
-			if !errors.As(err, &exit) || exit.ExitCode() != 128 {
+			err := agent.RunFetch(cmd)
+			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 128 {
 				t.Errorf("expected a completed fetch with exit code 128, got %v", err)
 			}
 			return err
