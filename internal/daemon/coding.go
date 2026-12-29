@@ -60,10 +60,10 @@ func (d dispatcher) implement(ctx context.Context, i platform.Issue, t *store.Ta
 	}
 	*t = next
 	if !d.current(ctx, i, *t) {
-		return blocked("authorization")
+		return store.Outcome{Reason: "authorization", BeforeLaunch: true}
 	}
 	if pr, err := d.source.DiscoverPullRequest(ctx, repo, i.Number, target, "", ""); err != nil || pr != nil {
-		return blocked("ambiguous")
+		return store.Outcome{Reason: "ambiguous", BeforeLaunch: true}
 	}
 	return d.code(ctx, i, t, messages, nil)
 }
@@ -114,12 +114,13 @@ const terminationUnconfirmed = "termination_unconfirmed"
 func (d dispatcher) finishCoding(ctx context.Context, active store.Task, outcome store.Outcome) (Result, error) {
 	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer stop()
+	beforeLaunch := outcome.BeforeLaunch
 	if interrupted(ctx, outcome.Reason) {
 		outcome = blocked("interrupted")
 	}
 	final, err := d.db.Finish(finish, active, outcome)
 	if errors.Is(err, store.ErrStale) && active.RunID > 0 {
-		final, err = d.db.FinishStopped(finish, active, outcome.Reason)
+		final, err = d.db.FinishStopped(finish, active, outcome.Reason, beforeLaunch)
 	}
 	if outcome.Reason == terminationUnconfirmed {
 		err = errors.Join(err, agent.ErrTerminationUnconfirmed)
@@ -131,7 +132,7 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 	repo, target, baseline := d.p.Repository, t.Target, t.BaselineSHA
 	tree := d.tree(i.Number)
 	if !d.active(ctx, *t) {
-		return blocked("interrupted")
+		return store.Outcome{Reason: "interrupted", BeforeLaunch: true}
 	}
 	server, err := d.start(ctx, *t)
 	if err != nil {

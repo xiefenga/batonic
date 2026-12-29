@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/store"
@@ -183,4 +184,26 @@ func TestRepairStartup(t *testing.T) {
 		t.Fatal(out, err)
 	}
 	rejectStartup(t, d, retry)
+}
+
+func TestRepairRetryRequiresCurrentCI(t *testing.T) {
+	d, r := reviewFixture(t)
+	d.cfg.CI.Mode = "auto"
+	d.cfg.CI.Timeout = time.Nanosecond
+	r.ci.State = "absent"
+	d.follow = func(_ context.Context, run store.Task, _ string, path string) (coder, error) {
+		return &offlineFollowup{offlineTracking: r, run: run, ref: agent.Reference{Role: agent.Reviewer, Agent: run.Agent, Workspace: path, ID: "review"}}, nil
+	}
+	reviewPass(t, d, "Reviewing")
+	launches := 0
+	d.follow = func(context.Context, store.Task, string, string) (coder, error) { launches++; return failedOpen{}, nil }
+	reviewPass(t, d, "Blocked")
+	retry := failedStartup(t, d.home, store.StartupResumeSession)
+	retry.Coding, retry.Repair = false, true
+	d.cfg.CI.Mode = "required"
+	rejectStartup(t, d, retry)
+	saved := recoveryTask(t, d)
+	if launches != 1 || saved.RunID != retry.Run || saved.Version != retry.Version || saved.RepairRounds != 0 || saved.Turns != 0 {
+		t.Fatal(saved, launches)
+	}
 }

@@ -77,6 +77,7 @@ type Task struct {
 // Outcome records a verified pull request or a fixed blocking reason.
 // Never pass agent responses, command output or diagnostic text.
 type Outcome struct {
+	BeforeLaunch            bool // The owner never invoked the launcher for this reservation.
 	PullRequest             int64
 	Branch, HeadSHA, Reason string
 }
@@ -396,7 +397,7 @@ func (s *Store) ResumeCoding(ctx context.Context, t Task) (Task, error) {
 
 // FinishStopped seals only a controlled run owned by this process. A stale
 // worker may record its exit, never apply its superseded workflow decision.
-func (s *Store) FinishStopped(ctx context.Context, t Task, reason string) (Task, error) {
+func (s *Store) FinishStopped(ctx context.Context, t Task, reason string, beforeLaunch bool) (Task, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Task{}, err
@@ -413,7 +414,18 @@ func (s *Store) FinishStopped(ctx context.Context, t Task, reason string) (Task,
 	if err != nil {
 		return Task{}, err
 	}
-	if !proof.Exited || reason == "termination_unconfirmed" {
+	// Only the reserving dispatcher can attest that it never entered the
+	// launcher. Do not manufacture a process exit certificate from zero turns.
+	if beforeLaunch {
+		if t.writer != s.writer || c.Turns != 0 || c.SessionID != t.SessionID || proof.Exited || proof.Observed {
+			return Task{}, ErrStale
+		}
+		if c.Paused && c.Phase == "Coding" && c.SessionID == "" && reason == "interrupted" {
+			// Explicit retry will recheck the baseline, issue and absence of a PR.
+			reason = StartupLaunch
+		}
+	}
+	if !beforeLaunch && !proof.Exited || reason == "termination_unconfirmed" {
 		return c, nil
 	}
 	status := "blocked"

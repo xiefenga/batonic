@@ -11,6 +11,7 @@ import (
 
 	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/ipc"
+	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
 )
 
@@ -197,6 +198,70 @@ func TestControlsPreserveBlocks(t *testing.T) {
 			saved, err := d.db.Task(ctx, d.p.ID, 42)
 			if err != nil || !saved.Paused || saved.Reason != reason {
 				t.Fatal(saved, err)
+			}
+		})
+	}
+}
+
+type prelaunchBarrier struct {
+	source
+	reached chan struct{}
+}
+
+func (b prelaunchBarrier) RecheckIssue(ctx context.Context, _ string, _ int64, _ []string) (platform.Issue, error) {
+	close(b.reached)
+	<-ctx.Done()
+	return platform.Issue{}, ctx.Err()
+}
+
+func TestControlBeforeLaunch(t *testing.T) {
+	for _, action := range []string{"pause", "cancel"} {
+		t.Run(action, func(t *testing.T) {
+			d, c := acceptanceFixture(t, "main")
+			ctx := t.Context()
+			if err := d.db.SetEnabled(ctx, d.p.Path, true); err != nil {
+				t.Fatal(err)
+			}
+			barrier := prelaunchBarrier{d.source, make(chan struct{})}
+			d.source = barrier
+			s := newScheduler(1)
+			done := make(chan error, 1)
+			// A full scan reaches RecheckIssue only after Begin reserves the run.
+			go func() { _, err := s.pass(ctx, d, 0, Resume{}); done <- err }()
+			receive(t, barrier.reached)
+			active := recoveryTask(t, d)
+			if active.Phase != "Coding" || active.RunID == 0 {
+				t.Fatal(active)
+			}
+			if err := s.control(ctx, d.db, controlKey(t, d, 42, action), nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := receive(t, done); err != nil {
+				t.Fatal(err)
+			}
+			d = reopenPoll(t, d)
+			d.source = c.source
+			saved := recoveryTask(t, d)
+			rows, err := store.ReadStatus(ctx, d.home, true, 42)
+			if err != nil || len(rows) != 1 || rows[0].Status == "running" || saved.RunID != active.RunID || saved.Phase != "Blocked" || saved.Reason == terminationUnconfirmed || saved.Cancelled != (action == "cancel") || saved.Paused != (action == "pause") || c.starts != 0 {
+				t.Fatal(saved, rows, err)
+			}
+			load := func(context.Context, int64, string) (dispatcher, error) { return d, nil }
+			err = newScheduler(1).control(ctx, d.db, controlKey(t, d, 42, "resume"), load)
+			if action == "cancel" {
+				if err == nil || rows[0].Status != "cancelled" {
+					t.Fatal("cancellation lost")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			retry := failedStartup(t, d.home, store.StartupLaunch)
+			c.after = (*offlineCoder).publish
+			out, err := d.run(ctx, 42, retry)
+			if err != nil || len(out) != 1 || out[0].Phase != "Reviewing" || c.starts != 1 {
+				t.Fatal(out, err)
 			}
 		})
 	}

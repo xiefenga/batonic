@@ -63,6 +63,8 @@ batonic task cancel 1.42.7.14 --live
 
 Pause and cancel persist across restarts and work even for disabled projects. Batonic removes queued work and requests shutdown of running work. The writer remains reserved until the process tree exits. Success acknowledges the recorded request. Recheck status, especially after a timeout. For `termination_unconfirmed`, inspect the original processes and worktrees manually. Cancellation is permanent and preserves branches and uncommitted edits. Completed and cancelled tasks reject further controls.
 
+If you pause after Batonic reserves an initial coding run but before it starts the Coder, the dispatcher can close the unused reservation. After resuming, check `batonic status --issue 42` for the explicit `--retry-coding` command. Zero turns alone cannot prove that no process started.
+
 Resume requires an enabled project and network access to check registration, issue authorization and any existing target, base, head and session bindings. It only clears the pause. Polling still checks native evidence and verifies sessions and permissions before prompting. Safety blocks remain in effect. For interrupted runs inspect remote writes and local edits before using the specific recovery steps below.
 
 ### Daemon diagnostics
@@ -180,7 +182,7 @@ For review, the SHA identifies the unchanged PR or MR head. The clean detached r
 batonic project poll ./checkout --issue 42 --retry-review 28.11@89abcdef0123456789abcdef0123456789abcdef
 ```
 
-If a repair could not open the original Coder session (`startup_resume_session` or a legacy `session` record), use this separate command. It requires recorded process-tree exit, no session or prompt on the failed run and no ambiguous writes. Batonic checks the latest exact prior Coder session ID, agent, options, worktree, branch, base and head. It rechecks authorization, native review and CI. GitHub uses formal reviews at the current head. GitLab uses MR review receipts and discussions. The new run records `retry_repair` and spends a repair round only when reserving a prompt. It cannot switch writers.
+If a repair could not open the original Coder session (`startup_resume_session` or a legacy `session` record), use this separate command. It requires recorded process-tree exit, no session or prompt on the failed run and no ambiguous writes. Batonic checks the latest exact prior Coder session ID, agent, options, worktree, branch, base and head. It rechecks authorization, native review and CI. The current CI policy must permit repair before Batonic reserves a retry. For example, switching from `auto` to `required` prevents retry while checks are absent. GitHub uses formal reviews at the current head. GitLab uses MR review receipts and discussions. The new run records `retry_repair` and spends a repair round only when reserving a prompt. It cannot switch writers.
 
 ```sh
 batonic project poll ./checkout --issue 42 --retry-repair 31.16@89abcdef0123456789abcdef0123456789abcdef

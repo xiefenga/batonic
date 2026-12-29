@@ -63,6 +63,8 @@ batonic task cancel 1.42.7.14 --live
 
 暂停和取消会持久化，停用项目后仍可执行。队列中的任务会移除。运行中的任务会收到停止请求，只有确认进程树退出后才释放写入者。命令成功表示已记录请求。请重新查看状态，尤其是在响应超时后。出现 `termination_unconfirmed` 时，先人工检查原进程和工作树。取消永久生效，保留分支和未提交的编辑。已完成或取消的任务拒绝后续操作。
 
+如果在 Batonic 预留首次编码运行之后、启动 Coder 之前暂停，调度方可以结束未使用的预留。恢复后，请用 `batonic status --issue 42` 查看显式重试命令 `--retry-coding`。提示次数为零本身无法证明进程未启动。
+
 恢复需要项目已启用，并会联网检查注册、议题授权和已有版本的目标分支、基线、头提交及会话绑定。恢复只解除暂停。轮询时仍需检查平台证据，发送提示前仍需验证会话和权限。安全阻塞不会消失。若运行中断，请检查远端写入和本地修改，再按下文的专用恢复步骤操作。
 
 ### Daemon 诊断
@@ -180,7 +182,7 @@ batonic project poll ./checkout --issue 42 --retry-coding 17.3@0123456789abcdef0
 batonic project poll ./checkout --issue 42 --retry-review 28.11@89abcdef0123456789abcdef0123456789abcdef
 ```
 
-若返修时无法打开原 Coder 会话（`startup_resume_session`，旧记录为 `session`），请使用以下独立命令。必须有原进程树退出记录，失败的运行没有会话和提示，且没有结果未明的写入。Batonic 会核对原 Coder 最近一次有效会话的 ID、代理、选项、工作树、分支、基线和头提交，并重新检查授权、原生评审和 CI。GitHub 使用当前提交的正式评审，GitLab 使用 MR 的评审记录和讨论。新运行记为 `retry_repair`，只在预留提示时计入返修轮次。禁止切换写入者。
+若返修时无法打开原 Coder 会话（`startup_resume_session`，旧记录为 `session`），请使用以下独立命令。必须有原进程树退出记录，失败的运行没有会话和提示，且没有结果未明的写入。Batonic 会核对原 Coder 最近一次有效会话的 ID、代理、选项、工作树、分支、基线和头提交，并重新检查授权、原生评审和 CI。只有当前 CI 策略允许返修时，Batonic 才会预留重试运行。例如，从 `auto` 切换到 `required` 后，缺少检查时不能重试。GitHub 使用当前提交的正式评审，GitLab 使用 MR 的评审记录和讨论。新运行记为 `retry_repair`，只在预留提示时计入返修轮次。禁止切换写入者。
 
 ```sh
 batonic project poll ./checkout --issue 42 --retry-repair 31.16@89abcdef0123456789abcdef0123456789abcdef
