@@ -2,18 +2,20 @@ package cli
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/rivo/uniseg"
 	"github.com/xiefenga/batonic/internal/store"
 )
 
 type update struct {
 	data           store.Dashboard
 	online, failed bool
-	enabled        int
+	active         []string
 	at             time.Time
 }
 
@@ -25,6 +27,12 @@ type cursor struct {
 
 type dashboard struct {
 	update
+	theme
+	now                                time.Time
+	tick                               int
+	offsets                            map[int64]int
+	animated                           []int
+	moving, ticking, resuming          bool
 	issue                              int64
 	all, frozen, detail, help, editing bool
 	tab, offset                        int
@@ -35,6 +43,9 @@ type dashboard struct {
 type dashboardRow struct {
 	id            int64
 	line, details string
+	task          *store.TaskStatus
+	state         phase
+	screenLine    int
 }
 
 func (d *dashboard) apply(u update) {
@@ -46,6 +57,28 @@ func (d *dashboard) apply(u update) {
 		u.at = d.at
 	}
 	d.update = u
+	d.resuming = false
+	d.now = u.at
+	next := make(map[int64]int)
+	// Anchor the sequence to a surviving task, even when new rows precede it.
+	offset, preceding := 0, 0
+	for _, t := range u.data.Tasks {
+		if !d.live(t) {
+			continue
+		}
+		if old, ok := d.offsets[t.ID]; ok {
+			offset = (old + preceding*6) % 10
+			break
+		}
+		preceding++
+	}
+	for _, t := range u.data.Tasks {
+		if d.live(t) {
+			next[t.ID] = offset
+			offset = (offset + 4) % 10
+		}
+	}
+	d.offsets = next
 }
 
 func (d *dashboard) key(k rune) bool {
@@ -100,6 +133,7 @@ func (d *dashboard) key(k rune) bool {
 		d.all = !d.all
 	case ' ':
 		d.frozen = !d.frozen
+		d.resuming = !d.frozen
 	case '\r', '\n':
 		if len(d.rows) > 0 && !d.help {
 			d.detail = true
@@ -120,221 +154,254 @@ func (d *dashboard) key(k rune) bool {
 	return false
 }
 
-func elapsed(start, end int64, now time.Time) string {
-	if end == 0 {
-		end = now.Unix()
-	}
-	if start <= 0 || end < start {
-		return "-"
-	}
-	return (time.Duration(end-start) * time.Second).String()
-}
-
-func (d *dashboard) table(width int) (string, string) {
-	d.rows = d.rows[:0]
-	v := &d.views[d.tab]
-	filter := strings.ToLower(v.filter)
-	add := func(id int64, line, details, search string) bool {
-		if filter != "" && !strings.Contains(strings.ToLower(line+" "+search), filter) {
-			return false
-		}
-		d.rows = append(d.rows, dashboardRow{id, line, details})
-		return true
-	}
-	switch d.tab {
-	case 1:
-		for _, p := range d.data.Projects {
-			state := "disabled"
-			if p.Enabled {
-				state = "enabled"
-			}
-			line := fmt.Sprintf("%-9s %4d  %s/%s", state, p.ID, statusValue(p.Host), statusValue(p.Repository))
-			add(p.ID, line, "Polling preference  "+line, "")
-		}
-		return "Polling     ID  Project", fmt.Sprintf("%d projects", len(d.rows))
-	case 2:
-		for _, r := range d.data.Runs {
-			line := fmt.Sprintf("%5d %-10s #%d %s %s/%s %s", r.ID, statusValue(r.Status), r.Issue, statusValue(r.Repository), statusValue(r.Role), statusValue(r.Agent), elapsed(r.StartedAt, r.EndedAt, d.at))
-			add(r.ID, line, fmt.Sprintf("Run %s\nHost %s\nStarted %s", line, statusValue(r.Host), time.Unix(r.StartedAt, 0).UTC().Format(time.RFC3339)), r.Host)
-		}
-		return "  Run Status     Issue Project Role/Agent Elapsed", fmt.Sprintf("%d runs (latest 100)", len(d.rows))
-	}
-	running, blocked := 0, 0
-	projectWidth := max(8, min(30, width-68))
-	for _, t := range d.data.Tasks {
-		if !d.all && (t.Cancelled || t.Phase == "Done") {
-			continue
-		}
-		marker := " "
-		if t.Status == "running" {
-			marker = "*"
-		}
-		if t.Phase == "Blocked" {
-			marker = "!"
-		}
-		phase := statusValue(t.Phase)
-		if t.Cancelled {
-			phase = "Cancelled"
-		} else if t.Paused {
-			phase = "Paused"
-		}
-		change := "-"
-		if t.PullRequest > 0 {
-			prefix := "PR#"
-			if t.GitLab {
-				prefix = "MR!"
-			}
-			change = fmt.Sprint(prefix, t.PullRequest)
-		}
-		role := "-"
-		if t.RunID != 0 {
-			role = statusValue(t.Role) + "/" + statusValue(t.Agent)
-		}
-		line := fmt.Sprintf("%s%-11s #%-5d %-*s %-16s %-7s %-8s %3d %s", marker, phase, t.Issue, projectWidth, clip(statusValue(t.Repository), projectWidth), role, change, statusValue(t.CIState), t.RepairRounds, elapsed(t.StartedAt, t.EndedAt, d.at))
-		if width < 76 {
-			line = fmt.Sprintf("%s#%d %s %s %s %s %s %d %s", marker, t.Issue, phase, statusValue(t.Repository), role, change, statusValue(t.CIState), t.RepairRounds, elapsed(t.StartedAt, t.EndedAt, d.at))
-		}
-		var detail strings.Builder
-		writeTask(&detail, t, true)
-		details := strings.TrimSpace(detail.String())
-		if add(t.ID, line, details, strings.Join([]string{t.Host, t.Repository, t.Status, t.Reason}, " ")) {
-			if t.Status == "running" {
-				running++
-			}
-			if t.Phase == "Blocked" {
-				blocked++
-			}
-		}
-	}
-	header := fmt.Sprintf(" %-11s %-6s %-*s %-16s %-7s %-8s %3s %s", "Phase", "Issue", projectWidth, "Project", "Role/Agent", "PR/MR", "CI", "Fix", "Elapsed")
-	if width < 76 {
-		header = " Issue Phase Project Role/Agent PR/MR CI Fix Elapsed"
-	}
-	return header, fmt.Sprintf("%d tasks  * %d running  ! %d blocked", len(d.rows), running, blocked)
-}
-
 const dashboardHelp = `1 Tasks   2 Projects   3 Runs
 Up/down or k/j   Move or scroll
 Enter   Details     Esc   Back / clear filter
 /   Filter this view, Enter to apply
 a   Include or hide finished tasks
-Space   Freeze or resume refresh
+Space   Freeze or resume display
 ?   Toggle help     q   Quit
-* Running and ! blocked are recorded states.
-Elapsed uses the latest run's start and end, or snapshot time.
-Polling shows saved preferences. Only the daemon is verified.`
+● Active daemon prompt   ? Unverified record   ! Blocked
+Run time uses the latest run's start and end or snapshot time.
+Only confirmed prompts advance between reads.
+Polling shows saved preferences. Events use UTC.
+Set BATONIC_REDUCED_MOTION=1 for static markers.`
 
-// Reserve two cells for potentially wide characters.
-func clip(s string, width int) string {
-	for i, r := range s {
-		width--
-		if r >= utf8.RuneSelf {
-			width--
-		}
-		if width < 0 {
-			return s[:i]
-		}
-	}
-	return s
-}
-
-func (d *dashboard) frame(width, height int) string {
-	width = max(1, width-1)
-	header, count := d.table(width - 2)
+func (d *dashboard) selectRow() {
 	v := &d.views[d.tab]
 	v.index = min(v.index, max(0, len(d.rows)-1))
-	found := false
 	for i, r := range d.rows {
 		if r.id == v.id {
 			v.index = i
-			found = true
-			break
+			return
 		}
 	}
-	if !found {
-		d.detail = false
-		v.id = 0
-	}
+	d.detail = false
+	v.id = 0
 	if len(d.rows) > 0 {
 		v.id = d.rows[v.index].id
 	}
-	state := "OFFLINE"
-	if d.online {
-		state = fmt.Sprintf("ONLINE (%d enabled)", d.enabled)
+}
+
+func (d *dashboard) banner(w int) string {
+	state := d.paint(amber, d.ui("○ Offline")) + "  Local snapshot"
+	switch {
+	case d.frozen:
+		state = d.paint(amber, d.ui("Ⅱ Frozen")) + "  View paused"
+	case d.failed:
+		state = d.paint(amber, "! Stale") + "  Retrying"
+	case d.resuming || d.at.IsZero():
+		state = d.ui("○ Connecting…")
+	case d.online:
+		state = d.paint(mint, d.ui("● Live")) + d.ui("  Daemon · 2s")
 	}
-	if d.at.IsZero() && !d.failed {
-		state = "Connecting..."
+	scope := "All projects"
+	if len(d.data.Projects) == 1 {
+		p := d.data.Projects[0]
+		scope = project(p.Host, p.Repository)
 	}
-	if d.failed {
-		state = "STALE | " + state
-	}
-	if d.frozen {
-		state = "FROZEN | " + state
-	}
-	tabs := []string{"1 Tasks", "2 Projects", "3 Runs"}
-	tabs[d.tab] = "[" + tabs[d.tab] + "]"
-	if d.issue > 0 {
-		count += fmt.Sprintf("  issue #%d", d.issue)
+	if d.issue > 0 && d.tab != 1 {
+		scope = fmt.Sprintf(d.ui("#%d · %s"), d.issue, scope)
 	}
 	if d.all && d.tab == 0 {
-		count += "  all"
+		scope = d.ui("All tasks · ") + scope
 	}
-	header = "  " + header
-	lines := []string{state + "  Daemon | Recorded runs do not verify agent liveness", strings.Join(tabs, "  "), count, header}
-	footer := "Enter details  / filter  a finished  Space freeze  ? help  q quit"
-	if v.filter != "" || d.editing {
-		footer = "Filter /" + v.filter + "  (Esc clears)"
-	}
-	n := max(1, height-len(lines)-1)
-	switch {
-	case d.detail || d.help:
-		content := dashboardHelp
-		lines[3] = "Help"
-		if !d.help {
-			content = d.rows[v.index].details
-			lines[3] = "Details"
+	return align(d.paint(mint, d.ui("❯❯ "))+d.bold("batonic")+d.paint(muted, "  /  "+scope), state, w)
+}
+
+func (d *dashboard) footer(w int) string {
+	keys := []string{"↑ Prev", "↓ Next", "↵ Details", "/ Filter"}
+	if d.tab == 0 {
+		if d.all {
+			keys = append(keys, "a Open")
+		} else {
+			keys = append(keys, "a All")
 		}
-		var body []string
-		for _, s := range strings.Split(content, "\n") {
-			for len(s) > 0 {
-				part := clip(s, max(width, 2))
-				body = append(body, part)
-				s = s[len(part):]
+	}
+	if d.frozen {
+		keys = append(keys, "Space Resume")
+	} else {
+		keys = append(keys, "Space Freeze")
+	}
+	keys = append(keys, "? Help")
+	if d.help || d.detail {
+		keys = []string{"j/k Scroll", "Esc Back"}
+	}
+	if d.editing {
+		return d.paint(mint, "Filter /") + d.views[d.tab].filter + "  (Esc clears)"
+	}
+	for i, key := range keys {
+		k, label, _ := strings.Cut(key, " ")
+		keys[i] = d.paint(mint, d.ui(k)) + d.paint(muted, " "+label)
+	}
+	return align(strings.Join(keys, "  "), d.paint(mint, "q")+d.paint(muted, " Quit"), w)
+}
+
+func (d *dashboard) details(width, n int) []string {
+	content := d.ui(dashboardHelp)
+	if !d.help {
+		r := d.rows[d.views[d.tab].index]
+		content = r.details
+		if r.task != nil {
+			t := *r.task
+			t.CIState = d.ui(ci(t))
+			if t.Status == "running" && !d.live(t) {
+				t.Status = "running (unverified)"
+			}
+			var b strings.Builder
+			writeTask(&b, t, true)
+			content = strings.TrimSpace(b.String()) + "\n  Review: " + d.ui(review(t)) + "\n  Head: " + statusValue(t.HeadSHA)
+		}
+	}
+	var body []string
+	for _, s := range strings.Split(content, "\n") {
+		for len(s) > 0 {
+			part, _ := fit(s, width)
+			if part == "" {
+				// Even a single grapheme can exceed a narrow terminal.
+				_, s, _, _ = uniseg.FirstGraphemeClusterInString(s, -1)
+				body = append(body, "?")
+				continue
+			}
+			body = append(body, part)
+			s = s[len(part):]
+		}
+	}
+	d.offset = min(d.offset, max(0, len(body)-n))
+	return body[d.offset:min(len(body), d.offset+n)]
+}
+
+func (d *dashboard) lines(width, height int) []string {
+	w, h := max(1, width), max(1, height)
+	d.moving, d.ticking = false, false
+	d.animated = d.animated[:0]
+	count := d.table()
+	d.selectRow()
+	v := &d.views[d.tab]
+	tabs := []string{"1 Tasks", "2 Projects", "3 Runs"}
+	tabs[d.tab] = d.paint(mint, d.ui("▸")+d.bold(tabs[d.tab]))
+	nav := strings.Join(tabs, "  ")
+	if v.filter != "" {
+		count = "/" + v.filter + "  " + count
+	}
+	if w < 78 {
+		count = ""
+		if v.filter != "" && w > 36 {
+			count, _ = fit("/"+v.filter, w-34)
+		}
+	}
+	if w >= 78 {
+		if _, size := fit(count, 1<<20); size > w-34 {
+			count = strings.ReplaceAll(count, "  ", " ")
+			if _, size = fit(count, 1<<20); size > w-34 {
+				count, _ = fit(count, w-35)
+				count += d.ui("…")
 			}
 		}
-		d.offset = min(d.offset, max(0, len(body)-n))
-		lines = append(lines, body[d.offset:min(len(body), d.offset+n)]...)
-		footer = "j/k scroll  Esc back  q quit"
+	}
+	ruleLine := d.paint(rule, strings.Repeat(d.ui("─"), w))
+	var lines []string
+	add := func(bg int, s string) { lines = append(lines, d.line(bg, s, w)) }
+	if h >= 4 {
+		add(bar, d.banner(w))
+	}
+	if h >= 5 {
+		add(canvas, align(nav, count, w))
+	}
+	if h >= 6 {
+		add(canvas, ruleLine)
+	}
+	if h >= 7 {
+		header := []string{"", "Polling       ID  Project", "  Run Status       Issue Project Role/Agent Elapsed"}[d.tab]
+		if d.tab == 0 {
+			header = d.taskLine(dashboardRow{}, w-2, false)
+		}
+		if d.detail {
+			header = "Details"
+		}
+		if d.help {
+			header = "Help"
+		}
+		add(canvas, d.paint(muted, "  "+header))
+	}
+	n := max(1, h-len(lines)-1)
+	switch {
+	case d.detail || d.help:
+		for _, s := range d.details(w, n) {
+			add(canvas, s)
+		}
 	case len(d.rows) == 0:
 		message := "No matches"
 		if d.failed {
 			message = "Cannot read local database. Retrying..."
 		}
-		lines = append(lines, message)
+		add(canvas, message)
 	default:
+		var summary []string
+		if d.tab == 0 && n >= 6 {
+			summary = d.summary(d.rows[v.index], w, n >= 13)
+			summary = summary[:min(len(summary), n-2)]
+			n -= len(summary) + 1
+		}
+		twoLines := d.tab == 0 && w < 50 && n >= 2
+		if twoLines {
+			n /= 2
+		}
 		v.top = max(0, min(v.top, v.index, len(d.rows)-n))
 		v.top = max(v.top, v.index-n+1)
 		for i := v.top; i < min(len(d.rows), v.top+n); i++ {
-			prefix := "  "
-			if i == v.index {
-				prefix = "> "
+			r := &d.rows[i]
+			if r.state.group == "running" && !d.frozen {
+				r.screenLine = len(lines)
+				d.animated = append(d.animated, i)
 			}
-			lines = append(lines, prefix+d.rows[i].line)
+			line, bg := d.rowLine(*r, w, i == v.index)
+			add(bg, line)
+			if twoLines {
+				t := r.task
+				add(bg, fmt.Sprintf("  P%d %s", t.ProjectID, project(t.Host, t.Repository)))
+			}
+		}
+		if len(summary) > 0 {
+			for len(lines) < h-len(summary)-2 {
+				add(canvas, "")
+			}
+			add(canvas, ruleLine)
+			for _, s := range summary {
+				add(canvas, s)
+			}
 		}
 	}
-	if height < 6 {
-		lines = []string{state, "Resize terminal | q quit"}
+	for len(lines) < h-1 {
+		add(canvas, "")
 	}
-	lines = append(lines, footer)
-	var out strings.Builder
-	out.WriteString("\x1b[H")
-	for i, line := range lines[:min(len(lines), max(1, height))] {
-		if i > 0 {
-			out.WriteString("\r\n")
-		}
-		out.WriteString(clip(line, width))
-		out.WriteString("\x1b[K")
+	if len(lines) < h {
+		add(bar, d.footer(w))
 	}
-	out.WriteString("\x1b[J")
-	return out.String()
+	return lines
+}
+
+func (d *dashboard) rowLine(r dashboardRow, w int, selected bool) (string, int) {
+	prefix, bg := "  ", canvas
+	if selected {
+		prefix, bg = d.paint(mint, d.ui("▸ ")), selection
+	}
+	line := r.line
+	if r.task != nil {
+		line = d.taskLine(r, w-2, selected)
+	}
+	return prefix + line, bg
+}
+
+// Clock ticks only touch visible active rows. Filtering and layout run on
+// input, resize or data changes.
+func (d *dashboard) animate(previous []string, w int) []string {
+	lines := slices.Clone(previous)
+	for _, i := range d.animated {
+		r := d.rows[i]
+		r.state = d.phase(*r.task)
+		line, bg := d.rowLine(r, w, i == d.views[0].index)
+		lines[r.screenLine] = d.line(bg, line, w)
+	}
+	return lines
 }

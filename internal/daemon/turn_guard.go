@@ -32,6 +32,14 @@ func (g *turnGuard) Prompt(ctx context.Context, text string) (agent.Turn, error)
 	if t.RunID != g.run.RunID || t.Phase != g.run.Phase || t.HeadSHA != g.run.HeadSHA || t.Turns == 0 || t.Revoked || g.revoked.Load() || t.Paused || t.Cancelled {
 		return agent.Turn{}, store.ErrStale
 	}
+	// Publish only admitted prompts. Cancellation can leave Prompt waiting
+	// for process cleanup, so check the context again on every status read.
+	if prompts := g.d.prompts; prompts != nil {
+		if id := t.ActivityID(); id != "" {
+			prompts.Store(id, func() bool { return ctx.Err() == nil && !g.revoked.Load() && g.turn.Load() == &t })
+			defer prompts.Delete(id)
+		}
+	}
 	g.turn.Store(&t)
 	defer g.turn.Store(nil)
 	turn, err := g.coder.Prompt(ctx, text)

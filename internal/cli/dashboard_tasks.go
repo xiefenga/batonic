@@ -1,0 +1,300 @@
+package cli
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/xiefenga/batonic/internal/store"
+)
+
+type phase struct {
+	glyph, label, group, next string
+	color                     int
+}
+
+func (d *dashboard) live(t store.TaskStatus) bool {
+	if !d.online || d.failed || d.resuming || t.Paused || t.Cancelled || t.Status != "running" || t.EndedAt != 0 || t.Activity == "" || !slices.Contains(d.active, t.Activity) {
+		return false
+	}
+	return t.Role == "Coder" && (t.Phase == "Coding" || t.Phase == "Repairing") || t.Role == "Reviewer" && t.Phase == "RunningReview"
+}
+
+func (d *dashboard) phase(t store.TaskStatus) phase {
+	switch {
+	case t.Cancelled:
+		return phase{"×", "Cancelled", "cancelled", "Cancelled", muted}
+	case t.Paused:
+		next := "Waiting for resume"
+		if t.Reason != "" {
+			next = statusValue(t.Reason)
+		}
+		return phase{"Ⅱ", "Paused", "paused", next, amber}
+	case t.Phase == "Blocked":
+		return phase{"!", "Blocked", "blocked", statusValue(t.Reason), rose}
+	case t.Phase == "Done":
+		return phase{"✓", "Done", "done", "Finished", muted}
+	case t.Phase == "AwaitingMerge":
+		return phase{"✓", "Ready", "ready", "Ready for human merge", mint}
+	case d.live(t):
+		p := phase{"●", t.Phase, "running", "Waiting for the Coder", cyan}
+		if t.Role == "Reviewer" {
+			p.label, p.color, p.next = "Reviewing", lavender, "Waiting for the Reviewer verdict"
+		}
+		if !d.frozen && !d.reduced && !d.ascii {
+			p.glyph = string([]rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")[(d.tick+d.offsets[t.ID])%10])
+		}
+		return p
+	case t.Status == "running" || t.Phase == "RunningReview" || t.Phase == "Coding" || t.Phase == "Repairing":
+		return phase{"?", "Unverified", "unverified", "Recorded " + statusValue(t.Phase) + d.ui(" · liveness unknown"), muted}
+	case t.Phase == "Reviewing":
+		if ci(t) == "Pending" {
+			return phase{"◷", "Waiting CI", "waiting", "Waiting for checks", amber}
+		}
+		return phase{"◷", "Wait review", "waiting", "Waiting for review evidence", amber}
+	default:
+		return phase{"◷", "Pending", "waiting", "Waiting for dispatch", amber}
+	}
+}
+
+func ci(t store.TaskStatus) string {
+	if t.HeadSHA != "" && t.Reason != "head_changed" {
+		switch t.CIState {
+		case "passed":
+			return "Pass"
+		case "failed":
+			return "Fail"
+		case "pending":
+			return "Pending"
+		case "infrastructure":
+			return "Error"
+		case "empty":
+			return "Empty"
+		case "absent":
+			return "Absent"
+		}
+	}
+	return "—"
+}
+
+func review(t store.TaskStatus) string {
+	// review_sha records a turn reservation, not a verdict.
+	if t.HeadSHA != "" && t.Phase == "AwaitingMerge" {
+		return "Approved"
+	}
+	return "—"
+}
+
+func change(t store.TaskStatus) string {
+	if t.PullRequest <= 0 {
+		return "—"
+	}
+	if t.GitLab {
+		return fmt.Sprintf("!%d", t.PullRequest)
+	}
+	return fmt.Sprintf("#%d", t.PullRequest)
+}
+
+func elapsed(start, end int64, now time.Time) string {
+	if end == 0 {
+		end = now.Unix()
+	}
+	if start <= 0 || end < start {
+		return "—"
+	}
+	s := end - start
+	clock := fmt.Sprintf("%02d:%02d", s/60%60, s%60)
+	if s >= 3600 {
+		return fmt.Sprintf("%02d:%s", s/3600, clock)
+	}
+	return clock
+}
+
+func project(host, repo string) string {
+	if host == "" {
+		return statusValue(repo)
+	}
+	return statusValue(host) + "/" + statusValue(repo)
+}
+
+func (d *dashboard) table() string {
+	d.rows = d.rows[:0]
+	filter := strings.ToLower(d.views[d.tab].filter)
+	add := func(r dashboardRow, search string) bool {
+		if filter != "" && !strings.Contains(strings.ToLower(search), filter) {
+			return false
+		}
+		d.rows = append(d.rows, r)
+		return true
+	}
+	switch d.tab {
+	case 1:
+		for _, p := range d.data.Projects {
+			state := d.ui("○ disabled")
+			if p.Enabled {
+				state = d.ui("● enabled")
+			}
+			line := fmt.Sprintf("%-11s %4d  %s", state, p.ID, project(p.Host, p.Repository))
+			add(dashboardRow{id: p.ID, line: line, details: "Polling preference  " + line}, line)
+		}
+		return fmt.Sprintf("%d projects", len(d.rows))
+	case 2:
+		for _, r := range d.data.Runs {
+			state := statusValue(r.Status)
+			now := d.at
+			if state == "running" {
+				state = "? Unverified"
+				for _, t := range d.data.Tasks {
+					if t.RunID == r.ID && d.live(t) {
+						state = d.ui("● Active")
+						now = d.now
+						d.ticking = true
+						break
+					}
+				}
+			}
+			line := fmt.Sprintf("%5d %-12s #%d %s %s/%s %s", r.ID, state, r.Issue, project(r.Host, r.Repository), statusValue(r.Role), statusValue(r.Agent), d.ui(elapsed(r.StartedAt, r.EndedAt, now)))
+			add(dashboardRow{id: r.ID, line: line, details: fmt.Sprintf("Run %s\nStarted %s", line, time.Unix(r.StartedAt, 0).UTC().Format(time.RFC3339))}, line+" "+r.Status)
+		}
+		return fmt.Sprintf("%d runs (latest 100)", len(d.rows))
+	}
+	counts := map[string]int{}
+	for i := range d.data.Tasks {
+		t := &d.data.Tasks[i]
+		if !d.all && (t.Cancelled || t.Phase == "Done") {
+			continue
+		}
+		p := d.phase(*t)
+		search := fmt.Sprintf("#%d %s %s %s %s %s %s %s %s %s %s", t.Issue, project(t.Host, t.Repository), t.Phase, p.label, t.Status, t.Reason, t.Agent, t.Role, change(*t), review(*t), ci(*t))
+		if add(dashboardRow{id: t.ID, task: t, state: p}, search) {
+			counts[p.group]++
+		}
+	}
+	var totals []string
+	colors := [...]int{cyan, rose, amber, mint, muted, amber, muted, muted}
+	for i, g := range []string{"running", "blocked", "waiting", "ready", "unverified", "paused", "cancelled", "done"} {
+		if counts[g] == 0 && len(totals) >= 4 {
+			continue
+		}
+		totals = append(totals, d.paint(colors[i], fmt.Sprintf("%d %s", counts[g], g)))
+	}
+	return strings.Join(totals, "  ")
+}
+
+func (d *dashboard) taskLine(r dashboardRow, w int, selected bool) string {
+	id, title, label, pr, verdict, checks, age := "ID", "ISSUE", "PHASE", "PR/MR", "REVIEW", "CI", "RUN TIME"
+	if r.task != nil {
+		t := *r.task
+		id = fmt.Sprintf("#%d", t.Issue)
+		title = project(t.Host, t.Repository)
+		if len(d.data.Projects) > 1 {
+			title = fmt.Sprintf("P%d %s", t.ProjectID, title)
+		}
+
+		label = d.paint(r.state.color, d.ui(r.state.glyph)+" "+r.state.label)
+		pr, verdict, checks = d.ui(change(t)), d.ui(review(t)), d.ui(ci(t))
+		switch checks {
+		case "Pass":
+			checks = d.paint(mint, checks)
+		case "Fail", "Error":
+			checks = d.paint(rose, checks)
+		case "Pending":
+			checks = d.paint(amber, checks)
+		}
+		if verdict == "Approved" {
+			verdict = d.paint(mint, verdict)
+		}
+		now := d.at
+		if r.state.group == "running" {
+			now = d.now
+			d.ticking = true
+			d.moving = !d.frozen && !d.reduced && !d.ascii
+		}
+		age = d.ui(elapsed(t.StartedAt, t.EndedAt, now))
+	}
+	tail := pad(label, 16)
+	if w >= 88 {
+		tail += pad(pr, 9)
+	}
+	if w >= 106 {
+		tail += pad(verdict, 11)
+	}
+	if w >= 88 {
+		tail += pad(checks, 9)
+	}
+	tail += align("", age, 10)
+	_, size := fit(tail, 100)
+	title = pad(title, max(0, w-size-9))
+	if selected {
+		title = d.bold(title)
+	}
+	if w < 48 {
+		if r.task == nil {
+			return d.ui("ID / PROJECT   PHASE · RUN TIME")
+		}
+		return align(pad(id, 8)+label, age, w)
+	}
+	return pad(id, 8) + title + " " + tail
+}
+
+func (d *dashboard) events(t store.TaskStatus) []string {
+	var rows []string
+	event := func(at int64, role, action string) {
+		if at > 0 {
+			rows = append(rows, time.Unix(at, 0).UTC().Format("15:04:05")+d.ui("  │ ")+statusValue(role)+" "+action)
+		}
+	}
+	for _, r := range d.data.Runs {
+		if r.TaskID == t.ID && r.ID < t.RunID {
+			event(r.EndedAt, r.Role, "ended")
+			event(r.StartedAt, r.Role, "started")
+			break
+		}
+	}
+	slices.Reverse(rows)
+	event(t.StartedAt, t.Role, "started")
+	event(t.EndedAt, t.Role, "ended")
+	if n := len(rows); n > 0 {
+		rows[n-1] = strings.Replace(rows[n-1], d.ui("│"), d.ui("└"), 1)
+		rows = rows[max(0, n-3):]
+	}
+	return append([]string{d.ui("RECENT EVENTS · UTC")}, rows...)
+}
+
+func (d *dashboard) summary(r dashboardRow, w int, stack bool) []string {
+	t := *r.task
+	meta := "No runs recorded"
+	if t.RunID != 0 {
+		sha := t.HeadSHA
+		if sha == "" {
+			sha = t.Revision
+		}
+		if sha == "" {
+			sha = d.ui("—")
+		}
+		meta = fmt.Sprintf(d.ui("Run %d · %s / %s · %.7s"), t.RunID, statusValue(t.Role), statusValue(t.Agent), statusValue(sha))
+	}
+	left := []string{d.paint(muted, "SELECTED TASK"), d.bold(fmt.Sprintf("#%d %s", t.Issue, project(t.Host, t.Repository))), d.paint(muted, meta), d.paint(r.state.color, d.ui("→ ")+r.state.next)}
+	right := d.events(t)
+	if w >= 90 && w < 108 {
+		left[0] += d.paint(muted, d.ui(" · Review ")+d.ui(review(t)))
+	}
+	if w < 90 {
+		left = append(left, fmt.Sprintf("PR/MR %s   Review %s   CI %s", d.ui(change(t)), d.ui(review(t)), d.ui(ci(t))))
+		if stack {
+			left = append(left, right...)
+			for len(left) < 9 {
+				left = append(left, "")
+			}
+		}
+		return left
+	}
+	for i := range left {
+		left[i] = pad(left[i], w*54/100) + d.paint(rule, d.ui(" │ "))
+		if i < len(right) {
+			left[i] += d.paint(muted, right[i])
+		}
+	}
+	return left
+}

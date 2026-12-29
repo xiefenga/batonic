@@ -20,7 +20,7 @@ func Control(ctx context.Context, db *store.Store, home string, c ipc.Control, p
 			return gitLabDispatcher(ctx, db, t.GitLab, home, t.Settings)
 		}
 		if t.GitHub.ID == id && t.GitHub.Path == path {
-			return githubDispatcher(db, t.GitHub, home, t.Settings)
+			return githubDispatcher(db, t.GitHub, home, t.Settings, nil)
 		}
 		return dispatcher{}, store.ErrStale
 	})

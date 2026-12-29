@@ -96,6 +96,7 @@ M0-1 可独立推进。M0-3 和 M0-4 依赖 M0-2，M0-5 依赖 M0-4。
 - [x] [#105](https://github.com/xiefenga/batonic/issues/105) · 崩溃或唤醒后核对未完成的领取操作、进程退出记录、指定会话、工作树和远端结果。
 - [x] [#106](https://github.com/xiefenga/batonic/issues/106) · [#120](https://github.com/xiefenga/batonic/issues/120) · 授权失效或版本冲突时停止写入，核对结果不确定的写入，限制平台读取重试次数并与返修分开计数。
 - [x] [#107](https://github.com/xiefenga/batonic/issues/107) · [#119](https://github.com/xiefenga/batonic/issues/119) · 持久化任务暂停、恢复和取消，安全回收进程树并显式重试返修会话启动。
+- [x] [#125](https://github.com/xiefenga/batonic/issues/125) · [#122](https://github.com/xiefenga/batonic/issues/122) · 在只读任务概览中区分已记录的阶段和在线提示活动，显示任务控制与恢复诊断。
 - [ ] 支持执行历史、阻塞诊断、配置重载和脱敏日志保留。
 
 **验收** — 在领取、编码、推送、创建 PR/MR、审查、CI、返修和合并前后注入故障。恢复时保留现场，不重复执行，结果不明则阻塞。

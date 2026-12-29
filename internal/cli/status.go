@@ -36,10 +36,10 @@ func statusCommand() *cobra.Command {
 				return registrationFailure("Set BATONIC_HOME to an absolute directory.")
 			}
 			if term, ok := statusTerminal(cmd.InOrStdin(), cmd.OutOrStdout(), once); ok {
-				return runDashboard(cmd.Context(), term, dashboard{all: all || issue > 0, issue: issue}, func(ctx context.Context) update {
-					reply, ipcErr := controlEndpoint.Call(ctx, "status")
+				return runDashboard(cmd.Context(), term, dashboard{theme: terminalTheme(), all: all || issue > 0, issue: issue}, func(ctx context.Context) update {
 					data, err := store.ReadDashboard(ctx, home, issue)
-					return update{data: data, online: ipcErr == nil, enabled: reply.Enabled, failed: err != nil, at: time.Now()}
+					reply, ipcErr := controlEndpoint.Call(ctx, "status")
+					return update{data: data, online: ipcErr == nil, active: reply.Active, failed: err != nil, at: time.Now()}
 				})
 			}
 			tasks, err := store.ReadStatus(cmd.Context(), home, all, issue)
@@ -56,7 +56,8 @@ func statusCommand() *cobra.Command {
 Watch local progress every 2s on interactive terminals. Use 1/2/3 for
 Tasks/Projects/Runs, ? for help and q to quit. Redirect either stream
 or use --once for a single text snapshot.
-This local snapshot does not verify whether processes are alive.
+Space freezes the display. Only confirmed daemon prompts animate.
+Single snapshots do not verify whether processes are alive.
 
 {{.LocalFlags.FlagUsages}}`)
 	cmd.SetFlagErrorFunc(func(*cobra.Command, error) error {

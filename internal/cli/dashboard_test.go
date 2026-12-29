@@ -5,12 +5,15 @@ import (
 	"context"
 	"errors"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode"
 
+	"github.com/rivo/uniseg"
 	"github.com/xiefenga/batonic/internal/store"
 )
 
@@ -52,9 +55,9 @@ func TestDashboardRefresh(t *testing.T) {
 			t.Fatalf("%q missing %q in %q", keys, want, frame)
 		}
 	}
-	check("", "3 tasks  * 1 running  ! 1 blocked")
-	check("", "1m0s")
-	check("jj", "> !Blocked")
+	check("", "0 running  1 blocked")
+	check("", "01:00")
+	check("jj", "! Blocked")
 	if d.views[0].top != 1 {
 		t.Fatal("scroll")
 	}
@@ -63,16 +66,16 @@ func TestDashboardRefresh(t *testing.T) {
 	if d.views[0].top != 1 {
 		t.Fatal("lost scroll")
 	}
-	check(" ", "FROZEN")
+	check(" ", "Frozen")
 	d.apply(update{})
-	check(" ", "ONLINE")
+	check(" ", "Connecting")
 	d.apply(update{failed: true})
-	check("", "STALE | OFFLINE")
+	check("", "Stale")
 	check("", "three")
 	u.data.Tasks = u.data.Tasks[1:]
 	d.apply(u)
-	check("", "ONLINE")
-	check("", "> !Blocked")
+	check("", "Live")
+	check("", "! Blocked")
 	check("\r", "permission")
 	if got := d.frame(80, 22); !strings.Contains(got, "abc") || strings.Contains(got, "\x1b]") {
 		t.Fatal(got)
@@ -106,9 +109,12 @@ type testScreen struct {
 func (s *testScreen) enter() (func() error, error) {
 	return func() error { s.restored = true; return nil }, nil
 }
+
 func (s *testScreen) size() (int, int, error) { return 80, 24, nil }
-func (s *testScreen) write(v string) error    { _, err := s.WriteString(v); return err }
-func (s *testScreen) read() (rune, error) {
+
+func (s *testScreen) write(v string) error { _, err := s.WriteString(v); return err }
+
+func (s *testScreen) read(int) (rune, error) {
 	if s.fail {
 		return 0, errors.New("read")
 	}
@@ -140,7 +146,7 @@ type timedScreen struct {
 	ticks int
 }
 
-func (s *timedScreen) read() (rune, error) {
+func (s *timedScreen) read(int) (rune, error) {
 	time.Sleep(500 * time.Millisecond)
 	s.ticks++
 	switch s.ticks {
@@ -163,7 +169,7 @@ func TestDashboardCadence(t *testing.T) {
 		})
 		// Freeze at 3s, skip the fourth second and reload on resume.
 		want := []time.Duration{0, 2 * time.Second, 5500 * time.Millisecond}
-		if err != nil || !slices.Equal(reads, want) || !strings.Contains(s.String(), "OFFLINE") || !strings.Contains(s.String(), "FROZEN") || !strings.Contains(s.String(), "ONLINE") {
+		if err != nil || !slices.Equal(reads, want) || !strings.Contains(s.String(), "Offline") || !strings.Contains(s.String(), "Frozen") || !strings.Contains(s.String(), "Live") {
 			t.Fatalf("reads %v, error %v, display %q", reads, err, s.String())
 		}
 	})
@@ -192,4 +198,287 @@ func TestControlGuidance(t *testing.T) {
 	check("Manual recovery", "task resume")
 	task.Paused, task.Cancelled = false, true
 	check("(cancelled)", "batonic task")
+}
+
+func (d *dashboard) frame(w, h int) string { return strings.Join(d.lines(w, h), "\n") }
+
+func overview() update {
+	return update{online: true, at: time.Unix(36000, 0), active: []string{"first", "second"}, data: store.Dashboard{
+		Projects: []store.ProjectStatus{{ID: 1, Host: "github.com", Repository: "org/工具e\u0301"}, {ID: 2, Host: "gitlab.com", Repository: "org/工具e\u0301"}},
+		Tasks: []store.TaskStatus{
+			{ID: 1, ProjectID: 1, Issue: 117, Host: "github.com", Repository: "org/工具e\u0301", Phase: "RunningReview", Role: "Reviewer", Agent: "Codex", Activity: "first", RunID: 116, StartedAt: 35874, Status: "running", PullRequest: 118, CIState: "passed", HeadSHA: "af2dfe62"},
+			{ID: 2, ProjectID: 2, Issue: 117, Host: "gitlab.com", Repository: "org/工具e\u0301", GitLab: true, Phase: "Coding", Role: "Coder", Activity: "second", RunID: 110, StartedAt: 35508, Status: "running"},
+			{ID: 3, ProjectID: 2, Issue: 106, Host: "gitlab.com", Repository: "org/工具e\u0301", GitLab: true, Phase: "Blocked", Reason: "permission", PullRequest: 112, StartedAt: 20, EndedAt: 3621, RunID: 90},
+			{ID: 4, ProjectID: 1, Issue: 107, Host: "github.com", Repository: "org/工具e\u0301", Phase: "Reviewing", HeadSHA: "abcd", CIState: "pending"},
+			{ID: 5, ProjectID: 1, Issue: 83, Host: "github.com", Repository: "org/工具e\u0301", Phase: "AwaitingMerge", HeadSHA: "abcd", CIState: "passed"},
+		}, Runs: []store.RunStatus{{TaskID: 1, ID: 113, Role: "Coder", StartedAt: 35550, EndedAt: 35870}},
+	}}
+}
+
+func TestOverviewFrames(t *testing.T) {
+	d := dashboard{}
+	d.apply(overview())
+	full := d.lines(120, 32)
+	for _, want := range []string{"All projects", "2 running  1 blocked  1 waiting  1 ready", "P1 github.com", "P2 gitlab.com", "⠋ Reviewing", "⠼ Coding", "!112", "01:00:01", "Approved", "Coder ended", "Reviewer started", "af2dfe6"} {
+		if !strings.Contains(strings.Join(full, "\n"), want) {
+			t.Fatal(want, full)
+		}
+	}
+	for _, width := range []int{120, 100, 80, 40, 19, 1} {
+		lines := d.lines(width, 24)
+		if len(lines) != 24 {
+			t.Fatal(width, len(lines))
+		}
+		for _, line := range lines {
+			if uniseg.StringWidth(line) != width {
+				t.Fatalf("%d: %q", width, line)
+			}
+		}
+		if strings.Contains(lines[3], "REVIEW") != (width == 120) || strings.Contains(lines[3], "PR/MR") != (width >= 100) {
+			t.Fatal(lines[3])
+		}
+		if width >= 80 && (!strings.Contains(lines[4], "02:06") || !strings.Contains(lines[23], "q Quit")) {
+			t.Fatal(lines)
+		}
+	}
+	if pad("工具e\u0301X", 5) != "工具e\u0301" {
+		t.Fatal("split grapheme")
+	}
+	for i, g := range []rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏") {
+		d.tick = i
+		if !strings.Contains(d.lines(120, 32)[4], string(g)+" Reviewing") {
+			t.Fatal(i)
+		}
+	}
+	if delta := redraw(full, d.lines(120, 32)); strings.Count(delta, "\x1b[") != 2 {
+		t.Fatal(delta)
+	}
+	d.key(' ')
+	frozen := d.frame(120, 32)
+	d.apply(update{})
+	if !strings.Contains(frozen, "Frozen") || strings.ContainsAny(frozen, "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏") || d.frame(120, 32) != frozen {
+		t.Fatal(frozen)
+	}
+	d.key(' ')
+	if !strings.Contains(d.frame(120, 32), "Unverified") {
+		t.Fatal("resumed without evidence")
+	}
+	for _, frame := range []string{strings.Join(full, "\n"), frozen} {
+		for _, line := range strings.Split(frame, "\n") {
+			if strings.TrimSpace(line) != "" {
+				t.Log(strings.TrimRight(line, " "))
+			}
+		}
+	}
+}
+
+func TestOverviewEvidence(t *testing.T) {
+	for _, mode := range []string{"offline", "stale", "saved", "paused", "cancelled", "blocked", "finished", "reduced", "ascii", "wrong role"} {
+		d := dashboard{all: true}
+		u := overview()
+		u.data.Tasks = u.data.Tasks[:1]
+		task := &u.data.Tasks[0]
+		switch mode {
+		case "offline":
+			u.online = false
+		case "stale":
+			d.apply(u)
+			u.failed = true
+		case "saved":
+			u.active = nil
+		case "paused":
+			task.Paused = true
+		case "cancelled":
+			task.Cancelled = true
+		case "blocked":
+			task.Phase = "Blocked"
+		case "finished":
+			task.EndedAt = 36000
+		case "reduced":
+			d.reduced = true
+		case "ascii":
+			d.ascii = true
+		case "wrong role":
+			task.Role = "Coder"
+		}
+		d.apply(u)
+		frame := d.frame(120, 32)
+		if d.moving || strings.Contains(frame, "⠋") {
+			t.Fatal(mode, frame)
+		}
+	}
+	if ci(store.TaskStatus{CIState: "passed"}) != "—" || ci(store.TaskStatus{HeadSHA: "old", Reason: "head_changed", CIState: "passed"}) != "—" {
+		t.Fatal("stale CI")
+	}
+}
+
+func TestOverviewColors(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	if terminalTheme().color {
+		t.Fatal("NO_COLOR")
+	}
+	d := dashboard{theme: theme{known: true, trueColor: true, color: true}}
+	d.apply(overview())
+	for _, fill := range []string{"25;52;54", "224;241;241"} {
+		line := d.lines(120, 32)[4]
+		if !strings.Contains(line, "\x1b[48;2;"+fill+"m") || !strings.HasSuffix(line, "\x1b[0m") {
+			t.Fatal(line)
+		}
+		d.light = true
+	}
+	d.known = false
+	if strings.Contains(d.frame(80, 24), "48;2") {
+		t.Fatal("unknown background")
+	}
+}
+
+type animationScreen struct {
+	testScreen
+	start           time.Time
+	frozen, resumed bool
+}
+
+func (s *animationScreen) size() (int, int, error) {
+	if time.Since(s.start) < time.Second {
+		return 120, 32, nil
+	}
+	return 80, 24, nil
+}
+
+func (s *animationScreen) read(ms int) (rune, error) {
+	time.Sleep(time.Duration(ms) * time.Millisecond)
+	elapsed := time.Since(s.start)
+	switch {
+	case elapsed >= 3500*time.Millisecond:
+		return 'q', nil
+	case elapsed >= 2500*time.Millisecond && !s.resumed:
+		s.resumed = true
+		return ' ', nil
+	case elapsed >= 2100*time.Millisecond && !s.frozen:
+		s.frozen = true
+		return ' ', nil
+	}
+	return 0, nil
+}
+
+func TestAnimationCadence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &animationScreen{start: time.Now()}
+		reads := 0
+		err := runDashboard(t.Context(), s, dashboard{}, func(context.Context) update {
+			reads++
+			u := overview()
+			if reads == 2 {
+				time.Sleep(800 * time.Millisecond)
+				u.data.Tasks[0].Repository = "discard-me"
+			}
+			u.at = time.Now()
+			u.data.Tasks[0].StartedAt = s.start.Unix() - 126
+			return u
+		})
+		output := s.String()
+		if err != nil || reads != 3 || strings.Contains(output, "discard-me") || !strings.Contains(output, "02:07") || !strings.Contains(output, "⠙ Reviewing") || !strings.Contains(output, "\x1b[24;1H↑ Prev") || !s.restored {
+			t.Fatalf("reads %d, error %v, display %q", reads, err, output)
+		}
+	})
+}
+
+func TestDashboardCellSafety(t *testing.T) {
+	u := overview()
+	payload := "工具e\u0301⸻\x1b[2J\x1b]8;;x\a\r\n\u009b\u202e"
+	u.data.Tasks[0].Repository = payload
+	u.data.Tasks[0].Workspace = payload
+	u.data.Tasks[0].ReviewerSession = payload
+	u.data.Projects[0].Host = payload
+	u.data.Runs[0].Agent = payload
+	sgr := regexp.MustCompile("\x1b\\[[0-9;]+m")
+	for _, color := range []bool{false, true} {
+		d := dashboard{theme: theme{color: color, known: true, trueColor: true}}
+		d.apply(u)
+		for _, key := range []rune{'1', '\r', '2', '\r', '3', '\r'} {
+			d.key(key)
+			for _, width := range []int{120, 100, 80, 49, 20, 2, 1} {
+				for _, line := range d.lines(width, 32) {
+					plain := line
+					if color {
+						if !strings.HasSuffix(line, "\x1b[0m") {
+							t.Fatalf("missing reset %q", line)
+						}
+						plain = sgr.ReplaceAllString(line, "")
+					}
+					if uniseg.StringWidth(plain) != width || strings.IndexFunc(plain, func(r rune) bool { return !unicode.IsPrint(r) }) >= 0 {
+						t.Fatalf("width %d, unsafe or misaligned line %q", width, line)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestRecoveryOverview(t *testing.T) {
+	for _, tc := range []struct {
+		reason, label, guidance string
+		paused                  bool
+	}{
+		{"authorization", "! Blocked", "reason authorization", false},
+		{"termination_unconfirmed", "Ⅱ Paused", "Manual recovery", true},
+		{"interrupted", "! Blocked", "--resume-session 116.7@", false},
+	} {
+		u := overview()
+		task := &u.data.Tasks[0]
+		task.Status, task.Phase, task.Reason, task.Paused = "blocked", "Blocked", tc.reason, tc.paused
+		task.ResumeSession, task.Version, task.Revision = tc.reason == "interrupted", 7, strings.Repeat("a", 40)
+		d := dashboard{}
+		d.apply(u)
+		frame := d.frame(120, 32)
+		if !strings.Contains(frame, tc.label) || !strings.Contains(frame, "→ "+tc.reason) {
+			t.Fatal(frame)
+		}
+		d.key('\r')
+		detail := d.frame(120, 32)
+		if !strings.Contains(detail, tc.guidance) || !strings.Contains(detail, "Control key 1.117.1.7") {
+			t.Fatal(detail)
+		}
+	}
+}
+
+func TestASCIIDashboardPreservesValues(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	for _, term := range []string{"linux", "dumb"} {
+		t.Setenv("TERM", term)
+		u := overview()
+		task := &u.data.Tasks[0]
+		task.Repository = "org/team·one"
+		task.Workspace = "/tmp/team·one/workspaces"
+		task.CoderSession = "run─42"
+		task.ReviewerSession = "review→✓"
+		d := dashboard{theme: terminalTheme()}
+		d.apply(u)
+		check := func(want ...string) {
+			t.Helper()
+			frame := d.frame(120, 32)
+			for _, s := range want {
+				if !strings.Contains(frame, s) {
+					t.Fatalf("%s missing %q in %s", term, s, frame)
+				}
+			}
+		}
+		check(">> batonic", "> #117", task.Repository, "* Reviewing", "k Prev", "| Coder started", "+ Reviewer started")
+		d.key('\r')
+		check(">> batonic", "* Live", ">1 Tasks", "--------", task.Workspace, task.CoderSession, task.ReviewerSession)
+	}
+}
+
+func TestRunningFilterUsesRecordedStatus(t *testing.T) {
+	u := overview()
+	u.data.Runs = []store.RunStatus{{ID: 116, Status: "running"}, {ID: 88, Status: "running"}, {ID: 87, Status: "verified"}}
+	d := dashboard{}
+	d.apply(u)
+	for _, k := range "3/running\r" {
+		d.key(k)
+	}
+	frame := d.frame(120, 32)
+	if len(d.rows) != 2 || !strings.Contains(frame, "● Active") || !strings.Contains(frame, "? Unverified") {
+		t.Fatal(frame)
+	}
 }

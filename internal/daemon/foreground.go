@@ -37,6 +37,8 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 		return err
 	}
 	s := newScheduler(cfg.Scheduler.Global)
+	var active sync.Map
+	server.Active = func() []string { return activePrompts(&active) }
 	done := make(chan error, 1)
 
 	log.Info("daemon.started")
@@ -54,10 +56,12 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 			if p.AllowHTTP {
 				log.Warn("daemon.gitlab_http", "project_id", uint64(id))
 			}
-			return gitLabDispatcher(ctx, db, p, home, settings)
+			d, err := gitLabDispatcher(ctx, db, p, home, settings)
+			d.prompts = &active
+			return d, err
 		}
 		if p := target.GitHub; p.ID == id && p.Path == path {
-			return githubDispatcher(db, p, home, settings)
+			return githubDispatcher(db, p, home, settings, &active)
 		}
 		return dispatcher{}, errors.New("registration changed")
 	}
@@ -68,6 +72,17 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 	s.runProjects(ctx, paths, cfg.Scheduler.Poll, log, load)
 	cancel()
 	return <-done
+}
+
+func activePrompts(prompts *sync.Map) []string {
+	var ids []string
+	prompts.Range(func(key, value any) bool {
+		if value.(func() bool)() {
+			ids = append(ids, key.(string))
+		}
+		return true
+	})
+	return ids
 }
 
 type projectLoader func(context.Context, int64, string) (dispatcher, error)
