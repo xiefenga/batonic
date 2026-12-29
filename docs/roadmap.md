@@ -105,6 +105,7 @@ M0-1 is independent. M0-3 and M0-4 follow M0-2. M0-5 follows M0-4.
 
 ## M8 · Distribution and first release
 
+- [ ] [#133](https://github.com/xiefenga/batonic/issues/133) · Verify the Windows CI improvement after reducing repeated Git setup in [offline daemon tests](decisions.md#profiling-offline-daemon-tests).
 - [ ] Verify background service setup, IPC, system credentials, paths with spaces, process cleanup and restart recovery on each OS.
 - [ ] Package supported architectures, test installation and upgrades, and publish setup, security, troubleshooting and agent compatibility guidance.
 

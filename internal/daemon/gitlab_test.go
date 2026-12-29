@@ -387,7 +387,7 @@ func offlineLabProject(t *testing.T, host string) store.GitLabProject {
 
 func TestGitLabForeground(t *testing.T) {
 	// Initialize once. Each push still targets an independent repository.
-	seed, base := offlineRemote(t, "main")
+	seed := mainSeed(t)
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
 	for _, mode := range []string{"revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
@@ -427,11 +427,9 @@ func TestGitLabForeground(t *testing.T) {
 			// parent returns, all independent servers only read the map.
 			t.Parallel()
 			remote := t.TempDir()
-			if err := os.CopyFS(remote, os.DirFS(seed)); err != nil {
-				t.Fatal(err)
-			}
+			copyGit(t, remote, seed.remote)
 			f.mu.Lock()
-			f.remote, f.base = remote, base
+			f.remote, f.base = remote, seed.base
 			f.mu.Unlock()
 			db, err := store.Open(ctx, home)
 			if err != nil {
@@ -470,6 +468,8 @@ func TestGitLabForeground(t *testing.T) {
 			starts := 0
 			var resume Resume
 			var reviewPath string
+			seedImplementation := control || f.revoke || mode == "disabled" || mode == "missing" ||
+				mode == "startup" || mode == "retry_limit" || mode == "unpushed"
 			pass := func(phase string) Result {
 				t.Helper()
 				db, err := store.Open(ctx, home)
@@ -485,12 +485,15 @@ func TestGitLabForeground(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				// These cases interrupt review preparation. Seed the same completed
-				// run and real managed checkout without replaying an HTTP push and
-				// MR creation for every control boundary. Other modes exercise both.
-				if control {
+				// Cases without a remote push start with a completed implementation.
+				// Keep HTTP pushes and MR creation in the full lifecycle cases.
+				if seedImplementation {
+					seedImplementation = false
 					c := &offlineCoder{t: t, remote: f.remote, source: &offlineSource{baseline: f.base, target: "main"}}
 					task := seedReview(ctx, t, d, c)
+					if err := db.SaveTitle(ctx, p.ID, task.Issue, "task"); err != nil {
+						t.Fatal(err)
+					}
 					if task.Phase != phase || task.Issue != 42 || task.PullRequest != 7 {
 						t.Fatal(task)
 					}
@@ -692,7 +695,7 @@ func TestGitLabForeground(t *testing.T) {
 			}
 			if f.revoke {
 				for range 2 {
-					if r := pass("Blocked"); r.Reason != "authorization" || f.approvals != 0 || starts != 2 || strings.HasPrefix(mode, "nested-") && f.revokedReads != 2 {
+					if r := pass("Blocked"); r.Reason != "authorization" || f.approvals != 0 || starts != 1 || strings.HasPrefix(mode, "nested-") && f.revokedReads != 2 {
 						t.Fatal(r, starts, f.approvals)
 					}
 				}
@@ -726,7 +729,7 @@ func TestGitLabForeground(t *testing.T) {
 				f.mu.Lock()
 				f.approved = false
 				f.mu.Unlock()
-				if r := pass("Blocked"); r.Reason != "review_missing" || starts != 3 || f.withdrawals != 1 || f.approvals != 0 {
+				if r := pass("Blocked"); r.Reason != "review_missing" || starts != 2 || f.withdrawals != 1 || f.approvals != 0 {
 					t.Fatal(r, starts, f.withdrawals)
 				}
 				pass("rejected")
@@ -780,7 +783,7 @@ func TestGitLabForeground(t *testing.T) {
 				pass("Done")
 				d = reopenPoll(t, dispatcher{home: home, p: d.p})
 				checkRetainedRepair(t, d, active, local)
-				if starts != 2 {
+				if starts != 1 {
 					t.Fatal("extra launch")
 				}
 				return
@@ -792,7 +795,7 @@ func TestGitLabForeground(t *testing.T) {
 			}
 			f.mu.Unlock()
 			if mode == "retry_limit" {
-				if r := pass("Blocked"); r.Reason != "ci_infrastructure" || r.Rounds != 0 || f.failReads != 1 || starts != 2 {
+				if r := pass("Blocked"); r.Reason != "ci_infrastructure" || r.Rounds != 0 || f.failReads != 1 || starts != 1 {
 					t.Fatal(r)
 				}
 				return
@@ -812,7 +815,7 @@ func TestGitLabForeground(t *testing.T) {
 				run := status[0].RunID
 				resume = Resume{Run: run - 1, SHA: f.head}
 				pass("rejected")
-				resume = Resume{Run: run, SHA: base}
+				resume = Resume{Run: run, SHA: seed.base}
 				pass("rejected")
 				resume.SHA = f.head
 				cfg.Review.Session = "resume"

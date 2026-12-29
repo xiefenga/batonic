@@ -70,25 +70,24 @@ func reviewFixture(t *testing.T) (dispatcher, *offlineTracking) {
 	return trackingFixture(t, d, c)
 }
 
-// Set up follow-up tests with a real managed worktree and a completed run.
-// Avoid replaying every implementation guard for each independent poll case.
-func seedReview(ctx context.Context, t *testing.T, d dispatcher, c *offlineCoder) store.Task {
-	t.Helper()
-	path, err := d.tree(42).FetchBaseline(ctx, c.source.baseline, func(dir, ref string) error {
-		return c.fetchCommand(ctx, dir, c.source.target, ref).Run()
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return recordImplementation(ctx, t, d, c, path)
-}
-
 func recordImplementation(ctx context.Context, t *testing.T, d dispatcher, c *offlineCoder, path string) store.Task {
 	t.Helper()
 	task, claimed, err := d.claimTask(ctx, 42)
 	if err != nil || !claimed {
 		t.Fatal(task, err)
 	}
+	task = publishedRun(ctx, t, d, c, task, path)
+	task, err = d.db.Finish(ctx, task, store.Outcome{Branch: "topic", HeadSHA: c.source.pr.HeadSHA, PullRequest: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return task
+}
+
+// Stop after durable exit proof, before the implementation outcome.
+func publishedRun(ctx context.Context, t *testing.T, d dispatcher, c *offlineCoder, task store.Task, path string) store.Task {
+	t.Helper()
+	var err error
 	c.task, err = d.db.Begin(ctx, task, d.cfg.Coding.Agent, path, c.source.baseline, c.source.target)
 	if err != nil {
 		t.Fatal(err)
@@ -101,17 +100,26 @@ func recordImplementation(ctx context.Context, t *testing.T, d dispatcher, c *of
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.source.pr == nil {
-		c.publishCommit(ctx)
-	}
 	if err = d.db.ConfirmExit(ctx, task); err != nil {
 		t.Fatal(err)
 	}
-	task, err = d.db.Finish(ctx, task, store.Outcome{Branch: "topic", HeadSHA: c.source.pr.HeadSHA, PullRequest: 7})
-	if err != nil {
-		t.Fatal(err)
-	}
 	return task
+}
+
+func ambiguousImplementation(t *testing.T, target string) (dispatcher, *offlineCoder, store.Task) {
+	t.Helper()
+	ctx := t.Context()
+	d, c := acceptanceFixture(t, target)
+	task, created, err := d.claimTask(ctx, 42)
+	if err != nil || !created {
+		t.Fatal(task, err)
+	}
+	task = publishedRun(ctx, t, d, c, task, publishedTree(ctx, t, d, c))
+	task, err = d.db.Finish(ctx, task, store.Outcome{Reason: "ambiguous", Branch: "topic", HeadSHA: c.source.pr.HeadSHA})
+	if err != nil || task.Reason != "ambiguous" {
+		t.Fatal(task, err)
+	}
+	return d, c, task
 }
 
 func trackingFixture(t *testing.T, d dispatcher, c *offlineCoder) (dispatcher, *offlineTracking) {
@@ -363,11 +371,12 @@ func TestOfflineCIBlocks(t *testing.T) {
 		{"unavailable", "infrastructure", "ci_infrastructure"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d, r := reviewFixture(t)
-			r.revision.Verdict = "APPROVED"
-			r.ci.State = tc.state
+			d, g, task := pollingTask(t)
+			d.cfg.CI.Mode = "required"
+			d.cfg.Execution.MaxRetries = 0
+			g.ci.State = tc.state
 			if tc.name == "stale" {
-				r.ci.HeadSHA = r.source.baseline
+				g.ci.HeadSHA = task.BaselineSHA
 			}
 			for range 2 {
 				got := reviewPass(t, d, "Blocked")

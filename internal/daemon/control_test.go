@@ -452,7 +452,8 @@ func controlledFollowup(t *testing.T, phase string) (dispatcher, *offlineTrackin
 		return p, nil
 	}
 	if phase == "Repairing" {
-		reviewPass(t, d, "Reviewing")
+		// A current platform verdict admits repair without a local review run.
+		r.revision.Verdict = "CHANGES_REQUESTED"
 	}
 	return d, r, launches
 }
@@ -891,9 +892,13 @@ func TestControlBeforeRestoredSave(t *testing.T) {
 			t.Run(purpose+"/"+action, func(t *testing.T) {
 				t.Parallel()
 				ctx := t.Context()
-				d, _, _ := controlledFollowup(t, "Repairing")
+				d, r, _ := controlledFollowup(t, "RunningReview")
 				if purpose == "review" {
+					// Restore a real reviewer session after the first repair.
 					reviewPass(t, d, "Reviewing")
+					reviewPass(t, d, "Reviewing")
+				} else {
+					r.revision.Verdict = "CHANGES_REQUESTED"
 				}
 				rounds := recoveryTask(t, d).RepairRounds
 				follow := d.follow
@@ -980,11 +985,12 @@ func TestRestartControlledStartup(t *testing.T) {
 					_, err = d.start(ctx, active)
 				}
 			} else {
-				phase, action := "RunningReview", workflow.Review
+				d, _, _ = controlledFollowup(t, "RunningReview")
+				action := workflow.Review
 				if repair {
-					phase, action = "Repairing", workflow.Repair
+					reviewPass(t, d, "Reviewing")
+					action = workflow.Repair
 				}
-				d, _, _ = controlledFollowup(t, phase)
 				task := recoveryTask(t, d)
 				f, why := d.plan(ctx, task, action, repair)
 				if why != "" || !f.prepare(ctx, task) {
