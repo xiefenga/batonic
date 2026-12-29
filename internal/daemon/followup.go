@@ -146,7 +146,13 @@ func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f fol
 	beforeLaunch := reason != ""
 	var head string
 	if !beforeLaunch {
-		head, reason = d.runFollowup(ctx, &active, f)
+		server, err := d.follow(ctx, active, f.purpose, f.path)
+		if err != nil {
+			failure := d.launchFailure(ctx, active, err, f.prior != nil)
+			reason, beforeLaunch = failure.Reason, failure.BeforeLaunch
+		} else {
+			head, reason = d.runFollowup(ctx, &active, f, server)
+		}
 	}
 	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer stop()
@@ -156,7 +162,7 @@ func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f fol
 	}
 	final, err := d.db.EndRun(finish, active, head, reason)
 	if errors.Is(err, store.ErrStale) && active.RunID > 0 {
-		final, err = d.db.FinishStopped(finish, active, controlledReason(reason, launchReason), beforeLaunch)
+		final, err = d.db.FinishStopped(finish, active, controlledReason(reason, launchReason, beforeLaunch), beforeLaunch)
 	}
 	if reason == terminationUnconfirmed {
 		err = errors.Join(err, agent.ErrTerminationUnconfirmed)
@@ -211,11 +217,7 @@ func (d dispatcher) prepareFollowup(ctx context.Context, t store.Task, f followu
 	return ""
 }
 
-func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup) (head, reason string) {
-	server, err := d.follow(ctx, *t, f.purpose, f.path)
-	if err != nil {
-		return "", d.launchFailure(ctx, *t, err, f.prior != nil)
-	}
+func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, server coder) (head, reason string) {
 	defer func() {
 		if err := d.closeRun(ctx, *t, server, reason); err != nil {
 			reason = closeReason(err)

@@ -3,11 +3,16 @@ package daemon
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -15,6 +20,7 @@ import (
 	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/ipc"
 	"github.com/xiefenga/batonic/internal/platform"
+	"github.com/xiefenga/batonic/internal/platform/github"
 	"github.com/xiefenga/batonic/internal/store"
 )
 
@@ -217,16 +223,56 @@ func (b prelaunchBarrier) RecheckIssue(ctx context.Context, _ string, _ int64, _
 	return platform.Issue{}, ctx.Err()
 }
 
+// Block the first read inside ProcessIdentity.Start's DefaultBranch check.
+type identityBarrier chan struct{}
+
+func (b identityBarrier) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method != http.MethodGet || r.URL.Path != "/app" {
+		return nil, errors.New("unexpected identity request")
+	}
+	close(b)
+	<-r.Context().Done()
+	return nil, r.Context().Err()
+}
+
+func blockIdentity(t *testing.T, d dispatcher, role github.Role, reached chan struct{}) func(context.Context, store.Task, string, string) (coder, error) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := github.ProcessIdentity{Binding: github.Binding{Host: "github.com", Role: role, OwnerID: 1, AppID: 2, BotID: 3, InstallationID: 4, RepositoryID: 5}, Repository: "owner/project"}
+	tokens, err := github.NewTokenSource(id.Binding, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := http.DefaultTransport
+	http.DefaultTransport = identityBarrier(reached)
+	t.Cleanup(func() { http.DefaultTransport = old })
+	return func(ctx context.Context, task store.Task, purpose, path string) (coder, error) {
+		return d.launchRun(ctx, task, id, tokens, purpose, path)
+	}
+}
+
 func TestControlBeforeLaunch(t *testing.T) {
-	for _, action := range []string{"pause", "cancel"} {
-		t.Run(action, func(t *testing.T) {
+	for _, tc := range []struct{ stage, action string }{{"issue", "pause"}, {"issue", "cancel"}, {"identity", "pause"}, {"identity", "cancel"}} {
+		action := tc.action
+		t.Run(tc.stage+"/"+action, func(t *testing.T) {
 			d, c := acceptanceFixture(t, "main")
 			ctx := t.Context()
 			if err := d.db.SetEnabled(ctx, d.p.Path, true); err != nil {
 				t.Fatal(err)
 			}
 			barrier := prelaunchBarrier{d.source, make(chan struct{})}
-			d.source = barrier
+			start := d.start
+			if tc.stage == "identity" {
+				launch := blockIdentity(t, d, github.Coder, barrier.reached)
+				d.start = func(ctx context.Context, task store.Task) (coder, error) {
+					return launch(ctx, task, "implement", task.Workspace)
+				}
+			} else {
+				d.source = barrier
+			}
 			s := newScheduler(1)
 			done := make(chan error, 1)
 			// A full scan reaches RecheckIssue only after Begin reserves the run.
@@ -243,7 +289,12 @@ func TestControlBeforeLaunch(t *testing.T) {
 				t.Fatal(err)
 			}
 			d = reopenPoll(t, d)
+			d.start = start
 			d.source = c.source
+			proof, err := d.db.Recovery(ctx, recoveryTask(t, d))
+			if err != nil || proof.Exited {
+				t.Fatal(proof, err)
+			}
 			saved := recoveryTask(t, d)
 			rows, err := store.ReadStatus(ctx, d.home, true, 42)
 			if err != nil || len(rows) != 1 || rows[0].Status == "running" || saved.RunID != active.RunID || saved.Phase != "Blocked" || saved.Reason == terminationUnconfirmed || saved.Cancelled != (action == "cancel") || saved.Paused != (action == "pause") || c.starts != 0 {
@@ -270,16 +321,25 @@ func TestControlBeforeLaunch(t *testing.T) {
 	}
 }
 
-// The child signals receipt of initialize, then waits without replying.
+// The child signals receipt of the selected ACP request and leaves it pending.
 func TestInitializePeer(t *testing.T) {
 	address := os.Getenv("BATONIC_INITIALIZE_PEER")
 	if address == "" {
 		return
 	}
 	scanner := bufio.NewScanner(os.Stdin)
-	var msg struct{ Method string }
+	var msg struct {
+		ID     int
+		Method string
+	}
 	if !scanner.Scan() || json.Unmarshal(scanner.Bytes(), &msg) != nil || msg.Method != "initialize" {
 		os.Exit(1)
+	}
+	if method := os.Getenv("BATONIC_PENDING_REQUEST"); method != "initialize" {
+		fmt.Printf(`{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}`+"\n", msg.ID)
+		if !scanner.Scan() || json.Unmarshal(scanner.Bytes(), &msg) != nil || msg.Method != method {
+			os.Exit(1)
+		}
 	}
 	var dialer net.Dialer
 	conn, err := dialer.DialContext(t.Context(), "tcp", address)
@@ -315,14 +375,25 @@ func controlledFollowup(t *testing.T, phase string) (dispatcher, *offlineTrackin
 }
 
 func TestControlDuringInitialize(t *testing.T) {
-	for _, tc := range []struct{ phase, action string }{
-		{"Coding", "pause"}, {"Coding", "cancel"}, {"RunningReview", "pause"}, {"Repairing", "pause"},
+	for _, tc := range []struct{ phase, action, method, reason string }{
+		{"Coding", "pause", "initialize", store.StartupLaunch},
+		{"Coding", "cancel", "initialize", ""},
+		{"RunningReview", "pause", "initialize", store.StartupLaunch},
+		{"Repairing", "pause", "initialize", store.StartupResumeLaunch},
+		{"Coding", "pause", "session/new", store.StartupSession},
+		{"RunningReview", "pause", "session/new", store.StartupSession},
+		{"Repairing", "pause", "session/load", store.StartupResumeSession},
 	} {
-		t.Run(tc.phase+"/"+tc.action, func(t *testing.T) {
+		t.Run(tc.phase+"/"+tc.action+"/"+tc.method, func(t *testing.T) {
 			ctx := t.Context()
 			var d dispatcher
 			if tc.phase == "Coding" {
-				d, _ = acceptanceFixture(t, "main")
+				var c *offlineCoder
+				d, c = acceptanceFixture(t, "main")
+				c.after = (*offlineCoder).publish
+				if err := d.db.SetEnabled(ctx, d.p.Path, true); err != nil {
+					t.Fatal(err)
+				}
 			} else {
 				d, _, _ = controlledFollowup(t, tc.phase)
 			}
@@ -336,7 +407,7 @@ func TestControlDuringInitialize(t *testing.T) {
 			go func() { conn, _ := listener.Accept(); connected <- conn }()
 			start, follow := d.start, d.follow
 			launch := func(ctx context.Context, task store.Task, role agent.Role) (coder, error) {
-				return agent.Start(ctx, agent.Command{Agent: task.Agent, Role: role, Path: os.Args[0], Args: []string{"-test.run=^TestInitializePeer$"}, Dir: task.RunWorkspace, Env: []string{"BATONIC_INITIALIZE_PEER=" + listener.Addr().String()}})
+				return agent.Start(ctx, agent.Command{Agent: task.Agent, Role: role, Path: os.Args[0], Args: []string{"-test.run=^TestInitializePeer$"}, Dir: task.RunWorkspace, Env: []string{"BATONIC_INITIALIZE_PEER=" + listener.Addr().String(), "BATONIC_PENDING_REQUEST=" + tc.method}})
 			}
 			d.start = func(ctx context.Context, task store.Task) (coder, error) {
 				if _, err := start(ctx, task); err != nil {
@@ -355,7 +426,7 @@ func TestControlDuringInitialize(t *testing.T) {
 			go func() { _, err := s.pass(ctx, d, 42, Resume{}); done <- err }()
 			conn := receive(t, connected)
 			if conn == nil {
-				t.Fatal("initialize not received")
+				t.Fatal("pending ACP request not received")
 			}
 			defer func() { _ = conn.Close() }()
 			if err = s.control(ctx, d.db, controlKey(t, d, 42, tc.action), nil); err != nil {
@@ -380,25 +451,19 @@ func TestControlDuringInitialize(t *testing.T) {
 				}
 				return
 			}
-			if tc.phase == "Coding" {
-				failedStartup(t, d.home, store.StartupLaunch)
-				return
-			}
+			d.start = start
 			d.follow = follow
 			load := func(context.Context, int64, string) (dispatcher, error) { return d, nil }
 			if err = newScheduler(1).control(ctx, d.db, controlKey(t, d, 42, "resume"), load); err != nil {
 				t.Fatal(err)
 			}
-			reason := store.StartupLaunch
-			if tc.phase == "Repairing" {
-				reason = store.StartupResumeLaunch
-			}
-			retry := failedStartup(t, d.home, reason)
-			retry.Coding, retry.Repair = false, tc.phase == "Repairing"
+			retry := failedStartup(t, d.home, tc.reason)
+			retry.Coding, retry.Repair = tc.phase == "Coding", tc.phase == "Repairing"
 			out, err := d.run(ctx, 42, retry)
 			if err != nil || len(out) != 1 || out[0].Phase != "Reviewing" {
 				t.Fatal(out, err)
 			}
+			rejectStartup(t, d, retry)
 		})
 	}
 }
@@ -452,13 +517,23 @@ func (b followupBarrier) RecheckIssue(ctx context.Context, repo string, number i
 }
 
 func TestPauseBeforeFollowupLaunch(t *testing.T) {
-	for _, phase := range []string{"RunningReview", "Repairing"} {
-		t.Run(phase, func(t *testing.T) {
+	for _, tc := range []struct{ phase, stage string }{{"RunningReview", "issue"}, {"Repairing", "issue"}, {"RunningReview", "identity"}, {"Repairing", "identity"}} {
+		phase := tc.phase
+		t.Run(phase+"/"+tc.stage, func(t *testing.T) {
 			ctx := t.Context()
 			d, r, launches := controlledFollowup(t, phase)
 			previous := *launches
 			barrier := followupBarrier{d.source, d.db, d.p.ID, phase, make(chan struct{})}
-			d.source = barrier
+			follow := d.follow
+			if tc.stage == "identity" {
+				role := github.Reviewer
+				if phase == "Repairing" {
+					role = github.Coder
+				}
+				d.follow = blockIdentity(t, d, role, barrier.reached)
+			} else {
+				d.source = barrier
+			}
 			s := newScheduler(1)
 			done := make(chan error, 1)
 			go func() { _, err := s.pass(ctx, d, 42, Resume{}); done <- err }()
@@ -471,6 +546,7 @@ func TestPauseBeforeFollowupLaunch(t *testing.T) {
 				t.Fatal(err)
 			}
 			d = reopenPoll(t, d)
+			d.follow = follow
 			d.source = barrier.source
 			saved := recoveryTask(t, d)
 			proof, err := d.db.Recovery(ctx, saved)

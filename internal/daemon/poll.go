@@ -63,7 +63,7 @@ func githubDispatcher(db *store.Store, p store.Project, home string, cfg config.
 		if purpose == "review" {
 			reviewer, read, err := identity(p, github.Reviewer)
 			if err != nil {
-				return nil, err
+				return nil, errors.Join(errBeforeLaunch, err)
 			}
 			return d.launchRun(ctx, t, reviewer, read, purpose, path)
 		}

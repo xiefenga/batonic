@@ -121,7 +121,7 @@ func (d dispatcher) finishCoding(ctx context.Context, active store.Task, outcome
 	}
 	final, err := d.db.Finish(finish, active, outcome)
 	if errors.Is(err, store.ErrStale) && active.RunID > 0 {
-		final, err = d.db.FinishStopped(finish, active, controlledReason(outcome.Reason, launchReason), beforeLaunch)
+		final, err = d.db.FinishStopped(finish, active, controlledReason(outcome.Reason, launchReason, beforeLaunch), beforeLaunch)
 	}
 	if outcome.Reason == terminationUnconfirmed {
 		err = errors.Join(err, agent.ErrTerminationUnconfirmed)
@@ -137,7 +137,7 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 	}
 	server, err := d.start(ctx, *t)
 	if err != nil {
-		return blocked(d.launchFailure(ctx, *t, err, prior != nil))
+		return d.launchFailure(ctx, *t, err, prior != nil)
 	}
 	defer func() {
 		if err := d.closeRun(ctx, *t, server, out.Reason); err != nil {

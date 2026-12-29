@@ -29,15 +29,17 @@ func (d dispatcher) closeRun(ctx context.Context, t store.Task, server coder, re
 
 // Start owns cleanup until it hands off a live server. Only a positive
 // supervisor result can replace the normal closeRun path.
-func (d dispatcher) launchFailure(ctx context.Context, t store.Task, err error, restoring bool) string {
+func (d dispatcher) launchFailure(ctx context.Context, t store.Task, err error, restoring bool) store.Outcome {
 	stopped := errors.Is(err, agent.ErrInitializationStopped) && !errors.Is(err, agent.ErrTerminationUnconfirmed)
 	if stopped && d.confirmExit(ctx, t) != nil {
-		return terminationUnconfirmed
+		return blocked(terminationUnconfirmed)
 	}
+	reason := startupReason(err, false, restoring)
 	if t.Phase == "Coding" && restoring || t.Phase == "RunningReview" && t.Reviewed || t.Phase == "Repairing" && !stopped {
-		return stopReason(err)
+		reason = stopReason(err)
 	}
-	return startupReason(err, false, restoring)
+	unused := errors.Is(err, errBeforeLaunch) && !stopped && !errors.Is(err, errBaselineFetch) && stopReason(err) == "agent"
+	return store.Outcome{Reason: reason, BeforeLaunch: unused}
 }
 
 func (d dispatcher) confirmExit(ctx context.Context, t store.Task) error {
