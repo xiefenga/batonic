@@ -198,7 +198,7 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup) 
 		return "", stopReason(err)
 	}
 	defer func() {
-		if err := server.Close(); err != nil {
+		if err := d.closeRun(ctx, *t, server, reason); err != nil {
 			reason = closeReason(err)
 		}
 	}()

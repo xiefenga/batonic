@@ -20,6 +20,7 @@ type source interface {
 	BranchSHA(context.Context, string, string) (string, error)
 	PollIssues(context.Context, string, []string) ([]platform.Issue, error)
 	RecheckIssue(context.Context, string, int64, []string) (platform.Issue, error)
+	RecoverPullRequest(context.Context, string, int64, string, string, string) (*platform.PullRequest, error)
 	DiscoverPullRequest(context.Context, string, int64, string, string, string) (*platform.PullRequest, error)
 }
 
@@ -109,7 +110,7 @@ func (s *scheduler) pass(ctx context.Context, d dispatcher, number int64, resume
 	if resume != (Resume{}) {
 		return s.schedule(ctx, d, []candidate{{issue: platform.Issue{Number: number}, resume: resume}})
 	}
-	tracked, err := d.db.ListTracked(ctx, d.p.ID)
+	tracked, err := d.db.ListPoll(ctx, d.p.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -128,7 +129,15 @@ func (s *scheduler) pass(ctx context.Context, d dispatcher, number int64, resume
 func (s *scheduler) scan(ctx context.Context, d dispatcher, number int64, items []candidate) ([]Result, error) {
 	issues, scanErr := d.issues(ctx, number)
 	if scanErr == nil {
+		seen := make(map[int64]bool)
+		for _, item := range items {
+			seen[item.issue.Number] = true
+		}
 		for _, i := range issues {
+			if seen[i.Number] {
+				continue
+			}
+			seen[i.Number] = true
 			items = append(items, candidate{issue: i})
 		}
 	}
@@ -158,7 +167,7 @@ func (d dispatcher) process(ctx context.Context, item candidate, attempt int) (R
 		if t.Version != expected.Version || t.ID != expected.ID || t.HeadSHA != expected.HeadSHA {
 			return Result{}, store.ErrStale
 		}
-		return d.track(ctx, t, attempt)
+		return d.pollTask(ctx, t, attempt)
 	}
 	return d.dispatch(ctx, item.issue)
 }

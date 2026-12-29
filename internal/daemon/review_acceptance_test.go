@@ -291,9 +291,16 @@ func TestResumeInterruptedReview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err = d.db.ConfirmExit(ctx, active); err != nil {
+		t.Fatal(err)
+	}
 	blocked, err := d.db.EndRun(ctx, active, "", "interrupted")
 	if err != nil {
 		t.Fatal(err)
+	}
+	d = reopenPoll(t, d)
+	if got := reviewPass(t, d, "Blocked"); got.InterruptedRun != active.RunID {
+		t.Fatal(got)
 	}
 	reject := func(head string) {
 		t.Helper()

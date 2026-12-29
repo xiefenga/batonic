@@ -53,6 +53,10 @@ func (s *offlineSource) DiscoverPullRequest(_ context.Context, _ string, issue i
 	return s.pr, nil
 }
 
+func (s *offlineSource) RecoverPullRequest(ctx context.Context, repo string, issue int64, target, branch, sha string) (*github.PullRequest, error) {
+	return s.DiscoverPullRequest(ctx, repo, issue, target, branch, sha)
+}
+
 type offlineCoder struct {
 	t                             *testing.T
 	source                        *offlineSource
@@ -357,6 +361,10 @@ func TestResumeInterruptedCoding(t *testing.T) {
 	task, err := d.db.Task(ctx, d.p.ID, 42)
 	if err != nil || task.Reason != "interrupted" {
 		t.Fatal(task, err)
+	}
+	d = reopenPoll(t, d)
+	if got, err := d.run(ctx, 42, Resume{}); err != nil || len(got) != 1 || got[0].InterruptedRun != task.RunID {
+		t.Fatal(got, err)
 	}
 	reject := func(id int64, sha string) {
 		t.Helper()

@@ -285,6 +285,9 @@ func TestSchedulerUnconfirmedTermination(t *testing.T) {
 			if _, err := s.pass(t.Context(), d, 42, Resume{Run: saved.RunID, SHA: saved.BaselineSHA, Coding: purpose == "implement"}); !errors.Is(err, agent.ErrTerminationUnconfirmed) {
 				t.Fatal(err)
 			}
+			if res, err := s.pass(t.Context(), d, 42, Resume{}); err != nil || len(res) != 1 || res[0].Reason != terminationUnconfirmed {
+				t.Fatal("quarantined observation", res, err)
+			}
 			if s.active != 1 || s.projects[d.p.ID].active != 1 || !s.projects[d.p.ID].seen[42] {
 				t.Fatal("lost quarantine")
 			}

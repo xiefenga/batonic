@@ -174,14 +174,16 @@ func (s *Store) RecordApproval(ctx context.Context, t Task, mrID, reviewer int64
 	return nil
 }
 
-// ReviewReceipt identifies the latest review of this MR and head. Only a
-// verified run with a matching receipt can establish approval attribution.
+// ReviewReceipt identifies the latest review of this MR and head. Recovery
+// can recheck a saved receipt even if the final run update was lost.
 func (s *Store) ReviewReceipt(ctx context.Context, t Task, mrID, reviewer int64) (int64, bool, error) {
 	var run int64
 	var approved bool
-	err := s.db.QueryRowContext(ctx, `SELECT r.id, r.status='verified' AND a.run_id IS NOT NULL
+	err := s.db.QueryRowContext(ctx, `SELECT r.id, a.run_id IS NOT NULL AND
+ (r.status='verified' OR r.id=? AND (r.status='running' OR EXISTS(
+ SELECT 1 FROM run_recovery WHERE run_id=r.id AND observed=1)))
  FROM runs r LEFT JOIN gitlab_approvals a ON a.run_id=r.id AND a.mr_id=? AND a.reviewer_id=?
  WHERE r.task_id=? AND r.pull_request=? AND r.baseline_sha=? AND r.role='Reviewer'
- ORDER BY r.id DESC LIMIT 1`, mrID, reviewer, t.ID, t.PullRequest, t.HeadSHA).Scan(&run, &approved)
+ ORDER BY r.id DESC LIMIT 1`, t.RunID, mrID, reviewer, t.ID, t.PullRequest, t.HeadSHA).Scan(&run, &approved)
 	return run, approved, err
 }

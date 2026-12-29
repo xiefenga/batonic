@@ -2,7 +2,7 @@
 
 [Registration](registration.md) · [Roadmap](roadmap.md) · [简体中文](zh/polling.md)
 
-Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. Older builds cannot open schema version 9.
+Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. Older builds cannot open schema version 10.
 
 ```sh
 batonic project poll ./checkout --issue 42
@@ -25,7 +25,15 @@ Press Ctrl+C to cancel work and wait for workers to exit. On macOS and Linux you
 
 On macOS and Linux, Batonic locks `/tmp/batonic-<uid>.lock` using the effective user ID. Leave this file in place while polling. Windows uses a global named mutex keyed by the account SID across login sessions. Explicit polls work on disabled projects and leave the preference unchanged.
 
-Use `batonic status` during polling. Diagnostics go to stderr. For `daemon.poll_failed`, check the reported project ID, settings, checkout, credentials and network. For `daemon.task_blocked`, inspect task status before retrying. The daemon runs in the foreground only. Service registration and crash recovery remain pending.
+Use `batonic status` during polling. Diagnostics go to stderr. For `daemon.poll_failed`, check the reported project ID, settings, checkout, credentials and network. For `daemon.task_blocked`, inspect task status before retrying. The daemon runs in the foreground only. Service registration remains pending.
+
+### After a crash or wake
+
+Run a normal poll or start the foreground daemon. Each pass checks saved claims and runs even if the issue has disappeared from the trigger list. A claim with no run can start once after fresh authorization. For an interrupted run, Batonic checks the original role, session, managed paths and clean commits. It rechecks the target, linked PR or MR, review, CI and merge state independently. A push alone leaves the task blocked. A verified repair keeps its original round count.
+
+Only the original supervisor can record that the process tree exited. On macOS, Linux and Windows, a missing exit record (including for older in-flight runs) leaves the task blocked with `termination_unconfirmed`. Batonic never signals a saved PID on restart. Polling continues to check remote facts and can report a merge while retaining the trees. Inspect the original process and worktrees before intervening. Startup retry cannot clear this block.
+
+GitHub requires a formal verdict from the registered Reviewer on the exact head. GitLab also requires a saved receipt for that Reviewer, MR, run and head to verify approval. A retained approval alone cannot advance the task. If a write remains uncertain, poll again to check for late evidence. Recovery never repeats a prompt or creates another PR or MR.
 
 ### Live daemon controls
 

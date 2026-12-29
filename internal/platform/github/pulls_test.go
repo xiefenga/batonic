@@ -50,7 +50,7 @@ func pullSource(t *testing.T, responses ...string) *TokenSource {
 			t.Fatal("wrong repository")
 		}
 		switch req.Query {
-		case listPulls:
+		case listPulls, listMerged:
 			if v.After != "" && v.After != "next-pulls" {
 				t.Fatal("wrong PR cursor")
 			}
@@ -178,5 +178,14 @@ func TestPullQueryRejection(t *testing.T) {
 	s.binding.Role = Reviewer
 	if _, err := s.DiscoverPullRequest(t.Context(), "test/project", 42, "main", "work", workspaceSHA); err == nil {
 		t.Fatal("accepted Reviewer binding")
+	}
+}
+
+func TestRecoverMergedPull(t *testing.T) {
+	merged := strings.NewReplacer("OPEN", "MERGED", `"headRef"`, `"deleted"`).Replace(pullFixture)
+	s := pullSource(t, pullPage("", ""), pullPage(merged, ""))
+	pr, err := s.RecoverPullRequest(t.Context(), "test/project", 42, "main", "work", workspaceSHA)
+	if err != nil || pr == nil || pr.Number != 7 {
+		t.Fatal(pr, err)
 	}
 }

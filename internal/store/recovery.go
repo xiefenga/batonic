@@ -1,0 +1,159 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"maps"
+	"strings"
+)
+
+// Existing runs have no exit certificate. Never infer one from elapsed time,
+// a missing PID, the end of an ACP turn or reopening the database.
+const recoverySchema = `CREATE TABLE IF NOT EXISTS run_recovery (
+ run_id INTEGER PRIMARY KEY REFERENCES runs(id),
+ writer TEXT NOT NULL,
+ exited INTEGER NOT NULL DEFAULT 0 CHECK(exited IN (0,1)),
+ observed INTEGER NOT NULL DEFAULT 0 CHECK(observed IN (0,1)),
+ verdict TEXT NOT NULL DEFAULT ''
+) STRICT;
+PRAGMA user_version=10;`
+
+// ConfirmExit records the owning supervisor's successful process-tree reap
+// before the separate transaction that finishes the run.
+func (s *Store) ConfirmExit(ctx context.Context, t Task) error {
+	var id int64
+	err := s.db.QueryRowContext(ctx, `INSERT INTO run_recovery(run_id,writer,exited)
+ SELECT r.id,r.writer,1 FROM runs r JOIN tasks t ON t.id=r.task_id
+ WHERE r.id=? AND t.id=? AND r.writer=? AND r.status='running' AND r.ended_at IS NULL
+ AND t.version=? AND t.cancelled=0 AND t.paused=0
+ ON CONFLICT DO NOTHING RETURNING run_id`, t.RunID, t.ID, s.writer, t.Version).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrStale
+	}
+	return err
+}
+
+// Recovery identifies the original reservation, including on repeated polls.
+type Recovery struct {
+	Role, Purpose, Baseline, Verdict string
+	PullRequest                      int64
+	Exited, Observed, Uncertain      bool
+}
+
+// Recovery reads the process proof bound to this exact run and writer.
+func (s *Store) Recovery(ctx context.Context, t Task) (Recovery, error) {
+	return readRecovery(ctx, s.db, t)
+}
+
+// Keep poll discovery and run inspection in sync. An interrupted prompt
+// can have completed a remote write before the execution deadline.
+const uncertainRun = `r.status='blocked' AND r.turns>0 AND coalesce(x.exited,0)
+ AND r.reason IN ('agent','uncertain','ambiguous','repair_unverified','interrupted')`
+
+func readRecovery(ctx context.Context, db reader, t Task) (Recovery, error) {
+	var r Recovery
+	err := db.QueryRowContext(ctx, `SELECT r.role,r.purpose,r.baseline_sha,r.pull_request,
+ coalesce(x.exited,0),r.status='blocked' AND coalesce(x.observed,0),coalesce(x.verdict,''),
+ `+uncertainRun+`
+ FROM runs r LEFT JOIN run_recovery x ON x.run_id=r.id AND x.writer=r.writer
+ WHERE r.id=? AND r.task_id=? AND r.writer=?`, t.RunID, t.ID, t.writer).Scan(&r.Role, &r.Purpose, &r.Baseline, &r.PullRequest, &r.Exited, &r.Observed, &r.Verdict, &r.Uncertain)
+	return r, err
+}
+
+// Observation contains independently checked remote facts for a lost run.
+type Observation struct {
+	Outcome
+	CI, Verdict, IssueState string
+	Merged                  bool
+}
+
+var errUnchanged = errors.New("unchanged recovery observation")
+
+// Reconcile seals an orphan without transferring writer ownership. Persist
+// the remote revision, CI clock, run and next action in the same transaction.
+func (s *Store) Reconcile(ctx context.Context, t Task, r Recovery, o Observation) (Task, error) {
+	switch o.Verdict {
+	case "", "APPROVED", "CHANGES_REQUESTED", "DISMISSED", "CONFLICT":
+	default:
+		return Task{}, ErrStale
+	}
+	o.IssueState = strings.ToLower(o.IssueState)
+	if o.Reason != "" && !safeReason(o.Reason) || o.Branch != "" && !branchName(o.Branch) ||
+		o.HeadSHA != "" && !fullSHA(o.HeadSHA) || o.IssueState != "" && o.IssueState != "open" && o.IssueState != "closed" && o.IssueState != "unknown" {
+		return Task{}, ErrStale
+	}
+	next, err := s.change(ctx, t, func(tx *sql.Tx, c *Task) error {
+		if c.Paused || c.Pending || !c.running() && c.Phase != "Blocked" || c.writer != t.writer ||
+			c.SessionID != t.SessionID || c.Agent != t.Agent || c.RunWorkspace != t.RunWorkspace || !maps.Equal(c.Options, t.Options) {
+			return ErrStale
+		}
+		current, err := readRecovery(ctx, tx, *c)
+		if err != nil {
+			return err
+		}
+		if current != r || c.Phase == "Blocked" && !r.Observed && !r.Uncertain && c.Reason != "termination_unconfirmed" {
+			return ErrStale
+		}
+		if o.HeadSHA != "" && o.HeadSHA != c.HeadSHA {
+			if r.Role != "Coder" || c.Turns == 0 || c.SessionID == "" ||
+				c.PullRequest > 0 && (r.Purpose != "repair" || r.Baseline != c.HeadSHA) ||
+				o.Branch == "" || o.Branch == c.Target || c.Branch != "" && c.Branch != o.Branch {
+				return ErrStale
+			}
+			var replay bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE task_id=? AND baseline_sha=? COLLATE NOCASE)`, c.ID, o.HeadSHA).Scan(&replay); err != nil {
+				return err
+			}
+			if replay {
+				return ErrStale
+			}
+			c.HeadSHA, c.Branch = o.HeadSHA, o.Branch
+			c.CIStarted, c.CIState, c.Reviewed = 0, "", false
+		}
+		if o.PullRequest > 0 {
+			if c.PullRequest != 0 && c.PullRequest != o.PullRequest || c.HeadSHA != o.HeadSHA || c.Branch != o.Branch {
+				return ErrStale
+			}
+			c.PullRequest = o.PullRequest
+		}
+		if o.IssueState != "" {
+			c.IssueState = o.IssueState
+		}
+		if o.CI != "" {
+			if err := c.observeCI(o.CI); err != nil {
+				return err
+			}
+		}
+		c.Phase, c.Reason = "Blocked", o.Reason
+		status := "blocked"
+		if !r.Exited {
+			c.Reason = "termination_unconfirmed"
+		}
+		if o.Merged && c.PullRequest > 0 {
+			c.Phase, c.Reason = "Done", ""
+		} else if c.Reason == "" {
+			if c.PullRequest <= 0 || c.SessionID == "" || c.Turns == 0 ||
+				r.Role == "Reviewer" && o.Verdict != "APPROVED" && o.Verdict != "CHANGES_REQUESTED" ||
+				r.Purpose == "repair" && c.HeadSHA == r.Baseline {
+				return ErrStale
+			}
+			c.Phase, status = "Reviewing", "verified"
+		}
+		if r.Observed && c.Phase == t.Phase && c.Reason == t.Reason &&
+			c.HeadSHA == t.HeadSHA && c.PullRequest == t.PullRequest && c.CIState == t.CIState &&
+			c.IssueState == t.IssueState && r.Verdict == o.Verdict {
+			return errUnchanged
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO run_recovery(run_id,writer,observed,verdict) VALUES(?,?,1,?)
+ ON CONFLICT(run_id) DO UPDATE SET observed=1,verdict=excluded.verdict`, c.RunID, c.writer, o.Verdict); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE runs SET status=?,reason=?,head_sha=?,pull_request=?,ended_at=coalesce(ended_at,unixepoch()) WHERE id=?`, status, c.Reason, c.HeadSHA, c.PullRequest, c.RunID)
+		return err
+	})
+	if errors.Is(err, errUnchanged) {
+		return t, nil
+	}
+	return next, err
+}

@@ -62,9 +62,21 @@ func track(ctx context.Context, tx *sql.Tx, t Task) error {
 // ListTracked returns one snapshot per PR awaiting observation, including
 // blocked tasks so the dispatcher can still recognize a human merge.
 func (s *Store) ListTracked(ctx context.Context, projectID int64) ([]Task, error) {
+	return s.listTasks(ctx, projectID, "t.pull_request>0 AND (a.kind='observe' OR t.phase='Blocked')")
+}
+
+// ListPoll includes claims and runs even when the issue disappeared from the feed.
+func (s *Store) ListPoll(ctx context.Context, projectID int64) ([]Task, error) {
+	return s.listTasks(ctx, projectID, `t.phase!='Done' AND (
+ a.kind IS NOT NULL OR r.status='running' OR t.pull_request>0 OR
+ (t.phase='Blocked' AND (t.reason='termination_unconfirmed' OR
+ EXISTS(SELECT 1 FROM run_recovery x WHERE x.run_id=r.id AND x.writer=r.writer
+ AND (x.observed=1 OR `+uncertainRun+`)))))`)
+}
+
+func (s *Store) listTasks(ctx context.Context, projectID int64, filter string) ([]Task, error) {
 	rows, err := s.db.QueryContext(ctx, taskQuery+`
- WHERE t.project_id=? AND t.pull_request>0 AND t.cancelled=0 AND t.paused=0
- AND (a.kind='observe' OR t.phase='Blocked') ORDER BY t.id`, projectID)
+ WHERE t.project_id=? AND t.cancelled=0 AND t.paused=0 AND (`+filter+`) ORDER BY t.id`, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -291,24 +303,28 @@ func (s *Store) EndRun(ctx context.Context, t Task, newHead, reason string) (Tas
 // ObserveCI persists the discovery clock once per revision. A previously
 // observed check disappearing cannot establish an absence of configured CI.
 func (s *Store) ObserveCI(ctx context.Context, t Task, state string) (Task, error) {
-	switch state {
-	case "pending", "empty", "passed", "failed", "infrastructure", "absent":
-	default:
-		return Task{}, errors.New("unsupported CI state")
-	}
 	return s.change(ctx, t, func(_ *sql.Tx, current *Task) error {
 		if !current.waiting() || current.Paused {
 			return ErrStale
 		}
-		if current.CIStarted == 0 {
-			current.CIStarted = time.Now().Unix()
-		}
-		if state == "absent" && current.CIState != "" && current.CIState != "absent" {
-			state = "empty"
-		}
-		current.CIState = state
-		return nil
+		return current.observeCI(state)
 	})
+}
+
+func (t *Task) observeCI(state string) error {
+	switch state {
+	case "pending", "empty", "passed", "failed", "infrastructure", "absent":
+	default:
+		return errors.New("unsupported CI state")
+	}
+	if t.CIStarted == 0 {
+		t.CIStarted = time.Now().Unix()
+	}
+	if state == "absent" && t.CIState != "" && t.CIState != "absent" {
+		state = "empty"
+	}
+	t.CIState = state
+	return nil
 }
 
 // Transition persists a waiting state, an intervention or a confirmed merge.

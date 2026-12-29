@@ -1,0 +1,214 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"time"
+
+	"github.com/xiefenga/batonic/internal/platform"
+	"github.com/xiefenga/batonic/internal/store"
+	"github.com/xiefenga/batonic/internal/workspace"
+)
+
+// Only the supervisor with the original process group or job handle can
+// certify exit. A restart never signals or adopts a numeric PID.
+func (d dispatcher) closeRun(ctx context.Context, t store.Task, server coder, reason string) error {
+	err := server.Close()
+	// Do not publish a standalone exit proof before persisting a permission
+	// block. A crash in that gap would let recovery advance a stopped turn.
+	if reason == "permission" && (err == nil || errors.Is(err, errEnvironmentCleanup)) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return d.db.ConfirmExit(finish, t)
+}
+
+// The scheduler reserves the task key before reloading this snapshot. A
+// recovery pass observes only. A subsequent pass can dispatch verified work.
+func (d dispatcher) pollTask(ctx context.Context, t store.Task, attempt int) (Result, error) {
+	if t.Paused || t.Cancelled {
+		return result(t), nil
+	}
+	if t.Pending {
+		if t.RunID != 0 || t.Phase != "Pending" || !d.registered(ctx) {
+			return Result{}, store.ErrStale
+		}
+		i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
+		if err != nil {
+			return Result{}, err
+		}
+		if !i.Eligible || i.Number != t.Issue || t.CoderID != d.p.CoderID {
+			return d.finishCoding(ctx, t, blocked("authorization"))
+		}
+		ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
+		defer cancel()
+		outcome := d.implement(ctx, i, &t)
+		return d.finishCoding(ctx, t, outcome)
+	}
+	switch t.Phase {
+	case "Coding", "RunningReview", "Repairing", "Blocked":
+		r, err := d.db.Recovery(ctx, t)
+		if err != nil {
+			return Result{}, err
+		}
+		if t.Phase != "Blocked" || r.Observed || r.Uncertain || t.Reason == terminationUnconfirmed {
+			return d.reconcile(ctx, t, r)
+		}
+	}
+	return d.track(ctx, t, attempt)
+}
+
+// Inspect both role bindings independently of the network. Repeat the local
+// checks after observation because an unconfirmed process may still be writing.
+func (d dispatcher) inspectRun(ctx context.Context, t store.Task, r store.Recovery) (workspace.Revision, bool) {
+	tree := d.tree(t.Issue)
+	path, err := tree.CodingPath(ctx, t.BaselineSHA)
+	if err != nil || path != t.Workspace {
+		return workspace.Revision{}, false
+	}
+	local, err := tree.Inspect(ctx, t.BaselineSHA)
+	if err != nil {
+		return local, false
+	}
+	if r.Role == "Reviewer" {
+		tree.Role = workspace.Review
+		return local, local.Branch == t.Branch && local.SHA == t.HeadSHA &&
+			tree.Verify(ctx, t.RunWorkspace, workspace.Revision{SHA: t.HeadSHA}) == nil
+	}
+	if t.Workspace != t.RunWorkspace || local.Branch == "" || local.Branch == t.Target || t.Branch != "" && t.Branch != local.Branch {
+		return local, false
+	}
+	if r.Purpose == "repair" {
+		return local, (t.HeadSHA == r.Baseline || t.HeadSHA == local.SHA) && tree.Advances(ctx, r.Baseline, local.SHA)
+	}
+	return local, (t.HeadSHA == "" || t.HeadSHA == local.SHA) && tree.Advances(ctx, t.BaselineSHA, local.SHA)
+}
+
+func (d dispatcher) exactRun(ctx context.Context, t store.Task, r store.Recovery) bool {
+	saved, err := d.db.Session(ctx, t, r.Role)
+	if err != nil || t.Turns == 0 || t.SessionID == "" || saved.ID != t.SessionID || saved.Agent != t.Agent || saved.Workspace != t.RunWorkspace || !maps.Equal(saved.Options, t.Options) || r.PullRequest != t.PullRequest {
+		return false
+	}
+	switch r.Purpose {
+	case "implementation", "retry_coding", "resume_coding":
+		return r.Role == "Coder" && t.Agent == d.cfg.Coding.Agent && r.Baseline == t.BaselineSHA
+	case "repair":
+		return r.Role == "Coder" && t.Agent == d.cfg.Coding.Agent && t.RepairRounds > 0 && t.PullRequest > 0
+	case "review", "fresh_review", "resume_review", "retry_review", "retry_fresh_review":
+		return r.Role == "Reviewer" && t.Agent == d.cfg.Review.Agent && t.Reviewed && r.Baseline == t.HeadSHA && t.PullRequest > 0
+	}
+	return false
+}
+
+// A push without a linked change is evidence to retain, never permission
+// to repeat the prompt or create a pull request.
+func (d dispatcher) recoverHead(ctx context.Context, t store.Task, r store.Recovery, local workspace.Revision, clean bool) store.Task {
+	if t.PullRequest > 0 {
+		if clean && r.Purpose == "repair" {
+			t.HeadSHA = local.SHA
+		}
+		return t
+	}
+	if !clean {
+		local = workspace.Revision{}
+	}
+	pr, err := d.source.RecoverPullRequest(ctx, d.p.Repository, t.Issue, t.Target, local.Branch, local.SHA)
+	if !clean {
+		return t
+	}
+	if err == nil && pr != nil && pr.Number > 0 && pr.Branch == local.Branch && pr.HeadSHA == local.SHA && pr.Target == t.Target {
+		t.PullRequest, t.Branch, t.HeadSHA = pr.Number, local.Branch, local.SHA
+	} else if remote, e := d.source.BranchSHA(ctx, d.p.Repository, local.Branch); e == nil && remote == local.SHA {
+		t.Branch, t.HeadSHA = local.Branch, local.SHA
+	}
+	return t
+}
+
+func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recovery) (Result, error) {
+	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
+	defer cancel()
+	if !d.registered(ctx) || t.CoderID != d.p.CoderID {
+		return Result{}, store.ErrStale
+	}
+	local, clean := d.inspectRun(ctx, t, run)
+	exact := d.exactRun(ctx, t, run)
+	authorized := d.authorized(ctx, t)
+	expected := d.recoverHead(ctx, t, run, local, clean)
+	o := store.Observation{Outcome: blocked("uncertain")}
+	var rev platform.Revision
+	matched := false
+	if expected.PullRequest > 0 {
+		// Read saved GitLab receipts without entering the live approval path.
+		expected.Phase = "Reviewing"
+		var err error
+		rev, err = d.revision(ctx, expected)
+		matched = err == nil && rev.HeadSHA == expected.HeadSHA
+		// A local repair may never have reached the platform. GitHub can
+		// return the saved head and GitLab rejects the mismatched candidate.
+		// Only a confirmed merge can settle the run at the saved head.
+		if !matched && run.Purpose == "repair" && expected.HeadSHA != t.HeadSHA {
+			saved := t
+			saved.Phase = "Reviewing"
+			if prior, e := d.revision(ctx, saved); e == nil && prior.Merged && !prior.Closed && prior.HeadSHA == saved.HeadSHA {
+				expected, rev, matched = saved, prior, true
+			}
+		}
+		if matched {
+			o.IssueState, o.Verdict = rev.IssueState, rev.Verdict
+			if d.cfg.CI.Mode != "disabled" && !rev.Merged && !rev.Closed {
+				if ci, e := d.ci(ctx, expected); e == nil && ci.HeadSHA == expected.HeadSHA {
+					o.CI = ci.State
+				}
+			}
+		}
+	}
+	after, ok := d.inspectRun(ctx, t, run)
+	clean = clean && ok && after == local
+	linked := store.Outcome{PullRequest: expected.PullRequest, Branch: expected.Branch, HeadSHA: expected.HeadSHA}
+	switch {
+	case matched && rev.Merged && !rev.Closed && t.PullRequest > 0:
+		o.Merged = true
+		if clean && exact {
+			o.Outcome = linked
+		}
+	case !exact:
+		o.Reason = "session"
+	case !clean:
+		o.Reason = "workspace"
+	case matched && rev.Merged && !rev.Closed:
+		o.Merged, o.Outcome = true, linked
+	case !authorized:
+		o.Reason = "authorization"
+	case expected.PullRequest == 0:
+		o.Branch, o.HeadSHA = expected.Branch, expected.HeadSHA
+	case matched && !rev.Closed && !rev.Merged && rev.BaseSHA == t.BaselineSHA:
+		if run.Role != "Reviewer" || rev.Verdict == "APPROVED" || rev.Verdict == "CHANGES_REQUESTED" {
+			o.Outcome = linked
+		}
+	}
+	if o.HeadSHA == "" && expected.HeadSHA != t.HeadSHA {
+		o.CI, o.Verdict = "", ""
+	}
+	// With no verified effect, keep the exact interrupted session eligible
+	// for explicit resume. Resume rechecks authorization, trees and platform.
+	if t.Reason == "interrupted" && o.Reason != "" && o.HeadSHA == "" && !o.Merged {
+		o.Reason = "interrupted"
+	}
+	next, err := d.db.Reconcile(ctx, t, run, o)
+	if err != nil {
+		return Result{}, err
+	}
+	out := result(next)
+	out.Verdict, out.CI, out.IssueState = o.Verdict, o.CI, o.IssueState
+	if o.Merged && !run.Exited {
+		out.Cleanup = "worktrees retained (process termination unconfirmed)"
+	} else if o.Merged {
+		out.Cleanup = "worktrees retained after interrupted run"
+	}
+	return out, nil
+}
