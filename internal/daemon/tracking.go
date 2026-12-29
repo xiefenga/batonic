@@ -99,7 +99,9 @@ func (d dispatcher) recordStatus(ctx context.Context, t store.Task, r platform.R
 	if r.IssueTitle != "" {
 		_ = d.db.SaveTitle(ctx, t.ProjectID, t.Issue, r.IssueTitle)
 	}
-	_ = d.db.ObserveStatus(ctx, t, d.p.ReviewerID, r, ci)
+	_, _ = d.observations.commit(func() (store.Task, error) {
+		return t, d.db.ObserveStatus(ctx, t, d.p.ReviewerID, r, ci)
+	})
 }
 
 var errRetryObservation = errors.New("retry platform observation")
@@ -211,6 +213,10 @@ func (d dispatcher) blockAuthorization(ctx context.Context, t store.Task, state 
 	return result(next), err
 }
 
+func (d dispatcher) transition(ctx context.Context, t store.Task, phase, reason, state string) (store.Task, error) {
+	return d.observations.commit(func() (store.Task, error) { return d.db.Transition(ctx, t, phase, reason, state) })
+}
+
 func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Result, error) {
 	if t.Paused || t.Cancelled {
 		return result(t), nil
@@ -246,11 +252,11 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		if t.Phase == "Blocked" {
 			return result(t), nil
 		}
-		b, e := d.db.Transition(ctx, t, "Blocked", failureReason(err), "")
+		b, e := d.transition(ctx, t, "Blocked", failureReason(err), "")
 		return result(b), e
 	}
 	if r.HeadSHA != t.HeadSHA && t.Phase != "Blocked" {
-		b, e := d.db.Transition(ctx, t, "Blocked", "head_changed", r.IssueState)
+		b, e := d.transition(ctx, t, "Blocked", "head_changed", r.IssueState)
 		return result(b), e
 	}
 	if d.lab == nil && t.Phase == "Blocked" && t.Reason == "uncertain" && !r.Conflict && !r.Merged && !r.Closed &&
@@ -262,7 +268,7 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	}
 	first := t.CIStarted == 0
 	if d.cfg.CI.Mode != "disabled" && ci.HeadSHA == t.HeadSHA {
-		t, err = d.db.ObserveCI(ctx, t, ci.State)
+		t, err = d.observations.commit(func() (store.Task, error) { return d.db.ObserveCI(ctx, t, ci.State) })
 		if err != nil {
 			return Result{}, err
 		}
@@ -272,18 +278,18 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	switch step.Action {
 	case workflow.Review, workflow.Repair:
 		if t.Phase == "AwaitingMerge" {
-			t, err = d.db.Transition(ctx, t, "Reviewing", "", r.IssueState)
+			t, err = d.transition(ctx, t, "Reviewing", "", r.IssueState)
 			if err != nil {
 				return Result{}, err
 			}
 		}
 		next, err = d.executeFollowup(ctx, t, step.Action, ci.State == "failed")
 	case workflow.AwaitMerge:
-		next, err = d.db.Transition(ctx, t, "AwaitingMerge", "", r.IssueState)
+		next, err = d.transition(ctx, t, "AwaitingMerge", "", r.IssueState)
 	case workflow.Wait:
-		next, err = d.db.Transition(ctx, t, "Reviewing", "", r.IssueState)
+		next, err = d.transition(ctx, t, "Reviewing", "", r.IssueState)
 	default:
-		next, err = d.db.Transition(ctx, t, "Blocked", step.Reason, r.IssueState)
+		next, err = d.transition(ctx, t, "Blocked", step.Reason, r.IssueState)
 	}
 	if err != nil {
 		return result(next), err
@@ -331,6 +337,8 @@ func (d dispatcher) terminal(ctx context.Context, t store.Task, r platform.Revis
 	if r.Merged && t.Phase == "Done" {
 		if unreaped {
 			out.Cleanup = "worktrees retained (process termination unconfirmed)"
+		} else if !d.compatible(ctx, t) {
+			out.Cleanup = "worktrees retained (configuration changed)"
 		} else if r.MergedByType == "User" {
 			out.Cleanup = d.cleanup(ctx, t, r)
 		} else {

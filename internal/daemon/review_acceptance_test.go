@@ -85,7 +85,7 @@ func seedReview(ctx context.Context, t *testing.T, d dispatcher, c *offlineCoder
 
 func recordImplementation(ctx context.Context, t *testing.T, d dispatcher, c *offlineCoder, path string) store.Task {
 	t.Helper()
-	task, claimed, err := d.db.Claim(ctx, d.p.ID, 42)
+	task, claimed, err := d.claimTask(ctx, 42)
 	if err != nil || !claimed {
 		t.Fatal(task, err)
 	}
@@ -198,9 +198,9 @@ func TestOfflineCombinedRepair(t *testing.T) {
 			t.Parallel()
 			d, c := acceptanceFixture(t, "release/1.5")
 			c.after = (*offlineCoder).publish
+			d.cfg.Review.Session = mode
 			reviewPass(t, d, "Reviewing")
 			d, r := trackingFixture(t, d, c)
-			d.cfg.Review.Session = mode
 			d.cfg.Repair.MaxRounds = 1
 			initial := r.source.pr.HeadSHA
 			r.revision.TargetSHA = strings.Repeat("a", 40)

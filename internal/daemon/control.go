@@ -20,7 +20,7 @@ func Control(ctx context.Context, db *store.Store, home string, c ipc.Control, p
 			return gitLabDispatcher(ctx, db, t.GitLab, home, t.Settings)
 		}
 		if t.GitHub.ID == id && t.GitHub.Path == path {
-			return githubDispatcher(db, t.GitHub, home, t.Settings, nil)
+			return githubDispatcher(db, t.GitHub, home, t.Settings, nil, nil)
 		}
 		return dispatcher{}, store.ErrStale
 	})
@@ -42,7 +42,7 @@ func (s *scheduler) control(ctx context.Context, db *store.Store, c ipc.Control,
 			return store.ErrStale
 		}
 		d, err := load(ctx, c.Project, paths[c.Project])
-		if err != nil || !d.canResume(ctx, t) || !d.registered(ctx) {
+		if err != nil || !d.canResume(ctx, t) || !d.compatible(ctx, t) {
 			return store.ErrStale
 		}
 	default:
@@ -71,7 +71,7 @@ func (s *scheduler) control(ctx context.Context, db *store.Store, c ipc.Control,
 
 // Clearing a pause never changes phase, starts an agent or clears a block.
 func (d dispatcher) canResume(ctx context.Context, t store.Task) bool {
-	if !d.registered(ctx) || d.p.ID != t.ProjectID || t.CoderID != d.p.CoderID {
+	if !d.compatible(ctx, t) || d.p.ID != t.ProjectID || t.CoderID != d.p.CoderID {
 		return false
 	}
 	i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())

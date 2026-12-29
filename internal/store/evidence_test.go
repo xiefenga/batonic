@@ -1,12 +1,18 @@
 package store
 
 import (
+	"bytes"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/xiefenga/batonic/internal/platform"
 )
+
+const dropEvidence = `DROP TRIGGER task_progress; DROP TRIGGER run_started; DROP TRIGGER run_ended; DROP TABLE task_events; DROP TABLE task_display;`
 
 func TestStatusUpgradeAndObservations(t *testing.T) {
 	ctx, home := t.Context(), t.TempDir()
@@ -27,7 +33,7 @@ func TestStatusUpgradeAndObservations(t *testing.T) {
 		}
 		return d.Tasks[0]
 	}
-	_, err := s.db.ExecContext(ctx, `DROP TRIGGER task_progress; DROP TRIGGER run_started; DROP TRIGGER run_ended; DROP TABLE task_events; DROP TABLE task_display; PRAGMA user_version=11`)
+	_, err := s.db.ExecContext(ctx, dropEvidence+"DROP TABLE task_settings; PRAGMA user_version=11")
 	check(err)
 	check(s.Close())
 	if got := read(); got.Title != "" || got.Review != "" {
@@ -90,5 +96,143 @@ func TestTitleBound(t *testing.T) {
 	prefix := strings.Repeat("a", 1023)
 	if got := DisplayTitle(prefix + "e\u0301"); got != prefix {
 		t.Fatal(len(got))
+	}
+}
+
+func TestReadOnlyStatusBeforeEvidenceMigration(t *testing.T) {
+	for _, version := range []int{11, 12} {
+		t.Run(strconv.Itoa(version), func(t *testing.T) {
+			ctx, home := t.Context(), t.TempDir()
+			db := openStore(t, home)
+			task := trackedPR(t, db)
+			digest := ""
+			if version == 12 {
+				digest = strings.Repeat("a", 64)
+				if _, err := db.db.ExecContext(ctx, "INSERT INTO task_settings(task_id,digest) VALUES(?,?)", task.ID, digest); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := db.db.ExecContext(ctx, "DROP TABLE task_settings"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.db.ExecContext(ctx, dropEvidence+"PRAGMA user_version="+strconv.Itoa(version)); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			snapshot := func() []byte {
+				data, err := os.ReadFile(filepath.Join(home, "batonic.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return data
+			}
+			before := snapshot()
+			for _, issue := range []int64{0, task.Issue} {
+				rows, err := ReadStatus(ctx, home, true, issue)
+				if err != nil || len(rows) != 1 || rows[0].ID != task.ID {
+					t.Fatal(rows, err)
+				}
+				d, err := ReadDashboard(ctx, home, issue)
+				if err != nil || len(d.Tasks) != 1 || d.Tasks[0].Version != task.Version {
+					t.Fatal(d, err)
+				}
+			}
+			if !bytes.Equal(before, snapshot()) {
+				t.Fatal("status modified legacy database")
+			}
+			db = openStore(t, home)
+			var schema int
+			if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&schema); err != nil || schema != 13 {
+				t.Fatal(schema, err)
+			}
+			got, err := db.Task(ctx, task.ProjectID, task.Issue)
+			if err != nil || got.SettingsDigest != digest || got.Version != task.Version {
+				t.Fatal(got, err)
+			}
+			if err := db.SaveTitle(ctx, task.ProjectID, task.Issue, "Migrated"); err != nil {
+				t.Fatal(err)
+			}
+			d, err := ReadDashboard(ctx, home, task.Issue)
+			if err != nil || len(d.Tasks) != 1 || d.Tasks[0].Title != "Migrated" || len(d.Tasks[0].Events) != 2 {
+				t.Fatal(d, err)
+			}
+		})
+	}
+}
+
+func TestRecoverySupersedesDisplayedCI(t *testing.T) {
+	for _, initial := range []string{"passed", "pending"} {
+		t.Run(initial, func(t *testing.T) {
+			ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
+			db := openStore(t, home)
+			task := trackedPR(t, db)
+			task = ok(db.ObserveCI(ctx, task, initial))
+			task = ok(db.BeginRun(ctx, task, "review", "codex", t.TempDir()))
+			task = ok(db.SaveSession(ctx, task, "review-A", nil))
+			task = ok(db.StartTurn(ctx, task))
+			rev := platform.Revision{HeadSHA: task.HeadSHA, Verdict: "APPROVED"}
+			ci := platform.CI{HeadSHA: task.HeadSHA, State: initial}
+			if initial == "pending" {
+				ci.Passed, ci.Total = 5, 7
+			}
+			if err := db.ObserveStatus(ctx, task, 16, rev, &ci); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db = openStore(t, home)
+			reconcile := func(o Observation) {
+				r, err := db.Recovery(ctx, task)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.ObserveStatus(ctx, task, 16, rev, nil); err != nil {
+					t.Fatal(err)
+				}
+				task = ok(db.Reconcile(ctx, task, r, o))
+			}
+			o := Observation{CI: "failed", Verdict: "APPROVED", IssueState: "open"}
+			if initial == "pending" {
+				pending := Observation{CI: "pending", Verdict: "APPROVED", IssueState: "open", Passed: 5, Total: 7}
+				reconcile(pending)
+				version := task.Version
+				pending.Passed = 6
+				reconcile(pending)
+				rows, err := ReadStatus(ctx, home, false, task.Issue)
+				if err != nil || len(rows) != 1 || rows[0].Passed != 6 || task.Version != version {
+					t.Fatal(rows, err)
+				}
+			}
+			reconcile(o)
+			version := task.Version
+			reconcile(o)
+			if task.Version != version {
+				t.Fatal("replayed recovery advanced task")
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db = openStore(t, home)
+			checkTask(t, db, task)
+			rows, err := ReadStatus(ctx, home, false, task.Issue)
+			if err != nil || len(rows) != 1 || rows[0].CIState != "failed" || rows[0].Passed != 0 || rows[0].Total != 0 || rows[0].Review != "approved" {
+				t.Fatal(rows, err)
+			}
+			d, err := ReadDashboard(ctx, home, task.Issue)
+			if err != nil || len(d.Tasks) != 1 || d.Tasks[0].CIState != "failed" {
+				t.Fatal(d, err)
+			}
+			count := 0
+			for _, e := range d.Tasks[0].Events {
+				if e.Fact == "CI failed" {
+					count++
+				}
+			}
+			if count != 1 {
+				t.Fatal(d.Tasks[0].Events)
+			}
+		})
 	}
 }

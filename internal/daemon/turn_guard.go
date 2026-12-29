@@ -29,6 +29,9 @@ func (g *turnGuard) Prompt(ctx context.Context, text string) (agent.Turn, error)
 	if err != nil {
 		return agent.Turn{}, err
 	}
+	if !g.d.compatible(ctx, t) {
+		return agent.Turn{}, errRevoked
+	}
 	if t.RunID != g.run.RunID || t.Phase != g.run.Phase || t.HeadSHA != g.run.HeadSHA || t.Turns == 0 || t.Revoked || g.revoked.Load() || t.Paused || t.Cancelled {
 		return agent.Turn{}, store.ErrStale
 	}
@@ -41,8 +44,11 @@ func (g *turnGuard) Prompt(ctx context.Context, text string) (agent.Turn, error)
 		}
 	}
 	g.turn.Store(&t)
-	defer g.turn.Store(nil)
 	turn, err := g.coder.Prompt(ctx, text)
+	g.turn.Store(nil)
+	if ctx.Err() == nil && !g.revoked.Load() && !g.d.compatible(ctx, t) {
+		g.deny(ctx, nil)
+	}
 	if g.revoked.Load() {
 		return turn, errors.Join(err, errRevoked)
 	}
@@ -55,8 +61,11 @@ func (g *turnGuard) allowToken(ctx context.Context) bool {
 	if t == nil || !d.active(ctx, *t) {
 		return false
 	}
-	if g.revoked.Load() || !d.registered(ctx) {
+	if g.revoked.Load() {
 		return false
+	}
+	if !d.compatible(ctx, *t) {
+		return g.deny(ctx, ctx.Err())
 	}
 	var tip string
 	if t.PullRequest == 0 {
@@ -91,6 +100,9 @@ func (g *turnGuard) allowToken(ctx context.Context) bool {
 		if err != nil || current != tip {
 			return false
 		}
+	}
+	if !d.compatible(ctx, *t) {
+		return g.deny(ctx, ctx.Err())
 	}
 	return !g.revoked.Load() && d.active(ctx, *t) && g.turn.Load() == t
 }

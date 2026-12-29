@@ -215,6 +215,7 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 			if d.cfg.CI.Mode != "disabled" && !rev.Merged && !rev.Closed {
 				if ci, e := d.ci(ctx, expected); e == nil && ci.HeadSHA == expected.HeadSHA {
 					o.CI = ci.State
+					o.Passed, o.Total, o.HasFailure = ci.Passed, ci.Total, ci.HasFailure
 				}
 			}
 		}
@@ -264,12 +265,15 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 	if t.Reason == "interrupted" && (o.Reason == "uncertain" || o.Reason == "workspace") && o.HeadSHA == "" && !o.Merged {
 		o.Reason = "interrupted"
 	}
+	policy := d.observations
 	if o.Reason == "authorization" {
+		// A confirmed revocation survives a reload just as it survives cancellation.
+		policy = nil
 		finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer stop()
 		ctx = finish
 	}
-	next, err := d.db.Reconcile(ctx, t, run, o)
+	next, err := policy.commit(func() (store.Task, error) { return d.db.Reconcile(ctx, t, run, o) })
 	if err != nil {
 		return Result{}, err
 	}
@@ -304,7 +308,7 @@ func (d dispatcher) recoverFirstReview(ctx context.Context, t store.Task, tip st
 	if _, ok := d.inspectRun(ctx, t, run); !ok {
 		return result(t), nil
 	}
-	next, err := d.db.RecoverGitHubReview(ctx, t, tip)
+	next, err := d.observations.commit(func() (store.Task, error) { return d.db.RecoverGitHubReview(ctx, t, tip) })
 	if errors.Is(err, store.ErrStale) {
 		return result(t), nil
 	}

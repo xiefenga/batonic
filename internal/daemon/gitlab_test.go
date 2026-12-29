@@ -4,9 +4,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"maps"
+
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -443,7 +444,11 @@ func TestGitLabForeground(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				cfg.Agents[cfg.Review.Agent] = config.Agent{Command: exe, Args: []string{"-test.run=^TestSilentReviewer$", "--", "silent-review"}}
+				args := []string{"-test.run=^TestSilentReviewer$", "--", "silent-review"}
+				if mode == "startup" {
+					args = []string{"-test.run=^TestSilentReviewer$", "--", filepath.Join(t.TempDir(), "started"), "fail-session"}
+				}
+				cfg.Agents[cfg.Review.Agent] = config.Agent{Command: exe, Args: args}
 			}
 			cfg.Execution.MaxTurns = 2
 			cfg.Execution.MaxRetries = 1
@@ -489,12 +494,6 @@ func TestGitLabForeground(t *testing.T) {
 						return failedOpen{}, nil
 					}
 					if purpose == "review" && (mode == "missing" || mode == "startup") {
-						if mode == "startup" && starts == 2 {
-							cfg := d.cfg.Agents[task.Agent]
-							cfg.Args = []string{"-test.run=^TestSilentReviewer$", "--", "fail-session"}
-							d.cfg.Agents = maps.Clone(d.cfg.Agents)
-							d.cfg.Agents[task.Agent] = cfg
-						}
 						return d.launchGitLab(ctx, task, purpose, path)
 					}
 					env, err := d.gitLabEnv(ctx, task, purpose, path)
@@ -901,7 +900,13 @@ func TestSilentReviewer(t *testing.T) {
 			result = `{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}`
 		case "session/new":
 			if mode == "fail-session" {
-				os.Exit(1)
+				marker := os.Args[len(os.Args)-2]
+				if _, err := os.Stat(marker); errors.Is(err, os.ErrNotExist) {
+					if os.WriteFile(marker, []byte("started"), 0600) != nil {
+						os.Exit(2)
+					}
+					os.Exit(1)
+				}
 			}
 			result = `{"sessionId":"review-only"}`
 		case "session/prompt":

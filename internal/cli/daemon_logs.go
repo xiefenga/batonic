@@ -35,18 +35,27 @@ func (h daemonHandler) WithGroup(name string) slog.Handler {
 	return daemonHandler{h.Handler.WithGroup(name), h.file.WithGroup(name)}
 }
 
-func daemonDiagnostics(home string, stderr io.Writer, level slog.Level, days int) (*slog.Logger, func()) {
-	console := diagnostics(stderr, level)
+func daemonDiagnostics(home string, stderr io.Writer, level slog.Level, days int) (*slog.Logger, func(slog.Level, int), func()) {
+	var threshold slog.LevelVar
+	threshold.Set(level)
+	console := diagnostics(stderr, &threshold)
 	logs := &daemonLogs{console: console, days: days}
+	update := func(next slog.Level, days int) {
+		logs.mu.Lock()
+		logs.days = days
+		threshold.Set(next)
+		logs.mu.Unlock()
+		logs.maintain(time.Now())
+	}
 	dir, err := openLogs(home)
 	if err != nil {
 		console.Error("daemon.log_failed")
-		return console, func() {}
+		return console, update, func() {}
 	}
 	logs.dir = dir
 	if err := logs.rotate(time.Now()); err != nil {
 		logs.disable()
-		return console, func() {}
+		return console, update, func() {}
 	}
 	// Retention also applies to quiet daemons with no enabled log events.
 	stop, done := make(chan struct{}), make(chan struct{})
@@ -63,7 +72,7 @@ func daemonDiagnostics(home string, stderr io.Writer, level slog.Level, days int
 			}
 		}
 	}()
-	return slog.New(daemonHandler{console.Handler(), slog.NewJSONHandler(logs, diagnosticOptions(level))}), func() {
+	return slog.New(daemonHandler{console.Handler(), slog.NewJSONHandler(logs, diagnosticOptions(&threshold))}), update, func() {
 		close(stop)
 		<-done
 		if logs.dir != nil && logs.close() != nil {

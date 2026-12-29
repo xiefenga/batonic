@@ -90,7 +90,7 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
  AND r.purpose IN ('implementation','retry_coding','repair','retry_repair','review','retry_review','retry_fresh_review'))`
 	}
 	fields, join := "'','',0,0,0,t.ci_state,'[]'", ""
-	if version >= 12 {
+	if version >= 13 {
 		join = ` LEFT JOIN task_display d ON d.task_id=t.id
  LEFT JOIN project_apps v ON v.project_id=t.project_id AND v.role='Reviewer'`
 		fields = `coalesce(d.title,''),CASE WHEN d.head=t.head_sha AND d.reviewer=coalesce(b.reviewer_id,v.bot_id) THEN d.review ELSE '' END,

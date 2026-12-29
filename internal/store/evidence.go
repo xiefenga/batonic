@@ -62,7 +62,7 @@ CREATE TRIGGER IF NOT EXISTS new_observation AFTER UPDATE ON task_display BEGIN
  INSERT INTO task_events(task_id,fact) SELECT new.task_id,'CI ' || CASE WHEN new.failure THEN 'failure pending' ELSE new.ci END
  WHERE new.ci<>'' AND (new.ci<>old.ci OR new.head<>old.head OR new.failure<>old.failure);
 END;
-PRAGMA user_version=12;`
+PRAGMA user_version=13;`
 
 // DisplayTitle bounds terminal text at a complete grapheme boundary.
 func DisplayTitle(title string) string {

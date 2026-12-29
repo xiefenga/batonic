@@ -51,7 +51,15 @@ func gitLabDispatcher(ctx context.Context, db *store.Store, p store.GitLabProjec
 	d := dispatcher{lab: lab, db: db, home: home, cfg: cfg, source: lab, p: project{
 		ID: p.ID, Path: p.Path, Host: p.Host, Repository: p.Repository, RepositoryID: p.ProjectID,
 		CoderID: p.Coder.ID, ReviewerID: p.Reviewer.ID}}
+	d.credentials = tokenCheck(p, "Coder", token)
 	return d, nil
+}
+
+func tokenCheck(p store.GitLabProject, role, token string) func() bool {
+	return func() bool {
+		current, err := p.Token(role).Get()
+		return err == nil && token == current
+	}
 }
 
 func (s *gitLabSource) PollIssues(ctx context.Context, _ string, labels []string) ([]platform.Issue, error) {
@@ -115,7 +123,7 @@ func (d dispatcher) launchGitLab(ctx context.Context, t store.Task, purpose, pat
 	if err != nil {
 		return nil, err
 	}
-	return d.startAgent(ctx, t, purpose, path, env, env.Env, func(dir, ref string) error { return env.Fetch(ctx, dir, t.Target, ref) })
+	return d.lab.guard.d.startAgent(ctx, t, purpose, path, env, env.Env, func(dir, ref string) error { return env.Fetch(ctx, dir, t.Target, ref) })
 }
 
 var errReviewPreparation = errors.New("cannot verify GitLab review preparation")
@@ -141,6 +149,15 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 	if err != nil {
 		return nil, errors.Join(errBeforeLaunch, err)
 	}
+	valid := tokenCheck(p, role, token)
+	if role == "Reviewer" {
+		coderCurrent := d.credentials
+		d.credentials = func() bool { return coderCurrent() && valid() }
+		d.lab.guard.d.credentials = d.credentials
+	}
+	if !d.credentials() {
+		return nil, gitLabSetupError(ctx, agent.ErrAuthentication)
+	}
 	b := p.Binding(role)
 	var session *gitlab.ReviewSession
 	if role == "Reviewer" {
@@ -164,7 +181,7 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 				return nil, gitLabSetupError(ctx, gitlab.ErrPullRequestUncertain)
 			}
 		}
-		if !d.registered(ctx) || !d.authorized(ctx, t) || !d.active(ctx, t) {
+		if !d.authorized(ctx, t) || !d.active(ctx, t) || !d.compatible(ctx, t) {
 			return nil, gitLabSetupError(ctx, agent.ErrAuthentication)
 		}
 		round := gitlab.ReviewRound{HeadSHA: t.HeadSHA, Number: int(t.RunID)}

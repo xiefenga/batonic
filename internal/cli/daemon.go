@@ -47,24 +47,21 @@ func daemonCommand() *cobra.Command {
 			if err != nil {
 				return registrationFailure("Check global settings in config.yaml.")
 			}
-			var level slog.Level
-			if err := level.UnmarshalText([]byte(cfg.Logging.Level)); err != nil {
-				return registrationFailure("Check logging.level in config.yaml.")
-			}
-			days, _ := strconv.Atoi(strings.TrimSuffix(cfg.Logging.Retention, "d")) // validated by config.Load
-			log, closeLog := daemonDiagnostics(home, cmd.ErrOrStderr(), level, days)
+			level, days := logSettings(cfg)
+			log, update, closeLog := daemonDiagnostics(home, cmd.ErrOrStderr(), level, days)
 			defer closeLog()
-			if err := daemon.Serve(ctx, db, home, cfg, log, controlEndpoint, preparePoll); err != nil && ctx.Err() == nil {
+			logging := func(next config.Settings) { update(logSettings(next)) }
+			if err := daemon.Serve(ctx, db, home, cfg, log, controlEndpoint, logging, preparePoll); err != nil && ctx.Err() == nil {
 				log.Error("daemon.start_failed")
 				return registrationFailure("Check the local control endpoint, global settings and registrations. Enable at least one trusted project with 'batonic project enable <path>'.")
 			}
 			return nil
 		})
 	}}
-	for _, action := range []string{"status", "projects", "tasks", "stop"} {
+	for _, action := range []string{"status", "projects", "tasks", "reload", "stop"} {
 		cmd.AddCommand(controlCommand(action))
 	}
-	cmd.SetHelpTemplate("Usage:\n  batonic daemon [status|projects|tasks|stop]\n\nPoll enabled projects in the foreground. Press Ctrl+C to stop.\n")
+	cmd.SetHelpTemplate("Usage:\n  batonic daemon [status|projects|tasks|reload|stop]\n\nPoll enabled projects in the foreground. Press Ctrl+C to stop.\n")
 	return cmd
 }
 
@@ -93,6 +90,21 @@ func enableCommand(enabled bool) *cobra.Command {
 
 func controlCommand(action string) *cobra.Command {
 	cmd := &cobra.Command{Use: action, Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		if action == "reload" {
+			home, err := config.Home()
+			if err != nil {
+				return registrationFailure("Set BATONIC_HOME to the running daemon home.")
+			}
+			applied, err := controlEndpoint.Reload(cmd.Context(), home)
+			if err != nil {
+				return registrationFailure("Reload unconfirmed. Check the live daemon, account and BATONIC_HOME.")
+			}
+			if !applied {
+				return registrationFailure("Reload rejected. Previous settings retained. Check global and enabled project YAML, prompt templates and registrations.")
+			}
+			_, err = fmt.Fprintln(cmd.OutOrStdout(), "Live daemon settings reloaded. New limits apply at admission. Existing sessions stay pinned.")
+			return err
+		}
 		r, err := controlEndpoint.Call(cmd.Context(), action)
 		if err != nil {
 			return registrationFailure("No verified live daemon reply. Check the foreground process and local endpoint. Use 'batonic status' for a local snapshot.")
@@ -126,4 +138,12 @@ func controlCommand(action string) *cobra.Command {
 	}}
 	cmd.SetHelpTemplate("Usage:\n  batonic daemon " + action + "\n")
 	return cmd
+}
+
+// The config loader validates both values before publication.
+func logSettings(cfg config.Settings) (slog.Level, int) {
+	var level slog.Level
+	_ = level.UnmarshalText([]byte(cfg.Logging.Level))
+	days, _ := strconv.Atoi(strings.TrimSuffix(cfg.Logging.Retention, "d"))
+	return level, days
 }

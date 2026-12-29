@@ -62,7 +62,7 @@ func TestDaemonLogRotation(t *testing.T) {
 		}
 	}
 	for range 8 {
-		log, stop := daemonDiagnostics(home, io.Discard, slog.LevelInfo, 7)
+		log, _, stop := daemonDiagnostics(home, io.Discard, slog.LevelInfo, 7)
 		log.Info("daemon.started")
 		stop()
 	}
@@ -151,7 +151,7 @@ func TestDaemonLogFallback(t *testing.T) {
 				t.Fatal(err)
 			}
 			var stderr bytes.Buffer
-			log, stop := daemonDiagnostics(home, &stderr, slog.LevelWarn, 7)
+			log, _, stop := daemonDiagnostics(home, &stderr, slog.LevelWarn, 7)
 			log.Info("daemon.started")
 			log.Error("daemon.poll_failed")
 			log.Error("daemon.poll_failed")
@@ -167,7 +167,7 @@ func TestDaemonLogFallback(t *testing.T) {
 func TestDaemonConcurrentDiagnostics(t *testing.T) {
 	home := logTestHome(t)
 	var stderr bytes.Buffer
-	log, stop := daemonDiagnostics(home, &stderr, slog.LevelDebug, 7)
+	log, _, stop := daemonDiagnostics(home, &stderr, slog.LevelDebug, 7)
 	var workers sync.WaitGroup
 	for i := range 16 {
 		workers.Go(func() {
@@ -240,7 +240,7 @@ func TestDaemonQuietRestart(t *testing.T) {
 
 	// A shorter retention must take effect before the first enabled record.
 	var stderr bytes.Buffer
-	log, stop := daemonDiagnostics(home, &stderr, slog.LevelError, 2)
+	log, _, stop := daemonDiagnostics(home, &stderr, slog.LevelError, 2)
 	log.Info("daemon.started")
 	log.Warn("daemon.task_blocked")
 	stop()
@@ -281,7 +281,7 @@ func TestDaemonLogAncestorLink(t *testing.T) {
 	check := func() {
 		t.Helper()
 		var stderr bytes.Buffer
-		log, stop := daemonDiagnostics(redirected, &stderr, slog.LevelDebug, 1)
+		log, _, stop := daemonDiagnostics(redirected, &stderr, slog.LevelDebug, 1)
 		log.Info("daemon.started")
 		log.Error("daemon.poll_failed")
 		stop()
@@ -355,5 +355,38 @@ func TestDaemonLogPinnedDirectory(t *testing.T) {
 	}
 	if files := segments(t, home); len(files) != 1 || filepath.Base(files[0]) != filepath.Base(sentinel) {
 		t.Fatal(files)
+	}
+}
+
+func TestReloadDiagnostics(t *testing.T) {
+	home := logTestHome(t)
+	dir, err := openLogs(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := &daemonLogs{dir: dir, days: 7, console: diagnostics(io.Discard, slog.LevelInfo)}
+	if old.rotate(time.Now().Add(-72*time.Hour)) != nil || old.close() != nil {
+		t.Fatal("seed log")
+	}
+	var stderr bytes.Buffer
+	log, apply, stop := daemonDiagnostics(home, &stderr, slog.LevelError, 7)
+	defer stop()
+	if len(segments(t, home)) != 2 {
+		t.Fatal("early expiry")
+	}
+	apply(slog.LevelDebug, 2)
+	log.Debug("daemon.poll_started", "secret", "hidden")
+	files := segments(t, home)
+	if len(files) != 1 {
+		t.Fatal("retention not applied")
+	}
+	data, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, output := range []string{stderr.String(), string(data)} {
+		if strings.Contains(output, "hidden") || !strings.Contains(output, "daemon.poll_started") {
+			t.Fatal("unsafe or missing debug record")
+		}
 	}
 }

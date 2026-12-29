@@ -3,9 +3,12 @@ package config
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -37,6 +40,7 @@ type Trigger struct {
 // Settings contains effective values. Sources maps dotted paths to file names.
 // Fields without an entry use the built-in defaults.
 type Settings struct {
+	policy    [32]byte
 	Sources   map[string]string `yaml:"-"`
 	Agents    map[string]Agent
 	Scheduler struct {
@@ -116,7 +120,19 @@ func Load(home string, project int64) (Settings, error) {
 	if err := s.apply(filepath.Join(home, "config.yaml"), false); err != nil {
 		return Settings{}, err
 	}
+	return s.ForProject(home, project)
+}
+
+// SamePolicy compares loaded dispatch policy independently of polling limits.
+func (s Settings) SamePolicy(other Settings) bool { return s.policy == other.policy }
+
+// ForProject applies one local override to an immutable global snapshot.
+func (s Settings) ForProject(home string, project int64) (Settings, error) {
+	if project < 0 || !filepath.IsAbs(home) {
+		return Settings{}, errors.New("invalid project or home")
+	}
 	if project > 0 {
+		s.Sources = maps.Clone(s.Sources)
 		name := filepath.Join(home, "projects", strconv.FormatInt(project, 10), "config.yaml")
 		if err := s.apply(name, true); err != nil {
 			return Settings{}, err
@@ -125,7 +141,20 @@ func Load(home string, project int64) (Settings, error) {
 	if !filepath.IsAbs(s.Workspace.Root) {
 		s.Workspace.Root = filepath.Join(home, s.Workspace.Root)
 	}
+	// Remember the file policy separately from per-run limits (for example
+	// one-turn recovery). Scheduling and diagnostics can change independently.
+	data, err := json.Marshal([]any{s.Agents, s.Workspace, s.GitHub, s.GitLab, s.Coding, s.Review, s.Repair, s.CI, s.Execution})
+	if err != nil {
+		return Settings{}, err
+	}
+	s.policy = sha256.Sum256(data)
 	return s, nil
+}
+
+// Current rejects invalid or changed dispatch policy between observations.
+func (s Settings) Current(home string, project int64) bool {
+	current, err := Load(home, project)
+	return err == nil && s.policy == current.policy
 }
 
 func (s *Settings) apply(path string, local bool) error {
@@ -216,6 +245,11 @@ func (s Settings) invalid() string {
 	}
 	if _, ok := s.Agents[s.Review.Agent]; !ok {
 		return "review.agent"
+	}
+	for _, role := range []Role{s.Coding, s.Review.Role} {
+		if model, ok := s.Agents[role.Agent].Options["model"]; ok && role.Model != "" && role.Model != model {
+			return "model and config_options.model"
+		}
 	}
 	if s.Review.Session != "resume" && s.Review.Session != "fresh" {
 		return "review.session"

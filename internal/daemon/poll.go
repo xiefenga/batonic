@@ -45,28 +45,30 @@ type Resume struct {
 // one issue, without relaxing any trigger checks. A resume SHA restricts the pass
 // to an explicitly requested interrupted run.
 func Poll(ctx context.Context, db *store.Store, p store.Project, home string, cfg config.Settings, number int64, resume Resume) ([]Result, error) {
-	d, err := githubDispatcher(db, p, home, cfg, nil)
+	d, err := githubDispatcher(db, p, home, cfg, nil, nil)
 	if err != nil {
 		return nil, err
 	}
 	return d.run(ctx, number, resume)
 }
 
-func githubDispatcher(db *store.Store, p store.Project, home string, cfg config.Settings, prompts *sync.Map) (dispatcher, error) {
-	id, tokens, err := identity(p, github.Coder)
+func githubDispatcher(db *store.Store, p store.Project, home string, cfg config.Settings, prompts *sync.Map, policy func(context.Context, map[string][32]byte) bool) (dispatcher, error) {
+	id, tokens, current, err := identity(p, github.Coder)
 	if err != nil {
 		return dispatcher{}, err
 	}
-	d := dispatcher{prompts: prompts, registration: &p, db: db, p: githubProject(p), cfg: cfg, source: tokens, home: home}
+	d := dispatcher{credentials: current, policy: policy, prompts: prompts, registration: &p, db: db, p: githubProject(p), cfg: cfg, source: tokens, home: home}
 	d.start = func(ctx context.Context, t store.Task) (coder, error) { return d.launch(ctx, t, id, tokens) }
 	d.remote = tokens
 	d.follow = func(ctx context.Context, t store.Task, purpose, path string) (coder, error) {
 		if purpose == "review" {
-			reviewer, read, err := identity(p, github.Reviewer)
+			reviewer, read, valid, err := identity(p, github.Reviewer)
 			if err != nil {
 				return nil, errors.Join(errBeforeLaunch, err)
 			}
-			return d.launchRun(ctx, t, reviewer, read, purpose, path)
+			review := d
+			review.credentials = func() bool { return current() && valid() }
+			return review.launchRun(ctx, t, reviewer, read, purpose, path)
 		}
 		return d.launchRun(ctx, t, id, tokens, purpose, path)
 	}
@@ -95,6 +97,9 @@ func githubProject(p store.Project) project {
 }
 
 type dispatcher struct {
+	observations *observationPolicy
+	policy       func(context.Context, map[string][32]byte) bool
+	credentials  func() bool
 	prompts      *sync.Map
 	registration *store.Project
 	lab          *gitLabSource
@@ -130,11 +135,18 @@ func (s *scheduler) pass(ctx context.Context, d dispatcher, number int64, resume
 }
 
 func (s *scheduler) scan(ctx context.Context, d dispatcher, number int64, items []candidate) ([]Result, error) {
+	accepted, _ := s.snapshot(d.p.ID)
+	if accepted.observations != nil && !accepted.cfg.SamePolicy(d.cfg) {
+		return nil, store.ErrStale
+	}
+	d.observations = accepted.observations
 	issues, scanErr := d.issues(ctx, number)
 	for attempt := 0; platform.Retryable(scanErr) && attempt < d.cfg.Execution.MaxRetries; attempt++ {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-d.observations.done():
+			return nil, store.ErrStale
 		case <-s.after(retryDelay(d.cfg.Execution.RetryInterval, attempt)):
 		}
 		issues, scanErr = d.issues(ctx, number)
@@ -160,11 +172,18 @@ func (s *scheduler) scan(ctx context.Context, d dispatcher, number int64, items 
 }
 
 func (d dispatcher) process(ctx context.Context, item *candidate, attempt int) (Result, error) {
+	if d.observations.stale() {
+		return Result{}, store.ErrStale
+	}
 	if d.lab != nil {
 		d = d.gitLabTask()
 	}
 	number := item.issue.Number
 	if r := item.resume; r != (Resume{}) {
+		t, err := d.db.Task(ctx, d.p.ID, number)
+		if err != nil || !d.compatible(ctx, t) {
+			return Result{}, store.ErrStale
+		}
 		if r.Version != 0 {
 			return d.retryStartup(ctx, number, r)
 		}
@@ -212,7 +231,7 @@ func (d dispatcher) claim(ctx context.Context, item *candidate) (Result, error) 
 	if !i.Eligible {
 		return Result{Issue: i.Number, Phase: "Skipped", Reason: i.SkipReason}, nil
 	}
-	t, created, err := d.db.Claim(ctx, d.p.ID, i.Number)
+	t, created, err := d.claimTask(ctx, i.Number)
 	if err != nil {
 		return Result{}, err
 	}
@@ -299,7 +318,7 @@ func (d dispatcher) recheck(ctx context.Context, i platform.Issue, t store.Task)
 	if pr == nil {
 		return result(t), nil
 	}
-	final, err := d.db.Confirm(ctx, t, pr.Number, pr.Branch, pr.HeadSHA)
+	final, err := d.observations.commit(func() (store.Task, error) { return d.db.Confirm(ctx, t, pr.Number, pr.Branch, pr.HeadSHA) })
 	return result(final), err
 }
 

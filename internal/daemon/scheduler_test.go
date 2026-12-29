@@ -139,7 +139,7 @@ func TestSchedulerMixedProjects(t *testing.T) {
 	// available for healthy projects, including a retry of a blocked task.
 	broken := a
 	broken.p.ID = 999
-	if _, err := s.schedule(ctx, broken, batch[:1]); !errors.Is(err, store.ErrNotFound) {
+	if _, err := s.schedule(ctx, broken, batch[:1]); !errors.Is(err, store.ErrStale) {
 		t.Fatal(err)
 	}
 	if res, err := s.schedule(ctx, c, batch[:1]); err != nil || len(res) != 1 || res[0].Phase != "Blocked" {

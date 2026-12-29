@@ -152,7 +152,10 @@ func TestReviewAndRepair(t *testing.T) {
 	if _, err := s.SaveSession(ctx, current, "review-A", initial.Options); !errors.Is(err, ErrStale) {
 		t.Fatal("changed settings on resume")
 	}
-	current = ok(s.SaveSession(ctx, current, "review-B", nil))
+	if _, err := s.SaveSession(ctx, current, "review-B", nil); !errors.Is(err, ErrStale) {
+		t.Fatal("fresh reviewer dropped pinned options")
+	}
+	current = ok(s.SaveSession(ctx, current, "review-B", reviewerOptions))
 	current = ok(s.StartTurn(ctx, current))
 	current = ok(s.EndRun(ctx, current, "", ""))
 	if ref, err := s.Session(ctx, current, "Reviewer"); err != nil || ref.ID != "review-B" {
