@@ -4,6 +4,10 @@ These instructions apply to work on Batonic itself.
 
 **Commit or push only when the user explicitly requests that operation.** When a commit is requested, use an English Conventional Commit message with a package scope where useful, such as `fix(workflow): ignore stale approvals`.
 
+## Branch names
+
+Name new development branches `<type>/<short-description>`, such as `feat/interactive-status` or `fix/stale-review`. Use a Conventional Commit type and a short English description in lowercase kebab-case. Omit issue numbers by default. If the name is taken, append a short qualifier to distinguish the work. Link any related issues in the PR body.
+
 ## Design references
 
 - For scope, dependencies and exit criteria, consult the [roadmap](docs/roadmap.md). Deliver GitHub first and GitLab in the same first release. Keep isolated probes distinct from implemented features.
