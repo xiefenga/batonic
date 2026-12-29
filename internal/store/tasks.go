@@ -195,6 +195,10 @@ func (s *Store) change(ctx context.Context, expected Task, apply func(*sql.Tx, *
 		return Task{}, ErrStale
 	}
 	if err := apply(tx, &task); err != nil {
+		// Recovery may refresh display-only CI progress on an otherwise identical poll.
+		if errors.Is(err, errUnchanged) {
+			return expected, tx.Commit()
+		}
 		return Task{}, err
 	}
 	err = tx.QueryRowContext(ctx, `UPDATE tasks SET version=version+1,phase=?,paused=?,cancelled=?,workspace=?,target=?,branch=?,head_sha=?,pull_request=?,reason=?,

@@ -35,12 +35,19 @@ func (r *Reader) ObserveCI(ctx context.Context, p PullRequest) (CI, error) {
 		return blocked, err
 	}
 	states := map[string]bool{}
+	var passed, total int
 	for _, v := range list {
 		state, err := r.pipelineState(ctx, v)
 		if err != nil {
 			return blocked, err
 		}
 		states[state] = true
+		if state != "empty" {
+			total++
+		}
+		if state == "passed" {
+			passed++
+		}
 	}
 	state := "empty"
 	switch {
@@ -78,7 +85,11 @@ func (r *Reader) ObserveCI(ctx context.Context, p PullRequest) (CI, error) {
 	if current, err := r.openRevision(ctx, p); err != nil || current != id {
 		return blocked, ErrPullRequestUncertain
 	}
-	return CI{HeadSHA: p.HeadSHA, State: state}, nil
+	result := CI{HeadSHA: p.HeadSHA, State: state}
+	if state == "pending" {
+		result.Passed, result.Total, result.HasFailure = passed, total, states["failed"]
+	}
+	return result, nil
 }
 
 func (r *Reader) pipelines(ctx context.Context, p PullRequest) (map[int64]pipeline, error) {

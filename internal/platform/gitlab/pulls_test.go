@@ -101,7 +101,7 @@ func TestConflictEvidence(t *testing.T) {
 		r := f.reader(t)
 		p := PullRequest{Number: 3, Target: "release", Branch: "fix/2", HeadSHA: fixtureSHA}
 		v, _, err := r.Revision(t.Context(), p, 2, 8)
-		if err != nil || v.Conflict != (field != "") {
+		if err != nil || v.IssueTitle != "task" || v.Conflict != (field != "") {
 			t.Fatal(v, err)
 		}
 		if _, err := r.openRevision(t.Context(), p); (err != nil) != (field != "") {

@@ -539,3 +539,47 @@ func TestTargetRewrittenBeforeReviewPrompt(t *testing.T) {
 		}
 	}
 }
+
+func TestRepairAdmissionProjectsRerun(t *testing.T) {
+	d, r := reviewFixture(t)
+	r.revision.Verdict = "CHANGES_REQUESTED"
+	r.ci.State = "passed"
+	d.follow = func(_ context.Context, run store.Task, purpose, path string) (coder, error) {
+		if purpose != "repair" || run.CIState != "passed" {
+			t.Fatal(purpose, run.CIState)
+		}
+		r.ci.State = "failed"
+		return &offlineFollowup{offlineTracking: r, run: run, restore: true,
+			ref: agent.Reference{Agent: run.Agent, Role: agent.Coder, Workspace: path, ID: "session-A", Options: map[string]string{"mode": "native"}}}, nil
+	}
+	ctx := t.Context()
+	var previous []store.StatusEvent
+	for range 2 {
+		result := reviewPass(t, d, "Blocked")
+		if result.Reason != "uncertain" || result.Rounds != 0 {
+			t.Fatal(result)
+		}
+		saved, err := d.db.Task(ctx, d.p.ID, 42)
+		if err != nil || saved.Turns != 0 || saved.RepairRounds != 0 || saved.CIState != "passed" || saved.HeadSHA != r.ci.HeadSHA {
+			t.Fatal(saved, err)
+		}
+		rows, err := store.ReadStatus(ctx, d.home, false, 42)
+		if err != nil || len(rows) != 1 || rows[0].CIState != "failed" {
+			t.Fatal(rows, err)
+		}
+		view, err := store.ReadDashboard(ctx, d.home, 42)
+		if err != nil || len(view.Tasks) != 1 {
+			t.Fatal(view, err)
+		}
+		task := view.Tasks[0]
+		if task.CIState != "failed" || task.Review != "changes requested" || len(task.Events) != 3 || task.Events[0].Fact != "CI failed" || task.Events[1].Fact != "Coder ended" || task.Events[2].Fact != "Blocked" {
+			t.Fatal(task)
+		}
+		if previous != nil && !reflect.DeepEqual(previous, task.Events) {
+			t.Fatal("blocked poll changed recent events")
+		}
+		previous = task.Events
+		// Blocked polls skip CI and must preserve the last verified observation.
+		r.ci.State = "passed"
+	}
+}

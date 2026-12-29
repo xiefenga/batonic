@@ -20,13 +20,18 @@ type PullRequest struct {
 
 // CI contains observed platform facts.
 type CI struct {
-	HeadSHA string
+	// Progress counts successful and eligible units only on complete pending snapshots.
+	Passed, Total int
+	HasFailure    bool
+	HeadSHA       string
 	// State is pending, empty, absent, passed, failed or infrastructure.
 	State string
 }
 
 // Revision contains observed platform facts.
 type Revision struct {
+	IssueTitle          string
+	ReviewObserved      bool
 	HeadSHA, BaseSHA    string
 	TargetSHA           string // Live GitHub target tip, independent of the recorded PR base.
 	Verdict, IssueState string

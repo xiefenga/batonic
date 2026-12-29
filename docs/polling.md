@@ -2,7 +2,7 @@
 
 [Registration](registration.md) · [Roadmap](roadmap.md) · [简体中文](zh/polling.md)
 
-Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. Older builds cannot open schema version 12.
+Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. The writer migrates task settings at schema version 12 and dashboard evidence at version 13. Older builds cannot open version 13. Read-only status can still inspect versions 11 and 12 without upgrading them.
 
 ```sh
 batonic project poll ./checkout --issue 42
@@ -182,7 +182,13 @@ The top bar shows daemon connectivity over verified local IPC. `Offline` uses lo
 
 Press Enter to inspect the control key, blocking reason and any applicable retry or session recovery command. Paused and cancelled tasks stop animating. The daemon stops reporting a prompt on cancellation or authorization revocation, even during process cleanup. A frozen view retains its previous data. Resume refresh and check the task version before using a control command.
 
-The issue column uses the host and repository alongside the issue number because titles are unavailable locally. In multi-project views, `P` prefixes the saved project ID. The summary shows the recorded head or run baseline and up to three recorded run events in UTC. Review shows approval only when the saved head reached `AwaitingMerge`. CI uses the saved revision’s state independently. Separate verdicts and check counts are unavailable. A dash means unknown. Set `BATONIC_REDUCED_MOTION=1` for static markers or `NO_COLOR=1` for plain text. The dashboard uses terminal background defaults unless `COLORFGBG` identifies a light or dark background.
+Normal polls save and refresh issue titles. Batonic removes terminal and bidirectional controls and keeps up to 1,024 bytes at a grapheme boundary. Press `/` to search titles. The header identifies a single host and repository. Across projects, `P` and the project ID distinguish identical issue numbers on different hosts or repositories. Missing titles fall back to the host and repository. Older tasks gain titles on the next observation that supplies one.
+
+Review and CI show independent evidence for the current head. `Approved` and `Changes` mean the registered Reviewer approved or requested changes. `Pending` means a check found no effective verdict. A dash means unknown. GitLab still checks the current round’s approval proof, discussions and supported change requests. The summary shows the last three local records in chronological order, including run boundaries, PR/MR discovery, review, CI, repair and blocking. UTC timestamps indicate local recording time, which can be later than the platform event.
+
+While CI is pending, `5/7` means five successes among seven eligible units in the complete observation. GitHub counts the latest workflow runs per trigger, independent checks and commit status contexts, excluding jobs covered by workflows. GitLab counts matching pipelines once per ID. Skipped and neutral units are excluded. `Fail…` flags a failure while other results are pending. Unreliable totals or totals above 999 fall back to the aggregate state. Counts never affect CI decisions.
+
+Set `BATONIC_REDUCED_MOTION=1` for static markers or `NO_COLOR=1` for plain text. The dashboard uses terminal background defaults unless `COLORFGBG` identifies a light or dark background.
 
 Use `--once` or redirect stdin or stdout to print one text snapshot without contacting the daemon. Both modes read the existing database without creating or migrating it. Neither requires credentials, contacts a remote, triggers polling or starts agents.
 

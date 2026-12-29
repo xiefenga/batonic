@@ -395,7 +395,12 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f followup) (b
 		if d.cfg.CI.Mode != "disabled" {
 			ci, err := d.ci(ctx, t)
 			ciHead = ci.HeadSHA
-			if err != nil || ci.HeadSHA != t.HeadSHA || ci.State != t.CIState {
+			if err != nil || ci.HeadSHA != t.HeadSHA {
+				return false, "uncertain"
+			}
+			// A changed result blocks admission. Subsequent blocked polls skip CI.
+			d.recordStatus(ctx, t, r, nil, &ci)
+			if ci.State != t.CIState {
 				return false, "uncertain"
 			}
 		}

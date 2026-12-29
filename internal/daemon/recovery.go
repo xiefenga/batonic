@@ -86,6 +86,9 @@ func (d dispatcher) pollTask(ctx context.Context, t store.Task, attempt int) (Re
 			}
 			return d.finishCoding(ctx, t, blocked(failureReason(err)))
 		}
+		if i.Number == t.Issue {
+			_ = d.db.SaveTitle(ctx, t.ProjectID, t.Issue, i.Title)
+		}
 		if !i.Eligible || i.Number != t.Issue || t.CoderID != d.p.CoderID {
 			return d.finishCoding(ctx, t, blocked("authorization"))
 		}
@@ -212,6 +215,7 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 			if d.cfg.CI.Mode != "disabled" && !rev.Merged && !rev.Closed {
 				if ci, e := d.ci(ctx, expected); e == nil && ci.HeadSHA == expected.HeadSHA {
 					o.CI = ci.State
+					o.Passed, o.Total, o.HasFailure = ci.Passed, ci.Total, ci.HasFailure
 				}
 			}
 		}

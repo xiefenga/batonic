@@ -95,6 +95,8 @@ func readRecovery(ctx context.Context, db reader, t Task) (Recovery, error) {
 type Observation struct {
 	Outcome
 	CI, Verdict, IssueState string
+	Passed, Total           int
+	HasFailure              bool
 	Merged                  bool
 }
 
@@ -113,7 +115,7 @@ func (s *Store) Reconcile(ctx context.Context, t Task, r Recovery, o Observation
 		o.HeadSHA != "" && !fullSHA(o.HeadSHA) || o.IssueState != "" && o.IssueState != "open" && o.IssueState != "closed" && o.IssueState != "unknown" {
 		return Task{}, ErrStale
 	}
-	next, err := s.change(ctx, t, func(tx *sql.Tx, c *Task) error {
+	return s.change(ctx, t, func(tx *sql.Tx, c *Task) error {
 		if c.Paused || c.Pending || !c.running() && c.Phase != "Blocked" || c.writer != t.writer ||
 			c.SessionID != t.SessionID || c.Agent != t.Agent || c.RunWorkspace != t.RunWorkspace || !maps.Equal(c.Options, t.Options) {
 			return ErrStale
@@ -154,6 +156,18 @@ func (s *Store) Reconcile(ctx context.Context, t Task, r Recovery, o Observation
 			if err := c.observeCI(o.CI); err != nil {
 				return err
 			}
+			// A rerun can supersede the display even when the head and aggregate
+			// state are unchanged. A new head resets the projection in task_progress.
+			if c.HeadSHA == t.HeadSHA && c.HeadSHA != "" {
+				if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO task_display(task_id) VALUES(?)`, c.ID); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE task_display SET head=?1,ci=?2,passed=?3,total=?4,failure=?5
+ WHERE task_id=?6 AND (head<>?1 OR ci<>?2 OR passed<>?3 OR total<>?4 OR failure<>?5)`,
+					c.HeadSHA, c.CIState, o.Passed, o.Total, o.HasFailure, c.ID); err != nil {
+					return err
+				}
+			}
 		}
 		c.Phase, c.Reason = "Blocked", o.Reason
 		status := "blocked"
@@ -185,10 +199,6 @@ func (s *Store) Reconcile(ctx context.Context, t Task, r Recovery, o Observation
 		_, err = tx.ExecContext(ctx, `UPDATE runs SET status=?,reason=?,head_sha=?,pull_request=?,ended_at=coalesce(ended_at,unixepoch()) WHERE id=?`, status, c.Reason, c.HeadSHA, c.PullRequest, c.RunID)
 		return err
 	})
-	if errors.Is(err, errUnchanged) {
-		return t, nil
-	}
-	return next, err
 }
 
 // A crash can separate ConfirmExit from FinishStopped. Only the latest

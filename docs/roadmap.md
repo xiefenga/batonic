@@ -98,6 +98,7 @@ M0-1 is independent. M0-3 and M0-4 follow M0-2. M0-5 follows M0-4.
 - [x] [#107](https://github.com/xiefenga/batonic/issues/107) · [#119](https://github.com/xiefenga/batonic/issues/119) · Persist task pause, resume and cancellation, reap process trees safely and retry repair session startup explicitly.
 - [x] [#125](https://github.com/xiefenga/batonic/issues/125) · [#122](https://github.com/xiefenga/batonic/issues/122) · Show recorded phases, verified prompt activity, task controls and recovery diagnostics in the read-only task overview.
 - [x] [#108](https://github.com/xiefenga/batonic/issues/108) · Reload validated settings, preserve task session bindings and apply redacted log retention.
+- [x] [#127](https://github.com/xiefenga/batonic/issues/127) · Show searchable issue titles, current-head review and CI progress, and the three latest local events in the offline task overview.
 - [ ] Support run history and blocking diagnostics.
 
 **Exit** — Inject crashes around claim, coding, push, PR/MR creation, review, CI, repair and merge. Recovery preserves changes, avoids duplicate work and blocks on uncertainty.

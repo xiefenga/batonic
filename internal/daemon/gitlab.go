@@ -109,6 +109,7 @@ func (s *gitLabSource) revision(ctx context.Context, t store.Task) (platform.Rev
 	if err != nil {
 		return r, err
 	}
+	r.ReviewObserved = evidence.Observed == round
 	r.Verdict = evidence.Verdict(round, reviewer)
 	r.OpenThreads = len(evidence.Notes)
 	if r.Verdict == "APPROVED" && t.Phase == "RunningReview" && s.run == t.RunID && s.review != nil {

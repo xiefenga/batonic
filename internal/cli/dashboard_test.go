@@ -210,7 +210,7 @@ func overview() update {
 			{ID: 2, ProjectID: 2, Issue: 117, Host: "gitlab.com", Repository: "org/工具e\u0301", GitLab: true, Phase: "Coding", Role: "Coder", Activity: "second", RunID: 110, StartedAt: 35508, Status: "running"},
 			{ID: 3, ProjectID: 2, Issue: 106, Host: "gitlab.com", Repository: "org/工具e\u0301", GitLab: true, Phase: "Blocked", Reason: "permission", PullRequest: 112, StartedAt: 20, EndedAt: 3621, RunID: 90},
 			{ID: 4, ProjectID: 1, Issue: 107, Host: "github.com", Repository: "org/工具e\u0301", Phase: "Reviewing", HeadSHA: "abcd", CIState: "pending"},
-			{ID: 5, ProjectID: 1, Issue: 83, Host: "github.com", Repository: "org/工具e\u0301", Phase: "AwaitingMerge", HeadSHA: "abcd", CIState: "passed"},
+			{ID: 5, ProjectID: 1, Issue: 83, Host: "github.com", Repository: "org/工具e\u0301", Phase: "AwaitingMerge", Review: "approved", HeadSHA: "abcd", CIState: "passed"},
 		}, Runs: []store.RunStatus{{TaskID: 1, ID: 113, Role: "Coder", StartedAt: 35550, EndedAt: 35870}},
 	}}
 }
