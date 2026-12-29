@@ -2,7 +2,7 @@
 
 [项目首页](../../README.md) · [需求与验收标准](requirements.md) · [架构设计](architecture.md) · [技术选型与验证](decisions.md) · [English](../roadmap.md)
 
-**M0、M1、M3 和 M4 已完成。** M2 仍有 [#23](https://github.com/xiefenga/batonic/issues/23) 待验收，M5 正在开发，M6 已实现，仍待真实环境及跨平台验证，M7 已完成并通过离线恢复验收，M8 待开发。独立[技术实验](decisions.md)为设计提供依据。每个阶段都要用 Batonic 自身完成相应验收。
+**M0、M1、M3 和 M4 已完成。** M2 仍有 [#23](https://github.com/xiefenga/batonic/issues/23) 待验收，M5 正在开发，M6 已实现，仍待真实环境及跨平台验证，M7 已完成并通过离线恢复验收，M8 正在开发。独立[技术实验](decisions.md)为设计提供依据。每个阶段都要用 Batonic 自身完成相应验收。
 
 M0 后可并行推进 M1 和 M2，M3 使用两者的实现，其沙箱结果不能证明 M2 的分支保护或组织审批生效。先以前台单项目方式跑通 GitHub，再接入 GitLab，随后扩展为全局 Daemon。开发全过程覆盖 macOS、Windows 和 Linux。
 
@@ -105,8 +105,11 @@ M0-1 可独立推进。M0-3 和 M0-4 依赖 M0-2，M0-5 依赖 M0-4。
 
 ## M8 · 分发与首版发布
 
-- [ ] [#133](https://github.com/xiefenga/batonic/issues/133) · 减少[离线守护进程测试](decisions.md#离线守护进程测试性能分析)中重复的 Git 初始化后，验证 Windows CI 耗时改善情况。
-- [ ] 逐平台验证后台服务安装、IPC、系统凭据、空格路径、进程回收和重启恢复。
-- [ ] 打包支持的架构，测试安装与升级，提供接入、安全、故障排查和 Agent 兼容性指南。
+- [x] [#133](https://github.com/xiefenga/batonic/issues/133) · 减少[离线守护进程测试](decisions.md#离线守护进程测试性能分析)中重复的 Git 初始化（[#134](https://github.com/xiefenga/batonic/pull/134)）。
+- [ ] 验证 Windows CI 耗时改善情况。
+- [x] [#135](https://github.com/xiefenga/batonic/issues/135) · 提供[用户级启动模板及离线生命周期测试](services.md)。
+- [ ] 逐平台验证登录、睡眠和后台服务安装、IPC、系统凭据、空格路径、进程回收和重启恢复。
+- [ ] [#136](https://github.com/xiefenga/batonic/issues/136) · 使用 GoReleaser 构建支持架构的快照并测试升级。
+- [ ] [#137](https://github.com/xiefenga/batonic/issues/137) · 检查发布准备情况，提供接入、安全、故障排查和 Agent 兼容性指南。
 
 **验收** — 在 macOS、Windows、Linux 上对两个平台执行[验收场景](requirements.md)。发布前记录已验证版本和限制。

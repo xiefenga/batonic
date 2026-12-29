@@ -46,6 +46,8 @@ flowchart TB
 
 前台 Daemon 在持有轮询锁时提供状态、项目和任务摘要查询、任务控制及停止操作。macOS 和 Linux 两端均按有效 UID 检查内核提供的对端凭据。Unix Domain Socket 位于私有目录 `/tmp/batonic-<uid>/`，仅当本账户的套接字拒绝连接时才可清理残留端点。Windows 使用本机命名管道，按账户 SID 设置访问控制列表，拒绝远程客户端，双方均检查对端进程令牌。两种传输均不接受请求指定路径。每次连接只处理一条带版本号的命令（最多 160 字节），返回一条白名单 JSON 响应（最多 64 KiB）。服务端最多并发处理八个请求，每个请求限时三秒。客户端也限时三秒。停止时取消轮询，等待请求处理及项目工作线程退出后再释放锁。后台服务注册与进程树回收由各平台实现。
 
+由[用户级启动项](services.md)直接运行同一前台命令。管理器负责登录启动，Daemon 继续负责账户锁、IPC 和正常停止。CLI 不会自动注册服务。
+
 ## 平台边界
 
 调度器保留在 `internal/daemon` 内，由 Daemon 协调轮询、并发名额、持久化和动作派发。`internal/workflow` 只做纯决策。`internal/platform/github` 和 `internal/platform/gitlab` 将各平台原生信号转换成决策所需的事实。内部统一称为 `PullRequest`（下文简称 PR），对用户展示时保留 GitLab 的 MR 术语。审批与 CI 保留平台差异。Daemon 直接查询 API，Agent 使用 Git 与对应平台 CLI 协作。

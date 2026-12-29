@@ -46,6 +46,8 @@ flowchart TB
 
 The foreground daemon serves status, project and task summaries, task controls and stop under the polling lock. On macOS and Linux both peers check kernel credentials against the effective UID. The socket lives in the private directory `/tmp/batonic-<uid>/`. Only an owned socket that refuses a connection is eligible for stale cleanup. Windows uses a local named pipe with an account SID ACL, remote clients disabled and peer process token checks in both directions. Neither transport accepts a path from a request. Each connection carries one versioned command (160 bytes maximum) and one allowlisted JSON reply (64 KiB maximum). The server runs up to eight handlers with three-second deadlines. Clients also have a three-second budget. Stop cancels polling and joins handlers and project workers before releasing the lock. Each platform handles background service registration and process tree cleanup separately.
 
+The [per-user startup examples](services.md) invoke the same foreground command directly. The manager handles login startup. The daemon retains account locking, IPC and graceful shutdown. The CLI never registers a service automatically.
+
 ## Platform boundary
 
 Keep scheduling in `internal/daemon`. It owns polling, execution slots, persistence and dispatch. `internal/workflow` makes pure decisions. `internal/platform/github` and `internal/platform/gitlab` translate native evidence into the facts those decisions need. Use `PullRequest` (PR) internally for both platforms. Display GitLab merge requests as MRs. Preserve platform-specific rules for approvals and CI. The daemon queries APIs directly. Agents use Git and the appropriate CLI for collaboration.
