@@ -27,6 +27,8 @@ type ProcessIdentity struct {
 	Binding               Binding
 	Repository, BotLogin  string
 	OwnerName, OwnerEmail string
+	// AllowToken revalidates follow-up work before every credential release.
+	AllowToken func(context.Context) bool
 }
 
 type tokenProvider interface {
@@ -134,6 +136,10 @@ func (id ProcessIdentity) start(ctx context.Context, executable, git, gh string,
 			}
 			token, err := tokens.Token(r.Context())
 			if err != nil || r.Context().Err() != nil || token == "" || strings.ContainsAny(token, "\x00 \t\r\n") {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			if id.AllowToken != nil && !id.AllowToken(r.Context()) {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}

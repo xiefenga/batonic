@@ -63,7 +63,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 10
+const currentSchemaVersion = 11
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
@@ -156,6 +156,14 @@ PRAGMA user_version=9;`); err != nil {
 	case 9:
 		if _, err := tx.ExecContext(ctx, recoverySchema); err != nil {
 			return fmt.Errorf("migrate run recovery: %w", err)
+		}
+		fallthrough
+	case 10:
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS github_targets (
+ task_id INTEGER PRIMARY KEY REFERENCES tasks(id), tip TEXT NOT NULL
+) STRICT;
+PRAGMA user_version=11;`); err != nil {
+			return fmt.Errorf("migrate GitHub targets: %w", err)
 		}
 	case currentSchemaVersion:
 	default:

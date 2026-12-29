@@ -1,0 +1,50 @@
+package github
+
+import (
+	"context"
+	"net/http"
+)
+
+// VerifyTarget proves that the live tip extends the last verified target and
+// that GitHub's recorded PR base lies on the baseline-to-tip history.
+func (s *TokenSource) VerifyTarget(ctx context.Context, repo, baseline, previous, recorded, tip string) error {
+	if _, err := repoName(repo); err != nil || !reviewOID(baseline) || !reviewOID(previous) || !reviewOID(recorded) || !reviewOID(tip) {
+		return ErrReviewUncertain
+	}
+	if previous != tip {
+		if err := s.fastForward(ctx, repo, previous, tip); err != nil {
+			return err
+		}
+	}
+	// A previously verified tip already has a chain back to the baseline.
+	if recorded == baseline || recorded == previous || recorded == tip {
+		return nil
+	}
+	if err := s.fastForward(ctx, repo, baseline, recorded); err != nil {
+		return err
+	}
+	return s.fastForward(ctx, repo, recorded, tip)
+}
+
+func (s *TokenSource) fastForward(ctx context.Context, repo, from, to string) error {
+	token, err := s.PollingToken(ctx)
+	if err != nil {
+		return err
+	}
+	var comparison struct {
+		Status    string
+		Base      struct{ SHA string } `json:"base_commit"`
+		MergeBase struct{ SHA string } `json:"merge_base_commit"`
+		Ahead     *int                 `json:"ahead_by"`
+		Behind    *int                 `json:"behind_by"`
+	}
+	path := "/repos/" + repo + "/compare/" + from + "..." + to + "?per_page=1"
+	if err := s.api.request(ctx, http.MethodGet, path, token, nil, &comparison); err != nil {
+		return err
+	}
+	if comparison.Status != "ahead" || comparison.Base.SHA != from || comparison.MergeBase.SHA != from ||
+		comparison.Ahead == nil || *comparison.Ahead <= 0 || comparison.Behind == nil || *comparison.Behind != 0 {
+		return ErrReviewUncertain
+	}
+	return nil
+}

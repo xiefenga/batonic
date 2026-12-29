@@ -2,7 +2,7 @@
 
 [Registration](registration.md) · [Roadmap](roadmap.md) · [简体中文](zh/polling.md)
 
-Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. Older builds cannot open schema version 10.
+Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. Older builds cannot open schema version 11.
 
 ```sh
 batonic project poll ./checkout --issue 42
@@ -34,6 +34,22 @@ Run a normal poll or start the foreground daemon. Each pass checks saved claims 
 Only the original supervisor can record that the process tree exited. On macOS, Linux and Windows, a missing exit record (including for older in-flight runs) leaves the task blocked with `termination_unconfirmed`. Batonic never signals a saved PID on restart. Polling continues to check remote facts and can report a merge while retaining the trees. Inspect the original process and worktrees before intervening. Startup retry cannot clear this block.
 
 GitHub requires a formal verdict from the registered Reviewer on the exact head. GitLab also requires a saved receipt for that Reviewer, MR, run and head to verify approval. A retained approval alone cannot advance the task. If a write remains uncertain, poll again to check for late evidence. Recovery never repeats a prompt or creates another PR or MR.
+
+### When a GitHub target branch advances
+
+Batonic keeps the original coding baseline and worktree. For an open PR, GitHub must report it as mergeable. If the same target branch advances, Batonic checks ancestry from the last verified tip, the recorded PR base, issue linkage, authorization, repository, Coder, branches and exact head. Each further advance must extend the last verified tip. Review and CI still apply to the current PR head. Target movement alone never spends a repair round, rebases, pushes or merges.
+
+If any page of an open GitHub PR reports `UNKNOWN` mergeability, Batonic discards the partial results and retries from the first page with bounded backoff. If a tracking poll exhausts its retries, the next poll can continue from the saved phase without repeating a review. Conflicts and missing evidence still block progress.
+
+During a review or repair prompt, the managed Git and GitHub CLI helpers recheck the active task, authorization, linked PR, head and target before releasing credentials, including for read commands that use the same token. After a repair push, replies require a verified head matching the clean local descendant. These checks cannot prevent changes between credential release and GitHub processing the request.
+
+For a task such as #113, stop the foreground daemon and substitute the registered checkout path. Run the following command once to restore observation and again to start the first review after fresh checks.
+
+```sh
+batonic project poll ./checkout --issue 113
+```
+
+Recovery applies only to a GitHub task blocked with `uncertain` before its first review, with a verified implementation, confirmed Coder exit, matching session, clean workspace, proven target advance and no outstanding write or verdict. The recovery pass returns `Reviewing` without launching an agent. If the task stays blocked, inspect the evidence before intervening. This command does not clear other blocks or replay the Coder.
 
 ### Live daemon controls
 

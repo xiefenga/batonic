@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/platform/github"
@@ -18,6 +19,7 @@ import (
 
 type offlineTracking struct {
 	*offlineCoder
+	pending  int
 	revision github.Revision
 	ci       github.CI
 }
@@ -26,9 +28,25 @@ func (r *offlineTracking) ObservePullRequest(_ context.Context, repo string, iss
 	if repo != "org/project" || issue != 42 || pr != 7 || reviewer != 23 || target != r.source.target || branch != "topic" {
 		r.t.Fatal("wrong review identity or pull request")
 	}
-	return r.revision, nil
+	if r.pending > 0 {
+		r.pending--
+		return github.Revision{}, github.ErrMergeabilityPending
+	}
+	rev := r.revision
+	if rev.TargetSHA == "" {
+		rev.TargetSHA = rev.BaseSHA
+	}
+	return rev, nil
 }
 
+func (r *offlineTracking) VerifyTarget(_ context.Context, _, baseline, previous, recorded, tip string) error {
+	first, second := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	advanced := previous == baseline && tip == first || previous == first && tip == second
+	if baseline != r.source.baseline || recorded != baseline && recorded != tip || previous != tip && !advanced {
+		return github.ErrReviewUncertain
+	}
+	return nil
+}
 func (r *offlineTracking) ObserveCI(_ context.Context, repo, head string) (github.CI, error) {
 	if repo != "org/project" || head != r.source.pr.HeadSHA {
 		r.t.Error("CI queried for the wrong revision")
@@ -132,6 +150,21 @@ func TestOfflineCombinedRepair(t *testing.T) {
 			d.cfg.Review.Session = mode
 			d.cfg.Repair.MaxRounds = 1
 			initial := r.source.pr.HeadSHA
+			r.revision.TargetSHA = strings.Repeat("a", 40)
+			if mode == "resume" {
+				task, err := d.db.Task(t.Context(), d.p.ID, 42)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = d.db.Transition(t.Context(), task, "Blocked", "uncertain", ""); err != nil {
+					t.Fatal(err)
+				}
+				reviewPass(t, d, "Reviewing")
+				saved, err := d.db.Task(t.Context(), d.p.ID, 42)
+				if err != nil || saved.RunID != task.RunID || saved.Reviewed || saved.RepairRounds != 0 || saved.BaselineSHA != task.BaselineSHA || saved.Workspace != task.Workspace {
+					t.Fatal(saved, err)
+				}
+			}
 			var reviewPath string
 			var peers []*offlineFollowup
 			newPeer := func(run store.Task, purpose, path string) *offlineFollowup {
@@ -176,12 +209,28 @@ func TestOfflineCombinedRepair(t *testing.T) {
 				if purpose == "repair" {
 					checkCoderRoots(ctx, t, env, path, d.tree(run.Issue).Repository)
 				}
-				return newPeer(run, purpose, path), nil
+				peer := newPeer(run, purpose, path)
+				guard := &githubFollowup{coder: peer, d: d, run: run}
+				if purpose == "repair" {
+					publish := peer.onRepair
+					peer.onRepair = func() {
+						if !guard.allowToken(ctx) {
+							t.Fatal("repair push denied")
+						}
+						publish()
+						if !guard.allowToken(ctx) {
+							t.Fatal("reply after verified repair push denied")
+						}
+					}
+				}
+				return guard, nil
 			}
 			reviewPass(t, d, "Reviewing")
 			if r.revision.Verdict != "CHANGES_REQUESTED" {
 				t.Fatal("missing initial review")
 			}
+			r.revision.TargetSHA = strings.Repeat("b", 40)
+			r.revision.BaseSHA = r.revision.TargetSHA
 			repaired := reviewPass(t, d, "Reviewing")
 			if repaired.Rounds != 1 || r.source.pr.HeadSHA == initial || repaired.Verdict != "" || repaired.CI != "" {
 				t.Fatalf("repair retained stale evidence: %+v", repaired)
@@ -217,7 +266,17 @@ func TestOfflineCombinedRepair(t *testing.T) {
 					t.Fatal(waiting)
 				}
 			}
+			// Exhaust one poll while waiting for CI, then recover within
+			// the next poll without reserving a second review.
+			d.cfg.Execution.MaxRetries = 1
+			d.cfg.Execution.RetryInterval = time.Millisecond
+			r.pending = 3
 			r.ci.State = "passed"
+			before := recoveryTask(t, d)
+			reviewPass(t, d, "Reviewing")
+			if after := recoveryTask(t, d); r.pending != 1 || after.Version != before.Version || !after.Reviewed {
+				t.Fatal(after, r.pending)
+			}
 			for range 3 {
 				ready := reviewPass(t, d, "AwaitingMerge")
 				if ready.Rounds != 1 || ready.OpenThreads != 1 || ready.Verdict != "APPROVED" || ready.CI != "passed" {
@@ -230,6 +289,8 @@ func TestOfflineCombinedRepair(t *testing.T) {
 			if got := reviewPass(t, d, "Blocked"); got.Reason != "repair_limit" || got.Rounds != 1 {
 				t.Fatal(got)
 			}
+			r.revision.Merged = true
+			reviewPass(t, d, "Done")
 			if len(peers) != 3 || r.starts != 1 || r.writes != 1 {
 				t.Fatal("unexpected number of runs or PRs")
 			}
@@ -344,5 +405,71 @@ func TestResumeInterruptedReview(t *testing.T) {
 	reject(task.HeadSHA)
 	if _, err := d.db.ResumeReview(ctx, blocked); err == nil {
 		t.Fatal("stale reservation accepted")
+	}
+}
+
+func TestBlockedTargetAdvanceGuards(t *testing.T) {
+	d, r := reviewFixture(t)
+	ctx := t.Context()
+	task, err := d.db.Task(ctx, d.p.ID, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked, err := d.db.Transition(ctx, task, "Blocked", "uncertain", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		results, pollErr := d.run(ctx, 42, Resume{})
+		if pollErr != nil || len(results) != 1 || results[0].Phase != "Blocked" {
+			t.Fatal(results, pollErr)
+		}
+		got := results[0]
+		saved, err := d.db.Task(ctx, d.p.ID, 42)
+		if err != nil || got.Reason != "uncertain" || saved.Version != blocked.Version || saved.RunID != task.RunID || saved.RepairRounds != 0 {
+			t.Fatal(saved, err)
+		}
+	}
+	check()
+	r.revision.TargetSHA = strings.Repeat("a", 40)
+	r.source.revoked = true
+	check()
+	r.source.revoked = false
+	r.source.ambiguous = true
+	check()
+	r.source.ambiguous = false
+	r.revision.HeadSHA = task.BaselineSHA
+	check()
+	r.revision.HeadSHA = task.HeadSHA
+	r.revision.Verdict = "APPROVED"
+	check()
+	r.revision.Verdict = ""
+	r.revision.TargetSHA = task.BaselineSHA
+	check()
+}
+
+func TestTargetRewrittenBeforeReviewPrompt(t *testing.T) {
+	d, r := reviewFixture(t)
+	r.revision.TargetSHA = strings.Repeat("a", 40)
+	var peer *offlineFollowup
+	d.follow = func(_ context.Context, run store.Task, purpose, path string) (coder, error) {
+		if purpose != "review" || peer != nil {
+			t.Fatal("unexpected writer or repeated launch")
+		}
+		// The branch rewinds to the original baseline after dispatch. Comparing
+		// only with the implementation baseline would miss this rewrite.
+		r.revision.TargetSHA = r.source.baseline
+		peer = &offlineFollowup{offlineTracking: r, run: run, ref: agent.Reference{
+			Agent: d.cfg.Review.Agent, Role: agent.Reviewer, Workspace: path, ID: "review-A",
+		}}
+		return peer, nil
+	}
+	for range 2 {
+		got := reviewPass(t, d, "Blocked")
+		saved := recoveryTask(t, d)
+		if peer == nil || !peer.closed || got.Reason != "uncertain" || saved.Turns != 0 || saved.Reviewed || saved.RepairRounds != 0 || saved.RunID != peer.run.RunID {
+			t.Fatal(got, saved)
+		}
 	}
 }

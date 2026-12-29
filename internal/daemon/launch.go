@@ -88,13 +88,23 @@ func (d dispatcher) launchRun(ctx context.Context, t store.Task, id github.Proce
 	if err != nil {
 		return nil, err
 	}
+	var guard *githubFollowup
+	if purpose == "review" || purpose == "repair" {
+		guard = &githubFollowup{d: d, run: t}
+		id.AllowToken = guard.allowToken
+	}
 	env, err := id.Start(ctx, exe, environment(d.cfg.Agents[t.Agent].Env), tokens)
 	if err != nil {
 		return nil, err
 	}
-	return d.startAgent(ctx, t, purpose, path, env, env.Env, func(dir, ref string) error {
+	server, err := d.startAgent(ctx, t, purpose, path, env, env.Env, func(dir, ref string) error {
 		return env.Fetch(ctx, dir, id.Repository, t.Target, ref)
 	})
+	if err != nil || guard == nil {
+		return server, err
+	}
+	guard.coder = server
+	return guard, nil
 }
 
 func (d dispatcher) startAgent(ctx context.Context, t store.Task, purpose, path string, env io.Closer, values []string, fetch func(string, string) error) (coder, error) {

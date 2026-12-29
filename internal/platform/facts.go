@@ -28,6 +28,7 @@ type CI struct {
 // Revision contains observed platform facts.
 type Revision struct {
 	HeadSHA, BaseSHA    string
+	TargetSHA           string // Live GitHub target tip, independent of the recorded PR base.
 	Verdict, IssueState string
 	MergedByType        string
 	Merged, Closed      bool

@@ -259,6 +259,9 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup) 
 		if r.BaseSHA != t.BaselineSHA {
 			return "", "base_changed"
 		}
+		if d.lab == nil && r.TargetSHA != t.BaselineSHA && !d.authorized(ctx, *t) {
+			return "", "authorization"
+		}
 		if !f.clean(ctx, *t) {
 			return "", "workspace"
 		}

@@ -212,3 +212,23 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 	}
 	return out, nil
 }
+
+// A failed read before the first review can leave a verified implementation
+// blocked. Restore observation only. The next poll must make a fresh decision.
+func (d dispatcher) recoverFirstReview(ctx context.Context, t store.Task, tip string) (Result, error) {
+	run, err := d.db.Recovery(ctx, t)
+	if err != nil {
+		return Result{}, err
+	}
+	if !run.Exited || run.Purpose != "implementation" || !d.exactRun(ctx, t, run) || !d.registered(ctx) || !d.authorized(ctx, t) {
+		return result(t), nil
+	}
+	if _, ok := d.inspectRun(ctx, t, run); !ok {
+		return result(t), nil
+	}
+	next, err := d.db.RecoverGitHubReview(ctx, t, tip)
+	if errors.Is(err, store.ErrStale) {
+		return result(t), nil
+	}
+	return result(next), err
+}

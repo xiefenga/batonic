@@ -367,3 +367,20 @@ func TestScopedBaselineFetch(t *testing.T) {
 		t.Fatal("changed developer refs")
 	}
 }
+
+func TestCredentialGuard(t *testing.T) {
+	var allow atomic.Bool
+	id := testIdentity()
+	id.AllowToken = func(context.Context) bool { return allow.Load() }
+	env, _ := startProcess(t, t.Context(), id)
+	dir := t.TempDir()
+	for _, ok := range []bool{false, true, false} {
+		allow.Store(ok)
+		for _, args := range [][]string{{"gh", "api", "repos/sample/fixture/pulls"}, {"batonic-askpass", "Password for 'https://x-access-token@github.com/sample/fixture.git':"}} {
+			out, err := tool(t, env, dir, "", args[0], args[1:]...)
+			if (err == nil) != ok || strings.Contains(out, "synthetic-") != ok {
+				t.Fatalf("unexpected credential release for %s, allowed=%v", args[0], ok)
+			}
+		}
+	}
+}

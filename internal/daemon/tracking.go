@@ -13,15 +13,69 @@ import (
 )
 
 type tracking interface {
+	VerifyTarget(context.Context, string, string, string, string, string) error
 	ObservePullRequest(context.Context, string, int64, int64, int64, string, string) (platform.Revision, error)
 	ObserveCI(context.Context, string, string) (platform.CI, error)
 }
 
+// Follow-up checks cannot requeue the running writer. Retry only the read
+// within its existing deadline. Ordinary polls use scheduler backoff instead.
 func (d dispatcher) revision(ctx context.Context, t store.Task) (platform.Revision, error) {
+	for attempt := 0; ; attempt++ {
+		r, err := d.readRevision(ctx, t)
+		if !errors.Is(err, github.ErrMergeabilityPending) || attempt >= d.cfg.Execution.MaxRetries {
+			return r, err
+		}
+		select {
+		case <-ctx.Done():
+			return platform.Revision{}, ctx.Err()
+		case <-time.After(d.cfg.Execution.RetryInterval * time.Duration(1<<min(attempt, 4))):
+		}
+	}
+}
+
+func (d dispatcher) readRevision(ctx context.Context, t store.Task) (platform.Revision, error) {
 	if d.lab != nil {
 		return d.lab.revision(ctx, t)
 	}
-	return d.remote.ObservePullRequest(ctx, d.p.Repository, t.Issue, t.PullRequest, d.p.ReviewerID, t.Target, t.Branch)
+	previous, err := d.db.GitHubTarget(ctx, t)
+	if err != nil {
+		return platform.Revision{}, err
+	}
+	r, err := d.remote.ObservePullRequest(ctx, d.p.Repository, t.Issue, t.PullRequest, d.p.ReviewerID, t.Target, t.Branch)
+	if err != nil || r.Closed {
+		return r, err
+	}
+	if r.HeadSHA != t.HeadSHA {
+		if r.Merged {
+			return platform.Revision{}, github.ErrReviewUncertain
+		}
+		return r, nil
+	}
+	if r.Merged {
+		return r, nil
+	}
+	if err = d.remote.VerifyTarget(ctx, d.p.Repository, t.BaselineSHA, previous, r.BaseSHA, r.TargetSHA); err != nil {
+		return platform.Revision{}, err
+	}
+	if r.TargetSHA != t.BaselineSHA || t.Phase == "RunningReview" || t.Phase == "Repairing" {
+		pr, err := d.source.DiscoverPullRequest(ctx, d.p.Repository, t.Issue, t.Target, t.Branch, t.HeadSHA)
+		if err != nil {
+			return platform.Revision{}, err
+		}
+		if pr == nil || pr.Number != t.PullRequest || pr.HeadSHA != t.HeadSHA || pr.Branch != t.Branch || pr.Target != t.Target {
+			return platform.Revision{}, github.ErrReviewUncertain
+		}
+		if previous != r.TargetSHA {
+			if err = d.db.AdvanceGitHubTarget(ctx, t, previous, r.TargetSHA); err != nil {
+				return platform.Revision{}, err
+			}
+		}
+	}
+	// Present the proven coding baseline to the shared workflow. The live
+	// target remains available separately and never replaces the workspace SHA.
+	r.BaseSHA = t.BaselineSHA
+	return r, nil
 }
 
 func (d dispatcher) ci(ctx context.Context, t store.Task) (platform.CI, error) {
@@ -47,7 +101,7 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 			ci, ciErr = d.ci(ctx, t)
 		}
 	}()
-	r, err := d.revision(ctx, t)
+	r, err := d.readRevision(ctx, t)
 	<-done
 	if err == nil && (r.Merged || r.Closed || r.HeadSHA != t.HeadSHA || r.BaseSHA != t.BaselineSHA) {
 		return r, ci, nil
@@ -89,6 +143,11 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		return result(t), nil
 	}
 	r, ci, err := d.observe(ctx, t, attempt)
+	if errors.Is(err, github.ErrMergeabilityPending) {
+		// Keep the current observation queued for a later poll. No verdict or CI
+		// from this incomplete snapshot may authorize a writer.
+		return result(t), nil
+	}
 	if errors.Is(err, errRetryObservation) {
 		return Result{}, err
 	}
@@ -101,6 +160,10 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		}
 		b, e := d.db.Transition(ctx, t, "Blocked", "uncertain", "")
 		return result(b), e
+	}
+	if d.lab == nil && t.Phase == "Blocked" && t.Reason == "uncertain" && !r.Merged && !r.Closed &&
+		r.HeadSHA == t.HeadSHA && r.TargetSHA != t.BaselineSHA && r.Verdict == "" && t.ReviewSHA == "" && t.RepairRounds == 0 {
+		return d.recoverFirstReview(ctx, t, r.TargetSHA)
 	}
 	if r.Merged || r.Closed || t.Phase == "Blocked" {
 		return d.terminal(ctx, t, r)

@@ -16,7 +16,15 @@ type gates struct {
 }
 
 func (g *gates) ObservePullRequest(context.Context, string, int64, int64, int64, string, string) (github.Revision, error) {
-	return g.r, nil
+	r := g.r
+	r.TargetSHA = r.BaseSHA
+	return r, nil
+}
+func (g *gates) VerifyTarget(_ context.Context, _, baseline, previous, recorded, tip string) error {
+	if baseline != previous || previous != recorded || recorded != tip {
+		return github.ErrReviewUncertain
+	}
+	return nil
 }
 func (g *gates) ObserveCI(context.Context, string, string) (github.CI, error) {
 	g.calls++

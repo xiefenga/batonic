@@ -26,7 +26,7 @@ func revisionJSON(reviews, threads string) string {
 	return fmt.Sprintf(`{"data":{"repository":{"databaseId":5,"nameWithOwner":"test/project",
 		"issue":{"number":42,"state":"OPEN"},
 		"pullRequest":{"number":7,"state":"OPEN","updatedAt":"2026-12-27T01:00:00Z",
-		"reviewDecision":"APPROVED","mergedBy":null,
+		"mergeable":"MERGEABLE","reviewDecision":"APPROVED","mergedBy":null,
 		"author":{"__typename":"Bot","databaseId":3},
 		"baseRefName":"main","headRefName":"work",
 		"baseRefOid":"%[1]s","baseRef":{"target":{"oid":"%[1]s"}},"baseRepository":{"databaseId":5},
@@ -104,7 +104,7 @@ func TestReviewVerdicts(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := observe(t, reviewStep{response: revisionJSON(tc.reviews, unresolvedThread+","+resolvedThread)})
-			want := Revision{HeadSHA: workspaceSHA, BaseSHA: reviewBaseSHA, Verdict: tc.want, IssueState: "OPEN", OpenThreads: 1}
+			want := Revision{HeadSHA: workspaceSHA, BaseSHA: reviewBaseSHA, TargetSHA: reviewBaseSHA, Verdict: tc.want, IssueState: "OPEN", OpenThreads: 1}
 			if err != nil || got != want {
 				t.Fatalf("result %+v, error %v", got, err)
 			}
@@ -133,7 +133,9 @@ func TestReviewUncertainty(t *testing.T) {
 		{"wrong issue", `"number":42`, `"number":43`},
 		{"wrong repository", `"databaseId":5`, `"databaseId":7`},
 		{"stale head", workspaceSHA, reviewBaseSHA},
-		{"moving target", reviewBaseSHA, workspaceSHA},
+		{"missing target", `"baseRef"`, `"missing"`},
+		{"conflict", "MERGEABLE", "CONFLICTING"},
+		{"missing mergeability", "MERGEABLE", ""},
 		{"unknown reviewer bot", `"databaseId":8`, `"databaseId":null`},
 		{"missing review commit", `"commit"`, `"missing"`},
 		{"no threads", `"reviewThreads"`, `"missing"`},
@@ -154,6 +156,7 @@ func TestConflictingReviewPages(t *testing.T) {
 	for _, second := range []string{
 		revisionJSON(reviewJSON("b", "CHANGES_REQUESTED", 1), ""),
 		revisionJSON(reviewJSON("a", "DISMISSED", 2), ""),
+		strings.NewReplacer("MERGEABLE", "UNKNOWN", `"databaseId":3`, `"databaseId":4`).Replace(revisionJSON("", "")),
 		strings.ReplaceAll(revisionJSON("", ""), workspaceSHA, reviewBaseSHA),
 		strings.ReplaceAll(revisionJSON("", ""), reviewBaseSHA, workspaceSHA),
 		first,
@@ -203,5 +206,76 @@ func TestObservedRepairHead(t *testing.T) {
 	got, err := observe(t, reviewStep{response: body})
 	if err != nil || got.HeadSHA != newHead || got.Verdict != "" {
 		t.Fatalf("result %+v, error %v", got, err)
+	}
+}
+
+func TestRecordedBaseAndLiveTarget(t *testing.T) {
+	tip := strings.Repeat("a", 40)
+	page := strings.Replace(revisionJSON("", ""), `"baseRef":{"target":{"oid":"`+reviewBaseSHA, `"baseRef":{"target":{"oid":"`+tip, 1)
+	got, err := observe(t, reviewStep{response: page})
+	if err != nil || got.BaseSHA != reviewBaseSHA || got.TargetSHA != tip || got.HeadSHA != workspaceSHA {
+		t.Fatal(got, err)
+	}
+}
+
+func TestTargetAncestry(t *testing.T) {
+	previous, tip := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	for _, tc := range []struct {
+		name, status, ancestor string
+		valid                  bool
+	}{
+		{"second advance", "ahead", previous, true},
+		{"diverged", "diverged", previous, false},
+		{"rewind", "behind", previous, false},
+		{"wrong merge base", "ahead", reviewBaseSHA, false},
+		{"missing evidence", "", previous, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := pollSource(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/repos/org/repo/compare/"+previous+"..."+tip {
+					t.Fatal(r.URL)
+				}
+				_, _ = fmt.Fprintf(w, `{"status":%q,"ahead_by":2,"behind_by":0,"base_commit":{"sha":%q},"merge_base_commit":{"sha":%q}}`, tc.status, previous, tc.ancestor)
+			})
+			err := s.VerifyTarget(t.Context(), "org/repo", reviewBaseSHA, previous, reviewBaseSHA, tip)
+			if (err == nil) != tc.valid {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestPendingMergeability(t *testing.T) {
+	page := strings.Replace(revisionJSON("", ""), "MERGEABLE", "UNKNOWN", 1)
+	got, err := observe(t, reviewStep{response: page})
+	if !errors.Is(err, ErrMergeabilityPending) || got != (Revision{}) {
+		t.Fatal(got, err)
+	}
+}
+
+func TestPendingMergeabilityRestartsPagination(t *testing.T) {
+	first := strings.ReplaceAll(revisionJSON(reviewJSON("comment", "COMMENTED", 1), resolvedThread), `"hasNextPage":false`, `"hasNextPage":true`)
+	pending := strings.Replace(first, "MERGEABLE", "UNKNOWN", 1)
+	stale := strings.ReplaceAll(revisionJSON(reviewJSON("old", "CHANGES_REQUESTED", 3), unresolvedThread), `"hasNextPage":false`, `"hasNextPage":true`)
+	last := revisionJSON(reviewJSON("new", "APPROVED", 2), "")
+	for _, tc := range []struct {
+		name  string
+		pages []reviewStep
+	}{
+		{"first page", []reviewStep{{"", "", pending}}},
+		{"later page", []reviewStep{{"", "", stale}, {"r", "t", pending}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := reviewSource(t, append(tc.pages, reviewStep{"", "", first}, reviewStep{"r", "t", last})...)
+			read := func() (Revision, error) {
+				return s.ObservePullRequest(t.Context(), "test/project", 42, 7, 8, "main", "work")
+			}
+			if got, err := read(); !errors.Is(err, ErrMergeabilityPending) || got != (Revision{}) {
+				t.Fatalf("incomplete read: %+v %v", got, err)
+			}
+			if got, err := read(); err != nil || got.Verdict != "APPROVED" || got.OpenThreads != 0 {
+				t.Fatalf("fresh read: %+v %v", got, err)
+			}
+		})
 	}
 }
