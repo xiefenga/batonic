@@ -77,7 +77,7 @@ type Task struct {
 // Outcome records a verified pull request or a fixed blocking reason.
 // Never pass agent responses, command output or diagnostic text.
 type Outcome struct {
-	BeforeLaunch            bool // The owner confirmed no process or remote mutation started.
+	BeforeLaunch            bool // The owner confirmed no ACP process or remote mutation started.
 	PullRequest             int64
 	Branch, HeadSHA, Reason string
 }
@@ -414,8 +414,8 @@ func (s *Store) FinishStopped(ctx context.Context, t Task, reason string, before
 	if err != nil {
 		return Task{}, err
 	}
-	// Only the reserving dispatcher can attest that it never started a
-	// process or remote mutation. Zero turns alone cannot prove exit.
+	// Only the reserving dispatcher can attest that it never started an
+	// ACP process or remote mutation. Zero turns alone cannot prove exit.
 	if beforeLaunch {
 		if t.writer != s.writer || c.Turns != 0 || c.SessionID != t.SessionID || proof.Exited || proof.Observed {
 			return Task{}, ErrStale

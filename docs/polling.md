@@ -81,7 +81,7 @@ batonic task cancel 1.42.7.14 --live
 
 Pause and cancel persist across restarts and work even for disabled projects. Batonic removes queued work and requests shutdown of running work. The writer remains reserved until the process tree exits. Success acknowledges the recorded request. Recheck status, especially after a timeout. For `termination_unconfirmed`, inspect the original processes and worktrees manually. Cancellation is permanent and preserves branches and uncommitted edits. Completed and cancelled tasks reject further controls.
 
-If you pause after Batonic reserves an initial coding run but before it starts the Coder, the dispatcher can close the unused reservation. After resuming, check `batonic status --issue 42` for the explicit `--retry-coding` command. This includes a pause during GitHub identity verification. Zero turns alone cannot prove that no process started.
+If you pause after Batonic reserves an initial coding run but before it starts the Coder, the dispatcher can close the unused reservation. After resuming, check `batonic status --issue 42` for the explicit `--retry-coding` command. This includes a pause during GitHub identity verification or after a successful baseline fetch while Batonic verifies the coding directories or hands off to ACP. If the fetch process tree might still be running, the writer stays reserved. Zero turns alone cannot prove that no process started.
 
 If the dispatcher confirms that an ordinary review or repair never launched, it retires the unused reservation and keeps the task paused in `Reviewing`. After resume, the next poll checks the current revision, review and CI again. No repair round is spent until the Coder reserves a prompt.
 

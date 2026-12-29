@@ -24,6 +24,7 @@ import (
 	"github.com/xiefenga/batonic/internal/platform/github"
 	"github.com/xiefenga/batonic/internal/store"
 	"github.com/xiefenga/batonic/internal/workflow"
+	"github.com/xiefenga/batonic/internal/workspace"
 )
 
 func controlKey(t *testing.T, d dispatcher, issue int64, action string) ipc.Control {
@@ -261,69 +262,100 @@ func blockIdentity(t *testing.T, d dispatcher, role github.Role, reached chan st
 }
 
 func TestControlBeforeLaunch(t *testing.T) {
-	for _, tc := range []struct{ stage, action string }{{"issue", "pause"}, {"issue", "cancel"}, {"identity", "pause"}, {"identity", "cancel"}} {
-		action := tc.action
-		t.Run(tc.stage+"/"+action, func(t *testing.T) {
-			d, c := acceptanceFixture(t, "main")
-			ctx := t.Context()
-			if err := d.db.SetEnabled(ctx, d.p.Path, true); err != nil {
-				t.Fatal(err)
-			}
-			barrier := prelaunchBarrier{d.source, make(chan struct{})}
-			start := d.start
-			if tc.stage == "identity" {
-				launch := blockIdentity(t, d, github.Coder, barrier.reached)
-				d.start = func(ctx context.Context, task store.Task) (coder, error) {
-					return launch(ctx, task, "implement", task.Workspace)
+	for _, stage := range []string{"issue", "identity", "directories", "start"} {
+		for _, action := range []string{"pause", "cancel"} {
+			t.Run(stage+"/"+action, func(t *testing.T) {
+				d, c := acceptanceFixture(t, "main")
+				ctx := t.Context()
+				if err := d.db.SetEnabled(ctx, d.p.Path, true); err != nil {
+					t.Fatal(err)
 				}
-			} else {
-				d.source = barrier
-			}
-			s := newScheduler(1)
-			done := make(chan error, 1)
-			// A full scan reaches RecheckIssue only after Begin reserves the run.
-			go func() { _, err := s.pass(ctx, d, 0, Resume{}); done <- err }()
-			receive(t, barrier.reached)
-			active := recoveryTask(t, d)
-			if active.Phase != "Coding" || active.RunID == 0 {
-				t.Fatal(active)
-			}
-			if err := s.control(ctx, d.db, controlKey(t, d, 42, action), nil); err != nil {
-				t.Fatal(err)
-			}
-			if err := receive(t, done); err != nil {
-				t.Fatal(err)
-			}
-			d = reopenPoll(t, d)
-			d.start = start
-			d.source = c.source
-			proof, err := d.db.Recovery(ctx, recoveryTask(t, d))
-			if err != nil || proof.Exited {
-				t.Fatal(proof, err)
-			}
-			saved := recoveryTask(t, d)
-			rows, err := store.ReadStatus(ctx, d.home, true, 42)
-			if err != nil || len(rows) != 1 || rows[0].Status == "running" || saved.RunID != active.RunID || saved.Phase != "Blocked" || saved.Reason == terminationUnconfirmed || saved.Cancelled != (action == "cancel") || saved.Paused != (action == "pause") || c.starts != 0 {
-				t.Fatal(saved, rows, err)
-			}
-			load := func(context.Context, int64, string) (dispatcher, error) { return d, nil }
-			err = newScheduler(1).control(ctx, d.db, controlKey(t, d, 42, "resume"), load)
-			if action == "cancel" {
-				if err == nil || rows[0].Status != "cancelled" {
-					t.Fatal("cancellation lost")
+				barrier := prelaunchBarrier{d.source, make(chan struct{})}
+				start := d.start
+				switch stage {
+				case "directories", "start":
+					// Stop at each boundary after a supervised fetch, before any ACP process exists.
+					d.start = func(ctx context.Context, task store.Task) (coder, error) {
+						tree := d.tree(task.Issue)
+						path, err := tree.FetchBaseline(ctx, task.BaselineSHA, func(dir, ref string) error {
+							cmd := fixtureGitCommand(ctx, dir, "fetch", "--no-tags", "--no-write-fetch-head", c.remote, "refs/heads/"+task.Target+":"+ref)
+							return agent.RunFetch(cmd)
+						})
+						if err != nil || path != task.Workspace {
+							return nil, errWorkspace
+						}
+						rev := workspace.Revision{SHA: task.BaselineSHA}
+						if stage == "start" {
+							if _, err := preparedCoderEnv(ctx, tree, path, rev, nil); err != nil {
+								return nil, err
+							}
+						}
+						close(barrier.reached)
+						<-ctx.Done()
+						if stage == "directories" {
+							_, err := preparedCoderEnv(ctx, tree, path, rev, nil)
+							return nil, err
+						}
+						return agent.Start(ctx, agent.Command{Agent: task.Agent, Role: agent.Coder, Dir: path, Path: os.Args[0], Args: []string{"-test.run=^TestControlPeer$"}})
+					}
+				case "identity":
+					launch := blockIdentity(t, d, github.Coder, barrier.reached)
+					d.start = func(ctx context.Context, task store.Task) (coder, error) {
+						return launch(ctx, task, "implement", task.Workspace)
+					}
+				default:
+					d.source = barrier
 				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			retry := failedStartup(t, d.home, store.StartupLaunch)
-			c.after = (*offlineCoder).publish
-			out, err := d.run(ctx, 42, retry)
-			if err != nil || len(out) != 1 || out[0].Phase != "Reviewing" || c.starts != 1 {
-				t.Fatal(out, err)
-			}
-		})
+				s := newScheduler(1)
+				done := make(chan error, 1)
+				// A full scan reaches RecheckIssue only after Begin reserves the run.
+				go func() { _, err := s.pass(ctx, d, 0, Resume{}); done <- err }()
+				receive(t, barrier.reached)
+				active := recoveryTask(t, d)
+				if active.Phase != "Coding" || active.RunID == 0 {
+					t.Fatal(active)
+				}
+				if err := s.control(ctx, d.db, controlKey(t, d, 42, action), nil); err != nil {
+					t.Fatal(err)
+				}
+				if err := receive(t, done); err != nil {
+					t.Fatal(err)
+				}
+				d = reopenPoll(t, d)
+				d.start = start
+				d.source = c.source
+				proof, err := d.db.Recovery(ctx, recoveryTask(t, d))
+				if err != nil || proof.Exited {
+					t.Fatal(proof, err)
+				}
+				saved := recoveryTask(t, d)
+				rows, err := store.ReadStatus(ctx, d.home, true, 42)
+				if err != nil || len(rows) != 1 || rows[0].Status == "running" || saved.RunID != active.RunID || saved.Phase != "Blocked" || saved.Reason == terminationUnconfirmed || saved.Cancelled != (action == "cancel") || saved.Paused != (action == "pause") || c.starts != 0 {
+					t.Fatal(saved, rows, err)
+				}
+				load := func(context.Context, int64, string) (dispatcher, error) { return d, nil }
+				err = newScheduler(1).control(ctx, d.db, controlKey(t, d, 42, "resume"), load)
+				if action == "cancel" {
+					if err == nil || rows[0].Status != "cancelled" {
+						t.Fatal("cancellation lost")
+					}
+					if _, err := d.run(ctx, 0, Resume{}); err != nil || c.starts != 0 || recoveryTask(t, d).RunID != active.RunID {
+						t.Fatal("cancelled coding restarted", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				retry := failedStartup(t, d.home, store.StartupLaunch)
+				c.after = (*offlineCoder).publish
+				out, err := d.run(ctx, 42, retry)
+				if err != nil || len(out) != 1 || out[0].Phase != "Reviewing" || c.starts != 1 {
+					t.Fatal(out, err)
+				}
+				rejectStartup(t, d, retry)
+			})
+		}
 	}
 }
 

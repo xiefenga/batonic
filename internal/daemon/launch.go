@@ -83,8 +83,8 @@ func (d dispatcher) launch(ctx context.Context, t store.Task, id github.ProcessI
 	return d.launchRun(ctx, t, id, tokens, "implement", t.Workspace)
 }
 
-// Only read-only setup before any fetch, agent or remote mutation may
-// attest that the reservation is unused.
+// No ACP process or remote mutation started. Any baseline fetch has
+// already returned successfully with an empty process tree.
 var errBeforeLaunch = errors.New("stopped before process launch")
 
 func (d dispatcher) launchRun(ctx context.Context, t store.Task, id github.ProcessIdentity, tokens *github.TokenSource, purpose, path string) (coder, error) {
@@ -181,9 +181,15 @@ func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, pat
 	} else if purpose != "repair" {
 		return nil, errWorkspace
 	}
+	return preparedCoderEnv(ctx, tree, path, rev, env)
+}
+
+// Both Coder paths are now read-only until ACP starts. For initial coding,
+// FetchBaseline has verified the checkout and RunFetch has reaped the tree.
+func preparedCoderEnv(ctx context.Context, tree workspace.Tree, path string, rev workspace.Revision, env []string) ([]string, error) {
 	bare, admin, err := tree.CoderDirectories(ctx, path, rev)
 	if err != nil {
-		if purpose == "repair" && ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return nil, errors.Join(errBeforeLaunch, ctx.Err())
 		}
 		return nil, errWorkspace

@@ -38,7 +38,10 @@ func (d dispatcher) launchFailure(ctx context.Context, t store.Task, err error, 
 	if stopped && d.confirmExit(ctx, t, reason) != nil {
 		return blocked(terminationUnconfirmed)
 	}
-	unused := errors.Is(err, errBeforeLaunch) && !stopped && !errors.Is(err, errBaselineFetch) && stopReason(err) == "agent"
+	// Only Coder setup guarantees no prior remote mutation. GitLab review
+	// preparation can withdraw approval before ACP starts.
+	coderNotStarted := (t.Phase == "Coding" || t.Phase == "Repairing") && errors.Is(err, agent.ErrNotStarted)
+	unused := (errors.Is(err, errBeforeLaunch) || coderNotStarted) && !stopped && !errors.Is(err, errBaselineFetch) && stopReason(err) == "agent"
 	return store.Outcome{Reason: reason, BeforeLaunch: unused}
 }
 
