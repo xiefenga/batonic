@@ -168,7 +168,7 @@ HTTP 会暴露令牌和代码，且无法验证服务端身份。仅允许用户
 | Coder | Developer，`api`、`write_repository` | 项目读取、开发分支推送、创建 MR 和回复讨论 |
 | Reviewer | Developer，`api`、`read_repository` | 阅读代码、行级讨论、解决讨论与正式审批资格 |
 
-这是待实测的权限组合。GitLab.com 的项目令牌受订阅等级限制，自托管实例还可能有组织策略。注册时应明确报告缺少的能力，不能静默回落到个人账号。轮换令牌后核对 Bot 身份。
+该权限组合已在一个未启用 CI 的 CE 19.7 项目中验证。GitLab.com 的项目令牌受订阅等级限制，自托管实例还可能有组织策略。注册时应明确报告缺少的能力，不能静默回落到个人账号。轮换令牌后核对 Bot 身份。
 
 [`api` Scope](https://docs.gitlab.com/security/tokens/access_token_scopes/) 授予较广的 API 权限。仅省略 Reviewer 的 Git 写 Scope 无法保证其不能通过 API 写代码。应结合[分支保护](https://docs.gitlab.com/user/project/repository/branches/protected/)、独立环境和原生 Agent 权限限制操作。目标分支不得允许 Bot 直接推送或合并。
 
@@ -176,7 +176,7 @@ HTTP 会暴露令牌和代码，且无法验证服务端身份。仅允许用户
 
 Agent 使用 [glab](https://docs.gitlab.com/cli/) 读取需求、创建 MR、[发表和回复行级评论](https://docs.gitlab.com/cli/mr/note/create/)、[查看 CI 日志](https://docs.gitlab.com/cli/ci/trace/)并[按 SHA 审批](https://docs.gitlab.com/cli/mr/approve/)。高级命令不足时可用 `glab api`。首版不要求所有 Agent 支持 MCP，也不自建一套评论和代码管理工具。
 
-本机用 glab 1.141.0 对模拟 GitLab API 并发运行两个进程，通过独立的 `GITLAB_HOST`、`GITLAB_TOKEN` 和 `GLAB_CONFIG_DIR` 分别得到预期身份。真实项目仍须核验 Git HTTPS 推送身份、权限边界和 Agent 环境继承。Daemon 直接查 REST，避免依赖 CLI 输出文案。
+本机用 glab 1.141.0 对模拟 GitLab API 并发运行两个进程，通过独立的 `GITLAB_HOST`、`GITLAB_TOKEN` 和 `GLAB_CONFIG_DIR` 分别得到预期身份。[CE 19.7 验证](gitlab-validation.md)在未启用 CI 时确认了推送身份。各部署仍须核验权限与 Agent 环境。Daemon 直接查 REST，避免依赖 CLI 输出文案。
 
 | 目的 | 核验依据与限制 |
 |---|---|
@@ -194,4 +194,6 @@ Agent 使用 [glab](https://docs.gitlab.com/cli/) 读取需求、创建 MR、[�
 
 ## 7. 实施与待验证事项
 
-阶段顺序与验收条件见 [M0–M8 路线图](roadmap.md)。改派和重开规则见[轮询指南](polling.md)。发布前还需在两个平台验证派单授权证据和 CI 自动识别等待窗口，并确定各操作系统的服务安装方式和凭据后端。
+阶段顺序与验收条件见 [M0–M8 路线图](roadmap.md)。改派和重开规则见[轮询指南](polling.md)。
+
+[服务模板](services.md)与[未签名快照](distribution.md)已有离线生命周期测试。[M8 清单](readiness.md)跟踪原生服务和凭据验证、两个平台的授权与 CI 等待窗口以及其余发布条件。[路线图](roadmap.md)中的 Windows 耗时仅来自一对作业。继续暂停真实 GitLab CI 验证。

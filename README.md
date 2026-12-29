@@ -6,6 +6,8 @@ Batonic is a local, event-driven orchestrator for coding agents. It follows a Gi
 
 Run `batonic status` from any directory to [inspect local progress](docs/polling.md#check-local-progress) while a poll runs. Use `batonic status --all` for finished tasks or `batonic status --issue 42` for matching workspaces and native session IDs across projects. Use `batonic status --history --limit 10` for a redacted local run history with blocking guidance. Switch between Tasks, Projects and Runs with `1`/`2`/`3`. Press Enter for details, `?` for help and `q` to quit. Use `--once` or redirect stdin or stdout for a single text snapshot. The dashboard refreshes every two seconds and works offline. Recorded runs cannot confirm agent liveness.
 
+**M8 remains open.** See the [release checklist and acceptance matrix](docs/readiness.md) for tested versions, setup, recovery and outstanding native and live checks. Live GitLab CI is on hold.
+
 ## Build and test
 
 Use Go 1.25 or later. Builds, tests, help and version need no credentials.
@@ -79,6 +81,8 @@ Enable only trusted projects. Authorized teammates can trigger work on your mach
 
 | English | 简体中文 |
 |---|---|
+| [Release readiness](docs/readiness.md) | [发布准备](docs/zh/readiness.md) |
+| [Distribution and upgrades](docs/distribution.md) | [分发与升级](docs/zh/distribution.md) |
 | [Per-user startup](docs/services.md) | [用户级启动](docs/zh/services.md) |
 | [Project registration](docs/registration.md) | [项目注册](docs/zh/registration.md) |
 | [Foreground polling](docs/polling.md) | [前台轮询](docs/zh/polling.md) |

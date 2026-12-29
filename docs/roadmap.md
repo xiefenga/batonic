@@ -106,11 +106,12 @@ M0-1 is independent. M0-3 and M0-4 follow M0-2. M0-5 follows M0-4.
 ## M8 · Distribution and first release
 
 - [x] [#133](https://github.com/xiefenga/batonic/issues/133) · Reduce repeated Git setup in [offline daemon tests](decisions.md#profiling-offline-daemon-tests) via [#134](https://github.com/xiefenga/batonic/pull/134).
-- [ ] Verify Windows CI timing.
+- [x] Compare Windows CI timing. The matched [base](https://github.com/xiefenga/batonic/actions/runs/52548018688/job/162613179391) and [#134](https://github.com/xiefenga/batonic/actions/runs/52553104773/job/162613160502) jobs started two seconds apart. Daemon tests took 407.637 s and 317.585 s respectively, with job totals of 817 s and 794 s. Run variability prevents a guaranteed speedup.
 - [x] [#135](https://github.com/xiefenga/batonic/issues/135) · Provide [per-user startup templates and offline lifecycle tests](services.md).
 - [ ] Verify login, sleep and background service setup, IPC, system credentials, paths with spaces, process cleanup and restart recovery on each OS.
 - [x] [#136](https://github.com/xiefenga/batonic/issues/136) · Build [GoReleaser snapshots and verify offline upgrades](distribution.md).
 - [ ] Verify native installation and upgrades on remaining targets, including service and schema compatibility.
-- [ ] [#137](https://github.com/xiefenga/batonic/issues/137) · Check release readiness and publish setup, security, troubleshooting and agent compatibility guidance.
+- [x] [#137](https://github.com/xiefenga/batonic/issues/137) · Document [release readiness](readiness.md) and extend offline acceptance tests.
+- [ ] [#140](https://github.com/xiefenga/batonic/issues/140) · Complete native and live acceptance for both providers on all three operating systems. Live GitLab CI remains on hold.
 
 **Exit** — Run the [acceptance scenarios](requirements.md) across both platforms on macOS, Windows and Linux. Record verified versions and any limitations before publishing.

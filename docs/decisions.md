@@ -168,7 +168,7 @@ Create two identities with [project access tokens](https://docs.gitlab.com/user/
 | Coder | Developer, `api`, `write_repository` | Read the project, push development branches, create MRs and reply to threads |
 | Reviewer | Developer, `api`, `read_repository` | Read code, open inline discussions, resolve threads and submit formal approvals |
 
-These proposed permissions still need real-world testing. GitLab.com restricts project tokens by subscription tier. Self-managed instances may impose additional policies. Registration must report missing capabilities and never silently fall back to a personal account. Verify bot identity after token rotation.
+These roles worked in one CE 19.7 project without CI. GitLab.com restricts project tokens by subscription tier. Self-managed instances may impose additional policies. Registration must report missing capabilities and never silently fall back to a personal account. Verify bot identity after token rotation.
 
 The [`api` scope](https://docs.gitlab.com/security/tokens/access_token_scopes/) grants broad API access. Omitting Git write scope alone cannot prevent the reviewer from writing code through the API. Combine [branch protection](https://docs.gitlab.com/user/project/repository/branches/protected/), isolated environments and native agent permissions. Neither bot may push directly to the target branch or merge into it.
 
@@ -176,7 +176,7 @@ The [`api` scope](https://docs.gitlab.com/security/tokens/access_token_scopes/) 
 
 Agents use [glab](https://docs.gitlab.com/cli/) to read requirements, create MRs, [post and reply to inline comments](https://docs.gitlab.com/cli/mr/note/create/), [inspect CI logs](https://docs.gitlab.com/cli/ci/trace/) and [approve a specific SHA](https://docs.gitlab.com/cli/mr/approve/). They can use `glab api` when higher-level commands fall short. The first release requires no universal MCP support or custom suite of comment and code management tools.
 
-A local experiment ran two concurrent glab 1.141.0 processes against a mock GitLab API. Separate `GITLAB_HOST`, `GITLAB_TOKEN` and `GLAB_CONFIG_DIR` values yielded the expected identities. Real projects still need to verify Git HTTPS push identity, permission boundaries and environment inheritance by agents. The daemon queries REST directly to avoid depending on CLI output wording.
+A local experiment ran two concurrent glab 1.141.0 processes against a mock GitLab API. Separate `GITLAB_HOST`, `GITLAB_TOKEN` and `GLAB_CONFIG_DIR` values yielded the expected identities. The [CE 19.7 run](gitlab-validation.md) confirmed push identity without CI. Check permissions and agent environments on each deployment. The daemon queries REST directly to avoid depending on CLI output wording.
 
 | Purpose | Evidence and limitations |
 |---|---|
@@ -194,4 +194,6 @@ SQLite stores project registrations. Global YAML holds user preferences. Local p
 
 ## 7. Implementation and open questions
 
-Follow the [M0–M8 roadmap](roadmap.md) for sequencing and acceptance. See [polling](polling.md) for reassignment and reopening rules. Before release, validate authorization evidence and CI detection windows on both hosts and settle the platform-specific service and credential backends.
+Follow the [M0–M8 roadmap](roadmap.md) for sequencing and acceptance. See [polling](polling.md) for reassignment and reopening rules.
+
+[Service templates](services.md) and [unsigned snapshots](distribution.md) have offline lifecycle tests. The [M8 checklist](readiness.md) tracks native service and credential checks, authorization and CI timing on both hosts, and remaining release gates. Windows timing in the [roadmap](roadmap.md) measures one pair of jobs. Live GitLab CI stays on hold.

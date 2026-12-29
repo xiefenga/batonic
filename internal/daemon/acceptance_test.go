@@ -197,7 +197,11 @@ func openOfflineStore(t *testing.T, home string) *store.Store {
 
 func acceptanceFixture(t *testing.T, target string) (dispatcher, *offlineCoder) {
 	t.Helper()
-	d := offlineProject(t)
+	return projectFixture(t, offlineProject(t), target)
+}
+
+func projectFixture(t *testing.T, d dispatcher, target string) (dispatcher, *offlineCoder) {
+	t.Helper()
 	repo := d.p.Path
 	seed := fixtureSeed(t, target)
 	remote, baseline := t.TempDir(), seed.base
@@ -502,4 +506,56 @@ func (d dispatcher) implement(ctx context.Context, i platform.Issue, t *store.Ta
 		return blocked("uncertain")
 	}
 	return d.beginCoding(ctx, i, t, target, baseline)
+}
+
+func TestSameIssueAcrossProjects(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	first, a := acceptanceFixture(t, "main")
+	p, err := first.db.Find(ctx, first.p.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.ID, p.Path, p.Repository, p.RepositoryID = 0, t.TempDir(), "org/other", 2
+	p.ID, err = first.db.Register(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, b := projectFixture(t, dispatcher{db: first.db, home: first.home, cfg: first.cfg, p: githubProject(p)}, "release/1.5")
+	a.after, b.after = (*offlineCoder).publish, (*offlineCoder).publish
+	for _, d := range []dispatcher{first, second} {
+		if err := os.WriteFile(filepath.Join(d.p.Path, "change.txt"), []byte(d.p.Repository), 0600); err != nil {
+			t.Fatal(err)
+		}
+		reviewPass(t, d, "Reviewing")
+	}
+	one, two := recoveryTask(t, first), recoveryTask(t, second)
+	if one.ID == two.ID || one.RunID == two.RunID || one.Workspace == two.Workspace || one.Target != "main" || two.Target != "release/1.5" {
+		t.Fatalf("tasks not isolated: %+v %+v", one, two)
+	}
+	for _, d := range []dispatcher{first, second} {
+		data, err := os.ReadFile(filepath.Join(d.p.Path, "change.txt"))
+		if err != nil || string(data) != d.p.Repository || acceptanceGit(t, d.p.Path, "branch", "--show-current") != "main" {
+			t.Fatalf("checkout changed for %s: %v", d.p.Repository, err)
+		}
+	}
+}
+
+func TestOpenIssueAfterReleaseMerge(t *testing.T) {
+	t.Parallel()
+	d, c := acceptanceFixture(t, "release/1.5")
+	c.after = (*offlineCoder).publish
+	reviewPass(t, d, "Reviewing")
+	d, g, before := withGates(d, recoveryTask(t, d))
+	g.r.Merged, g.r.MergedByType = true, "User"
+	if r := reviewPass(t, d, "Done"); r.IssueState != "OPEN" {
+		t.Fatal(r)
+	}
+	// The still eligible issue reappears after restart.
+	d = reopenPoll(t, d)
+	reviewPass(t, d, "Done")
+	after := recoveryTask(t, d)
+	if after.ID != before.ID || after.RunID != before.RunID || after.Target != "release/1.5" || after.IssueState != "open" || after.Phase != "Done" || c.starts != 1 || c.writes != 1 {
+		t.Fatalf("unexpected replay: %+v starts=%d writes=%d", after, c.starts, c.writes)
+	}
 }
