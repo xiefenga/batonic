@@ -43,7 +43,7 @@ func receive[T any](t *testing.T, ch <-chan T) T {
 func TestSchedulerMixedProjects(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	a, _ := acceptanceFixture(t, "main")
+	a := offlineProject(t)
 	a.cfg.Scheduler.Global, a.cfg.Scheduler.Project = 4, 2
 	a.source = queueSource{&offlineSource{target: "main", baseline: strings.Repeat("a", 40)}}
 	c := anotherProject(t, a)
@@ -206,7 +206,7 @@ func TestSchedulerCancellation(t *testing.T) {
 }
 
 func TestSchedulerWaiting(t *testing.T) {
-	d, g, task := gatedTask(t)
+	d, g, task := pollingTask(t)
 	s := newScheduler(1)
 	for _, state := range []string{"pending", "passed"} {
 		g.ci.State = state
@@ -297,7 +297,7 @@ func TestSchedulerUnconfirmedTermination(t *testing.T) {
 }
 
 func TestSchedulerCIBackoff(t *testing.T) {
-	d, g, task := gatedTask(t)
+	d, g, task := pollingTask(t)
 	g.ci.State = "infrastructure"
 	d.cfg.Execution.MaxRetries = 1
 	s := newScheduler(1)
@@ -352,7 +352,7 @@ func TestSchedulerCIBackoff(t *testing.T) {
 }
 
 func TestSchedulerSharedWorkspace(t *testing.T) {
-	d, _ := acceptanceFixture(t, "main")
+	d := offlineProject(t)
 	remote, sha := offlineRemote(t, "main")
 	d.source = queueSource{&offlineSource{baseline: sha, target: "main"}}
 	fetching := make(chan struct{}, 2)

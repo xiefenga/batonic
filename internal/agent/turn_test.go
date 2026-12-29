@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -119,17 +120,37 @@ func TestTurnBlocks(t *testing.T) {
 		mode string
 		want error
 	}{
-		{"approval", ErrPermission}, {"input", ErrPermission}, {"change", ErrOptions}, {"error", nil}, {"crash", nil}, {"hang", context.DeadlineExceeded},
+		{"approval", ErrPermission}, {"input", ErrPermission}, {"change", ErrOptions}, {"error", nil}, {"crash", nil}, {"hang", context.DeadlineExceeded}, {"cancel", context.Canceled},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			dir := helperCommand(t, "").Dir
-			s := startSessionServer(t, dir, tc.mode, "A", Coder)
+			var listener *net.TCPListener
+			mode := tc.mode
+			if mode == "hang" || mode == "cancel" {
+				mode = "hang"
+				var err error
+				listener, err = net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = listener.Close() }()
+			}
+			s := startSessionServer(t, dir, mode, "A", Coder, func(c *Command) {
+				if listener != nil {
+					c.Env = append(c.Env, "BATONIC_TEST_TRACE="+listener.Addr().String())
+				}
+			})
 			if _, err := s.Open(t.Context(), nil, record); err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-			defer cancel()
-			_, err := s.Prompt(ctx, "private-token")
+			var err error
+			if listener != nil {
+				err = cancelHangingPrompt(t, s, listener, tc.mode == "cancel")
+			} else {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				_, err = s.Prompt(ctx, "private-token")
+			}
 			if err == nil || tc.want != nil && !errors.Is(err, tc.want) || strings.Contains(err.Error(), "private-token") {
 				t.Fatalf("unsafe error %v", err)
 			}
@@ -146,12 +167,52 @@ func TestTurnBlocks(t *testing.T) {
 					t.Fatal("request not cancelled")
 				}
 			}
-			if tc.mode == "hang" {
-				data, err := os.ReadFile(filepath.Join(dir, "trace"))
-				if err != nil || !strings.Contains(string(data), "session/cancel A") {
-					t.Fatalf("missing cancellation: %s", data)
-				}
-			}
 		})
 	}
+}
+
+// The helper connects before initialization and acknowledges the exact session
+// on receipt of the prompt. Exercise both a real deadline and explicit cancel.
+func cancelHangingPrompt(t *testing.T, s *Server, l *net.TCPListener, explicit bool) error {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	if err := l.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.SetReadDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	trace := bufio.NewScanner(conn)
+	if !trace.Scan() || trace.Text() != "session/new " {
+		t.Fatalf("missing session: %q %v", trace.Text(), trace.Err())
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := s.Prompt(ctx, "private-token"); done <- err }()
+	if !trace.Scan() || trace.Text() != "session/prompt A" {
+		t.Fatalf("missing prompt: %q %v", trace.Text(), trace.Err())
+	}
+	if explicit {
+		cancel()
+	}
+	// The SDK can also send a request cancellation. It cannot substitute for
+	// the ACP session cancellation, and the two can arrive in either order.
+	for trace.Scan() {
+		if trace.Text() == "session/cancel A" {
+			select {
+			case err := <-done:
+				return err
+			case <-time.After(time.Until(deadline)):
+				t.Fatal("prompt did not stop after cancellation")
+			}
+		}
+	}
+	t.Fatalf("missing cancellation: %v", trace.Err())
+	return nil
 }

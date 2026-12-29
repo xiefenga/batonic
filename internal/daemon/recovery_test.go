@@ -52,6 +52,7 @@ func TestCrashDuringImplementation(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"claim", "creation", "push", "dirty", "missing", "unknown", "merged", "stale", "ambiguous", "missing session"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			d, c := acceptanceFixture(t, "main")
 			task, created, err := d.db.Claim(ctx, d.p.ID, 42)
@@ -188,6 +189,7 @@ func TestCrashDuringFollowup(t *testing.T) {
 	t.Parallel()
 	for name, action := range map[string]workflow.Action{"review": workflow.Review, "repair": workflow.Repair, "late repair": workflow.Repair, "interrupted review": workflow.Review, "interrupted repair": workflow.Repair} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			d, r := reviewFixture(t)
 			ctx := t.Context()
 			task := recoveryTask(t, d)

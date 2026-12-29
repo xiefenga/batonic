@@ -381,8 +381,7 @@ func TestGitLabForeground(t *testing.T) {
 	for _, mode := range []string{"revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
-			remote, base := offlineRemote(t, "main")
-			f := &labFixture{t: t, remote: remote, base: base, approved: true, recoverReview: mode == "recover", revoke: mode == "revoke" || mode == "close-reopen" || mode == "label-503" || strings.HasPrefix(mode, "nested-"), revocation: mode}
+			f := &labFixture{t: t, approved: true, recoverReview: mode == "recover", revoke: mode == "revoke" || mode == "close-reopen" || mode == "label-503" || strings.HasPrefix(mode, "nested-"), revocation: mode}
 			action, stage, _ := strings.Cut(mode, "/")
 			control := action == "pause" || action == "cancel"
 			f.approved = stage != "start"
@@ -418,6 +417,10 @@ func TestGitLabForeground(t *testing.T) {
 			// Populate the process-wide mock keyring serially. Once the
 			// parent returns, all independent servers only read the map.
 			t.Parallel()
+			remote, base := offlineRemote(t, "main")
+			f.mu.Lock()
+			f.remote, f.base = remote, base
+			f.mu.Unlock()
 			db, err := store.Open(ctx, home)
 			if err != nil {
 				t.Fatal(err)
@@ -465,6 +468,20 @@ func TestGitLabForeground(t *testing.T) {
 				d, err := gitLabDispatcher(ctx, db, saved, home, cfg)
 				if err != nil {
 					t.Fatal(err)
+				}
+				// These cases interrupt review preparation. Seed the same completed
+				// run and real managed checkout without replaying an HTTP push and
+				// MR creation for every control boundary. Other modes exercise both.
+				if control {
+					c := &offlineCoder{t: t, remote: f.remote, source: &offlineSource{baseline: f.base, target: "main"}}
+					task := seedReview(ctx, t, d, c)
+					if task.Phase != phase || task.Issue != 42 || task.PullRequest != 7 {
+						t.Fatal(task)
+					}
+					f.mu.Lock()
+					f.head = task.HeadSHA
+					f.mu.Unlock()
+					return result(task)
 				}
 				d.lab.launch = func(d dispatcher, ctx context.Context, task store.Task, purpose, path string) (coder, error) {
 					starts++

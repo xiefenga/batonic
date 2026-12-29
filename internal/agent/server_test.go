@@ -83,7 +83,7 @@ func TestACPHelper(t *testing.T) {
 		fmt.Println("private-token")
 	}
 	if strings.HasPrefix(mode, "session-") {
-		serveSessions(scanner, mode, msg.ID)
+		serveSessions(ctx, scanner, mode, msg.ID)
 		os.Exit(0)
 	}
 	if mode != "error" {

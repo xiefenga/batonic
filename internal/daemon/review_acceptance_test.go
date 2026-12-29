@@ -66,24 +66,28 @@ func reviewPass(t *testing.T, d dispatcher, phase string) Result {
 func reviewFixture(t *testing.T) (dispatcher, *offlineTracking) {
 	t.Helper()
 	d, c := acceptanceFixture(t, "release/1.5")
-	seedReview(t, d, c)
+	seedReview(t.Context(), t, d, c)
 	return trackingFixture(t, d, c)
 }
 
 // Set up follow-up tests with a real managed worktree and a completed run.
 // Avoid replaying every implementation guard for each independent poll case.
-func seedReview(t *testing.T, d dispatcher, c *offlineCoder) store.Task {
+func seedReview(ctx context.Context, t *testing.T, d dispatcher, c *offlineCoder) store.Task {
 	t.Helper()
-	ctx := t.Context()
-	task, claimed, err := d.db.Claim(ctx, d.p.ID, 42)
-	if err != nil || !claimed {
-		t.Fatal(task, err)
-	}
 	path, err := d.tree(42).FetchBaseline(ctx, c.source.baseline, func(dir, ref string) error {
 		return c.fetchCommand(ctx, dir, c.source.target, ref).Run()
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	return recordImplementation(ctx, t, d, c, path)
+}
+
+func recordImplementation(ctx context.Context, t *testing.T, d dispatcher, c *offlineCoder, path string) store.Task {
+	t.Helper()
+	task, claimed, err := d.db.Claim(ctx, d.p.ID, 42)
+	if err != nil || !claimed {
+		t.Fatal(task, err)
 	}
 	c.task, err = d.db.Begin(ctx, task, d.cfg.Coding.Agent, path, c.source.baseline, c.source.target)
 	if err != nil {
@@ -97,7 +101,9 @@ func seedReview(t *testing.T, d dispatcher, c *offlineCoder) store.Task {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.publish()
+	if c.source.pr == nil {
+		c.publishCommit(ctx)
+	}
 	if err = d.db.ConfirmExit(ctx, task); err != nil {
 		t.Fatal(err)
 	}
@@ -189,6 +195,7 @@ func TestOfflineCombinedRepair(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"resume", "fresh"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			d, c := acceptanceFixture(t, "release/1.5")
 			c.after = (*offlineCoder).publish
 			reviewPass(t, d, "Reviewing")

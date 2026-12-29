@@ -794,6 +794,7 @@ func TestResumeBeforeFirstPrompt(t *testing.T) {
 	t.Parallel()
 	for _, phase := range []string{"Coding", "RunningReview", "Repairing"} {
 		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			var d dispatcher
 			var src *offlineSource

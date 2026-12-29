@@ -88,7 +88,7 @@ func (r *reopeningPull) ObservePullRequest(ctx context.Context, repo string, iss
 
 func TestClosedIssueStopsMergeabilityRetry(t *testing.T) {
 	t.Parallel()
-	d, g, task := gatedTask(t)
+	d, g, task := pollingTask(t)
 	ctx := t.Context()
 	run, err := d.db.BeginRun(ctx, task, "review", d.cfg.Review.Agent, t.TempDir())
 	if err != nil {
@@ -122,7 +122,7 @@ func TestClosedIssueStopsMergeabilityRetry(t *testing.T) {
 
 func TestClosedIssueStopsPollRetry(t *testing.T) {
 	t.Parallel()
-	d, g, _ := gatedTask(t)
+	d, g, _ := pollingTask(t)
 	remote := &reopeningPull{gates: g}
 	d.remote = remote
 	d.cfg.Execution.MaxRetries = 1
@@ -139,7 +139,7 @@ func TestClosedIssueStopsPollRetry(t *testing.T) {
 
 func TestCancelledClosureWhileTracking(t *testing.T) {
 	t.Parallel()
-	d, g, task := gatedTask(t)
+	d, g, task := pollingTask(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var err error

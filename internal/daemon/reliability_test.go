@@ -44,7 +44,7 @@ func TestReadAttempts(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			d, g, task := gatedTask(t)
+			d, g, task := pollingTask(t)
 			d.cfg.Execution.MaxRetries = 2
 			d.cfg.CI.Mode = "disabled"
 			f := &flakyRevision{gates: g, failures: tc.failures}
@@ -71,7 +71,7 @@ func TestReadAttempts(t *testing.T) {
 
 func TestCancelReadBackoff(t *testing.T) {
 	t.Parallel()
-	d, g, task := gatedTask(t)
+	d, g, task := pollingTask(t)
 	d.remote = &flakyRevision{gates: g, failures: []error{platform.ErrRateLimit}}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -89,7 +89,7 @@ func TestStoppedHistory(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			d, g, task := gatedTask(t)
+			d, g, task := pollingTask(t)
 			src := d.source.(*offlineSource)
 			original := g.r
 			switch tc.name {

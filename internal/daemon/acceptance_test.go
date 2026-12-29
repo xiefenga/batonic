@@ -97,15 +97,19 @@ func (c *offlineCoder) Prompt(ctx context.Context, text string) (agent.Turn, err
 func (c *offlineCoder) Close() error { c.closes++; return nil }
 
 func (c *offlineCoder) publish() {
+	c.publishCommit(c.t.Context())
+}
+
+func (c *offlineCoder) publishCommit(ctx context.Context) {
 	c.writes++
 	path := c.task.Workspace
-	acceptanceGit(c.t, path, "checkout", "-b", "topic")
+	fixtureGit(ctx, c.t, path, "checkout", "-b", "topic")
 	if err := os.WriteFile(filepath.Join(path, "change.txt"), []byte("implemented\n"), 0o600); err != nil {
 		c.t.Fatal(err)
 	}
-	acceptanceGit(c.t, path, "add", "change.txt")
-	acceptanceGit(c.t, path, "commit", "-m", "implement issue")
-	c.source.pr = &github.PullRequest{Number: 7, Branch: "topic", Target: c.source.target, HeadSHA: acceptanceGit(c.t, path, "rev-parse", "HEAD")}
+	fixtureGit(ctx, c.t, path, "add", "change.txt")
+	fixtureGit(ctx, c.t, path, "commit", "-m", "implement issue")
+	c.source.pr = &github.PullRequest{Number: 7, Branch: "topic", Target: c.source.target, HeadSHA: fixtureGit(ctx, c.t, path, "rev-parse", "HEAD")}
 }
 
 func acceptanceGit(t *testing.T, dir string, args ...string) string {
@@ -146,7 +150,7 @@ func fixtureGit(ctx context.Context, t *testing.T, dir string, args ...string) s
 func offlineRemote(t *testing.T, target string) (remote, baseline string) {
 	t.Helper()
 	remote = t.TempDir()
-	acceptanceGit(t, remote, "init", "-b", "main")
+	acceptanceGit(t, remote, "init", "--template=", "-b", "main")
 	acceptanceGit(t, remote, "commit", "--allow-empty", "-m", "remote baseline")
 	if target != "main" {
 		acceptanceGit(t, remote, "checkout", "-b", target)
@@ -155,23 +159,11 @@ func offlineRemote(t *testing.T, target string) (remote, baseline string) {
 	return remote, acceptanceGit(t, remote, "rev-parse", target)
 }
 
-func acceptanceFixture(t *testing.T, target string) (dispatcher, *offlineCoder) {
+func offlineProject(t *testing.T) dispatcher {
 	t.Helper()
 	ctx := t.Context()
 	home, repo := t.TempDir(), t.TempDir()
-	open := func() *store.Store {
-		db, err := store.Open(ctx, home)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			if err := db.Close(); err != nil {
-				t.Error(err)
-			}
-		})
-		return db
-	}
-	db := open()
+	db := openOfflineStore(t, home)
 	p := store.Project{Path: repo, Host: "github.com", Repository: "org/project", RepositoryID: 1, OwnerID: 2, OwnerLogin: "owner", AuthorName: "Fixture", AuthorEmail: "test@example.org",
 		Coder:    store.App{AppID: 3, BotID: 4, InstallationID: 5, Slug: "coder", BotLogin: "coder[bot]", KeyRef: "github.com/2/3/Coder"},
 		Reviewer: store.App{AppID: 6, BotID: 23, InstallationID: 8, Slug: "reviewer", BotLogin: "reviewer[bot]", KeyRef: "github.com/2/6/Reviewer"},
@@ -186,7 +178,28 @@ func acceptanceFixture(t *testing.T, target string) (dispatcher, *offlineCoder) 
 		t.Fatal(err)
 	}
 	cfg.Execution.MaxTurns = 2
-	acceptanceGit(t, repo, "init", "-b", "main")
+	return dispatcher{db: db, p: githubProject(p), home: home, cfg: cfg}
+}
+
+func openOfflineStore(t *testing.T, home string) *store.Store {
+	t.Helper()
+	db, err := store.Open(t.Context(), home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return db
+}
+
+func acceptanceFixture(t *testing.T, target string) (dispatcher, *offlineCoder) {
+	t.Helper()
+	d := offlineProject(t)
+	repo := d.p.Path
+	acceptanceGit(t, repo, "init", "--template=", "-b", "main")
 	acceptanceGit(t, repo, "commit", "--allow-empty", "-m", "developer checkout")
 	remote, baseline := offlineRemote(t, target)
 	issue := github.Issue{ID: 100, Number: 42, Eligible: true, Title: "Implement change"}
@@ -195,8 +208,8 @@ func acceptanceFixture(t *testing.T, target string) (dispatcher, *offlineCoder) 
 	}
 	protectCheckout(t, repo)
 	src := &offlineSource{issue: issue, target: target, baseline: baseline}
-	c := &offlineCoder{t: t, source: src, observer: open(), remote: remote}
-	d := dispatcher{db: db, p: githubProject(p), home: home, cfg: cfg, source: src}
+	c := &offlineCoder{t: t, source: src, observer: openOfflineStore(t, d.home), remote: remote}
+	d.source = src
 	d.start = func(ctx context.Context, task store.Task) (coder, error) {
 		c.starts++
 		c.task = task
@@ -219,6 +232,7 @@ func TestOfflineIssueToPullRequest(t *testing.T) {
 	t.Parallel()
 	for _, target := range []string{"main", "release/1.5"} {
 		t.Run(target, func(t *testing.T) {
+			t.Parallel()
 			d, c := acceptanceFixture(t, target)
 			c.after = func(c *offlineCoder) {
 				if target == "main" || c.turns == 2 {
@@ -268,6 +282,7 @@ func TestOfflineStopConditions(t *testing.T) {
 		{"continuation limit", "turn_limit", nil, nil, 1, 2, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			d, c := acceptanceFixture(t, "main")
 			if tc.before != nil {
 				tc.before(c.source)
@@ -310,6 +325,7 @@ func TestOfflineRejectChangedEvidence(t *testing.T) {
 	t.Parallel()
 	for _, scenario := range []string{"moved", "paused", "cancelled", "revoked", "updated target"} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			d, c := acceptanceFixture(t, "main")
 			ctx := t.Context()
 			c.after = func(c *offlineCoder) { c.publish(); c.source.ambiguous = true }

@@ -13,8 +13,10 @@ import (
 
 func TestCleanup(t *testing.T) {
 	t.Parallel()
+	remote, base := offlineRemote(t, "main")
 	for _, scenario := range []string{"clean", "coding only", "after repair", "never", "dirty coding", "dirty review", "unmanaged review", "unmerged", "stale head", "wrong branch", "wrong coding path", "wrong review path", "cancelled"} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			var d dispatcher
 			d.p.ID, d.p.Path, d.p.CoderID = 1, t.TempDir(), 4
@@ -22,10 +24,10 @@ func TestCleanup(t *testing.T) {
 			d.cfg.Workspace.Root = filepath.Join(t.TempDir(), "workspaces")
 			d.cfg.Workspace.Cleanup = "on_merge"
 			repo := d.p.Path
-			acceptanceGit(t, repo, "init", "-b", "main")
+			acceptanceGit(t, repo, "init", "--template=", "-b", "main")
 			acceptanceGit(t, repo, "commit", "--allow-empty", "-m", "baseline")
 			developerHead := acceptanceGit(t, repo, "rev-parse", "HEAD")
-			remote, base := offlineRemote(t, "main")
+
 			dirty := func(dir string) {
 				t.Helper()
 				if err := os.WriteFile(filepath.Join(dir, "personal"), []byte("local changes"), 0600); err != nil {
