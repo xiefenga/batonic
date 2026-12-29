@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,6 +36,7 @@ type Response struct {
 	Projects []store.ProjectSummary
 	Tasks    []store.TaskSummary
 	More     bool
+	Active   []string `json:",omitempty"`
 }
 
 func validCommand(cmd string) bool {
@@ -50,6 +52,14 @@ func (r Response) valid(cmd string) bool {
 		cmd != "projects" && r.Projects != nil || cmd != "tasks" && r.Tasks != nil ||
 		len(r.Projects)+len(r.Tasks) > maxRows || r.More && len(r.Projects)+len(r.Tasks) != maxRows {
 		return false
+	}
+	if len(r.Active) > maxRows || cmd != "status" && r.Active != nil {
+		return false
+	}
+	for _, id := range r.Active {
+		if _, err := hex.DecodeString(id); err != nil || len(id) != 32 {
+			return false
+		}
 	}
 	for _, p := range r.Projects {
 		if p.ID <= 0 {
@@ -114,7 +124,11 @@ func (e Endpoint) Call(ctx context.Context, cmd string) (Response, error) {
 }
 
 // Server owns the listener and all accepted connections.
-type Server struct{ listener *listener }
+type Server struct {
+	listener *listener
+	// Active returns opaque in-flight prompt IDs. Set before Serve.
+	Active func() []string
+}
 
 // Listen reserves the endpoint while the caller holds the polling lock.
 func (e Endpoint) Listen(ctx context.Context) (*Server, error) {
@@ -155,12 +169,12 @@ func (s *Server) Serve(ctx context.Context, stop context.CancelFunc, db *store.S
 			if !c.authenticate(request) {
 				return
 			}
-			handle(request, c, stop, db, enabled)
+			s.handle(request, c, stop, db, enabled)
 		})
 	}
 }
 
-func handle(ctx context.Context, c io.ReadWriter, stop context.CancelFunc, db *store.Store, enabled int) {
+func (s *Server) handle(ctx context.Context, c io.ReadWriter, stop context.CancelFunc, db *store.Store, enabled int) {
 	line, err := readLine(c, 32)
 	if err != nil || !bytes.HasPrefix(line, []byte("v1 ")) || ctx.Err() != nil {
 		return
@@ -170,6 +184,10 @@ func handle(ctx context.Context, c io.ReadWriter, stop context.CancelFunc, db *s
 	switch cmd {
 	case "status":
 		r.Enabled = enabled
+		if s.Active != nil {
+			ids := s.Active()
+			r.Active = ids[:min(len(ids), maxRows)]
+		}
 	case "projects":
 		r.Projects, err = db.Projects(ctx, maxRows+1)
 		if len(r.Projects) > maxRows {

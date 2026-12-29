@@ -157,3 +157,19 @@ func TestUntrustedReplies(t *testing.T) {
 		t.Fatal("unsafe phase")
 	}
 }
+
+func TestStatusActivity(t *testing.T) {
+	id := strings.Repeat("a", 32)
+	for _, tc := range []struct {
+		cmd   string
+		ids   []string
+		valid bool
+	}{
+		{"status", []string{id}, true}, {"status", []string{"invalid"}, false}, {"tasks", []string{id}, false}, {"status", make([]string, maxRows+1), false},
+	} {
+		r := Response{Command: tc.cmd, Active: tc.ids}
+		if r.valid(tc.cmd) != tc.valid {
+			t.Fatalf("command %s, %d IDs", tc.cmd, len(tc.ids))
+		}
+	}
+}

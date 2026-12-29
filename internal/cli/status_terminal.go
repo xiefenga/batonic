@@ -3,8 +3,10 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -27,7 +29,7 @@ func statusTerminal(in io.Reader, out io.Writer, once bool) (terminal, bool) {
 type screen interface {
 	enter() (func() error, error)
 	size() (int, int, error)
-	read() (rune, error)
+	read(timeoutMS int) (rune, error)
 	write(string) error
 }
 
@@ -56,14 +58,20 @@ func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.
 		return err
 	}
 	var next time.Time
+	var previous []string
+	discard := false
+	origin := time.Now()
 	var w, h int
 	dirty := true
 	for ctx.Err() == nil {
 		select {
 		case result := <-pending:
 			pending = nil
-			d.apply(result)
-			dirty = true
+			if !discard {
+				d.apply(result)
+				dirty = true
+			}
+			discard = false
 		default:
 		}
 		if pending == nil && !d.frozen && !time.Now().Before(next) {
@@ -75,14 +83,60 @@ func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.
 		if err != nil {
 			return err
 		}
-		if dirty || w != width || h != height {
+		now := time.Now()
+		clockChanged := false
+		if !d.frozen && !d.resuming && !d.failed && d.online {
+			tick := int(now.Sub(origin) / (120 * time.Millisecond))
+			if d.moving && tick != d.tick {
+				clockChanged = true
+			}
+			d.tick = tick
+			if d.ticking && now.Unix() != d.now.Unix() {
+				d.now = now
+				clockChanged = true
+			}
+			if !d.at.IsZero() && now.Sub(d.at) > 3*time.Second {
+				d.failed = true
+				dirty = true
+			}
+		}
+		if dirty || clockChanged || w != width || h != height {
+			if w != width || h != height {
+				previous = nil
+			}
 			w, h = width, height
-			if err := t.write(d.frame(w, h)); err != nil {
-				return err
+			var lines []string
+			if !dirty && previous != nil && d.tab == 0 {
+				lines = d.animate(previous, w)
+			} else {
+				lines = d.lines(w, h)
+			}
+			delta := redraw(previous, lines)
+			previous = lines
+			if delta != "" {
+				if err := t.write(delta); err != nil {
+					return err
+				}
 			}
 			dirty = false
 		}
-		key, err := t.read()
+		// Bound resize latency while idle. Wake on frame boundaries during motion.
+		wait := 200 * time.Millisecond
+		if pending != nil {
+			wait = 50 * time.Millisecond
+		}
+		if !d.frozen && !d.resuming && !d.failed && d.online {
+			if d.moving {
+				wait = min(wait, time.Until(origin.Add(time.Duration(d.tick+1)*120*time.Millisecond)))
+			}
+			if d.ticking {
+				wait = min(wait, time.Until(now.Truncate(time.Second).Add(time.Second)))
+			}
+		}
+		if pending == nil && !d.frozen {
+			wait = min(wait, time.Until(next))
+		}
+		key, err := t.read(max(1, int((wait+time.Millisecond-1)/time.Millisecond)))
 		if err != nil {
 			return err
 		}
@@ -91,6 +145,9 @@ func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.
 			if d.key(key) {
 				return nil
 			}
+			if !wasFrozen && d.frozen && pending != nil {
+				discard = true
+			}
 			if wasFrozen && !d.frozen {
 				next = time.Time{}
 			}
@@ -98,4 +155,15 @@ func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.
 		}
 	}
 	return nil
+}
+
+// Address changed rows directly. Avoid newlines at the bottom of the screen.
+func redraw(old, lines []string) string {
+	var b strings.Builder
+	for i, line := range lines {
+		if i >= len(old) || line != old[i] {
+			fmt.Fprintf(&b, "\x1b[%d;1H%s", i+1, line)
+		}
+	}
+	return b.String()
 }

@@ -22,7 +22,7 @@ func (t terminal) enter() (func() error, error) {
 	if err := windows.GetConsoleMode(out, &o); err != nil {
 		return nil, err
 	}
-	if err := windows.SetConsoleMode(out, o|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING); err != nil {
+	if err := windows.SetConsoleMode(out, o|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING|windows.DISABLE_NEWLINE_AUTO_RETURN); err != nil {
 		return nil, err
 	}
 	if err := windows.SetConsoleMode(in, i&^(windows.ENABLE_LINE_INPUT|windows.ENABLE_ECHO_INPUT|windows.ENABLE_PROCESSED_INPUT)); err != nil {
@@ -42,9 +42,9 @@ func (t terminal) size() (int, int, error) {
 
 var readConsoleInput = windows.NewLazySystemDLL("kernel32.dll").NewProc("ReadConsoleInputW")
 
-func (t terminal) read() (rune, error) {
+func (t terminal) read(timeoutMS int) (rune, error) {
 	h := windows.Handle(t.in.Fd())
-	result, err := windows.WaitForSingleObject(h, 50)
+	result, err := windows.WaitForSingleObject(h, uint32(timeoutMS))
 	if err != nil || result != windows.WAIT_OBJECT_0 {
 		return 0, err
 	}

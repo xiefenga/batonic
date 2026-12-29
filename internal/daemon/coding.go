@@ -19,6 +19,14 @@ type coder interface {
 	Close() error
 }
 
+func (d dispatcher) prompt(ctx context.Context, t store.Task, server coder, text string) (agent.Turn, error) {
+	if id := t.ActivityID(); d.prompts != nil && id != "" {
+		d.prompts.Store(id, true)
+		defer d.prompts.Delete(id)
+	}
+	return server.Prompt(ctx, text)
+}
+
 func (d dispatcher) codingPrompt(number int64, target string) (prompt.Coding, error) {
 	if d.lab != nil {
 		return prompt.GitLab(d.home, "coding", prompt.Revision{ProjectID: d.p.RepositoryID, Repository: d.p.Repository, Issue: number, Target: target})
@@ -201,7 +209,7 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 				return blocked("interrupted")
 			}
 			*t = started
-			turn, err := server.Prompt(ctx, text)
+			turn, err := d.prompt(ctx, *t, server, text)
 			// A request for human intervention takes precedence over tree
 			// inspection and any change already published by this turn.
 			if err != nil {

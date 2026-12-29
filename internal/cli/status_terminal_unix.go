@@ -38,10 +38,10 @@ func (t terminal) size() (int, int, error) {
 	return int(size.Col), int(size.Row), nil
 }
 
-func (t terminal) readByte() (byte, error) {
+func (t terminal) readByte(timeoutMS int) (byte, error) {
 	fd := int(t.in.Fd())
 	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-	n, err := unix.Poll(fds, 50)
+	n, err := unix.Poll(fds, timeoutMS)
 	if errors.Is(err, unix.EINTR) {
 		return 0, nil
 	}
@@ -56,12 +56,12 @@ func (t terminal) readByte() (byte, error) {
 	return b[0], err
 }
 
-func (t terminal) read() (rune, error) {
-	b, err := t.readByte()
+func (t terminal) read(timeoutMS int) (rune, error) {
+	b, err := t.readByte(timeoutMS)
 	if b >= utf8.RuneSelf && err == nil {
 		buf := []byte{b}
 		for !utf8.FullRune(buf) {
-			next, err := t.readByte()
+			next, err := t.readByte(50)
 			if err != nil || next == 0 {
 				return 0, err
 			}
@@ -73,12 +73,12 @@ func (t terminal) read() (rune, error) {
 	if err != nil || b != 27 {
 		return rune(b), err
 	}
-	b, err = t.readByte()
+	b, err = t.readByte(50)
 	if err != nil || b == 0 {
 		return 27, err
 	}
 	if b == '[' || b == 'O' {
-		b, err = t.readByte()
+		b, err = t.readByte(50)
 		switch b {
 		case 'A', 'D':
 			return up, err

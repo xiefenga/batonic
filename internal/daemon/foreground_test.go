@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -117,5 +118,28 @@ func TestForegroundMixedProjects(t *testing.T) {
 	receive(t, done)
 	if len(stopped) != 4 || len(starts) != 0 {
 		t.Fatal("shutdown did not join active workers or admitted queued work")
+	}
+}
+
+func TestPromptActivityLifetime(t *testing.T) {
+	d, c := acceptanceFixture(t, "main")
+	d.prompts = new(sync.Map)
+	var id string
+	c.after = func(c *offlineCoder) {
+		data, err := store.ReadDashboard(t.Context(), d.home, 42)
+		if err != nil || len(data.Tasks) != 1 {
+			t.Fatal("snapshot", err)
+		}
+		id = data.Tasks[0].Activity
+		if _, ok := d.prompts.Load(id); !ok || id == "" {
+			t.Fatal("missing active prompt")
+		}
+		c.publish()
+	}
+	if _, err := d.poll(t.Context(), 42); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := d.prompts.Load(id); ok || id == "" {
+		t.Fatal("prompt lifetime")
 	}
 }

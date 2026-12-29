@@ -239,7 +239,7 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup) 
 			return "", "interrupted"
 		}
 		*t = started
-		turn, err := server.Prompt(ctx, text)
+		turn, err := d.prompt(ctx, *t, server, text)
 		if err != nil {
 			return "", stopReason(err)
 		}

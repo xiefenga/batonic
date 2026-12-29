@@ -36,6 +36,12 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 	if err != nil {
 		return err
 	}
+	var active sync.Map
+	server.Active = func() []string {
+		var ids []string
+		active.Range(func(k, _ any) bool { ids = append(ids, k.(string)); return true })
+		return ids
+	}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(ctx, cancel, db, len(paths)) }()
 	log.Info("daemon.started")
@@ -49,14 +55,15 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 		if settings.Scheduler.Global != cfg.Scheduler.Global {
 			return dispatcher{}, errors.New("global limit changed")
 		}
+		attach := func(d dispatcher, err error) (dispatcher, error) { d.prompts = &active; return d, err }
 		if p := target.GitLab; p.ID == id && p.Path == path {
 			if p.AllowHTTP {
 				log.Warn("daemon.gitlab_http", "project_id", uint64(id))
 			}
-			return gitLabDispatcher(ctx, db, p, home, settings)
+			return attach(gitLabDispatcher(ctx, db, p, home, settings))
 		}
 		if p := target.GitHub; p.ID == id && p.Path == path {
-			return githubDispatcher(db, p, home, settings)
+			return attach(githubDispatcher(db, p, home, settings))
 		}
 		return dispatcher{}, errors.New("registration changed")
 	})

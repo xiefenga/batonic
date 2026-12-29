@@ -6,6 +6,7 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/xiefenga/batonic/internal/config"
 	"github.com/xiefenga/batonic/internal/platform"
@@ -94,15 +95,16 @@ func githubProject(p store.Project) project {
 }
 
 type dispatcher struct {
-	lab    *gitLabSource
-	db     *store.Store
-	p      project
-	cfg    config.Settings
-	source source
-	home   string
-	start  func(context.Context, store.Task) (coder, error)
-	remote tracking
-	follow func(context.Context, store.Task, string, string) (coder, error)
+	prompts *sync.Map
+	lab     *gitLabSource
+	db      *store.Store
+	p       project
+	cfg     config.Settings
+	source  source
+	home    string
+	start   func(context.Context, store.Task) (coder, error)
+	remote  tracking
+	follow  func(context.Context, store.Task, string, string) (coder, error)
 }
 
 // A tracked revision takes precedence over a repeated issue listing.
