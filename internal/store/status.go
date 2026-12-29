@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 )
@@ -11,6 +13,7 @@ import (
 // TaskStatus contains local progress without credentials, session options or writer metadata.
 // RunID is zero if no run has started.
 type TaskStatus struct {
+	HeadSHA, Activity                                     string
 	ID, ProjectID, EndedAt                                int64
 	Host, Repository, Phase, CIState, Reason              string
 	Issue, PullRequest, RepairRounds                      int64
@@ -78,7 +81,7 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 	rows, err := db.QueryContext(ctx, `
  SELECT t.id,t.project_id,coalesce(r.ended_at,0),p.host,p.repository,b.project_id IS NOT NULL,t.issue,t.phase,t.pull_request,
  t.ci_state,t.repair_rounds,t.reason,t.paused,t.cancelled,
- `+recoveryFlags+`,t.version,coalesce(r.baseline_sha,''),coalesce(r.id,0),coalesce(r.role,''),coalesce(r.agent,''),coalesce(r.status,''),coalesce(r.started_at,0),
+ `+recoveryFlags+`, t.head_sha,CASE WHEN ?3 AND r.status='running' AND r.reason!='authorization' THEN r.writer ELSE '' END,t.version,coalesce(r.baseline_sha,''),coalesce(r.id,0),coalesce(r.role,''),coalesce(r.agent,''),coalesce(r.status,''),coalesce(r.started_at,0),
  CASE WHEN ?3 THEN t.workspace ELSE '' END,
  CASE WHEN ?3 THEN coalesce((SELECT session_id FROM runs
  WHERE task_id=t.id AND role='Coder' AND session_id<>'' ORDER BY id DESC LIMIT 1),'') ELSE '' END,
@@ -96,10 +99,14 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 	var tasks []TaskStatus
 	for rows.Next() {
 		var t TaskStatus
+		var writer string
 		if err := rows.Scan(&t.ID, &t.ProjectID, &t.EndedAt, &t.Host, &t.Repository, &t.GitLab, &t.Issue, &t.Phase, &t.PullRequest,
 			&t.CIState, &t.RepairRounds, &t.Reason, &t.Paused, &t.Cancelled,
-			&t.RetryRepair, &t.ResumeSession, &t.Version, &t.Revision, &t.RunID, &t.Role, &t.Agent, &t.Status, &t.StartedAt, &t.Workspace, &t.CoderSession, &t.ReviewerSession); err != nil {
+			&t.RetryRepair, &t.ResumeSession, &t.HeadSHA, &writer, &t.Version, &t.Revision, &t.RunID, &t.Role, &t.Agent, &t.Status, &t.StartedAt, &t.Workspace, &t.CoderSession, &t.ReviewerSession); err != nil {
 			return nil, err
+		}
+		if writer != "" {
+			t.Activity = activityID(writer, t.RunID)
 		}
 		if t.Phase != "Blocked" && t.Reason != "termination_unconfirmed" {
 			t.Reason = ""
@@ -109,6 +116,17 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 		tasks = append(tasks, t)
 	}
 	return tasks, rows.Err()
+}
+
+// ActivityID distinguishes equal run numbers across different local databases
+// and writer generations without publishing the random writer token.
+func (t Task) ActivityID() string { return activityID(t.writer, t.RunID) }
+func activityID(writer string, id int64) string {
+	if writer == "" || id <= 0 {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("activity/%s/%d", writer, id)))
+	return fmt.Sprintf("%x", sum[:16])
 }
 
 // Dashboard contains one consistent local read, including finished tasks.
@@ -127,7 +145,7 @@ type ProjectStatus struct {
 
 // RunStatus contains recorded progress, without tool output or writer metadata.
 type RunStatus struct {
-	ID, Issue, StartedAt, EndedAt         int64
+	ID, TaskID, Issue, StartedAt, EndedAt int64
 	Host, Repository, Role, Agent, Status string
 }
 
@@ -161,7 +179,7 @@ func ReadDashboard(ctx context.Context, home string, issue int64) (Dashboard, er
 		if err := projects.Err(); err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT r.id,p.host,p.repository,t.issue,r.role,r.agent,r.status,r.started_at,coalesce(r.ended_at,0)
+		rows, err := tx.QueryContext(ctx, `SELECT r.id,r.task_id,p.host,p.repository,t.issue,r.role,r.agent,r.status,r.started_at,coalesce(r.ended_at,0)
  FROM runs r JOIN tasks t ON t.id=r.task_id JOIN projects p ON p.id=t.project_id
  WHERE ?1=0 OR t.issue=?1 ORDER BY r.id DESC LIMIT 100`, issue)
 		if err != nil {
@@ -170,7 +188,7 @@ func ReadDashboard(ctx context.Context, home string, issue int64) (Dashboard, er
 		defer func() { _ = rows.Close() }()
 		for rows.Next() {
 			var r RunStatus
-			if err := rows.Scan(&r.ID, &r.Host, &r.Repository, &r.Issue, &r.Role, &r.Agent, &r.Status, &r.StartedAt, &r.EndedAt); err != nil {
+			if err := rows.Scan(&r.ID, &r.TaskID, &r.Host, &r.Repository, &r.Issue, &r.Role, &r.Agent, &r.Status, &r.StartedAt, &r.EndedAt); err != nil {
 				return err
 			}
 			d.Runs = append(d.Runs, r)

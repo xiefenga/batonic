@@ -67,6 +67,10 @@ func TestReadStatus(t *testing.T) {
 	if err != nil || len(dashboard.Tasks) != 2 || len(dashboard.Projects) != 2 || len(dashboard.Runs) != 5 || dashboard.Runs[0].ID != 5 || dashboard.Runs[1].EndedAt != 4 || dashboard.Tasks[0].CoderSession != "code-id" {
 		t.Fatalf("dashboard: %+v %v", dashboard, err)
 	}
+	current, err := s.Task(ctx, id, 42)
+	if err != nil || current.ActivityID() == "" || current.ActivityID() != dashboard.Tasks[0].Activity || dashboard.Runs[0].TaskID != active.ID || dashboard.Tasks[0].ProjectID != id || dashboard.Tasks[1].Activity != "" {
+		t.Fatal("activity projection", err)
+	}
 	if !bytes.Equal(before, read()) {
 		t.Fatal("status changed database")
 	}
@@ -82,6 +86,13 @@ func TestReadStatus(t *testing.T) {
 	filtered, err := ReadDashboard(ctx, home, 42)
 	if err != nil || len(filtered.Runs) != 5 {
 		t.Fatalf("filtered history: %d %v", len(filtered.Runs), err)
+	}
+	if _, err := s.db.ExecContext(ctx, "UPDATE runs SET reason='authorization' WHERE id=5"); err != nil {
+		t.Fatal(err)
+	}
+	revoked, err := ReadDashboard(ctx, home, 42)
+	if err != nil || len(revoked.Tasks) != 2 || revoked.Tasks[0].Activity != "" {
+		t.Fatal("revoked writer still eligible for activity", err)
 	}
 	if _, err := s.db.ExecContext(ctx, "PRAGMA user_version=2"); err != nil {
 		t.Fatal(err)

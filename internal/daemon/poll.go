@@ -6,6 +6,7 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/xiefenga/batonic/internal/config"
 	"github.com/xiefenga/batonic/internal/platform"
@@ -44,19 +45,19 @@ type Resume struct {
 // one issue, without relaxing any trigger checks. A resume SHA restricts the pass
 // to an explicitly requested interrupted run.
 func Poll(ctx context.Context, db *store.Store, p store.Project, home string, cfg config.Settings, number int64, resume Resume) ([]Result, error) {
-	d, err := githubDispatcher(db, p, home, cfg)
+	d, err := githubDispatcher(db, p, home, cfg, nil)
 	if err != nil {
 		return nil, err
 	}
 	return d.run(ctx, number, resume)
 }
 
-func githubDispatcher(db *store.Store, p store.Project, home string, cfg config.Settings) (dispatcher, error) {
+func githubDispatcher(db *store.Store, p store.Project, home string, cfg config.Settings, prompts *sync.Map) (dispatcher, error) {
 	id, tokens, err := identity(p, github.Coder)
 	if err != nil {
 		return dispatcher{}, err
 	}
-	d := dispatcher{registration: &p, db: db, p: githubProject(p), cfg: cfg, source: tokens, home: home}
+	d := dispatcher{prompts: prompts, registration: &p, db: db, p: githubProject(p), cfg: cfg, source: tokens, home: home}
 	d.start = func(ctx context.Context, t store.Task) (coder, error) { return d.launch(ctx, t, id, tokens) }
 	d.remote = tokens
 	d.follow = func(ctx context.Context, t store.Task, purpose, path string) (coder, error) {
@@ -94,6 +95,7 @@ func githubProject(p store.Project) project {
 }
 
 type dispatcher struct {
+	prompts      *sync.Map
 	registration *store.Project
 	lab          *gitLabSource
 	db           *store.Store

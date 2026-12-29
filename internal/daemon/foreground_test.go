@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -117,5 +118,36 @@ func TestForegroundMixedProjects(t *testing.T) {
 	receive(t, done)
 	if len(stopped) != 4 || len(starts) != 0 {
 		t.Fatal("shutdown did not join active workers or admitted queued work")
+	}
+}
+
+func TestPromptActivityLifetime(t *testing.T) {
+	d, c := acceptanceFixture(t, "main")
+	d.prompts = new(sync.Map)
+	start := d.start
+	d.start = func(ctx context.Context, task store.Task) (coder, error) {
+		server, err := start(ctx, task)
+		return &turnGuard{coder: server, d: d, run: task}, err
+	}
+	var id string
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c.after = func(c *offlineCoder) {
+		data, err := store.ReadDashboard(t.Context(), d.home, 42)
+		if err != nil || len(data.Tasks) != 1 {
+			t.Fatal("snapshot", err)
+		}
+		id = data.Tasks[0].Activity
+		if ids := activePrompts(d.prompts); len(ids) != 1 || ids[0] != id || id == "" {
+			t.Fatal("missing active prompt")
+		}
+		cancel()
+		if len(activePrompts(d.prompts)) != 0 {
+			t.Fatal("cancelled prompt still visible during cleanup")
+		}
+	}
+	_, _ = d.poll(ctx, 42)
+	if _, ok := d.prompts.Load(id); ok || id == "" {
+		t.Fatal("prompt lifetime")
 	}
 }
