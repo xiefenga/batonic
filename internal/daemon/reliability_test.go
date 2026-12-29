@@ -129,13 +129,7 @@ func TestLateOutcomeAfterRevocation(t *testing.T) {
 	for _, kind := range []string{"authority", "incomplete", "cancelled"} {
 		t.Run(kind, func(t *testing.T) {
 			t.Parallel()
-			d, c := acceptanceFixture(t, "release/1.5")
-			c.after = func(c *offlineCoder) { c.publish(); c.source.ambiguous = true }
-			if _, err := d.run(t.Context(), 42, Resume{}); err != nil {
-				t.Fatal(err)
-			}
-			task := recoveryTask(t, d)
-			c.source.ambiguous = false
+			d, c, task := ambiguousImplementation(t, "release/1.5")
 			g := &gates{r: platform.Revision{HeadSHA: task.HeadSHA, BaseSHA: task.BaselineSHA, IssueState: "OPEN"}}
 			d.cfg.CI.Mode = "disabled"
 			ctx, cancel := context.WithCancel(t.Context())
@@ -160,7 +154,7 @@ func TestLateOutcomeAfterRevocation(t *testing.T) {
 			d = reopenPoll(t, d)
 			for range 2 {
 				results, err := d.run(t.Context(), 42, Resume{})
-				if err != nil || len(results) != 1 || results[0].Reason != "authorization" || c.starts != 1 || c.writes != 1 {
+				if err != nil || len(results) != 1 || results[0].Reason != "authorization" || c.starts != 0 || c.writes != 0 {
 					t.Fatal(results, err)
 				}
 			}

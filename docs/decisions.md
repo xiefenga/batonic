@@ -39,6 +39,29 @@ Run GitHub Actions on pull requests, pushes to `main` and manual dispatch. Cance
 
 SQLite driver selection, system credential libraries and platform-specific service installation still need validation. A foreground daemon is sufficient for the first end-to-end run.
 
+### Profiling offline daemon tests
+
+On macOS or Linux, set `REAL_GIT` to the absolute path of the approved Git executable before adding the shim. Use the same machine, tool versions, CLI availability and parallelism for both revisions. The tests strip inherited Git variables, so the temporary shim sets Trace2 inside each invocation.
+
+```sh
+(
+  set -eu
+  dir=$(mktemp -d)
+  dir=$(cd "$dir" && pwd -P)
+  cat > "$dir/git" <<SH
+#!/bin/sh
+export GIT_TRACE2_EVENT="$dir/events.json"
+exec "$REAL_GIT" "\$@"
+SH
+  chmod 700 "$dir/git"
+  PATH="$dir:$PATH" go test -count=1 -json ./internal/daemon > "$dir/test.json"
+  tail -1 "$dir/test.json"
+  grep -c '"event":"start"' "$dir/events.json"
+)
+```
+
+Compare the passing package’s `Elapsed` seconds and all Git starts, including child processes. Keep raw traces private and delete the temporary directory after recording totals. Use the PR’s native Windows job to check package and job times separately. Local results do not establish release readiness or live platform behavior.
+
 ## 2. A fixed workflow driven by external events
 
 The first release supports one sequence of work. An issue leads to implementation, a PR or MR, review and optional CI, repairs in the original session when needed, and a human merge. Go defines the transitions. Configuration can adjust agents, re-review behavior and limits. It cannot add steps or select another workflow.

@@ -39,6 +39,29 @@
 
 SQLite 驱动、系统凭据库及各平台服务安装方式仍需验证。首版可以先以前台 Daemon 完成闭环。
 
+### 离线守护进程测试性能分析
+
+在 macOS 或 Linux 上，先将 `REAL_GIT` 设为获准使用的 Git 可执行文件的绝对路径，再加入临时脚本。两个版本使用同一台机器、相同的工具版本、可用的命令行工具和并行度。测试会清除继承的 Git 变量，因此每次调用都由脚本设置 Trace2。
+
+```sh
+(
+  set -eu
+  dir=$(mktemp -d)
+  dir=$(cd "$dir" && pwd -P)
+  cat > "$dir/git" <<SH
+#!/bin/sh
+export GIT_TRACE2_EVENT="$dir/events.json"
+exec "$REAL_GIT" "\$@"
+SH
+  chmod 700 "$dir/git"
+  PATH="$dir:$PATH" go test -count=1 -json ./internal/daemon > "$dir/test.json"
+  tail -1 "$dir/test.json"
+  grep -c '"event":"start"' "$dir/events.json"
+)
+```
+
+对比测试通过时包级的 `Elapsed` 秒数和包含子进程的 Git 启动总次数。原始跟踪文件仅供本地使用，记录汇总后删除临时目录。通过 PR 的原生 Windows 作业分别核对包耗时和作业耗时。本地结果不能证明已满足发布条件或通过真实平台验证。
+
 ## 2. 固定流程，按外部事件推进
 
 首版只实现 Issue → 编码 → PR/MR → 审查与可选 CI → 原会话返修 → 人工合并。流程转换写在 Go 中。配置可改变 Agent、复审策略和限制，不能新增节点或选择另一条工作流。

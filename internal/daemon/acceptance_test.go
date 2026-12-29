@@ -199,9 +199,10 @@ func acceptanceFixture(t *testing.T, target string) (dispatcher, *offlineCoder) 
 	t.Helper()
 	d := offlineProject(t)
 	repo := d.p.Path
-	acceptanceGit(t, repo, "init", "--template=", "-b", "main")
-	acceptanceGit(t, repo, "commit", "--allow-empty", "-m", "developer checkout")
-	remote, baseline := offlineRemote(t, target)
+	seed := fixtureSeed(t, target)
+	remote, baseline := t.TempDir(), seed.base
+	copyGit(t, repo, seed.checkout)
+	copyGit(t, remote, seed.remote)
 	issue := github.Issue{ID: 100, Number: 42, Eligible: true, Title: "Implement change"}
 	if target != "main" {
 		issue.Body = "Target branch: " + target
@@ -326,18 +327,8 @@ func TestOfflineRejectChangedEvidence(t *testing.T) {
 	for _, scenario := range []string{"moved", "paused", "cancelled", "revoked", "updated target"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
-			d, c := acceptanceFixture(t, "main")
+			d, c, task := ambiguousImplementation(t, "main")
 			ctx := t.Context()
-			c.after = func(c *offlineCoder) { c.publish(); c.source.ambiguous = true }
-			r, err := d.poll(ctx, 42)
-			if err != nil || len(r) != 1 || r[0].Reason != "ambiguous" {
-				t.Fatal(r, err)
-			}
-			task, err := c.observer.Task(ctx, d.p.ID, 42)
-			if err != nil {
-				t.Fatal(err)
-			}
-			c.source.ambiguous = false
 			switch scenario {
 			case "moved":
 				acceptanceGit(t, task.Workspace, "commit", "--allow-empty", "-m", "different head")
@@ -351,11 +342,11 @@ func TestOfflineRejectChangedEvidence(t *testing.T) {
 			case "updated target":
 				c.source.issue.Body = "Target branch: other"
 			}
-			r, err = d.poll(ctx, 0)
+			r, err := d.poll(ctx, 0)
 			if err != nil || len(r) != 1 || r[0].Phase != "Blocked" || r[0].PullRequest != 0 {
 				t.Fatal(r, err)
 			}
-			if c.starts != 1 || c.turns != 1 || c.writes != 1 {
+			if c.starts != 0 || c.turns != 0 || c.writes != 0 {
 				t.Fatal("restarted writer on conflicting evidence")
 			}
 		})

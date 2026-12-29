@@ -60,27 +60,19 @@ func TestCrashDuringImplementation(t *testing.T) {
 				t.Fatal(err)
 			}
 			c.after = (*offlineCoder).publish
-			if mode == "claim" {
+			switch mode {
+			case "claim":
 				reviewPass(t, reopenPoll(t, d), "Reviewing")
 				if c.starts != 1 || c.writes != 1 {
 					t.Fatal(c.starts, c.writes)
 				}
 				return
-			}
-			if mode == "unknown" || mode == "missing session" {
-				path, err := d.tree(42).CodingPath(ctx, c.source.baseline)
-				if err != nil {
-					t.Fatal(err)
-				}
+			case "unknown", "missing session":
+				path := publishedTree(ctx, t, d, c)
 				task, err = d.db.Begin(ctx, task, d.cfg.Coding.Agent, path, c.source.baseline, "main")
 				if err != nil {
 					t.Fatal(err)
 				}
-				peer, err := d.start(ctx, task)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer func() { _ = peer.Close() }()
 				if mode == "unknown" {
 					task, err = d.db.SaveSession(ctx, task, "session-A", nil)
 					if err != nil {
@@ -93,10 +85,17 @@ func TestCrashDuringImplementation(t *testing.T) {
 				} else if err = d.db.ConfirmExit(ctx, task); err != nil {
 					t.Fatal(err)
 				}
-				c.publish()
-			} else if out := d.implement(ctx, c.source.issue, &task); out.PullRequest != 7 {
-				t.Fatal(out)
+			case "creation":
+				if out := d.implement(ctx, c.source.issue, &task); out.PullRequest != 7 {
+					t.Fatal(out)
+				}
+				if c.starts != 1 || c.writes != 1 {
+					t.Fatal(c.starts, c.writes)
+				}
+			default:
+				task = publishedRun(ctx, t, d, c, task, publishedTree(ctx, t, d, c))
 			}
+			starts, writes := c.starts, c.writes
 			pr := c.source.pr
 			g := &gates{r: platform.Revision{HeadSHA: pr.HeadSHA, BaseSHA: task.BaselineSHA, IssueState: "OPEN"}, ci: platform.CI{HeadSHA: pr.HeadSHA, State: "pending"}}
 			d.remote = g
@@ -161,7 +160,7 @@ func TestCrashDuringImplementation(t *testing.T) {
 			}
 			got := reviewPass(t, d, want)
 			saved := recoveryTask(t, d)
-			if saved.HeadSHA != pr.HeadSHA || saved.RunID != task.RunID || c.starts != 1 || c.writes != 1 || saved.RepairRounds != 0 {
+			if saved.HeadSHA != pr.HeadSHA || saved.RunID != task.RunID || c.starts != starts || c.writes != writes || saved.RepairRounds != 0 {
 				t.Fatal(saved)
 			}
 			if mode != "merged" && saved.CIState != "pending" {

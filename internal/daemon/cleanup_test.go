@@ -13,7 +13,8 @@ import (
 
 func TestCleanup(t *testing.T) {
 	t.Parallel()
-	remote, base := offlineRemote(t, "main")
+	seed := mainSeed(t)
+	base, head := seed.base, seed.head
 	for _, scenario := range []string{"clean", "coding only", "after repair", "never", "dirty coding", "dirty review", "unmanaged review", "unmerged", "stale head", "wrong branch", "wrong coding path", "wrong review path", "cancelled"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
@@ -24,8 +25,7 @@ func TestCleanup(t *testing.T) {
 			d.cfg.Workspace.Root = filepath.Join(t.TempDir(), "workspaces")
 			d.cfg.Workspace.Cleanup = "on_merge"
 			repo := d.p.Path
-			acceptanceGit(t, repo, "init", "--template=", "-b", "main")
-			acceptanceGit(t, repo, "commit", "--allow-empty", "-m", "baseline")
+			copyGit(t, repo, seed.checkout)
 			developerHead := acceptanceGit(t, repo, "rev-parse", "HEAD")
 
 			dirty := func(dir string) {
@@ -50,16 +50,7 @@ func TestCleanup(t *testing.T) {
 			protectCheckout(t, repo)
 			originalTrees := acceptanceGit(t, repo, "worktree", "list", "--porcelain")
 			tree := d.tree(42)
-			coding, err := tree.FetchBaseline(ctx, base, func(dir, ref string) error {
-				acceptanceGit(t, dir, "fetch", "--no-write-fetch-head", remote, "refs/heads/main:"+ref)
-				return nil
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			acceptanceGit(t, coding, "checkout", "-b", "topic")
-			acceptanceGit(t, coding, "commit", "--allow-empty", "-m", "implementation")
-			head := acceptanceGit(t, coding, "rev-parse", "HEAD")
+			coding := seed.codingTree(ctx, t, d)
 			task := store.Task{ProjectID: d.p.ID, Issue: 42, CoderID: d.p.CoderID, PullRequest: 7, Phase: "Done", Workspace: coding, RunWorkspace: coding, Branch: "topic", HeadSHA: head}
 			revision := github.Revision{Merged: true, HeadSHA: head, IssueState: "OPEN"}
 			paths := []string{coding}
@@ -74,9 +65,7 @@ func TestCleanup(t *testing.T) {
 					t.Fatal(err)
 				}
 				if scenario != "unmanaged review" {
-					if _, err := tree.Prepare(ctx, workspace.Revision{SHA: task.ReviewSHA}); err != nil {
-						t.Fatal(err)
-					}
+					fixtureWorktree(ctx, t, tree.Repository, review, task.ReviewSHA, "--detach")
 				}
 				if scenario != "after repair" {
 					task.RunWorkspace = review
