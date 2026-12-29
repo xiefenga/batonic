@@ -135,7 +135,7 @@ func TestReviewUncertainty(t *testing.T) {
 		{"stale head", workspaceSHA, reviewBaseSHA},
 		{"missing target", `"baseRef"`, `"missing"`},
 		{"conflict", "MERGEABLE", "CONFLICTING"},
-		{"unknown", "MERGEABLE", "UNKNOWN"},
+		{"missing mergeability", "MERGEABLE", ""},
 		{"unknown reviewer bot", `"databaseId":8`, `"databaseId":null`},
 		{"missing review commit", `"commit"`, `"missing"`},
 		{"no threads", `"reviewThreads"`, `"missing"`},
@@ -241,5 +241,13 @@ func TestTargetAncestry(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestPendingMergeability(t *testing.T) {
+	page := strings.Replace(revisionJSON("", ""), "MERGEABLE", "UNKNOWN", 1)
+	got, err := observe(t, reviewStep{response: page})
+	if !errors.Is(err, ErrMergeabilityPending) || got != (Revision{}) {
+		t.Fatal(got, err)
 	}
 }

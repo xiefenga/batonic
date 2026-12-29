@@ -16,6 +16,9 @@ import (
 // the actor type reported by GitHub, if available.
 type Revision = platform.Revision
 
+// ErrMergeabilityPending means GitHub is still computing mergeability.
+var ErrMergeabilityPending = errors.New("GitHub mergeability is pending")
+
 // ErrReviewUncertain means the observation is incomplete or contradictory.
 var ErrReviewUncertain = errors.New("cannot verify GitHub pull request revision and review evidence")
 
@@ -85,6 +88,9 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 			}
 		}
 	}
+	if snapshot.State == "OPEN" && snapshot.Mergeable == "UNKNOWN" {
+		return Revision{}, ErrMergeabilityPending
+	}
 	verdict, err := effectiveVerdict(reviews, reviewerID, snapshot.HeadRefOID)
 	if err != nil {
 		return Revision{}, err
@@ -122,7 +128,7 @@ func (pr reviewSnapshot) valid(b Binding, target, branch string) bool {
 	}
 	switch pr.State {
 	case "OPEN":
-		return pr.HeadRef.Target.OID == pr.HeadRefOID && reviewOID(pr.BaseRef.Target.OID) && pr.Mergeable == "MERGEABLE"
+		return pr.HeadRef.Target.OID == pr.HeadRefOID && reviewOID(pr.BaseRef.Target.OID) && (pr.Mergeable == "MERGEABLE" || pr.Mergeable == "UNKNOWN")
 	case "CLOSED", "MERGED":
 		// GitHub retains the final OIDs even after a branch is deleted.
 		return true

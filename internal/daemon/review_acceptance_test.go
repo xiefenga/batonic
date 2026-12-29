@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/platform/github"
@@ -18,6 +19,7 @@ import (
 
 type offlineTracking struct {
 	*offlineCoder
+	pending  int
 	revision github.Revision
 	ci       github.CI
 }
@@ -25,6 +27,10 @@ type offlineTracking struct {
 func (r *offlineTracking) ObservePullRequest(_ context.Context, repo string, issue, pr, reviewer int64, target, branch string) (github.Revision, error) {
 	if repo != "org/project" || issue != 42 || pr != 7 || reviewer != 23 || target != r.source.target || branch != "topic" {
 		r.t.Fatal("wrong review identity or pull request")
+	}
+	if r.pending > 0 {
+		r.pending--
+		return github.Revision{}, github.ErrMergeabilityPending
 	}
 	rev := r.revision
 	if rev.TargetSHA == "" {
@@ -203,7 +209,21 @@ func TestOfflineCombinedRepair(t *testing.T) {
 				if purpose == "repair" {
 					checkCoderRoots(ctx, t, env, path, d.tree(run.Issue).Repository)
 				}
-				return newPeer(run, purpose, path), nil
+				peer := newPeer(run, purpose, path)
+				guard := &githubFollowup{coder: peer, d: d, run: run}
+				if purpose == "repair" {
+					publish := peer.onRepair
+					peer.onRepair = func() {
+						if !guard.allowToken(ctx) {
+							t.Fatal("repair push denied")
+						}
+						publish()
+						if !guard.allowToken(ctx) {
+							t.Fatal("reply after verified repair push denied")
+						}
+					}
+				}
+				return guard, nil
 			}
 			reviewPass(t, d, "Reviewing")
 			if r.revision.Verdict != "CHANGES_REQUESTED" {
@@ -246,7 +266,17 @@ func TestOfflineCombinedRepair(t *testing.T) {
 					t.Fatal(waiting)
 				}
 			}
+			// Exhaust one poll while waiting for CI, then recover within
+			// the next poll without reserving a second review.
+			d.cfg.Execution.MaxRetries = 1
+			d.cfg.Execution.RetryInterval = time.Millisecond
+			r.pending = 3
 			r.ci.State = "passed"
+			before := recoveryTask(t, d)
+			reviewPass(t, d, "Reviewing")
+			if after := recoveryTask(t, d); r.pending != 1 || after.Version != before.Version || !after.Reviewed {
+				t.Fatal(after, r.pending)
+			}
 			for range 3 {
 				ready := reviewPass(t, d, "AwaitingMerge")
 				if ready.Rounds != 1 || ready.OpenThreads != 1 || ready.Verdict != "APPROVED" || ready.CI != "passed" {

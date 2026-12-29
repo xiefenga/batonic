@@ -39,6 +39,10 @@ GitHub requires a formal verdict from the registered Reviewer on the exact head.
 
 Batonic keeps the original coding baseline and worktree. For an open PR, GitHub must report it as mergeable. If the same target branch advances, Batonic checks ancestry from the last verified tip, the recorded PR base, issue linkage, authorization, repository, Coder, branches and exact head. Each further advance must extend the last verified tip. Review and CI still apply to the current PR head. Target movement alone never spends a repair round, rebases, pushes or merges.
 
+When GitHub reports `UNKNOWN` mergeability, Batonic retries the read with bounded backoff. If a tracking poll exhausts its retries, the next poll can continue from the saved phase without repeating a review. Conflicts and missing evidence still block progress.
+
+During a review or repair prompt, the managed Git and GitHub CLI helpers recheck the active task, authorization, linked PR, head and target before releasing credentials, including for read commands that use the same token. After a repair push, replies require a verified head matching the clean local descendant. These checks cannot prevent changes between credential release and GitHub processing the request.
+
 For a task such as #113, stop the foreground daemon and substitute the registered checkout path. Run the following command once to restore observation and again to start the first review after fresh checks.
 
 ```sh

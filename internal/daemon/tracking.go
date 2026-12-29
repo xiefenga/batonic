@@ -18,7 +18,23 @@ type tracking interface {
 	ObserveCI(context.Context, string, string) (platform.CI, error)
 }
 
+// Follow-up checks cannot requeue the running writer. Retry only the read
+// within its existing deadline. Ordinary polls use scheduler backoff instead.
 func (d dispatcher) revision(ctx context.Context, t store.Task) (platform.Revision, error) {
+	for attempt := 0; ; attempt++ {
+		r, err := d.readRevision(ctx, t)
+		if !errors.Is(err, github.ErrMergeabilityPending) || attempt >= d.cfg.Execution.MaxRetries {
+			return r, err
+		}
+		select {
+		case <-ctx.Done():
+			return platform.Revision{}, ctx.Err()
+		case <-time.After(d.cfg.Execution.RetryInterval * time.Duration(1<<min(attempt, 4))):
+		}
+	}
+}
+
+func (d dispatcher) readRevision(ctx context.Context, t store.Task) (platform.Revision, error) {
 	if d.lab != nil {
 		return d.lab.revision(ctx, t)
 	}
@@ -42,7 +58,7 @@ func (d dispatcher) revision(ctx context.Context, t store.Task) (platform.Revisi
 	if err = d.remote.VerifyTarget(ctx, d.p.Repository, t.BaselineSHA, previous, r.BaseSHA, r.TargetSHA); err != nil {
 		return platform.Revision{}, err
 	}
-	if r.TargetSHA != t.BaselineSHA {
+	if r.TargetSHA != t.BaselineSHA || t.Phase == "RunningReview" || t.Phase == "Repairing" {
 		pr, err := d.source.DiscoverPullRequest(ctx, d.p.Repository, t.Issue, t.Target, t.Branch, t.HeadSHA)
 		if err != nil {
 			return platform.Revision{}, err
@@ -85,7 +101,7 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 			ci, ciErr = d.ci(ctx, t)
 		}
 	}()
-	r, err := d.revision(ctx, t)
+	r, err := d.readRevision(ctx, t)
 	<-done
 	if err == nil && (r.Merged || r.Closed || r.HeadSHA != t.HeadSHA || r.BaseSHA != t.BaselineSHA) {
 		return r, ci, nil
@@ -127,6 +143,11 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		return result(t), nil
 	}
 	r, ci, err := d.observe(ctx, t, attempt)
+	if errors.Is(err, github.ErrMergeabilityPending) {
+		// Keep the current observation queued for a later poll. No verdict or CI
+		// from this incomplete snapshot may authorize a writer.
+		return result(t), nil
+	}
 	if errors.Is(err, errRetryObservation) {
 		return Result{}, err
 	}
