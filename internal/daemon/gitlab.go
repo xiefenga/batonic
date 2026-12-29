@@ -43,7 +43,7 @@ func gitLabDispatcher(ctx context.Context, db *store.Store, p store.GitLabProjec
 	if err != nil || b != p.Binding("Coder") || len(warnings) > 0 {
 		return dispatcher{}, errors.New("verify GitLab Coder and protection")
 	}
-	reader, err := gitlab.NewReader(b, token)
+	reader, err := gitlab.NewReader(b, token, cfg.GitLab.Trigger.Labels...)
 	if err != nil {
 		return dispatcher{}, err
 	}

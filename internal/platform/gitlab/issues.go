@@ -42,6 +42,29 @@ func (r *Reader) issue(ctx context.Context, number int64) (issueRow, error) {
 	return row, nil
 }
 
+// A validated issue can disprove authorization during an MR read. Omitted
+// fields cannot establish revocation or replace the full trigger recheck.
+func (r *Reader) revocation(row issueRow) error {
+	if row.State == "closed" {
+		return platform.ErrIssueClosed
+	}
+	if row.Assignees != nil && !r.soleOwner(row) {
+		return platform.ErrTriggerRevoked
+	}
+	if row.Labels != nil {
+		for _, label := range r.labels {
+			if !slices.Contains(row.Labels, label) {
+				return platform.ErrTriggerRevoked
+			}
+		}
+	}
+	return nil
+}
+
+func (r *Reader) soleOwner(row issueRow) bool {
+	return len(row.Assignees) == 1 && row.Assignees[0].ID == r.binding.OwnerID && row.Assignees[0].Username == r.binding.Owner
+}
+
 // PollIssues returns a complete pass or an error, never a partial batch.
 func (r *Reader) PollIssues(ctx context.Context, labels []string) ([]Issue, error) {
 	rows, err := pages[issueRow](ctx, r, "issues?scope=all&state=opened&order_by=created_at&sort=asc")
@@ -79,7 +102,7 @@ func (r *Reader) check(ctx context.Context, row issueRow, labels []string) (Issu
 	if row.State != "opened" || row.UpdatedAt.IsZero() {
 		return skip("Expected an open issue with an update time.")
 	}
-	if len(row.Assignees) != 1 || row.Assignees[0].ID != r.binding.OwnerID || row.Assignees[0].Username != r.binding.Owner {
+	if !r.soleOwner(row) {
 		return skip("The registered owner must be the sole assignee.")
 	}
 	if len(labels) == 0 {

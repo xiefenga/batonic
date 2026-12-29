@@ -61,8 +61,8 @@ func (g *turnGuard) allowToken(ctx context.Context) bool {
 		}
 	} else {
 		r, err := g.revision(ctx, *t)
-		// A validated closure survives failures in subsequent PR or MR reads.
-		if strings.EqualFold(r.IssueState, "closed") {
+		// Validated trigger loss survives failures in subsequent PR or MR reads.
+		if triggerRevoked(r, err) {
 			return g.deny(ctx, nil)
 		}
 		if err != nil {

@@ -294,7 +294,7 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 			return d.verifyRepair(ctx, *t)
 		}
 		r, err := d.revision(ctx, *t)
-		if strings.EqualFold(r.IssueState, "closed") {
+		if triggerRevoked(r, err) {
 			return "", "authorization"
 		}
 		if err != nil || r.Closed || r.Merged {
@@ -344,7 +344,7 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f followup) (b
 		return false, "authorization"
 	}
 	r, err := d.revision(ctx, t)
-	if strings.EqualFold(r.IssueState, "closed") {
+	if triggerRevoked(r, err) {
 		return false, "authorization"
 	}
 	if err != nil || r.Closed || r.Merged {
@@ -399,7 +399,7 @@ func (d dispatcher) verifyRepair(ctx context.Context, t store.Task) (string, str
 	}
 	t.HeadSHA = rev.SHA
 	r, err := d.revision(ctx, t)
-	if strings.EqualFold(r.IssueState, "closed") {
+	if triggerRevoked(r, err) {
 		return "", "authorization"
 	}
 	if err != nil || r.Merged || r.Closed || r.Conflict || r.HeadSHA != rev.SHA || r.BaseSHA != t.BaselineSHA {

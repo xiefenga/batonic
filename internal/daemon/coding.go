@@ -194,6 +194,9 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 			branch, sha = "", ""
 		}
 		pr, lookupErr := d.source.DiscoverPullRequest(ctx, repo, i.Number, target, branch, sha)
+		if errors.Is(lookupErr, platform.ErrTriggerRevoked) {
+			return blocked("authorization")
+		}
 		if inspectErr != nil {
 			return blocked("workspace")
 		}

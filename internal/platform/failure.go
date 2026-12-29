@@ -2,15 +2,18 @@ package platform
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 )
 
 // Read failure categories carry no request data or credential material.
 var (
-	ErrTransient  = errors.New("temporary platform failure")
-	ErrRateLimit  = errors.New("platform rate limit reached")
-	ErrCredential = errors.New("platform credential rejected")
-	ErrPermission = errors.New("platform permission denied")
+	ErrTriggerRevoked = errors.New("issue trigger revoked")
+	ErrIssueClosed    = fmt.Errorf("%w: issue closed", ErrTriggerRevoked)
+	ErrTransient      = errors.New("temporary platform failure")
+	ErrRateLimit      = errors.New("platform rate limit reached")
+	ErrCredential     = errors.New("platform credential rejected")
+	ErrPermission     = errors.New("platform permission denied")
 )
 
 // HTTPFailure preserves provider status errors for optional endpoint detection.
@@ -30,5 +33,5 @@ func HTTPFailure(status int, cause error) error {
 
 // Retryable identifies recoverable failures of read-only observations.
 func Retryable(err error) bool {
-	return errors.Is(err, ErrTransient) || errors.Is(err, ErrRateLimit)
+	return !errors.Is(err, ErrTriggerRevoked) && (errors.Is(err, ErrTransient) || errors.Is(err, ErrRateLimit))
 }

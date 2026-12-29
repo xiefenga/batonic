@@ -148,26 +148,26 @@ func (d dispatcher) exactRun(ctx context.Context, t store.Task, r store.Recovery
 
 // A push without a linked change is evidence to retain, never permission
 // to repeat the prompt or create a pull request.
-func (d dispatcher) recoverHead(ctx context.Context, t store.Task, r store.Recovery, local workspace.Revision, clean bool) store.Task {
+func (d dispatcher) recoverHead(ctx context.Context, t store.Task, r store.Recovery, local workspace.Revision, clean bool) (store.Task, error) {
 	if t.PullRequest > 0 {
 		if clean && r.IsRepair() {
 			t.HeadSHA = local.SHA
 		}
-		return t
+		return t, nil
 	}
 	if !clean {
 		local = workspace.Revision{}
 	}
 	pr, err := d.source.RecoverPullRequest(ctx, d.p.Repository, t.Issue, t.Target, local.Branch, local.SHA)
-	if !clean {
-		return t
+	if !clean || errors.Is(err, platform.ErrTriggerRevoked) {
+		return t, err
 	}
 	if err == nil && pr != nil && pr.Number > 0 && pr.Branch == local.Branch && pr.HeadSHA == local.SHA && pr.Target == t.Target {
 		t.PullRequest, t.Branch, t.HeadSHA = pr.Number, local.Branch, local.SHA
 	} else if remote, e := d.source.BranchSHA(ctx, d.p.Repository, local.Branch); e == nil && remote == local.SHA {
 		t.Branch, t.HeadSHA = local.Branch, local.SHA
 	}
-	return t
+	return t, err
 }
 
 func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recovery) (Result, error) {
@@ -179,17 +179,20 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 	local, clean := d.inspectRun(ctx, t, run)
 	exact := d.exactRun(ctx, t, run)
 	authorized, authErr := d.authority(ctx, t)
-	expected := d.recoverHead(ctx, t, run, local, clean)
+	expected, discoveryErr := d.recoverHead(ctx, t, run, local, clean)
 	o := store.Observation{Outcome: blocked("uncertain")}
 	var rev platform.Revision
-	matched, closed := false, false
+	matched := false
+	revoked := errors.Is(discoveryErr, platform.ErrTriggerRevoked)
+	closed := errors.Is(discoveryErr, platform.ErrIssueClosed)
 	if expected.PullRequest > 0 {
 		// Read saved GitLab receipts without entering the live approval path.
 		expected.Phase = "Reviewing"
 		var err error
 		rev, err = d.revision(ctx, expected)
 		// Validated issue state survives incomplete revision and fallback reads.
-		closed = strings.EqualFold(rev.IssueState, "closed")
+		revoked = revoked || triggerRevoked(rev, err)
+		closed = closed || strings.EqualFold(rev.IssueState, "closed")
 		matched = err == nil && rev.HeadSHA == expected.HeadSHA
 		// A local repair may never have reached the platform. GitHub can
 		// return the saved head and GitLab rejects the mismatched candidate.
@@ -198,6 +201,7 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 			saved := t
 			saved.Phase = "Reviewing"
 			prior, e := d.revision(ctx, saved)
+			revoked = revoked || triggerRevoked(prior, e)
 			closed = closed || strings.EqualFold(prior.IssueState, "closed")
 			if e == nil && prior.Merged && !prior.Closed && prior.HeadSHA == saved.HeadSHA {
 				expected, rev, matched = saved, prior, true
@@ -225,7 +229,7 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 		o.Merged, o.Outcome = true, linked
 	case workflow.WriteStopped(t.Reason):
 		o.Reason = t.Reason
-	case (authErr == nil && !authorized) || closed:
+	case (authErr == nil && !authorized) || revoked:
 		if closed {
 			o.IssueState = "closed"
 		}

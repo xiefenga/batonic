@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -18,10 +19,12 @@ type Reader struct {
 	binding Binding
 	client  http.Client
 	token   string
+	labels  []string
 }
 
 // NewReader binds reads to a verified project and its corresponding credential.
-func NewReader(b Binding, token string) (*Reader, error) {
+// Pass the configured trigger labels to detect removal during MR linkage reads.
+func NewReader(b Binding, token string, labels ...string) (*Reader, error) {
 	if b.Role != "Coder" || b.ProjectID <= 0 || b.Bot.ID <= 0 || b.OwnerID <= 0 || b.OwnerID == b.Bot.ID ||
 		b.Owner == "" || !b.ValidRepository() ||
 		token == "" || strings.ContainsAny(token, " \r\n\t\x00") {
@@ -31,7 +34,7 @@ func NewReader(b Binding, token string) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Reader{binding: b, token: token, client: *client}, nil
+	return &Reader{binding: b, token: token, client: *client, labels: slices.Clone(labels)}, nil
 }
 
 type readStatus int

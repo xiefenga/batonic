@@ -174,6 +174,10 @@ func (d dispatcher) evaluate(t store.Task, r platform.Revision, ciHead string, f
 	return facts.Decide()
 }
 
+func triggerRevoked(r platform.Revision, err error) bool {
+	return strings.EqualFold(r.IssueState, "closed") || errors.Is(err, platform.ErrTriggerRevoked)
+}
+
 // Persist confirmed revocation even when the observation deadline expires.
 func (d dispatcher) blockAuthorization(ctx context.Context, t store.Task, state string) (Result, error) {
 	if t.Phase == "Blocked" && t.Reason != "uncertain" {
@@ -192,7 +196,7 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	r, ci, err := d.observe(ctx, t, attempt)
 	// A complete terminal observation can settle the PR. An uncertain
 	// block must also survive a later reopening of both issue and PR.
-	if strings.EqualFold(r.IssueState, "closed") && (err != nil || !r.Merged && (!r.Closed || t.Phase == "Blocked" || ctx.Err() != nil)) {
+	if triggerRevoked(r, err) && (err != nil || !r.Merged && (!r.Closed || t.Phase == "Blocked" || ctx.Err() != nil)) {
 		return d.blockAuthorization(ctx, t, r.IssueState)
 	}
 	if errors.Is(err, github.ErrMergeabilityPending) {
@@ -265,7 +269,7 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	// A completed review may already have changed the visible verdict.
 	if step.Action == workflow.Review && next.Phase == "Reviewing" {
 		current, e := d.revision(ctx, next)
-		if strings.EqualFold(current.IssueState, "closed") && (e != nil || !current.Merged) {
+		if triggerRevoked(current, e) && (e != nil || !current.Merged) {
 			return d.blockAuthorization(ctx, next, current.IssueState)
 		}
 		if e == nil && current.HeadSHA == next.HeadSHA && current.BaseSHA == next.BaselineSHA {

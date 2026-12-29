@@ -1,8 +1,11 @@
 package gitlab
 
 import (
+	"errors"
 	"strings"
 	"testing"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 func TestClosingMergeRequest(t *testing.T) {
@@ -104,5 +107,38 @@ func TestConflictEvidence(t *testing.T) {
 		if _, err := r.openRevision(t.Context(), p); (err != nil) != (field != "") {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestRevokedTriggerDuringDiscovery(t *testing.T) {
+	for _, tc := range []struct {
+		name, issue string
+		revoked     bool
+	}{
+		{"eligible", fixtureIssue, false},
+		{"omitted", `{"id":42,"iid":2,"project_id":1,"state":"opened"}`, false},
+		{"label removed", strings.Replace(fixtureIssue, `,"ready"`, "", 1), true},
+		{"unassigned", strings.Replace(fixtureIssue, `{"id":7,"username":"alex"}`, "", 1), true},
+		{"reassigned", strings.Replace(fixtureIssue, `"id":7`, `"id":9`, 1), true},
+		{"closed", strings.Replace(fixtureIssue, "opened", "closed", 1), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := responses()
+			f["issues/2"] = tc.issue
+			f["repository/branches/fix/2"] = "limit"
+			r := f.reader(t)
+			r.labels = []string{"implement", "ready"}
+			pr, err := r.RecoverPullRequest(t.Context(), 2, "release", "fix/2", fixtureSHA)
+			if pr != nil || errors.Is(err, platform.ErrTriggerRevoked) != tc.revoked || platform.Retryable(err) == tc.revoked {
+				t.Fatal(pr, err)
+			}
+			if tc.name == "closed" {
+				if !errors.Is(err, platform.ErrIssueClosed) || !errors.Is(err, ErrPullRequestUncertain) {
+					t.Fatal(err)
+				}
+			} else if !errors.Is(err, platform.ErrRateLimit) {
+				t.Fatal(err)
+			}
+		})
 	}
 }

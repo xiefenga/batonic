@@ -2,6 +2,7 @@ package gitlab
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 
@@ -68,6 +69,14 @@ func (r *Reader) Revision(ctx context.Context, p PullRequest, issue, reviewer in
 	case "opened":
 		v.Conflict = m.HasConflicts || m.DetailedStatus == "conflict"
 		found, err := r.DiscoverPullRequest(ctx, issue, p.Target, p.Branch, p.HeadSHA)
+		// Discovery rechecks the issue for reciprocal links. Neither read
+		// can restore authority lost on the other.
+		if errors.Is(err, platform.ErrIssueClosed) {
+			v.IssueState = "closed"
+		}
+		if revoked := r.revocation(row); revoked != nil {
+			err = errors.Join(err, revoked)
+		}
 		if err != nil {
 			return v, 0, err
 		}
