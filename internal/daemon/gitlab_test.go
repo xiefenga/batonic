@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -344,14 +345,23 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 func TestGitLabForeground(t *testing.T) {
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel"} {
+	for _, mode := range []string{"auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			remote, base := offlineRemote(t, "main")
 			f := &labFixture{t: t, remote: remote, base: base, approved: true, recoverReview: mode == "recover"}
+			action, stage, _ := strings.Cut(mode, "/")
+			control := action == "pause" || action == "cancel"
+			f.approved = stage != "start"
+			var reviewerReads atomic.Int32
 			verify := make(chan struct{}, 1)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if (mode == "pause" || mode == "cancel") && r.Method == "GET" && r.Header.Get("Private-Token") == "fixture-Reviewer" {
+				reviewer := r.Header.Get("Private-Token") == "fixture-Reviewer"
+				// The first user GET verifies registration, the second starts review preparation.
+				barrier := stage == "" && r.Method == "GET" ||
+					stage == "prepare" && reviewer && r.URL.Path == "/api/v4/user" && reviewerReads.Add(1) == 2 ||
+					stage == "withdraw" && r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/unapprove")
+				if control && reviewer && barrier {
 					select {
 					case verify <- struct{}{}:
 					case <-r.Context().Done():
@@ -556,7 +566,7 @@ func TestGitLabForeground(t *testing.T) {
 				return
 			}
 			pass("Reviewing")
-			if mode == "pause" || mode == "cancel" {
+			if control {
 				db, err := store.Open(ctx, home)
 				if err != nil {
 					t.Fatal(err)
@@ -565,13 +575,24 @@ func TestGitLabForeground(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				if stage == "start" || stage == "withdrawn" {
+					d.lab.launch = func(d dispatcher, ctx context.Context, task store.Task, purpose, path string) (coder, error) {
+						env, err := d.gitLabEnv(ctx, task, purpose, path)
+						if err != nil {
+							return nil, err
+						}
+						verify <- struct{}{}
+						<-ctx.Done()
+						return d.startAgent(ctx, task, purpose, path, env, env.Env, nil)
+					}
+				}
 				s := newScheduler(1)
 				done := make(chan error, 1)
 				runCtx, stop := context.WithCancel(ctx)
 				defer stop()
 				go func() { _, err := s.pass(runCtx, d, 42, Resume{}); done <- err }()
 				receive(t, verify)
-				if err := s.control(ctx, db, controlKey(t, d, 42, mode), nil); err != nil {
+				if err := s.control(ctx, db, controlKey(t, d, 42, action), nil); err != nil {
 					t.Fatal(err)
 				}
 				if err := receive(t, done); err != nil {
@@ -583,12 +604,17 @@ func TestGitLabForeground(t *testing.T) {
 				reopened := reopenPoll(t, d)
 				saved := recoveryTask(t, reopened)
 				proof, err := reopened.db.Recovery(ctx, saved)
-				if err != nil || proof.Exited || saved.Reason == terminationUnconfirmed || saved.Turns != 0 || saved.Cancelled != (mode == "cancel") || saved.Paused != (mode == "pause") || mode == "pause" && proof.Purpose != "unstarted_review" {
+				mutation := stage == "withdraw" || stage == "withdrawn"
+				if err != nil || proof.Exited || (saved.Reason == terminationUnconfirmed) != mutation || saved.Turns != 0 || saved.Cancelled != (action == "cancel") || saved.Paused != (action == "pause") || (proof.Purpose == "unstarted_review") != (action == "pause" && !mutation) {
 					t.Fatal(saved, proof, err)
 				}
 				f.mu.Lock()
 				defer f.mu.Unlock()
-				if f.approvals != 0 || f.withdrawals != 0 {
+				wantWithdrawals := 0
+				if stage == "withdrawn" {
+					wantWithdrawals = 1
+				}
+				if f.approvals != 0 || f.withdrawals != wantWithdrawals {
 					t.Fatal("changed remote approval")
 				}
 				return

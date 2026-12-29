@@ -262,9 +262,12 @@ func blockIdentity(t *testing.T, d dispatcher, role github.Role, reached chan st
 }
 
 func TestControlBeforeLaunch(t *testing.T) {
-	for _, stage := range []string{"issue", "identity", "directories", "start"} {
+	for _, stage := range []string{"issue", "identity", "before-fetch", "fetch-start", "after-fetch", "directories", "start"} {
 		for _, action := range []string{"pause", "cancel"} {
 			t.Run(stage+"/"+action, func(t *testing.T) {
+				if stage != "identity" {
+					t.Parallel()
+				}
 				d, c := acceptanceFixture(t, "main")
 				ctx := t.Context()
 				if err := d.db.SetEnabled(ctx, d.p.Path, true); err != nil {
@@ -273,6 +276,28 @@ func TestControlBeforeLaunch(t *testing.T) {
 				barrier := prelaunchBarrier{d.source, make(chan struct{})}
 				start := d.start
 				switch stage {
+				case "before-fetch", "fetch-start", "after-fetch":
+					d.start = func(ctx context.Context, task store.Task) (coder, error) {
+						if stage == "before-fetch" {
+							close(barrier.reached)
+							<-ctx.Done()
+						}
+						_, err := d.workspaceEnv(ctx, task, "implement", task.Workspace, nil, func(dir, ref string) error {
+							cmd := fixtureGitCommand(ctx, dir, "fetch", "--no-tags", "--no-write-fetch-head", c.remote, "refs/heads/"+task.Target+":"+ref)
+							if stage == "fetch-start" {
+								close(barrier.reached)
+								<-ctx.Done()
+								return agent.RunFetch(cmd)
+							}
+							if err := agent.RunFetch(cmd); err != nil {
+								return err
+							}
+							close(barrier.reached)
+							<-ctx.Done()
+							return nil
+						})
+						return nil, err
+					}
 				case "directories", "start":
 					// Stop at each boundary after a supervised fetch, before any ACP process exists.
 					d.start = func(ctx context.Context, task store.Task) (coder, error) {
@@ -591,16 +616,32 @@ func (b followupBarrier) RecheckIssue(ctx context.Context, repo string, number i
 }
 
 func TestControlBeforeFollowupLaunch(t *testing.T) {
-	for _, tc := range []struct{ phase, stage string }{{"RunningReview", "issue"}, {"Repairing", "issue"}, {"RunningReview", "identity"}, {"Repairing", "identity"}, {"Repairing", "workspace"}} {
+	for _, tc := range []struct{ phase, stage string }{{"RunningReview", "issue"}, {"Repairing", "issue"}, {"RunningReview", "identity"}, {"Repairing", "identity"}, {"Repairing", "workspace"}, {"RunningReview", "start"}, {"Repairing", "start"}} {
 		phase := tc.phase
 		for _, action := range []string{"pause", "cancel"} {
 			t.Run(phase+"/"+tc.stage+"/"+action, func(t *testing.T) {
+				if tc.stage != "identity" {
+					t.Parallel()
+				}
 				ctx := t.Context()
 				d, r, launches := controlledFollowup(t, phase)
 				previous := *launches
 				barrier := followupBarrier{d.source, d.db, d.p.ID, phase, make(chan struct{})}
 				follow := d.follow
 				switch tc.stage {
+				case "start":
+					d.follow = func(ctx context.Context, run store.Task, purpose, path string) (coder, error) {
+						if _, err := d.workspaceEnv(ctx, run, purpose, path, nil, nil); err != nil {
+							return nil, err
+						}
+						role := agent.Reviewer
+						if purpose == "repair" {
+							role = agent.Coder
+						}
+						close(barrier.reached)
+						<-ctx.Done()
+						return agent.Start(ctx, agent.Command{Agent: run.Agent, Role: role, Dir: path, Path: os.Args[0], Args: []string{"-test.run=^TestControlPeer$"}})
+					}
 				case "workspace":
 					d.follow = func(ctx context.Context, run store.Task, purpose, path string) (coder, error) {
 						close(barrier.reached)

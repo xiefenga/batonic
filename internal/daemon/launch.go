@@ -160,7 +160,13 @@ func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, pat
 	if purpose == "implement" {
 		rev = workspace.Revision{SHA: t.BaselineSHA}
 		prepared, err := tree.FetchBaseline(ctx, rev.SHA, func(dir, ref string) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if err := fetch(dir, ref); err != nil {
+				if errors.Is(err, agent.ErrFetchNotStarted) && ctx.Err() != nil {
+					return ctx.Err()
+				}
 				// RunFetch reports a completed failure only after checking
 				// the tree. A raw exit status provides no such guarantee.
 				var exit *exec.ExitError
@@ -175,7 +181,10 @@ func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, pat
 		if errors.Is(err, errBaselineFetch) {
 			return nil, err
 		}
-		if err != nil || prepared != path {
+		if err != nil {
+			return nil, coderSetupError(ctx, err)
+		}
+		if prepared != path {
 			return nil, errWorkspace
 		}
 	} else if purpose != "repair" {
@@ -184,15 +193,21 @@ func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, pat
 	return preparedCoderEnv(ctx, tree, path, rev, env)
 }
 
+// Local Git commands have returned and any supervised fetch either never
+// started or completed successfully. Keep mismatches distinct from cancellation.
+func coderSetupError(ctx context.Context, err error) error {
+	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		return errors.Join(errBeforeLaunch, ctx.Err())
+	}
+	return errWorkspace
+}
+
 // Both Coder paths are now read-only until ACP starts. For initial coding,
 // FetchBaseline has verified the checkout and RunFetch has reaped the tree.
 func preparedCoderEnv(ctx context.Context, tree workspace.Tree, path string, rev workspace.Revision, env []string) ([]string, error) {
 	bare, admin, err := tree.CoderDirectories(ctx, path, rev)
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, errors.Join(errBeforeLaunch, ctx.Err())
-		}
-		return nil, errWorkspace
+		return nil, coderSetupError(ctx, err)
 	}
 	return append(env, "BATONIC_MANAGED_GIT_DIR="+bare, "BATONIC_CODER_GIT_DIR="+admin), nil
 }

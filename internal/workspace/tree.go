@@ -241,7 +241,10 @@ func (t Tree) ReviewPath(ctx context.Context, head string) (string, error) {
 // Verify checks an existing tree without recreating a missing workspace.
 func (t Tree) Verify(ctx context.Context, path string, rev Revision) error {
 	expected, err := t.path(ctx, rev)
-	if err != nil || path != expected {
+	if err != nil {
+		return err
+	}
+	if path != expected {
 		return errors.New("unexpected workspace location")
 	}
 	return t.verify(ctx, path, rev)

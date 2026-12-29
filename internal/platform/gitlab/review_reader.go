@@ -14,17 +14,26 @@ import (
 // ReviewSession belongs to a single serialized Reviewer run. Discard it on
 // restart, cancellation, or a change of revision or round.
 type ReviewSession struct {
-	mu        sync.Mutex
-	reader    *Reader
-	pull      PullRequest
-	round     ReviewRound
-	reviewer  int64
-	token     string
-	requests  bool
-	proof     ApprovalProof
-	mrID      int64
-	attempted bool
+	mu                  sync.Mutex
+	reader              *Reader
+	pull                PullRequest
+	round               ReviewRound
+	reviewer            int64
+	token               string
+	requests            bool
+	proof               ApprovalProof
+	mrID                int64
+	attempted           bool
+	withdrawalAttempted bool
 }
+
+// PreparedReadOnly reports whether preparation never attempted an approval write.
+func (s *ReviewSession) PreparedReadOnly() bool {
+	return s != nil && !s.withdrawalAttempted
+}
+
+// ErrPreparationCancelled marks cancellation before any approval write.
+var ErrPreparationCancelled = errors.New("GitLab read-only review preparation cancelled")
 
 var errReview = errors.New("cannot verify GitLab review evidence for this MR revision")
 
@@ -83,13 +92,18 @@ func (r *Reader) RetryReviewAt(ctx context.Context, p PullRequest, round ReviewR
 	return r.prepareReview(ctx, p, round, b, token, true, expectedMR, false)
 }
 
-func (r *Reader) prepareReview(ctx context.Context, p PullRequest, round ReviewRound, b Binding, token string, requests bool, expectedMR int64, withdraw bool) (*ReviewSession, error) {
+func (r *Reader) prepareReview(ctx context.Context, p PullRequest, round ReviewRound, b Binding, token string, requests bool, expectedMR int64, withdraw bool) (_ *ReviewSession, err error) {
 	if b.Project != r.binding.Project || b.ProjectID != r.binding.ProjectID || b.OwnerID != r.binding.OwnerID ||
 		b.Role != "Reviewer" || b.Bot.ID <= 0 || b.Bot.ID == b.OwnerID || b.Bot.ID == r.binding.Bot.ID ||
 		round.Number <= 0 || round.HeadSHA != p.HeadSHA || token == "" || strings.ContainsAny(token, " \r\n\t\x00") {
 		return nil, errReview
 	}
 	s := &ReviewSession{reader: r, pull: p, round: round, reviewer: b.Bot.ID, token: token, requests: requests}
+	defer func() {
+		if err != nil && ctx.Err() != nil && s.PreparedReadOnly() {
+			err = errors.Join(ErrPreparationCancelled, err)
+		}
+	}()
 	var user account
 	if _, err := r.request(ctx, http.MethodGet, b.Host+"/api/v4/user", token, &user); err != nil {
 		return nil, err
@@ -132,6 +146,13 @@ func (s *ReviewSession) write(ctx context.Context, approve bool) error {
 		return ErrPullRequestUncertain
 	}
 	url := fmt.Sprintf("%s/api/v4/projects/%d/merge_requests/%d/%s", s.reader.binding.Host, s.reader.binding.ProjectID, s.pull.Number, action)
+	if !approve {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Even a failed POST may have reached GitLab.
+		s.withdrawalAttempted = true
+	}
 	var result json.RawMessage
 	if _, err := s.reader.request(ctx, http.MethodPost, url, s.token, &result); err != nil || !s.validWrite(result, approve) {
 		return errors.New("verify GitLab approval write outcome before continuing")

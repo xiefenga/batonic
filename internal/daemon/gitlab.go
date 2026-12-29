@@ -167,6 +167,9 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 		} else {
 			session, err = d.lab.PrepareReviewAt(ctx, labPull(t), round, b, token, true, expected)
 		}
+		if errors.Is(err, gitlab.ErrPreparationCancelled) {
+			return nil, gitLabSetupError(ctx, errReviewPreparation)
+		}
 		if err != nil {
 			return nil, errReviewPreparation
 		}
@@ -188,7 +191,7 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 	scope := gitlab.RunScope{Purpose: purpose, PullRequest: t.PullRequest, Review: session, Authorize: authorize}
 	env, err := b.ManagedProcess(ctx, token, p.AuthorName, p.AuthorEmail, environment(d.cfg.Agents[t.Agent].Env), scope)
 	// Reviewer setup may already have changed remote approval state.
-	if err != nil && role == "Coder" {
+	if err != nil && (role == "Coder" || session.PreparedReadOnly()) {
 		return nil, errors.Join(errBeforeLaunch, err)
 	}
 	return env, err
