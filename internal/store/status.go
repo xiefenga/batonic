@@ -11,6 +11,7 @@ import (
 // TaskStatus contains local progress without credentials, session options or writer metadata.
 // RunID is zero if no run has started.
 type TaskStatus struct {
+	ID, EndedAt                              int64
 	Host, Repository, Phase, CIState, Reason string
 	Issue, PullRequest, RepairRounds         int64
 	GitLab, Paused, Cancelled                bool
@@ -22,40 +23,62 @@ type TaskStatus struct {
 // ReadStatus reads an existing database without opening a writer or migrating.
 // A positive issue selects detailed matches across projects, including finished work.
 func ReadStatus(ctx context.Context, home string, all bool, issue int64) ([]TaskStatus, error) {
-	if !filepath.IsAbs(home) || issue < 0 {
+	if issue < 0 {
 		return nil, errors.New("invalid status parameters")
+	}
+	var tasks []TaskStatus
+	err := readSnapshot(ctx, home, func(tx *sql.Tx, _ int) error {
+		var err error
+		tasks, err = taskStatuses(ctx, tx, all, issue, issue > 0)
+		return err
+	})
+	return tasks, err
+}
+
+func readSnapshot(ctx context.Context, home string, read func(*sql.Tx, int) error) error {
+	if !filepath.IsAbs(home) {
+		return errors.New("invalid status parameters")
 	}
 	path := filepath.Join(home, "batonic.db")
 	info, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil
 	}
 	if err != nil || !info.Mode().IsRegular() {
-		return nil, errors.New("cannot access batonic.db")
+		return errors.New("cannot access batonic.db")
 	}
 	db, err := sql.Open("sqlite", databaseURL(path, "mode=ro&_pragma=busy_timeout(5000)"))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() { _ = db.Close() }()
 	var version int
 	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || (version < 8 || version > currentSchemaVersion) {
-		return nil, errors.New("cannot read current batonic.db schema")
+		return errors.New("cannot read current batonic.db schema")
 	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	return read(tx, version)
+}
+
+func taskStatuses(ctx context.Context, db *sql.Tx, all bool, issue int64, details bool) ([]TaskStatus, error) {
 	rows, err := db.QueryContext(ctx, `
- SELECT p.host,p.repository,b.project_id IS NOT NULL,t.issue,t.phase,t.pull_request,
+ SELECT t.id,coalesce(r.ended_at,0),p.host,p.repository,b.project_id IS NOT NULL,t.issue,t.phase,t.pull_request,
  t.ci_state,t.repair_rounds,t.reason,t.paused,t.cancelled,
  t.version,coalesce(r.baseline_sha,''),coalesce(r.id,0),coalesce(r.role,''),coalesce(r.agent,''),coalesce(r.status,''),coalesce(r.started_at,0),
- CASE WHEN ?1>0 THEN t.workspace ELSE '' END,
- CASE WHEN ?1>0 THEN coalesce((SELECT session_id FROM runs
+ CASE WHEN ?3 THEN t.workspace ELSE '' END,
+ CASE WHEN ?3 THEN coalesce((SELECT session_id FROM runs
  WHERE task_id=t.id AND role='Coder' AND session_id<>'' ORDER BY id DESC LIMIT 1),'') ELSE '' END,
- CASE WHEN ?1>0 THEN coalesce((SELECT session_id FROM runs
+ CASE WHEN ?3 THEN coalesce((SELECT session_id FROM runs
  WHERE task_id=t.id AND role='Reviewer' AND session_id<>'' ORDER BY id DESC LIMIT 1),'') ELSE '' END
  FROM tasks t JOIN projects p ON p.id=t.project_id
  LEFT JOIN gitlab_bots b ON b.project_id=p.id
  LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE task_id=t.id)
  WHERE (?1=0 OR t.issue=?1) AND (?2 OR t.phase!='Done' AND t.cancelled=0)
- ORDER BY CASE WHEN r.status='running' THEN 0 ELSE 1 END,p.host,p.repository,t.issue`, issue, all || issue > 0)
+ ORDER BY CASE WHEN r.status='running' THEN 0 ELSE 1 END,p.host,p.repository,t.issue`, issue, all || issue > 0, details)
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +86,7 @@ func ReadStatus(ctx context.Context, home string, all bool, issue int64) ([]Task
 	var tasks []TaskStatus
 	for rows.Next() {
 		var t TaskStatus
-		if err := rows.Scan(&t.Host, &t.Repository, &t.GitLab, &t.Issue, &t.Phase, &t.PullRequest,
+		if err := rows.Scan(&t.ID, &t.EndedAt, &t.Host, &t.Repository, &t.GitLab, &t.Issue, &t.Phase, &t.PullRequest,
 			&t.CIState, &t.RepairRounds, &t.Reason, &t.Paused, &t.Cancelled,
 			&t.Version, &t.Revision, &t.RunID, &t.Role, &t.Agent, &t.Status, &t.StartedAt, &t.Workspace, &t.CoderSession, &t.ReviewerSession); err != nil {
 			return nil, err
@@ -76,4 +99,73 @@ func ReadStatus(ctx context.Context, home string, all bool, issue int64) ([]Task
 		tasks = append(tasks, t)
 	}
 	return tasks, rows.Err()
+}
+
+// Dashboard contains one consistent local read, including finished tasks.
+type Dashboard struct {
+	Tasks    []TaskStatus
+	Projects []ProjectStatus
+	Runs     []RunStatus
+}
+
+// ProjectStatus shows the saved polling preference, independent of daemon availability.
+type ProjectStatus struct {
+	ID               int64
+	Host, Repository string
+	Enabled          bool
+}
+
+// RunStatus contains recorded progress, without tool output or writer metadata.
+type RunStatus struct {
+	ID, Issue, StartedAt, EndedAt         int64
+	Host, Repository, Role, Agent, Status string
+}
+
+// ReadDashboard limits history to the newest 100 runs after issue selection.
+func ReadDashboard(ctx context.Context, home string, issue int64) (Dashboard, error) {
+	var d Dashboard
+	err := readSnapshot(ctx, home, func(tx *sql.Tx, version int) error {
+		var err error
+		d.Tasks, err = taskStatuses(ctx, tx, true, issue, true)
+		if err != nil {
+			return err
+		}
+		// Before schema 9 no registrations could be enabled.
+		query := "SELECT id,host,repository,0 FROM projects ORDER BY id"
+		if version >= 9 {
+			query = `SELECT p.id,p.host,p.repository,e.project_id IS NOT NULL FROM projects p
+ LEFT JOIN enabled_projects e ON e.project_id=p.id ORDER BY p.id`
+		}
+		projects, err := tx.QueryContext(ctx, query)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = projects.Close() }()
+		for projects.Next() {
+			var p ProjectStatus
+			if err := projects.Scan(&p.ID, &p.Host, &p.Repository, &p.Enabled); err != nil {
+				return err
+			}
+			d.Projects = append(d.Projects, p)
+		}
+		if err := projects.Err(); err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT r.id,p.host,p.repository,t.issue,r.role,r.agent,r.status,r.started_at,coalesce(r.ended_at,0)
+ FROM runs r JOIN tasks t ON t.id=r.task_id JOIN projects p ON p.id=t.project_id
+ WHERE ?1=0 OR t.issue=?1 ORDER BY r.id DESC LIMIT 100`, issue)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var r RunStatus
+			if err := rows.Scan(&r.ID, &r.Host, &r.Repository, &r.Issue, &r.Role, &r.Agent, &r.Status, &r.StartedAt, &r.EndedAt); err != nil {
+				return err
+			}
+			d.Runs = append(d.Runs, r)
+		}
+		return rows.Err()
+	})
+	return d, err
 }
