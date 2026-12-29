@@ -32,7 +32,8 @@ func receive[T any](t *testing.T, ch <-chan T) T {
 	select {
 	case v := <-ch:
 		return v
-	case <-time.After(10 * time.Second):
+	// The barrier may include a full managed Git checkout on Windows.
+	case <-time.After(30 * time.Second):
 		t.Fatal("scheduler stalled")
 	}
 	var zero T

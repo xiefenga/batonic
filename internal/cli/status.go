@@ -64,7 +64,7 @@ This local snapshot does not verify whether processes are alive.
 	})
 	cmd.Flags().BoolVar(&once, "once", false, "Print a single local snapshot")
 	cmd.Flags().BoolVar(&all, "all", false, "Include completed and cancelled tasks")
-	cmd.Flags().StringVar(&number, "issue", "", "Show all matches for issue `N`, including workspaces and native session IDs")
+	cmd.Flags().StringVar(&number, "issue", "", "Show control commands, workspaces and native session IDs for issue `N`")
 	return cmd
 }
 
@@ -120,10 +120,32 @@ func writeTask(out *strings.Builder, t store.TaskStatus, details bool) {
 		fmt.Fprintf(out, "\n  Run %d  %s  %s  %s  started %s\n", t.RunID, statusValue(t.Role), statusValue(t.Agent), statusValue(t.Status), time.Unix(t.StartedAt, 0).UTC().Format(time.RFC3339))
 	}
 	if details {
-		if store.StartupFailure(t.Reason) && t.Status == "blocked" && !t.Paused && !t.Cancelled {
+		retry := store.StartupFailure(t.Reason)
+		if t.Role == "Coder" && t.PullRequest > 0 {
+			retry = t.RetryRepair
+		}
+		if t.Phase != "Done" && !t.Cancelled {
+			key := fmt.Sprintf("%d.%d.%d.%d", t.ProjectID, t.Issue, t.ID, t.Version)
+			fmt.Fprintf(out, "  Control key %s (add --live with daemon, cancel is permanent)\n", key)
+			switch {
+			case !t.Paused:
+				fmt.Fprintf(out, "  batonic task pause %s\n", key)
+			case t.Reason == "termination_unconfirmed" || (t.Phase == "Blocked" && !retry && t.Reason != "interrupted"):
+				out.WriteString("  Manual recovery required before resume.\n")
+			default:
+				fmt.Fprintf(out, "  batonic task resume %s\n", key)
+			}
+			fmt.Fprintf(out, "  batonic task cancel %s\n", key)
+		}
+		if t.ResumeSession && t.Status == "blocked" && !t.Paused && !t.Cancelled {
+			fmt.Fprintf(out, "  First prompt: --issue %d --resume-session %d.%d@%s\n", t.Issue, t.RunID, t.Version, statusValue(t.Revision))
+		} else if retry && t.Status == "blocked" && !t.Paused && !t.Cancelled {
 			flag := "--retry-review"
 			if t.Role == "Coder" {
 				flag = "--retry-coding"
+				if t.PullRequest > 0 {
+					flag = "--retry-repair"
+				}
 			}
 			fmt.Fprintf(out, "  Startup retry: --issue %d %s %d.%d@%s\n", t.Issue, flag, t.RunID, t.Version, statusValue(t.Revision))
 		}

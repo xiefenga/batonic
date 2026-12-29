@@ -152,8 +152,32 @@ func TestUntrustedReplies(t *testing.T) {
 		s.listener.close()
 		cancel()
 	}
-	r := Response{Command: "tasks", Tasks: []store.TaskSummary{{ID: 1, ProjectID: 1, Issue: 1, Phase: "secret\n"}}}
+	r := Response{Command: "tasks", Tasks: []store.TaskSummary{{ID: 1, ProjectID: 1, Issue: 1, Version: 1, Phase: "secret\n"}}}
 	if r.valid("tasks") {
 		t.Fatal("unsafe phase")
+	}
+}
+
+func TestControlProtocol(t *testing.T) {
+	for _, key := range []string{"1.2.3", "0.2.3.4", "1.2.3.+4", "1.2.3.04", "1.2.3.4 ", "1.2.3.4\nstop", "1.2.3.9223372036854775808"} {
+		if _, err := ParseControl("pause", key); err == nil {
+			t.Fatal(key)
+		}
+	}
+	c, err := ParseControl("pause", "1.2.3.4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s Server
+	calls := 0
+	s.SetControl("home", func(_ context.Context, got Control) error {
+		if got != c {
+			t.Fatal(got)
+		}
+		calls++
+		return nil
+	})
+	if s.control(t.Context(), c.command("other")) || !s.control(t.Context(), c.command("home")) || calls != 1 {
+		t.Fatal("home binding")
 	}
 }

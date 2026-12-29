@@ -115,7 +115,7 @@ func session(ctx context.Context, r reader, t Task, role string) (Session, error
 	var ref Session
 	var options string
 	err := r.QueryRowContext(ctx, `SELECT coalesce(r.agent,''),coalesce(r.workspace,''),coalesce(r.session_id,''),coalesce(r.options,'null')
- FROM tasks t LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE task_id=t.id AND role=? AND session_id!='')
+ FROM tasks t LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE task_id=t.id AND role=? AND (turns>0 OR session_id!=''))
  WHERE t.id=? AND t.project_id=? AND t.issue=? AND t.version=? AND t.head_sha=?`, role, t.ID, t.ProjectID, t.Issue, t.Version, t.HeadSHA).Scan(&ref.Agent, &ref.Workspace, &ref.ID, &options)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Session{}, ErrStale

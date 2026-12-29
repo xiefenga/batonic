@@ -58,7 +58,7 @@ func (d dispatcher) readRevision(ctx context.Context, t store.Task) (platform.Re
 	if err = d.remote.VerifyTarget(ctx, d.p.Repository, t.BaselineSHA, previous, r.BaseSHA, r.TargetSHA); err != nil {
 		return platform.Revision{}, err
 	}
-	if r.TargetSHA != t.BaselineSHA || t.Phase == "RunningReview" || t.Phase == "Repairing" {
+	if t.Paused || r.TargetSHA != t.BaselineSHA || t.Phase == "RunningReview" || t.Phase == "Repairing" {
 		pr, err := d.source.DiscoverPullRequest(ctx, d.p.Repository, t.Issue, t.Target, t.Branch, t.HeadSHA)
 		if err != nil {
 			return platform.Revision{}, err
@@ -138,6 +138,17 @@ func (d dispatcher) authorized(ctx context.Context, t store.Task) bool {
 	return err == nil && target == t.Target
 }
 
+// Use the same current CI policy and persisted discovery clock for polling
+// and for repair admission, including explicit startup retries.
+func (d dispatcher) evaluate(t store.Task, r platform.Revision, ciHead string, first, authorized bool) workflow.Decision {
+	elapsed := time.Since(time.Unix(t.CIStarted, 0))
+	facts := workflow.Evaluation{Head: t.HeadSHA, ObservedHead: r.HeadSHA, Base: t.BaselineSHA, ObservedBase: r.BaseSHA,
+		Authorized: authorized, Verdict: r.Verdict, Reviewed: t.Reviewed, Mode: d.cfg.CI.Mode, CI: t.CIState, CIHead: ciHead,
+		AbsenceConfirmed: !first && elapsed >= min(30*time.Second, d.cfg.CI.Timeout/2), TimedOut: elapsed >= d.cfg.CI.Timeout,
+		Rounds: t.RepairRounds, MaxRounds: d.cfg.Repair.MaxRounds}
+	return facts.Decide()
+}
+
 func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Result, error) {
 	if t.Paused || t.Cancelled {
 		return result(t), nil
@@ -175,12 +186,7 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 			return Result{}, err
 		}
 	}
-	elapsed := time.Since(time.Unix(t.CIStarted, 0))
-	facts := workflow.Evaluation{Head: t.HeadSHA, ObservedHead: r.HeadSHA, Base: t.BaselineSHA, ObservedBase: r.BaseSHA,
-		Authorized: d.authorized(ctx, t), Verdict: r.Verdict, Reviewed: t.Reviewed, Mode: d.cfg.CI.Mode, CI: t.CIState, CIHead: ci.HeadSHA,
-		AbsenceConfirmed: !first && elapsed >= min(30*time.Second, d.cfg.CI.Timeout/2), TimedOut: elapsed >= d.cfg.CI.Timeout,
-		Rounds: t.RepairRounds, MaxRounds: d.cfg.Repair.MaxRounds}
-	step := facts.Decide()
+	step := d.evaluate(t, r, ci.HeadSHA, first, d.authorized(ctx, t))
 	var next store.Task
 	switch step.Action {
 	case workflow.Review, workflow.Repair:

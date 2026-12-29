@@ -33,11 +33,11 @@ type Result struct {
 }
 
 // Resume identifies a run and its expected revision. A positive Version
-// requests a zero-turn startup retry instead of a continuation.
+// binds a zero-turn recovery to the current task snapshot.
 type Resume struct {
-	Run, Version int64
-	SHA          string
-	Coding       bool
+	Run, Version            int64
+	SHA                     string
+	Coding, Repair, Session bool
 }
 
 // Poll runs one explicit foreground pass. A nonzero number scopes the pass to
@@ -56,14 +56,14 @@ func githubDispatcher(db *store.Store, p store.Project, home string, cfg config.
 	if err != nil {
 		return dispatcher{}, err
 	}
-	d := dispatcher{db: db, p: githubProject(p), cfg: cfg, source: tokens, home: home}
+	d := dispatcher{registration: &p, db: db, p: githubProject(p), cfg: cfg, source: tokens, home: home}
 	d.start = func(ctx context.Context, t store.Task) (coder, error) { return d.launch(ctx, t, id, tokens) }
 	d.remote = tokens
 	d.follow = func(ctx context.Context, t store.Task, purpose, path string) (coder, error) {
 		if purpose == "review" {
 			reviewer, read, err := identity(p, github.Reviewer)
 			if err != nil {
-				return nil, err
+				return nil, errors.Join(errBeforeLaunch, err)
 			}
 			return d.launchRun(ctx, t, reviewer, read, purpose, path)
 		}
@@ -94,15 +94,16 @@ func githubProject(p store.Project) project {
 }
 
 type dispatcher struct {
-	lab    *gitLabSource
-	db     *store.Store
-	p      project
-	cfg    config.Settings
-	source source
-	home   string
-	start  func(context.Context, store.Task) (coder, error)
-	remote tracking
-	follow func(context.Context, store.Task, string, string) (coder, error)
+	registration *store.Project
+	lab          *gitLabSource
+	db           *store.Store
+	p            project
+	cfg          config.Settings
+	source       source
+	home         string
+	start        func(context.Context, store.Task) (coder, error)
+	remote       tracking
+	follow       func(context.Context, store.Task, string, string) (coder, error)
 }
 
 // A tracked revision takes precedence over a repeated issue listing.

@@ -60,6 +60,7 @@ func (s *offlineSource) RecoverPullRequest(ctx context.Context, repo string, iss
 type offlineCoder struct {
 	t                             *testing.T
 	source                        *offlineSource
+	remote                        string
 	observer                      *store.Store
 	task                          store.Task
 	starts, closes, turns, writes int
@@ -111,8 +112,7 @@ func acceptanceGit(t *testing.T, dir string, args ...string) string {
 	return fixtureGit(t.Context(), t, dir, args...)
 }
 
-func fixtureGit(ctx context.Context, t *testing.T, dir string, args ...string) string {
-	t.Helper()
+func fixtureGitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "user.name=Fixture", "-c", "user.email=test@example.org", "-c", "core.hooksPath=/dev/null"}, args...)...)
 	cmd.Dir = dir
 	// Preserve the managed Git wrapper environment, but isolate the fixture
@@ -123,7 +123,12 @@ func fixtureGit(ctx context.Context, t *testing.T, dir string, args ...string) s
 		}
 	}
 	cmd.Env = append(cmd.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_ALLOW_PROTOCOL=file")
-	output, err := cmd.Output()
+	return cmd
+}
+
+func fixtureGit(ctx context.Context, t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	output, err := fixtureGitCommand(ctx, dir, args...).Output()
 	if err != nil {
 		t.Fatalf("git %s: %v", args[0], err)
 	}
@@ -184,7 +189,7 @@ func acceptanceFixture(t *testing.T, target string) (dispatcher, *offlineCoder) 
 	}
 	protectCheckout(t, repo)
 	src := &offlineSource{issue: issue, target: target, baseline: baseline}
-	c := &offlineCoder{t: t, source: src, observer: open()}
+	c := &offlineCoder{t: t, source: src, observer: open(), remote: remote}
 	d := dispatcher{db: db, p: githubProject(p), home: home, cfg: cfg, source: src}
 	d.start = func(ctx context.Context, task store.Task) (coder, error) {
 		c.starts++
@@ -206,6 +211,7 @@ func acceptanceFixture(t *testing.T, target string) (dispatcher, *offlineCoder) 
 }
 
 func TestOfflineIssueToPullRequest(t *testing.T) {
+	t.Parallel()
 	for _, target := range []string{"main", "release/1.5"} {
 		t.Run(target, func(t *testing.T) {
 			d, c := acceptanceFixture(t, target)
@@ -242,6 +248,7 @@ func TestOfflineIssueToPullRequest(t *testing.T) {
 }
 
 func TestOfflineStopConditions(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, reason          string
 		before                func(*offlineSource)
@@ -275,6 +282,7 @@ func TestOfflineStopConditions(t *testing.T) {
 }
 
 func TestOfflineLateEvidence(t *testing.T) {
+	t.Parallel()
 	d, c := acceptanceFixture(t, "main")
 	c.after = func(c *offlineCoder) { c.publish(); c.source.ambiguous = true }
 	r, err := d.poll(t.Context(), 42)
@@ -294,6 +302,7 @@ func TestOfflineLateEvidence(t *testing.T) {
 }
 
 func TestOfflineRejectChangedEvidence(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"moved", "paused", "cancelled", "revoked", "updated target"} {
 		t.Run(scenario, func(t *testing.T) {
 			d, c := acceptanceFixture(t, "main")
@@ -351,6 +360,7 @@ func (c resumedCoder) Prompt(ctx context.Context, text string) (agent.Turn, erro
 }
 
 func TestResumeInterruptedCoding(t *testing.T) {
+	t.Parallel()
 	d, c := acceptanceFixture(t, "main")
 	ctx := t.Context()
 	interrupted, cancel := context.WithCancel(ctx)

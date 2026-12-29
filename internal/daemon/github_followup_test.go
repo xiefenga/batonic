@@ -38,6 +38,7 @@ func (p *guardedPrompt) Prompt(ctx context.Context, _ string) (agent.Turn, error
 }
 
 func TestRewindDuringPrompt(t *testing.T) {
+	t.Parallel()
 	for _, purpose := range []string{"review", "repair"} {
 		t.Run(purpose, func(t *testing.T) {
 			d, r := reviewFixture(t)

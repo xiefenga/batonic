@@ -19,12 +19,12 @@ type followup struct {
 	tree                workspace.Tree
 	prior               *agent.Reference
 	messages            prompt.Coding
-	failed, prepared    bool
+	prepared            bool
 }
 
 func (d dispatcher) plan(ctx context.Context, t store.Task, action workflow.Action, failed bool) (followup, string) {
 	r := prompt.Revision{Repository: d.p.Repository, Issue: t.Issue, PullRequest: t.PullRequest, Branch: t.Branch, Target: t.Target, HeadSHA: t.HeadSHA, Round: t.RepairRounds + 1, CIFailed: failed}
-	f := followup{tree: d.tree(t.Issue), failed: failed}
+	f := followup{tree: d.tree(t.Issue)}
 	var err error
 	var role agent.Role
 	if action == workflow.Repair {
@@ -76,6 +76,15 @@ func (d dispatcher) executeFollowup(ctx context.Context, t store.Task, action wo
 	f, reason := d.plan(ctx, t, action, failed)
 	if reason != "" {
 		return d.db.Transition(ctx, t, "Blocked", reason, "")
+	}
+	// A paused re-review may already have advanced its detached tree.
+	// Only the recorded unused reservation can account for that advance.
+	if action == workflow.Review && t.ReviewSHA != "" && t.ReviewSHA != t.HeadSHA && f.clean(ctx, t) {
+		prior, err := d.db.Recovery(ctx, t)
+		if err != nil || prior.Purpose != "unstarted_review" || prior.Baseline != t.HeadSHA || t.RunWorkspace != f.path || t.Agent != f.name {
+			return store.Task{}, store.ErrStale
+		}
+		f.prepared = true
 	}
 	active, err := d.db.BeginRun(ctx, t, f.purpose, f.name, f.path)
 	if err != nil {
@@ -133,13 +142,28 @@ func (d dispatcher) resumeReview(ctx context.Context, number, run int64, head st
 }
 
 func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f followup) (store.Task, error) {
-	head, reason := d.runFollowup(ctx, &active, f)
+	reason := d.prepareFollowup(ctx, active, f)
+	beforeLaunch := reason != ""
+	var head string
+	if !beforeLaunch {
+		server, err := d.follow(ctx, active, f.purpose, f.path)
+		if err != nil {
+			failure := d.launchFailure(ctx, active, err, f.prior != nil)
+			reason, beforeLaunch = failure.Reason, failure.BeforeLaunch
+		} else {
+			head, reason = d.runFollowup(ctx, &active, f, server)
+		}
+	}
 	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer stop()
+	launchReason := reason
 	if interrupted(ctx, reason) {
 		reason = "interrupted"
 	}
 	final, err := d.db.EndRun(finish, active, head, reason)
+	if errors.Is(err, store.ErrStale) && active.RunID > 0 {
+		final, err = d.db.FinishStopped(finish, active, controlledReason(reason, launchReason, beforeLaunch), beforeLaunch)
+	}
 	if reason == terminationUnconfirmed {
 		err = errors.Join(err, agent.ErrTerminationUnconfirmed)
 	}
@@ -176,27 +200,24 @@ func stopReason(err error) string {
 	}
 }
 
-func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup) (head, reason string) {
-	if !f.prepared && !f.prepare(ctx, *t) {
-		return "", "workspace"
+func (d dispatcher) prepareFollowup(ctx context.Context, t store.Task, f followup) string {
+	if !f.prepared && !f.prepare(ctx, t) {
+		return "workspace"
 	}
 	// A fresh GitLab review checks retained approval and the exact MR
 	// in gitLabEnv before authorizing withdrawal.
 	if d.lab == nil || d.lab.freshRun != t.RunID {
-		if _, why := d.beforeTurn(ctx, *t, f); why != "" {
-			return "", why
+		if _, why := d.beforeTurn(ctx, t, f); why != "" {
+			return why
 		}
 	}
-	if !d.active(ctx, *t) {
-		return "", "interrupted"
+	if !d.active(ctx, t) {
+		return "interrupted"
 	}
-	server, err := d.follow(ctx, *t, f.purpose, f.path)
-	if err != nil {
-		if f.purpose == "review" && !t.Reviewed {
-			return "", startupReason(err, false, f.prior != nil)
-		}
-		return "", stopReason(err)
-	}
+	return ""
+}
+
+func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, server coder) (head, reason string) {
 	defer func() {
 		if err := d.closeRun(ctx, *t, server, reason); err != nil {
 			reason = closeReason(err)
@@ -211,7 +232,7 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup) 
 	}
 	ref, err := server.Open(ctx, f.prior, save)
 	if err != nil {
-		if f.purpose == "review" && !t.Reviewed && t.SessionID == "" {
+		if (f.purpose == "repair" || !t.Reviewed) && t.SessionID == "" {
 			return "", startupReason(err, true, f.prior != nil)
 		}
 		if f.prior != nil && stopReason(err) == "agent" {
@@ -220,7 +241,24 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup) 
 		return "", stopReason(err)
 	}
 	if f.prior != nil {
-		if !sameSession(ref, *f.prior) || save(ctx, ref) != nil {
+		if !sameSession(ref, *f.prior) {
+			if f.purpose == "repair" {
+				return "", "permission"
+			}
+			return "", "session"
+		}
+		if t.SessionID == "" && save(ctx, ref) != nil {
+			// Only a persisted control on this reservation can explain a
+			// failed save as an interruption rather than a binding failure.
+			check, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			now, err := d.db.Task(check, t.ProjectID, t.Issue)
+			if err == nil && now.ID == t.ID && now.RunID == t.RunID && (now.Paused || now.Cancelled) && now.Reason == terminationUnconfirmed && now.SessionID == "" && now.Turns == 0 && (f.purpose == "repair" || !now.Reviewed) {
+				return "", store.StartupResumeSession
+			}
+			if f.purpose == "repair" {
+				return "", "permission"
+			}
 			return "", "session"
 		}
 	}
@@ -311,13 +349,19 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f followup) (b
 		if r.Verdict != "APPROVED" && r.Verdict != "CHANGES_REQUESTED" {
 			return false, "review_missing"
 		}
+		var ciHead string
 		if d.cfg.CI.Mode != "disabled" {
 			ci, err := d.ci(ctx, t)
+			ciHead = ci.HeadSHA
 			if err != nil || ci.HeadSHA != t.HeadSHA || ci.State != t.CIState {
 				return false, "uncertain"
 			}
 		}
-		if !f.failed && r.Verdict != "CHANGES_REQUESTED" {
+		step := d.evaluate(t, r, ciHead, t.CIStarted == 0, true)
+		if step.Action != workflow.Repair {
+			if step.Reason != "" {
+				return false, step.Reason
+			}
 			return false, "review_conflict"
 		}
 	}

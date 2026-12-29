@@ -93,3 +93,66 @@ func TestStartupRequiresExactReviewer(t *testing.T) {
 		t.Fatal(retry)
 	}
 }
+
+func TestRepairRetryProof(t *testing.T) {
+	for _, change := range []string{"missing exit", "wrong writer", "turn", "uncertain", "permission", "lost session", "observed", "options", "valid"} {
+		t.Run(change, func(t *testing.T) {
+			ctx, ok := t.Context(), mustTask(t)
+			db := openStore(t, t.TempDir())
+			initial := trackedPR(t, db)
+			active := ok(db.BeginRun(ctx, initial, "repair", initial.Agent, initial.Workspace))
+			if change != "missing exit" {
+				if err := db.ConfirmExit(ctx, active); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reason := "session"
+			if change == "permission" || change == "uncertain" {
+				reason = change
+			}
+			failed := ok(db.EndRun(ctx, active, "", reason))
+			prior := Session{ID: initial.SessionID, Agent: initial.Agent, Workspace: initial.Workspace, Options: initial.Options}
+			switch change {
+			case "wrong writer":
+				_, err := db.db.ExecContext(ctx, "UPDATE run_recovery SET writer='other'")
+				if err != nil {
+					t.Fatal(err)
+				}
+			case "turn":
+				_, err := db.db.ExecContext(ctx, "UPDATE runs SET turns=1 WHERE id=?", failed.RunID)
+				if err != nil {
+					t.Fatal(err)
+				}
+			case "lost session":
+				_, err := db.db.ExecContext(ctx, "UPDATE runs SET session_id='' WHERE id=?", initial.RunID)
+				if err != nil {
+					t.Fatal(err)
+				}
+			case "observed":
+				_, err := db.db.ExecContext(ctx, "UPDATE run_recovery SET observed=1")
+				if err != nil {
+					t.Fatal(err)
+				}
+			case "options":
+				prior.Options = nil
+			}
+			if _, err := db.RetryStartup(ctx, failed, true, prior); !errors.Is(err, ErrStale) {
+				t.Fatal("switched to implementation")
+			}
+			next, err := db.RetryRepair(ctx, failed, prior)
+			if change != "valid" {
+				if !errors.Is(err, ErrStale) {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			proof, err := db.Recovery(ctx, next)
+			if err != nil || proof.Purpose != "retry_repair" || proof.Role != "Coder" || next.RepairRounds != 0 {
+				t.Fatal(proof, err)
+			}
+		})
+	}
+}

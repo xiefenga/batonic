@@ -71,6 +71,9 @@ func TestDaemonCommands(t *testing.T) {
 	if _, _, err := db.Claim(ctx, 1, 42); err != nil {
 		t.Fatal(err)
 	}
+	run(false, "task", "pause", "1.42.1.01")
+	run(true, "task", "pause", "1.42.1.1")
+	run(false, "task", "resume", "1.42.1.2")
 	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte("logging:\n  level: debug\n  retention: 2d\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -129,6 +132,10 @@ func TestDaemonCommands(t *testing.T) {
 			t.Fatalf("%s: %v %s", action, err, out.String())
 		}
 	}
+	run(false, "task", "cancel", "1.42.1.2")
+	run(false, "task", "cancel", "1.42.1.1", "--live")
+	run(true, "task", "cancel", "1.42.1.2", "--live")
+	run(false, "task", "resume", "1.42.1.3", "--live")
 	// Keep the database fixed but change both possible user home variables.
 	for _, args := range [][]string{{"project", "poll", dir}, {"daemon"}} {
 		other := t.TempDir()

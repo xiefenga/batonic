@@ -42,7 +42,8 @@ func validCommand(cmd string) bool {
 	case "status", "projects", "tasks", "stop":
 		return true
 	}
-	return false
+	_, ok := parseCommand(cmd)
+	return ok
 }
 
 func (r Response) valid(cmd string) bool {
@@ -57,7 +58,7 @@ func (r Response) valid(cmd string) bool {
 		}
 	}
 	for _, t := range r.Tasks {
-		if t.ID <= 0 || t.ProjectID <= 0 || t.Issue <= 0 {
+		if t.ID <= 0 || t.ProjectID <= 0 || t.Issue <= 0 || t.Version <= 0 {
 			return false
 		}
 		switch t.Phase {
@@ -114,7 +115,10 @@ func (e Endpoint) Call(ctx context.Context, cmd string) (Response, error) {
 }
 
 // Server owns the listener and all accepted connections.
-type Server struct{ listener *listener }
+type Server struct {
+	listener *listener
+	control  func(context.Context, string) bool
+}
 
 // Listen reserves the endpoint while the caller holds the polling lock.
 func (e Endpoint) Listen(ctx context.Context) (*Server, error) {
@@ -155,13 +159,13 @@ func (s *Server) Serve(ctx context.Context, stop context.CancelFunc, db *store.S
 			if !c.authenticate(request) {
 				return
 			}
-			handle(request, c, stop, db, enabled)
+			s.handle(request, c, stop, db, enabled)
 		})
 	}
 }
 
-func handle(ctx context.Context, c io.ReadWriter, stop context.CancelFunc, db *store.Store, enabled int) {
-	line, err := readLine(c, 32)
+func (s *Server) handle(ctx context.Context, c io.ReadWriter, stop context.CancelFunc, db *store.Store, enabled int) {
+	line, err := readLine(c, 160)
 	if err != nil || !bytes.HasPrefix(line, []byte("v1 ")) || ctx.Err() != nil {
 		return
 	}
@@ -185,7 +189,9 @@ func handle(ctx context.Context, c io.ReadWriter, stop context.CancelFunc, db *s
 	case "stop":
 		defer stop()
 	default:
-		return
+		if s.control == nil || !s.control(ctx, cmd) {
+			return
+		}
 	}
 	if err != nil || !r.valid(cmd) {
 		return

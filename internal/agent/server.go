@@ -14,6 +14,13 @@ import (
 	acp "github.com/coder/acp-go-sdk"
 )
 
+// ErrNotStarted means Start failed before creating an ACP process.
+var ErrNotStarted = errors.New("ACP process not started")
+
+// ErrInitializationStopped means initialization failed after launch and
+// the supervisor confirmed the process tree was empty before returning.
+var ErrInitializationStopped = errors.New("ACP initialization stopped and process tree reaped")
+
 // ErrTerminationUnconfirmed means a descendant may still be running after cleanup.
 var ErrTerminationUnconfirmed = errors.New("cannot confirm ACP process tree termination")
 
@@ -47,13 +54,13 @@ type Server struct {
 // server's lifetime. A failed start waits for cleanup before returning.
 func Start(ctx context.Context, command Command) (*Server, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, errors.Join(ErrNotStarted, err)
 	}
 	if command.Path == "" || !filepath.IsAbs(command.Dir) {
-		return nil, errors.New("specify an ACP executable and absolute working directory")
+		return nil, errors.Join(ErrNotStarted, errors.New("specify an ACP executable and absolute working directory"))
 	}
 	if command.MaxTurns < 0 {
-		return nil, errors.New("negative ACP turn limit")
+		return nil, errors.Join(ErrNotStarted, errors.New("negative ACP turn limit"))
 	}
 	if command.MaxTurns == 0 {
 		command.MaxTurns = 10
@@ -67,13 +74,13 @@ func Start(ctx context.Context, command Command) (*Server, error) {
 	// Leaving Stderr nil directs untrusted diagnostics to the null device.
 	input, writer, err := os.Pipe()
 	if err != nil {
-		return nil, errors.New("cannot open ACP input")
+		return nil, errors.Join(ErrNotStarted, errors.New("cannot open ACP input"))
 	}
 	reader, output, err := os.Pipe()
 	if err != nil {
 		_ = writer.Close()
 		_ = input.Close()
-		return nil, errors.New("cannot open ACP output")
+		return nil, errors.Join(ErrNotStarted, errors.New("cannot open ACP output"))
 	}
 	cmd.Stdin, cmd.Stdout = input, output
 
@@ -95,7 +102,12 @@ func Start(ctx context.Context, command Command) (*Server, error) {
 		stop()
 		_ = writer.Close()
 		_ = reader.Close()
-		return nil, errors.New("cannot start ACP server; check executable and working directory")
+		failure := errors.New("cannot start ACP server; check executable and working directory")
+		// Windows job assignment may fail after creating a suspended process.
+		if cmd.Process == nil {
+			return nil, errors.Join(ErrNotStarted, failure)
+		}
+		return nil, failure
 	}
 	go s.supervise(lifetime, cmd, tree, reader, writer)
 
@@ -105,13 +117,20 @@ func Start(ctx context.Context, command Command) (*Server, error) {
 		if cause == nil {
 			cause = errors.New("ACP initialization failed")
 		}
-		return nil, errors.Join(cause, s.Close())
+		return nil, s.stopInitialization(cause)
 	}
 	if response.ProtocolVersion != acp.ProtocolVersionNumber {
-		return nil, errors.Join(errors.New("server does not support ACP v1"), s.Close())
+		return nil, s.stopInitialization(errors.New("server does not support ACP v1"))
 	}
 	s.caps = response.AgentCapabilities
 	return s, nil
+}
+
+func (s *Server) stopInitialization(cause error) error {
+	if err := s.Close(); err != nil {
+		return errors.Join(cause, err)
+	}
+	return errors.Join(cause, ErrInitializationStopped)
 }
 
 // Capabilities reports the negotiated ACP capabilities.

@@ -168,3 +168,28 @@ func TestDashboardCadence(t *testing.T) {
 		}
 	})
 }
+
+func TestControlGuidance(t *testing.T) {
+	task := store.TaskStatus{ID: 7, ProjectID: 1, Issue: 42, Version: 12, Phase: "Blocked", Role: "Coder", PullRequest: 3, Status: "blocked", Reason: store.StartupResumeSession, RunID: 5, Revision: strings.Repeat("a", 40), RetryRepair: true}
+	check := func(want, avoid string) {
+		t.Helper()
+		tasks := []store.TaskStatus{task}
+		d := dashboard{all: true}
+		d.apply(update{data: store.Dashboard{Tasks: tasks}})
+		d.frame(110, 24)
+		d.key('\r')
+		for _, out := range []string{formatStatus(tasks, true, 42), d.frame(110, 24)} {
+			if !strings.Contains(out, want) || strings.Contains(out, avoid) {
+				t.Fatal(out)
+			}
+		}
+	}
+	check("--retry-repair 5.12@", "--retry-coding")
+	check("batonic task pause 1.42.7.12", "task resume")
+	task.Paused = true
+	check("batonic task resume 1.42.7.12", "--retry-")
+	task.Reason, task.RetryRepair = "termination_unconfirmed", false
+	check("Manual recovery", "task resume")
+	task.Paused, task.Cancelled = false, true
+	check("(cancelled)", "batonic task")
+}

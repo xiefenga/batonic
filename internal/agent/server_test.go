@@ -121,6 +121,19 @@ func TestStartAndClose(t *testing.T) {
 	}
 }
 
+func TestStartBeforeProcess(t *testing.T) {
+	cmd := helperCommand(t, "noisy")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := Start(ctx, cmd); !errors.Is(err, context.Canceled) || !errors.Is(err, ErrNotStarted) || errors.Is(err, ErrInitializationStopped) {
+		t.Fatal(err)
+	}
+	cmd.Path = cmd.Dir + string(os.PathSeparator) + "missing-executable"
+	if _, err := Start(t.Context(), cmd); !errors.Is(err, ErrNotStarted) || errors.Is(err, ErrInitializationStopped) {
+		t.Fatal(err)
+	}
+}
+
 func TestStartFailure(t *testing.T) {
 	for _, mode := range []string{"early-exit", "incompatible", "error", "timeout"} {
 		t.Run(mode, func(t *testing.T) {
@@ -137,6 +150,9 @@ func TestStartFailure(t *testing.T) {
 			}
 			if strings.Contains(err.Error(), "private-token") {
 				t.Fatal("unredacted error")
+			}
+			if !errors.Is(err, ErrInitializationStopped) || errors.Is(err, ErrTerminationUnconfirmed) || errors.Is(err, ErrNotStarted) {
+				t.Fatal("missing initialization cleanup confirmation", err)
 			}
 			if errors.Is(err, context.DeadlineExceeded) != (mode == "timeout") {
 				t.Fatal(err)

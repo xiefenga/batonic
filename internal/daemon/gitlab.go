@@ -117,6 +117,14 @@ func (d dispatcher) launchGitLab(ctx context.Context, t store.Task, purpose, pat
 
 var errReviewPreparation = errors.New("cannot verify GitLab review preparation")
 
+// This applies only before review preparation can withdraw approval.
+func gitLabSetupError(ctx context.Context, failure error) error {
+	if ctx.Err() != nil {
+		return errors.Join(errBeforeLaunch, ctx.Err())
+	}
+	return failure
+}
+
 func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path string) (*gitlab.ProcessEnv, error) {
 	p := d.lab.project
 	role := "Coder"
@@ -124,33 +132,33 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 		role = "Reviewer"
 	}
 	if purpose != "implement" && workspace.CheckRemoteProxies(ctx, path) != nil {
-		return nil, errWorkspace
+		return nil, gitLabSetupError(ctx, errWorkspace)
 	}
 	token, err := p.Token(role).Get()
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(errBeforeLaunch, err)
 	}
 	b := p.Binding(role)
 	var session *gitlab.ReviewSession
 	if role == "Reviewer" {
 		current, warnings, err := p.Verify(ctx, role, token)
 		if err != nil || current != b || len(warnings) > 0 || !d.authorized(ctx, t) {
-			return nil, agent.ErrAuthentication
+			return nil, gitLabSetupError(ctx, agent.ErrAuthentication)
 		}
 		var expected int64
 		if t.RunID == d.lab.freshRun {
 			expected, err = d.lab.freshRevision(ctx, t)
 			if err != nil || expected != d.lab.freshMR {
-				return nil, gitlab.ErrPullRequestUncertain
+				return nil, gitLabSetupError(ctx, gitlab.ErrPullRequestUncertain)
 			}
 			now, err := d.db.Task(ctx, p.ID, t.Issue)
 			if err != nil || now.Version != t.Version || now.RunID != t.RunID || now.Paused || now.Cancelled {
-				return nil, store.ErrStale
+				return nil, gitLabSetupError(ctx, store.ErrStale)
 			}
 		} else {
 			r, err := d.revision(ctx, t)
 			if err != nil || r.Merged || r.Closed || r.BaseSHA != t.BaselineSHA || r.Verdict != "" {
-				return nil, gitlab.ErrPullRequestUncertain
+				return nil, gitLabSetupError(ctx, gitlab.ErrPullRequestUncertain)
 			}
 		}
 		round := gitlab.ReviewRound{HeadSHA: t.HeadSHA, Number: int(t.RunID)}
@@ -158,6 +166,9 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 			session, err = d.lab.RetryReviewAt(ctx, labPull(t), round, b, token, d.lab.retryMR)
 		} else {
 			session, err = d.lab.PrepareReviewAt(ctx, labPull(t), round, b, token, true, expected)
+		}
+		if errors.Is(err, gitlab.ErrPreparationCancelled) {
+			return nil, gitLabSetupError(ctx, errReviewPreparation)
 		}
 		if err != nil {
 			return nil, errReviewPreparation
@@ -178,7 +189,12 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 		return err == nil && now.RunID == t.RunID && now.Phase == t.Phase && now.PullRequest == t.PullRequest && now.HeadSHA == t.HeadSHA && now.Turns > 0 && !now.Paused && !now.Cancelled
 	}
 	scope := gitlab.RunScope{Purpose: purpose, PullRequest: t.PullRequest, Review: session, Authorize: authorize}
-	return b.ManagedProcess(ctx, token, p.AuthorName, p.AuthorEmail, environment(d.cfg.Agents[t.Agent].Env), scope)
+	env, err := b.ManagedProcess(ctx, token, p.AuthorName, p.AuthorEmail, environment(d.cfg.Agents[t.Agent].Env), scope)
+	// Reviewer setup may already have changed remote approval state.
+	if err != nil && (role == "Coder" || session.PreparedReadOnly()) {
+		return nil, errors.Join(errBeforeLaunch, err)
+	}
+	return env, err
 }
 
 // freshRevision permits a retained approval only for withdrawal. Check

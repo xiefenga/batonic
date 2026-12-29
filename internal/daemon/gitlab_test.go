@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -344,12 +345,33 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 func TestGitLabForeground(t *testing.T) {
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed"} {
+	for _, mode := range []string{"auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			remote, base := offlineRemote(t, "main")
 			f := &labFixture{t: t, remote: remote, base: base, approved: true, recoverReview: mode == "recover"}
-			server := httptest.NewServer(f)
+			action, stage, _ := strings.Cut(mode, "/")
+			control := action == "pause" || action == "cancel"
+			f.approved = stage != "start"
+			var reviewerReads atomic.Int32
+			verify := make(chan struct{}, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reviewer := r.Header.Get("Private-Token") == "fixture-Reviewer"
+				// The first user GET verifies registration, the second starts review preparation.
+				barrier := stage == "" && r.Method == "GET" ||
+					stage == "prepare" && reviewer && r.URL.Path == "/api/v4/user" && reviewerReads.Add(1) == 2 ||
+					stage == "withdraw" && r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/unapprove")
+				if control && reviewer && barrier {
+					select {
+					case verify <- struct{}{}:
+					case <-r.Context().Done():
+						return
+					}
+					<-r.Context().Done()
+					return
+				}
+				f.ServeHTTP(w, r)
+			}))
 			defer server.Close()
 			p := store.GitLabProject{Path: t.TempDir(), Version: "test", ProjectID: 41, OwnerID: 1, AuthorName: "Alex", AuthorEmail: "alex@example.org",
 				Project:  gitlab.Project{Host: server.URL, Repository: "team/sub/demo", Owner: "alex", AllowHTTP: true, AllowAdvertisedOriginMismatch: true},
@@ -360,6 +382,9 @@ func TestGitLabForeground(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			// Populate the process-wide mock keyring serially. Once the
+			// parent returns, all independent servers only read the map.
+			t.Parallel()
 			db, err := store.Open(ctx, home)
 			if err != nil {
 				t.Fatal(err)
@@ -410,6 +435,9 @@ func TestGitLabForeground(t *testing.T) {
 				}
 				d.lab.launch = func(d dispatcher, ctx context.Context, task store.Task, purpose, path string) (coder, error) {
 					starts++
+					if mode == "repair_startup" && purpose == "repair" && starts == 3 {
+						return failedOpen{}, nil
+					}
 					if purpose == "review" && (mode == "missing" || mode == "startup") {
 						if mode == "startup" && starts == 2 {
 							cfg := d.cfg.Agents[task.Agent]
@@ -538,6 +566,59 @@ func TestGitLabForeground(t *testing.T) {
 				return
 			}
 			pass("Reviewing")
+			if control {
+				db, err := store.Open(ctx, home)
+				if err != nil {
+					t.Fatal(err)
+				}
+				d, err := gitLabDispatcher(ctx, db, p, home, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if stage == "start" || stage == "withdrawn" {
+					d.lab.launch = func(d dispatcher, ctx context.Context, task store.Task, purpose, path string) (coder, error) {
+						env, err := d.gitLabEnv(ctx, task, purpose, path)
+						if err != nil {
+							return nil, err
+						}
+						verify <- struct{}{}
+						<-ctx.Done()
+						return d.startAgent(ctx, task, purpose, path, env, env.Env, nil)
+					}
+				}
+				s := newScheduler(1)
+				done := make(chan error, 1)
+				runCtx, stop := context.WithCancel(ctx)
+				defer stop()
+				go func() { _, err := s.pass(runCtx, d, 42, Resume{}); done <- err }()
+				receive(t, verify)
+				if err := s.control(ctx, db, controlKey(t, d, 42, action), nil); err != nil {
+					t.Fatal(err)
+				}
+				if err := receive(t, done); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				reopened := reopenPoll(t, d)
+				saved := recoveryTask(t, reopened)
+				proof, err := reopened.db.Recovery(ctx, saved)
+				mutation := stage == "withdraw" || stage == "withdrawn"
+				if err != nil || proof.Exited || (saved.Reason == terminationUnconfirmed) != mutation || saved.Turns != 0 || saved.Cancelled != (action == "cancel") || saved.Paused != (action == "pause") || (proof.Purpose == "unstarted_review") != (action == "pause" && !mutation) {
+					t.Fatal(saved, proof, err)
+				}
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				wantWithdrawals := 0
+				if stage == "withdrawn" {
+					wantWithdrawals = 1
+				}
+				if f.approvals != 0 || f.withdrawals != wantWithdrawals {
+					t.Fatal("changed remote approval")
+				}
+				return
+			}
 			if mode == "disabled" {
 				if r := pass("Reviewing"); r.Verdict != "APPROVED" || r.CI != "disabled" {
 					t.Fatal(r)
@@ -580,6 +661,25 @@ func TestGitLabForeground(t *testing.T) {
 			}
 			if r := pass("Reviewing"); r.Verdict != "CHANGES_REQUESTED" || r.CI != "failed" {
 				t.Fatal(r)
+			}
+			if mode == "repair_startup" {
+				if r := pass("Blocked"); r.Reason != store.StartupResumeSession || r.Rounds != 0 {
+					t.Fatal(r)
+				}
+				resume = failedStartup(t, home, store.StartupResumeSession)
+				resume.Coding, resume.Repair = false, true
+				f.mu.Lock()
+				f.approved = true
+				f.mu.Unlock()
+				pass("rejected")
+				f.mu.Lock()
+				f.approved = false
+				f.mu.Unlock()
+				if r := pass("Reviewing"); r.Rounds != 1 || !f.reply || starts != 4 || f.withdrawals != 1 {
+					t.Fatal(r, starts)
+				}
+				pass("rejected")
+				return
 			}
 			if mode == "unpushed" {
 				db, err := store.Open(ctx, home)

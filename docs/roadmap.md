@@ -95,7 +95,8 @@ M0-1 is independent. M0-3 and M0-4 follow M0-2. M0-5 follows M0-4.
 - [x] [#99](https://github.com/xiefenga/batonic/issues/99) · Retry sessionless Coder and Reviewer startup failures explicitly with version and revision checks.
 - [x] [#105](https://github.com/xiefenga/batonic/issues/105) · Reconcile unfinished claims, process exit, exact sessions, worktrees and remote effects after crashes or wake.
 - [ ] Define behavior for reassignment, label removal, reopening, unexpected pushes, conflicts, rate limits and expired credentials. Separate retries from repair rounds.
-- [ ] Support pause, resume, cancellation, run history, blocking diagnostics, configuration reload and redacted log retention.
+- [x] [#107](https://github.com/xiefenga/batonic/issues/107) · [#119](https://github.com/xiefenga/batonic/issues/119) · Persist task pause, resume and cancellation, reap process trees safely and retry repair session startup explicitly.
+- [ ] Support run history, blocking diagnostics, configuration reload and redacted log retention.
 
 **Exit** — Inject crashes around claim, coding, push, PR/MR creation, review, CI, repair and merge. Recovery preserves changes, avoids duplicate work and blocks on uncertainty.
 

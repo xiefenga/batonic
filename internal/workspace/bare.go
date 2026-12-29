@@ -194,7 +194,10 @@ func (t Tree) validateStoreOnce(ctx context.Context, check func(string) (bool, e
 	}
 	meta, err := git(ctx, dir, "rev-parse", "--is-bare-repository", "--absolute-git-dir")
 	bare, path, _ := strings.Cut(meta, "\n")
-	if err != nil || bare != "true" || !sameDir(path, dir) {
+	if err != nil {
+		return err
+	}
+	if bare != "true" || !sameDir(path, dir) {
 		return errors.New("invalid managed bare repository")
 	}
 	_, err = git(ctx, dir, "fsck", "--full", "--no-dangling")
@@ -231,7 +234,10 @@ func (t Tree) FetchBaseline(ctx context.Context, sha string, fetch func(dir, ref
 		return "", err
 	}
 	got, err := git(ctx, t.Repository, "rev-parse", "--verify", ref)
-	if err != nil || got != sha {
+	if err != nil {
+		return "", err
+	}
+	if got != sha {
 		return "", errors.New("fetched target differs from observed baseline")
 	}
 	return t.Prepare(ctx, Revision{SHA: sha})
@@ -239,8 +245,11 @@ func (t Tree) FetchBaseline(ctx context.Context, sha string, fetch func(dir, ref
 
 // CoderDirectories returns the verified writable roots for an opt-in launcher.
 func (t Tree) CoderDirectories(ctx context.Context, path string, rev Revision) (string, string, error) {
-	if t.binding == nil || t.Role != Coding || t.Verify(ctx, path, rev) != nil {
+	if t.binding == nil || t.Role != Coding {
 		return "", "", errors.New("cannot verify managed coding workspace")
+	}
+	if err := t.Verify(ctx, path, rev); err != nil {
+		return "", "", err
 	}
 	admin, err := t.adminDir(ctx, path)
 	return t.Repository, admin, err

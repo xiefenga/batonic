@@ -144,6 +144,7 @@ func (p *offlineFollowup) publishRepair() {
 }
 
 func TestOfflineCombinedRepair(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"resume", "fresh"} {
 		t.Run(mode, func(t *testing.T) {
 			d, r := reviewFixture(t)
@@ -304,6 +305,7 @@ func TestOfflineCombinedRepair(t *testing.T) {
 }
 
 func TestOfflineCIBlocks(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, state, reason string }{
 		{"stale", "passed", "head_changed"},
 		{"unavailable", "infrastructure", "ci_infrastructure"},
@@ -326,6 +328,7 @@ func TestOfflineCIBlocks(t *testing.T) {
 }
 
 func TestResumeInterruptedReview(t *testing.T) {
+	t.Parallel()
 	d, r := reviewFixture(t)
 	ctx := t.Context()
 	d.cfg.Review.Session = "resume"
@@ -409,6 +412,7 @@ func TestResumeInterruptedReview(t *testing.T) {
 }
 
 func TestBlockedTargetAdvanceGuards(t *testing.T) {
+	t.Parallel()
 	d, r := reviewFixture(t)
 	ctx := t.Context()
 	task, err := d.db.Task(ctx, d.p.ID, 42)
@@ -450,6 +454,7 @@ func TestBlockedTargetAdvanceGuards(t *testing.T) {
 }
 
 func TestTargetRewrittenBeforeReviewPrompt(t *testing.T) {
+	t.Parallel()
 	d, r := reviewFixture(t)
 	r.revision.TargetSHA = strings.Repeat("a", 40)
 	var peer *offlineFollowup

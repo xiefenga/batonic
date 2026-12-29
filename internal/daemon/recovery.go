@@ -6,6 +6,7 @@ import (
 	"maps"
 	"time"
 
+	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
 	"github.com/xiefenga/batonic/internal/workspace"
@@ -23,8 +24,34 @@ func (d dispatcher) closeRun(ctx context.Context, t store.Task, server coder, re
 	if err != nil {
 		return err
 	}
+	return d.confirmExit(ctx, t, reason)
+}
+
+// Start owns cleanup until it hands off a live server. Only a positive
+// supervisor result can replace the normal closeRun path.
+func (d dispatcher) launchFailure(ctx context.Context, t store.Task, err error, restoring bool) store.Outcome {
+	stopped := errors.Is(err, agent.ErrInitializationStopped) && !errors.Is(err, agent.ErrTerminationUnconfirmed)
+	reason := startupReason(err, false, restoring)
+	if t.Phase == "Coding" && restoring || t.Phase == "RunningReview" && t.Reviewed || t.Phase == "Repairing" && !stopped {
+		reason = stopReason(err)
+	}
+	if stopped && d.confirmExit(ctx, t, reason) != nil {
+		return blocked(terminationUnconfirmed)
+	}
+	// GitLab review needs separate evidence that preparation did not
+	// attempt to withdraw an approval. GitHub setup makes no such writes.
+	safeSetup := d.lab == nil || t.Phase == "Coding" || t.Phase == "Repairing" ||
+		d.lab.run == t.RunID && d.lab.review.PreparedReadOnly()
+	unused := (errors.Is(err, errBeforeLaunch) || safeSetup && errors.Is(err, agent.ErrNotStarted)) && !stopped && !errors.Is(err, errBaselineFetch) && stopReason(err) == "agent"
+	return store.Outcome{Reason: reason, BeforeLaunch: unused}
+}
+
+func (d dispatcher) confirmExit(ctx context.Context, t store.Task, reason string) error {
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+	if store.StartupFailure(reason) && reason != store.StartupFetch && t.SessionID == "" && t.Turns == 0 {
+		return d.db.ConfirmStartupExit(finish, t, reason)
+	}
 	return d.db.ConfirmExit(finish, t)
 }
 
@@ -83,7 +110,7 @@ func (d dispatcher) inspectRun(ctx context.Context, t store.Task, r store.Recove
 	if t.Workspace != t.RunWorkspace || local.Branch == "" || local.Branch == t.Target || t.Branch != "" && t.Branch != local.Branch {
 		return local, false
 	}
-	if r.Purpose == "repair" {
+	if r.IsRepair() {
 		return local, (t.HeadSHA == r.Baseline || t.HeadSHA == local.SHA) && tree.Advances(ctx, r.Baseline, local.SHA)
 	}
 	return local, (t.HeadSHA == "" || t.HeadSHA == local.SHA) && tree.Advances(ctx, t.BaselineSHA, local.SHA)
@@ -97,7 +124,7 @@ func (d dispatcher) exactRun(ctx context.Context, t store.Task, r store.Recovery
 	switch r.Purpose {
 	case "implementation", "retry_coding", "resume_coding":
 		return r.Role == "Coder" && t.Agent == d.cfg.Coding.Agent && r.Baseline == t.BaselineSHA
-	case "repair":
+	case "repair", "retry_repair":
 		return r.Role == "Coder" && t.Agent == d.cfg.Coding.Agent && t.RepairRounds > 0 && t.PullRequest > 0
 	case "review", "fresh_review", "resume_review", "retry_review", "retry_fresh_review":
 		return r.Role == "Reviewer" && t.Agent == d.cfg.Review.Agent && t.Reviewed && r.Baseline == t.HeadSHA && t.PullRequest > 0
@@ -109,7 +136,7 @@ func (d dispatcher) exactRun(ctx context.Context, t store.Task, r store.Recovery
 // to repeat the prompt or create a pull request.
 func (d dispatcher) recoverHead(ctx context.Context, t store.Task, r store.Recovery, local workspace.Revision, clean bool) store.Task {
 	if t.PullRequest > 0 {
-		if clean && r.Purpose == "repair" {
+		if clean && r.IsRepair() {
 			t.HeadSHA = local.SHA
 		}
 		return t
@@ -151,7 +178,7 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 		// A local repair may never have reached the platform. GitHub can
 		// return the saved head and GitLab rejects the mismatched candidate.
 		// Only a confirmed merge can settle the run at the saved head.
-		if !matched && run.Purpose == "repair" && expected.HeadSHA != t.HeadSHA {
+		if !matched && run.IsRepair() && expected.HeadSHA != t.HeadSHA {
 			saved := t
 			saved.Phase = "Reviewing"
 			if prior, e := d.revision(ctx, saved); e == nil && prior.Merged && !prior.Closed && prior.HeadSHA == saved.HeadSHA {

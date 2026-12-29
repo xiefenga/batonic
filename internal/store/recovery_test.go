@@ -48,3 +48,45 @@ func TestRecoveryMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRestartControlledExit(t *testing.T) {
+	for _, mode := range []string{"pause", "cancel", "missing", "foreign"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
+			db := openStore(t, home)
+			run := ok(db.Begin(ctx, claim(t, db, register(t, db), 42), "agent", t.TempDir(), baseline, "main"))
+			run = ok(db.SaveSession(ctx, run, "exact", map[string]string{"mode": "native"}))
+			controlled := ok(db.SetControls(ctx, run, mode != "cancel", mode == "cancel"))
+			if mode != "missing" {
+				if err := db.ConfirmExit(ctx, run); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "foreign" {
+				if _, err := db.db.ExecContext(ctx, "UPDATE run_recovery SET writer='other'"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db = openStore(t, home)
+			saved := ok(db.Task(ctx, run.ProjectID, 42))
+			rows, err := ReadStatus(ctx, home, true, 42)
+			if err != nil || len(rows) != 1 {
+				t.Fatal(rows, err)
+			}
+			if mode == "foreign" || mode == "missing" {
+				checkTask(t, db, controlled)
+				if rows[0].Status != "running" || rows[0].EndedAt != 0 {
+					t.Fatal(rows)
+				}
+				return
+			}
+			if saved.RunID != run.RunID || saved.Reason != "interrupted" || saved.Phase != "Blocked" || saved.Paused != controlled.Paused || saved.Cancelled != controlled.Cancelled || saved.Options["mode"] != "native" || rows[0].EndedAt == 0 || (rows[0].Status == "cancelled") != saved.Cancelled {
+				t.Fatal(saved, rows)
+			}
+			checkTask(t, openStore(t, home), saved)
+		})
+	}
+}

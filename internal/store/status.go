@@ -11,13 +11,13 @@ import (
 // TaskStatus contains local progress without credentials, session options or writer metadata.
 // RunID is zero if no run has started.
 type TaskStatus struct {
-	ID, EndedAt                              int64
-	Host, Repository, Phase, CIState, Reason string
-	Issue, PullRequest, RepairRounds         int64
-	GitLab, Paused, Cancelled                bool
-	RunID, StartedAt, Version                int64
-	Role, Agent, Status, Revision            string
-	Workspace, CoderSession, ReviewerSession string
+	ID, ProjectID, EndedAt                                int64
+	Host, Repository, Phase, CIState, Reason              string
+	Issue, PullRequest, RepairRounds                      int64
+	GitLab, Paused, Cancelled, RetryRepair, ResumeSession bool
+	RunID, StartedAt, Version                             int64
+	Role, Agent, Status, Revision                         string
+	Workspace, CoderSession, ReviewerSession              string
 }
 
 // ReadStatus reads an existing database without opening a writer or migrating.
@@ -27,9 +27,9 @@ func ReadStatus(ctx context.Context, home string, all bool, issue int64) ([]Task
 		return nil, errors.New("invalid status parameters")
 	}
 	var tasks []TaskStatus
-	err := readSnapshot(ctx, home, func(tx *sql.Tx, _ int) error {
+	err := readSnapshot(ctx, home, func(tx *sql.Tx, version int) error {
 		var err error
-		tasks, err = taskStatuses(ctx, tx, all, issue, issue > 0)
+		tasks, err = taskStatuses(ctx, tx, version, all, issue, issue > 0)
 		return err
 	})
 	return tasks, err
@@ -64,11 +64,21 @@ func readSnapshot(ctx context.Context, home string, read func(*sql.Tx, int) erro
 	return read(tx, version)
 }
 
-func taskStatuses(ctx context.Context, db *sql.Tx, all bool, issue int64, details bool) ([]TaskStatus, error) {
+func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue int64, details bool) ([]TaskStatus, error) {
+	// Older read-only snapshots have no supervisor exit certificates.
+	recoveryFlags := "0,0"
+	if version >= 10 {
+		recoveryFlags = `EXISTS(SELECT 1 FROM run_recovery x WHERE x.run_id=r.id AND x.writer=r.writer AND x.exited=1 AND x.observed=0
+ AND r.purpose IN ('repair','retry_repair') AND r.turns=0 AND r.session_id='' AND r.ended_at IS NOT NULL AND r.reason=t.reason
+ AND r.reason IN ('session','startup_resume_session','startup_resume_launch')),
+ EXISTS(SELECT 1 FROM run_recovery x WHERE x.run_id=r.id AND x.writer=r.writer AND x.exited=1 AND x.observed=0
+ AND r.turns=0 AND r.session_id<>'' AND r.ended_at IS NOT NULL AND r.reason=t.reason AND r.reason='interrupted'
+ AND r.purpose IN ('implementation','retry_coding','repair','retry_repair','review','retry_review','retry_fresh_review'))`
+	}
 	rows, err := db.QueryContext(ctx, `
- SELECT t.id,coalesce(r.ended_at,0),p.host,p.repository,b.project_id IS NOT NULL,t.issue,t.phase,t.pull_request,
+ SELECT t.id,t.project_id,coalesce(r.ended_at,0),p.host,p.repository,b.project_id IS NOT NULL,t.issue,t.phase,t.pull_request,
  t.ci_state,t.repair_rounds,t.reason,t.paused,t.cancelled,
- t.version,coalesce(r.baseline_sha,''),coalesce(r.id,0),coalesce(r.role,''),coalesce(r.agent,''),coalesce(r.status,''),coalesce(r.started_at,0),
+ `+recoveryFlags+`,t.version,coalesce(r.baseline_sha,''),coalesce(r.id,0),coalesce(r.role,''),coalesce(r.agent,''),coalesce(r.status,''),coalesce(r.started_at,0),
  CASE WHEN ?3 THEN t.workspace ELSE '' END,
  CASE WHEN ?3 THEN coalesce((SELECT session_id FROM runs
  WHERE task_id=t.id AND role='Coder' AND session_id<>'' ORDER BY id DESC LIMIT 1),'') ELSE '' END,
@@ -86,12 +96,12 @@ func taskStatuses(ctx context.Context, db *sql.Tx, all bool, issue int64, detail
 	var tasks []TaskStatus
 	for rows.Next() {
 		var t TaskStatus
-		if err := rows.Scan(&t.ID, &t.EndedAt, &t.Host, &t.Repository, &t.GitLab, &t.Issue, &t.Phase, &t.PullRequest,
+		if err := rows.Scan(&t.ID, &t.ProjectID, &t.EndedAt, &t.Host, &t.Repository, &t.GitLab, &t.Issue, &t.Phase, &t.PullRequest,
 			&t.CIState, &t.RepairRounds, &t.Reason, &t.Paused, &t.Cancelled,
-			&t.Version, &t.Revision, &t.RunID, &t.Role, &t.Agent, &t.Status, &t.StartedAt, &t.Workspace, &t.CoderSession, &t.ReviewerSession); err != nil {
+			&t.RetryRepair, &t.ResumeSession, &t.Version, &t.Revision, &t.RunID, &t.Role, &t.Agent, &t.Status, &t.StartedAt, &t.Workspace, &t.CoderSession, &t.ReviewerSession); err != nil {
 			return nil, err
 		}
-		if t.Phase != "Blocked" {
+		if t.Phase != "Blocked" && t.Reason != "termination_unconfirmed" {
 			t.Reason = ""
 		} else if !safeReason(t.Reason) {
 			t.Reason = "unknown"
@@ -126,7 +136,7 @@ func ReadDashboard(ctx context.Context, home string, issue int64) (Dashboard, er
 	var d Dashboard
 	err := readSnapshot(ctx, home, func(tx *sql.Tx, version int) error {
 		var err error
-		d.Tasks, err = taskStatuses(ctx, tx, true, issue, true)
+		d.Tasks, err = taskStatuses(ctx, tx, version, true, issue, true)
 		if err != nil {
 			return err
 		}

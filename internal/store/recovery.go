@@ -22,16 +22,43 @@ PRAGMA user_version=10;`
 // ConfirmExit records the owning supervisor's successful process-tree reap
 // before the separate transaction that finishes the run.
 func (s *Store) ConfirmExit(ctx context.Context, t Task) error {
+	return s.confirmExit(ctx, t, "")
+}
+
+// ConfirmStartupExit records the eligible pre-prompt stage atomically with
+// the supervisor certificate. A zero turn count alone cannot imply a stage.
+func (s *Store) ConfirmStartupExit(ctx context.Context, t Task, stage string) error {
+	if !StartupFailure(stage) || stage == StartupFetch || t.SessionID != "" || t.Turns != 0 {
+		return ErrStale
+	}
+	return s.confirmExit(ctx, t, stage)
+}
+
+func (s *Store) confirmExit(ctx context.Context, t Task, stage string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
 	var id int64
-	err := s.db.QueryRowContext(ctx, `INSERT INTO run_recovery(run_id,writer,exited)
+	err = tx.QueryRowContext(ctx, `INSERT INTO run_recovery(run_id,writer,exited)
  SELECT r.id,r.writer,1 FROM runs r JOIN tasks t ON t.id=r.task_id
  WHERE r.id=? AND t.id=? AND r.writer=? AND r.status='running' AND r.ended_at IS NULL
- AND t.version=? AND t.cancelled=0 AND t.paused=0
+ AND (t.version=? OR ((t.paused OR t.cancelled) AND t.reason='termination_unconfirmed'))
  ON CONFLICT DO NOTHING RETURNING run_id`, t.RunID, t.ID, s.writer, t.Version).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrStale
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if stage != "" {
+		err = tx.QueryRowContext(ctx, `UPDATE runs SET reason=? WHERE id=? AND reason='' AND turns=0 AND session_id='' RETURNING id`, stage, id).Scan(&id)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // Recovery identifies the original reservation, including on repeated polls.
@@ -40,6 +67,9 @@ type Recovery struct {
 	PullRequest                      int64
 	Exited, Observed, Uncertain      bool
 }
+
+// IsRepair identifies both original and explicitly retried repair runs.
+func (r Recovery) IsRepair() bool { return r.Purpose == "repair" || r.Purpose == "retry_repair" }
 
 // Recovery reads the process proof bound to this exact run and writer.
 func (s *Store) Recovery(ctx context.Context, t Task) (Recovery, error) {
@@ -97,7 +127,7 @@ func (s *Store) Reconcile(ctx context.Context, t Task, r Recovery, o Observation
 		}
 		if o.HeadSHA != "" && o.HeadSHA != c.HeadSHA {
 			if r.Role != "Coder" || c.Turns == 0 || c.SessionID == "" ||
-				c.PullRequest > 0 && (r.Purpose != "repair" || r.Baseline != c.HeadSHA) ||
+				c.PullRequest > 0 && (!r.IsRepair() || r.Baseline != c.HeadSHA) ||
 				o.Branch == "" || o.Branch == c.Target || c.Branch != "" && c.Branch != o.Branch {
 				return ErrStale
 			}
@@ -135,7 +165,7 @@ func (s *Store) Reconcile(ctx context.Context, t Task, r Recovery, o Observation
 		} else if c.Reason == "" {
 			if c.PullRequest <= 0 || c.SessionID == "" || c.Turns == 0 ||
 				r.Role == "Reviewer" && o.Verdict != "APPROVED" && o.Verdict != "CHANGES_REQUESTED" ||
-				r.Purpose == "repair" && c.HeadSHA == r.Baseline {
+				r.IsRepair() && c.HeadSHA == r.Baseline {
 				return ErrStale
 			}
 			c.Phase, status = "Reviewing", "verified"
@@ -156,4 +186,49 @@ func (s *Store) Reconcile(ctx context.Context, t Task, r Recovery, o Observation
 		return t, nil
 	}
 	return next, err
+}
+
+// A crash can separate ConfirmExit from FinishStopped. Only the latest
+// controlled run with its own writer's exit certificate can be sealed.
+func recoverControlled(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, taskQuery+`
+ JOIN run_recovery x ON x.run_id=r.id AND x.writer=r.writer
+ WHERE (t.paused OR t.cancelled) AND t.reason='termination_unconfirmed'
+ AND t.phase IN ('Coding','RunningReview','Repairing')
+ AND r.status='running' AND r.ended_at IS NULL
+ AND x.exited=1 AND x.observed=0`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	var tasks []Task
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return err
+		}
+		tasks = append(tasks, t)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, t := range tasks {
+		proof, err := readRecovery(ctx, tx, t)
+		if err != nil {
+			return err
+		}
+		var reason string
+		if err := tx.QueryRowContext(ctx, "SELECT reason FROM runs WHERE id=?", t.RunID).Scan(&reason); err != nil {
+			return err
+		}
+		if reason == "" {
+			reason = "interrupted"
+		} else if !StartupFailure(reason) || reason == StartupFetch || t.Turns != 0 || t.SessionID != "" {
+			continue
+		}
+		if _, err = sealControlled(ctx, tx, t, proof, reason, false); err != nil {
+			return err
+		}
+	}
+	return nil
 }
