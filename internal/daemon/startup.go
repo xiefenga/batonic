@@ -161,6 +161,9 @@ func savedReference(t store.Task, role agent.Role) *agent.Reference {
 }
 
 func (d dispatcher) reserveStartup(ctx context.Context, t store.Task, r Resume, ref *agent.Reference) (store.Task, error) {
+	if !d.compatible(ctx, t) {
+		return store.Task{}, store.ErrStale
+	}
 	if r.Session {
 		return d.db.ResumeSession(ctx, t)
 	}

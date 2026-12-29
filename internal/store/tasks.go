@@ -61,6 +61,7 @@ PRAGMA user_version=2;`
 // Task is one durable task snapshot, including its most recent run.
 // Use the newly returned version after each successful operation.
 type Task struct {
+	SettingsDigest                               string
 	ID, ProjectID, Issue, CoderID                int64
 	Version, RunID, PullRequest                  int64
 	Phase, Agent, Workspace, SessionID           string
@@ -88,6 +89,18 @@ var ErrStale = errors.New("task changed or no longer dispatchable; check its cur
 // Claim creates an implementation action once for a registered project and
 // issue. Replays return the current task without mutating it.
 func (s *Store) Claim(ctx context.Context, projectID, issue int64) (Task, bool, error) {
+	return s.claim(ctx, projectID, issue, "")
+}
+
+// ClaimConfigured pins the nonsecret settings digest in the claim transaction.
+func (s *Store) ClaimConfigured(ctx context.Context, projectID, issue int64, digest string) (Task, bool, error) {
+	if len(digest) != 64 || !fullSHA(digest) {
+		return Task{}, false, ErrStale
+	}
+	return s.claim(ctx, projectID, issue, digest)
+}
+
+func (s *Store) claim(ctx context.Context, projectID, issue int64, digest string) (Task, bool, error) {
 	if projectID <= 0 || issue <= 0 {
 		return Task{}, false, errors.New("expected a registered project and positive issue number")
 	}
@@ -103,6 +116,11 @@ func (s *Store) Claim(ctx context.Context, projectID, issue int64) (Task, bool, 
  ON CONFLICT(project_id,issue) DO NOTHING RETURNING id`, issue, projectID).Scan(&id)
 	created := err == nil
 	if created {
+		if digest != "" {
+			if _, err = tx.ExecContext(ctx, `INSERT INTO task_settings(task_id,digest) VALUES(?,?)`, id, digest); err != nil {
+				return Task{}, false, err
+			}
+		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO pending_actions(task_id,kind) VALUES(?,'implement')`, id); err != nil {
 			return Task{}, false, err
 		}
@@ -133,6 +151,7 @@ const taskQuery = `SELECT t.id,t.project_id,t.issue,t.coder_id,t.version,t.phase
  t.repair_rounds,t.ci_started,t.ci_state,t.review_sha,t.issue_state,coalesce(r.workspace,''),
  coalesce(r.id,0),coalesce(r.writer,''),coalesce(r.agent,''),coalesce((SELECT baseline_sha FROM runs WHERE task_id=t.id ORDER BY id LIMIT 1),''),
  coalesce(r.session_id,''),coalesce(r.options,'{}'),coalesce(r.turns,0),coalesce(r.status='running' AND r.reason='authorization',0)
+, coalesce((SELECT digest FROM task_settings WHERE task_id=t.id),'')
  FROM tasks t LEFT JOIN pending_actions a ON a.task_id=t.id
  LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE task_id=t.id)
 `
@@ -148,7 +167,7 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 		&task.ID, &task.ProjectID, &task.Issue, &task.CoderID, &task.Version, &task.Phase, &task.Paused, &task.Cancelled,
 		&task.Workspace, &task.Target, &task.Branch, &task.HeadSHA, &task.PullRequest, &task.Reason, &task.Pending,
 		&task.RepairRounds, &task.CIStarted, &task.CIState, &task.ReviewSHA, &task.IssueState, &task.RunWorkspace,
-		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked)
+		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest)
 	if err != nil {
 		return Task{}, err
 	}
@@ -229,6 +248,19 @@ func (s *Store) Begin(ctx context.Context, t Task, agent, workspace, baselineSHA
 		return Task{}, errors.New("expected an agent, absolute workspace, baseline commit and target branch")
 	}
 	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
+		// Only an unused legacy claim can acquire its initial settings.
+		if current.SettingsDigest == "" && t.SettingsDigest != "" {
+			if current.RunID != 0 || len(t.SettingsDigest) != 64 || !fullSHA(t.SettingsDigest) {
+				return ErrStale
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO task_settings(task_id,digest) VALUES(?,?)`, current.ID, t.SettingsDigest); err != nil {
+				return err
+			}
+			current.SettingsDigest = t.SettingsDigest
+		}
+		if current.SettingsDigest != t.SettingsDigest {
+			return ErrStale
+		}
 		if current.Paused {
 			return ErrStale
 		}

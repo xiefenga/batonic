@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"maps"
@@ -16,7 +17,7 @@ import (
 	"github.com/xiefenga/batonic/internal/workspace"
 )
 
-func identity(p store.Project, role github.Role) (github.ProcessIdentity, *github.TokenSource, error) {
+func identity(p store.Project, role github.Role) (github.ProcessIdentity, *github.TokenSource, func() bool, error) {
 	app := p.Coder
 	if role == github.Reviewer {
 		app = p.Reviewer
@@ -28,11 +29,17 @@ func identity(p store.Project, role github.Role) (github.ProcessIdentity, *githu
 	key := credential.Key{Host: p.Host, OwnerID: p.OwnerID, AppID: app.AppID, Role: string(role)}
 	pem, err := key.Get()
 	if err != nil {
-		return github.ProcessIdentity{}, nil, err
+		return github.ProcessIdentity{}, nil, nil, err
 	}
 	defer clear(pem)
+	expected := sha256.Sum256(pem)
+	current := func() bool {
+		value, err := key.Get()
+		defer clear(value)
+		return err == nil && sha256.Sum256(value) == expected
+	}
 	tokens, err := github.NewTokenSource(binding, pem)
-	return github.ProcessIdentity{Binding: binding, Repository: p.Repository, BotLogin: app.BotLogin, OwnerName: p.AuthorName, OwnerEmail: p.AuthorEmail}, tokens, err
+	return github.ProcessIdentity{Binding: binding, Repository: p.Repository, BotLogin: app.BotLogin, OwnerName: p.AuthorName, OwnerEmail: p.AuthorEmail}, tokens, current, err
 }
 
 type managed struct {
@@ -93,9 +100,9 @@ func (d dispatcher) launchRun(ctx context.Context, t store.Task, id github.Proce
 		return nil, errors.Join(errBeforeLaunch, err)
 	}
 	guard := &turnGuard{d: d, run: t}
-	id.Authorize = func(context.Context) (bool, bool) {
+	id.Authorize = func(request context.Context) (bool, bool) {
 		writing := guard.turn.Load() != nil
-		return ctx.Err() == nil && (writing || purpose == "implement"), writing
+		return ctx.Err() == nil && (writing || purpose == "implement" && d.compatible(request, t)), writing
 	}
 	id.AllowToken = guard.allowToken
 	env, err := id.Start(ctx, exe, environment(d.cfg.Agents[t.Agent].Env), tokens)
@@ -137,6 +144,10 @@ func (d dispatcher) startAgent(ctx context.Context, t store.Task, purpose, path 
 	launchEnv, err := d.workspaceEnv(ctx, t, purpose, path, values, fetch)
 	if err != nil {
 		return nil, err
+	}
+	// A baseline fetch or remote identity check may have taken a long time.
+	if ctx.Err() == nil && !d.compatible(ctx, t) {
+		return nil, errRevoked
 	}
 	server, err := agent.Start(ctx, agent.Command{
 		Agent: t.Agent, Role: role, Path: cfg.Command, Args: cfg.Args, Dir: path,

@@ -101,10 +101,10 @@ func TestDaemonCommands(t *testing.T) {
 			t.Error("missing startup failure", err)
 		}
 		b, err := os.ReadFile(files[1])
-		if err != nil || strings.Contains(string(b), root) {
+		if err != nil || strings.Contains(string(b), root) || strings.Contains(string(b), "private-secret") {
 			t.Fatal("unsafe or missing daemon log", err)
 		}
-		for _, event := range []string{"daemon.started", "daemon.poll_started", "daemon.poll_failed", "daemon.stopped"} {
+		for _, event := range []string{"daemon.started", "daemon.poll_started", "daemon.poll_failed", "daemon.reload_failed", "daemon.reloaded", "daemon.stopped"} {
 			if !strings.Contains(string(b), event) {
 				t.Errorf("missing %s", event)
 			}
@@ -148,6 +148,21 @@ func TestDaemonCommands(t *testing.T) {
 	if paths, err := db.Enabled(ctx); err != nil || paths[1] != root {
 		t.Fatal(paths, err)
 	}
+	if ok, err := controlEndpoint.Reload(ctx, t.TempDir()); err == nil || ok {
+		t.Fatal("wrong home accepted")
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte("logging: {level: private-secret}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var diag strings.Builder
+	if err := Execute(ctx, []string{"daemon", "reload"}, "test", io.Discard, &diag); err == nil || !strings.Contains(diag.String(), "rejected") || strings.Contains(diag.String(), "private-secret") {
+		t.Fatal(diag.String())
+	}
+	run(true, "daemon", "status")
+	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte("scheduler: {max_concurrent_runs: 1}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run(true, "daemon", "reload")
 	run(true, "daemon", "stop")
 }
 

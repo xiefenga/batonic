@@ -57,3 +57,24 @@ func (s *Server) SetControl(home string, apply func(context.Context, Control) er
 		return ok && c.command(home) == cmd && apply(ctx, c) == nil
 	}
 }
+
+func reloadCommand(home string) string {
+	return fmt.Sprintf("reload %x", sha256.Sum256([]byte(home)))
+}
+
+func isReload(cmd string) bool {
+	digest, ok := strings.CutPrefix(cmd, "reload ")
+	return ok && len(digest) == 64 && strings.Trim(digest, "0123456789abcdef") == ""
+}
+
+// Reload requests one validated replacement from the daemon for this home.
+func (e Endpoint) Reload(ctx context.Context, home string) (bool, error) {
+	r, err := e.Call(ctx, reloadCommand(home))
+	return r.Reloaded, err
+}
+
+// SetReload binds reload to this daemon's home before Serve.
+func (s *Server) SetReload(home string, apply func(context.Context) bool) {
+	s.reloadCommand = reloadCommand(home)
+	s.reload = apply
+}
