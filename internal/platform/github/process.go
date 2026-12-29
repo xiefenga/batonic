@@ -29,10 +29,13 @@ type ProcessIdentity struct {
 	OwnerName, OwnerEmail string
 	// AllowToken revalidates follow-up work before every credential release.
 	AllowToken func(context.Context) bool
+	// Authorize rechecks the run before releasing a managed credential.
+	Authorize func(context.Context) (allowed, write bool)
 }
 
 type tokenProvider interface {
 	Token(context.Context) (string, error)
+	PollingToken(context.Context) (string, error)
 }
 
 // ProcessEnv owns the private helper directory and credential endpoint for
@@ -55,7 +58,10 @@ func (p *ProcessEnv) GoString() string { return p.String() }
 // Pass the Batonic executable and the approved agent environment.
 func (id ProcessIdentity) Start(ctx context.Context, executable string, baseEnv []string, tokens *TokenSource) (*ProcessEnv, error) {
 	if err := id.verify(ctx, tokens); err != nil {
-		return nil, err
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return nil, ctx.Err()
+		}
+		return nil, errors.Join(agent.ErrAuthentication, err)
 	}
 	git, err := exec.LookPath("git")
 	if err != nil {
@@ -134,12 +140,25 @@ func (id ProcessIdentity) start(ctx context.Context, executable, git, gh string,
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
-			token, err := tokens.Token(r.Context())
+			issue := tokens.Token
+			write := true
+			if id.Authorize != nil {
+				var allowed bool
+				allowed, write = id.Authorize(r.Context())
+				if !allowed {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				if !write {
+					issue = tokens.PollingToken
+				}
+			}
+			token, err := issue(r.Context())
 			if err != nil || r.Context().Err() != nil || token == "" || strings.ContainsAny(token, "\x00 \t\r\n") {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
-			if id.AllowToken != nil && !id.AllowToken(r.Context()) {
+			if write && id.AllowToken != nil && !id.AllowToken(r.Context()) {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 const openIssue = `{"id":7,"number":42,"updated_at":"2026-01-04T00:00:00Z","state":"open","assignees":[{"id":1}],"labels":[{"name":"batonic::implement"},{"name":"Ready"}],"title":"private title","body":"private body"}`
@@ -54,7 +56,7 @@ func TestPollAndRecheck(t *testing.T) {
 		case "/repos/org/repo/issues/42/timeline":
 			if page == "1" {
 				w.Header().Set("Link", `<https://api.github.com/repos/org/repo/issues/42/timeline?page=2>; rel="next"`)
-				_, _ = fmt.Fprintf(w, `[{"event":"commented"},%s, %s]`, assigned, labeled)
+				_, _ = fmt.Fprintf(w, `[{"event":"closed"},{"event":"reopened"},{"event":"commented"},%s, %s]`, assigned, labeled)
 			} else {
 				_, _ = fmt.Fprintf(w, `[%s,{"event":"unlabeled","id":4,"created_at":"2026-01-03T00:01:00Z","label":{"name":"ready"}},{"event":"labeled","id":5,"created_at":"2026-01-03T00:01:00Z","label":{"name":"ready"},"actor":{"id":14,"login":"new"}}]`, ready)
 			}
@@ -165,7 +167,7 @@ func TestIssuePageFailures(t *testing.T) {
 		}
 	})
 	v, err := s.RecheckIssue(t.Context(), "org/repo", 42, []string{"ready"})
-	if err != nil || v.Eligible || !strings.Contains(v.SkipReason, "timeline") {
+	if !errors.Is(err, platform.ErrTransient) || v.Eligible {
 		t.Fatal("accepted partial timeline")
 	}
 	ctx, cancel := context.WithCancel(t.Context())

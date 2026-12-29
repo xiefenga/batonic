@@ -28,6 +28,7 @@ type gitLabSource struct {
 	db      *store.Store
 	// Only the current serialized review may use in-memory approval evidence.
 	review                     *gitlab.ReviewSession
+	guard                      *turnGuard
 	run                        int64
 	freshRun, freshMR, retryMR int64
 }
@@ -75,7 +76,7 @@ func labPull(t store.Task) platform.PullRequest {
 func (s *gitLabSource) revision(ctx context.Context, t store.Task) (platform.Revision, error) {
 	p := labPull(t)
 	r, id, err := s.Revision(ctx, p, t.Issue, s.project.Reviewer.ID)
-	if err != nil || r.Closed || r.Merged || t.Phase == "Blocked" && t.Reason != "interrupted" {
+	if err != nil || r.Conflict || r.Closed || r.Merged || t.Phase == "Blocked" && t.Reason != "interrupted" {
 		return r, err
 	}
 	reviewer := s.project.Reviewer.ID
@@ -157,9 +158,12 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 			}
 		} else {
 			r, err := d.revision(ctx, t)
-			if err != nil || r.Merged || r.Closed || r.BaseSHA != t.BaselineSHA || r.Verdict != "" {
+			if err != nil || r.Merged || r.Closed || r.Conflict || r.BaseSHA != t.BaselineSHA || r.Verdict != "" {
 				return nil, gitLabSetupError(ctx, gitlab.ErrPullRequestUncertain)
 			}
+		}
+		if !d.registered(ctx) || !d.authorized(ctx, t) || !d.active(ctx, t) {
+			return nil, gitLabSetupError(ctx, agent.ErrAuthentication)
 		}
 		round := gitlab.ReviewRound{HeadSHA: t.HeadSHA, Number: int(t.RunID)}
 		if d.lab.retryMR != 0 {
@@ -177,16 +181,12 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 	}
 	// The proxy starts before session initialization. Permit writes only
 	// after the dispatcher has durably reserved a turn for this exact run.
+	guard := d.lab.guard
 	authorize := func(request context.Context) bool {
 		if ctx.Err() != nil {
 			return false
 		}
-		saved, err := d.db.FindGitLab(request, p.Path)
-		if err != nil || saved != p {
-			return false
-		}
-		now, err := d.db.Task(request, p.ID, t.Issue)
-		return err == nil && now.RunID == t.RunID && now.Phase == t.Phase && now.PullRequest == t.PullRequest && now.HeadSHA == t.HeadSHA && now.Turns > 0 && !now.Paused && !now.Cancelled
+		return guard.allowToken(request)
 	}
 	scope := gitlab.RunScope{Purpose: purpose, PullRequest: t.PullRequest, Review: session, Authorize: authorize}
 	env, err := b.ManagedProcess(ctx, token, p.AuthorName, p.AuthorEmail, environment(d.cfg.Agents[t.Agent].Env), scope)
@@ -211,7 +211,7 @@ func (s *gitLabSource) checkRevision(ctx context.Context, t store.Task, allowRet
 	p := labPull(t)
 	reviewer := s.project.Reviewer.ID
 	r, id, err := s.Revision(ctx, p, t.Issue, reviewer)
-	if err != nil || r.Merged || r.Closed || r.BaseSHA != t.BaselineSHA || r.HeadSHA != t.HeadSHA {
+	if err != nil || r.Merged || r.Closed || r.Conflict || r.BaseSHA != t.BaselineSHA || r.HeadSHA != t.HeadSHA {
 		return 0, gitlab.ErrPullRequestUncertain
 	}
 	round := gitlab.ReviewRound{HeadSHA: t.HeadSHA, Number: int(t.RunID)}
@@ -234,7 +234,14 @@ func (d dispatcher) gitLabTask() dispatcher {
 	lab := *d.lab
 	d.lab = &lab
 	d.follow = func(ctx context.Context, t store.Task, purpose, path string) (coder, error) {
-		return lab.launch(d, ctx, t, purpose, path)
+		guard := &turnGuard{d: d, run: t}
+		lab.guard = guard
+		server, err := lab.launch(d, ctx, t, purpose, path)
+		if err != nil {
+			return nil, err
+		}
+		guard.coder = server
+		return guard, nil
 	}
 	d.start = func(ctx context.Context, t store.Task) (coder, error) {
 		return d.follow(ctx, t, "implement", t.Workspace)

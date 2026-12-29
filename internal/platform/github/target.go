@@ -27,10 +27,6 @@ func (s *TokenSource) VerifyTarget(ctx context.Context, repo, baseline, previous
 }
 
 func (s *TokenSource) fastForward(ctx context.Context, repo, from, to string) error {
-	token, err := s.PollingToken(ctx)
-	if err != nil {
-		return err
-	}
 	var comparison struct {
 		Status    string
 		Base      struct{ SHA string } `json:"base_commit"`
@@ -39,7 +35,7 @@ func (s *TokenSource) fastForward(ctx context.Context, repo, from, to string) er
 		Behind    *int                 `json:"behind_by"`
 	}
 	path := "/repos/" + repo + "/compare/" + from + "..." + to + "?per_page=1"
-	if err := s.api.request(ctx, http.MethodGet, path, token, nil, &comparison); err != nil {
+	if err := s.read(ctx, http.MethodGet, path, nil, &comparison, nil); err != nil {
 		return err
 	}
 	if comparison.Status != "ahead" || comparison.Base.SHA != from || comparison.MergeBase.SHA != from ||

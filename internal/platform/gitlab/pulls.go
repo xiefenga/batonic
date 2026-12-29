@@ -17,15 +17,17 @@ type PullRequest = platform.PullRequest
 var ErrPullRequestUncertain = errors.New("verify GitLab closing links, project, Coder, branches and revision before retrying")
 
 type mergeRequest struct {
-	ID, IID    int64
-	Project    int64  `json:"project_id"`
-	Source     int64  `json:"source_project_id"`
-	Target     int64  `json:"target_project_id"`
-	Branch     string `json:"source_branch"`
-	Base       string `json:"target_branch"`
-	Author     account
-	MergeUser  account `json:"merge_user"`
-	SHA, State string
+	ID, IID        int64
+	Project        int64  `json:"project_id"`
+	Source         int64  `json:"source_project_id"`
+	Target         int64  `json:"target_project_id"`
+	Branch         string `json:"source_branch"`
+	Base           string `json:"target_branch"`
+	Author         account
+	MergeUser      account `json:"merge_user"`
+	SHA, State     string
+	HasConflicts   bool   `json:"has_conflicts"`
+	DetailedStatus string `json:"detailed_merge_status"`
 }
 
 func (r *Reader) matches(m mergeRequest, p PullRequest) bool {

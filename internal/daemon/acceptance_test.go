@@ -13,6 +13,7 @@ import (
 
 	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/config"
+	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/platform/github"
 	"github.com/xiefenga/batonic/internal/store"
 )
@@ -365,7 +366,7 @@ func TestResumeInterruptedCoding(t *testing.T) {
 	ctx := t.Context()
 	interrupted, cancel := context.WithCancel(ctx)
 	c.after = func(*offlineCoder) { cancel() }
-	if _, err := d.dispatch(interrupted, c.source.issue); err != nil {
+	if _, err := d.claim(interrupted, &candidate{issue: c.source.issue}); err != nil {
 		t.Fatal(err)
 	}
 	task, err := d.db.Task(ctx, d.p.ID, 42)
@@ -481,4 +482,13 @@ func checkCoderRoots(ctx context.Context, t *testing.T, env []string, path, repo
 // Replay only the issue feed, without polling tracked pull requests.
 func (d dispatcher) poll(ctx context.Context, number int64) ([]Result, error) {
 	return newScheduler(d.cfg.Scheduler.Global).scan(ctx, d, number, nil)
+}
+
+// Exercise the crash window before Finish commits the observed outcome.
+func (d dispatcher) implement(ctx context.Context, i platform.Issue, t *store.Task) store.Outcome {
+	target, baseline, err := d.baseline(ctx, i)
+	if err != nil {
+		return blocked("uncertain")
+	}
+	return d.beginCoding(ctx, i, t, target, baseline)
 }

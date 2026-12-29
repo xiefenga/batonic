@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 const (
@@ -134,7 +136,6 @@ func TestReviewUncertainty(t *testing.T) {
 		{"wrong repository", `"databaseId":5`, `"databaseId":7`},
 		{"stale head", workspaceSHA, reviewBaseSHA},
 		{"missing target", `"baseRef"`, `"missing"`},
-		{"conflict", "MERGEABLE", "CONFLICTING"},
 		{"missing mergeability", "MERGEABLE", ""},
 		{"unknown reviewer bot", `"databaseId":8`, `"databaseId":null`},
 		{"missing review commit", `"commit"`, `"missing"`},
@@ -263,6 +264,9 @@ func TestPendingMergeabilityRestartsPagination(t *testing.T) {
 		pages []reviewStep
 	}{
 		{"first page", []reviewStep{{"", "", pending}}},
+		// Both cursors must restart even when the only change on the
+		// second page is GitHub finishing its mergeability calculation.
+		{"same revision", []reviewStep{{"", "", first}, {"r", "t", strings.Replace(last, "MERGEABLE", "UNKNOWN", 1)}}},
 		{"later page", []reviewStep{{"", "", stale}, {"r", "t", pending}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -277,5 +281,33 @@ func TestPendingMergeabilityRestartsPagination(t *testing.T) {
 				t.Fatalf("fresh read: %+v %v", got, err)
 			}
 		})
+	}
+}
+
+func TestMergeabilityAndLimits(t *testing.T) {
+	for _, v := range []string{"CONFLICTING", "MERGEABLE"} {
+		response := strings.Replace(revisionJSON("", ""), "MERGEABLE", v, 1)
+		r, err := observe(t, reviewStep{response: response})
+		if err != nil || r.Conflict != (v == "CONFLICTING") {
+			t.Fatal(r, err)
+		}
+	}
+	if _, err := observe(t, reviewStep{response: `{"errors":[{"type":"RATE_LIMITED"}]}`}); !errors.Is(err, platform.ErrRateLimit) {
+		t.Fatal(err)
+	}
+}
+
+func TestForbiddenRateLimit(t *testing.T) {
+	for _, header := range []string{"Retry-After", "X-RateLimit-Remaining", ""} {
+		s := pollSource(t, func(w http.ResponseWriter, _ *http.Request) {
+			if header != "" {
+				w.Header().Set(header, "0")
+			}
+			w.WriteHeader(403)
+		})
+		_, err := s.RecheckIssue(t.Context(), "org/repo", 42, []string{"ready"})
+		if errors.Is(err, platform.ErrRateLimit) != (header != "") || errors.Is(err, platform.ErrPermission) != (header == "") {
+			t.Fatal(err)
+		}
 	}
 }

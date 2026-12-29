@@ -211,7 +211,7 @@ func TestOfflineCombinedRepair(t *testing.T) {
 					checkCoderRoots(ctx, t, env, path, d.tree(run.Issue).Repository)
 				}
 				peer := newPeer(run, purpose, path)
-				guard := &githubFollowup{coder: peer, d: d, run: run}
+				guard := &turnGuard{coder: peer, d: d, run: run}
 				if purpose == "repair" {
 					publish := peer.onRepair
 					peer.onRepair = func() {

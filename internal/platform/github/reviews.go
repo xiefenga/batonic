@@ -99,7 +99,8 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 	}
 	result := Revision{
 		HeadSHA: snapshot.HeadRefOID, BaseSHA: snapshot.BaseRefOID, TargetSHA: snapshot.BaseRef.Target.OID, Verdict: verdict, IssueState: issueState,
-		Merged: snapshot.State == "MERGED", Closed: snapshot.State == "CLOSED", MergedByType: snapshot.MergedBy.Kind,
+		Conflict: snapshot.Mergeable == "CONFLICTING",
+		Merged:   snapshot.State == "MERGED", Closed: snapshot.State == "CLOSED", MergedByType: snapshot.MergedBy.Kind,
 	}
 	for _, resolved := range threads {
 		if !resolved {
@@ -130,7 +131,7 @@ func (pr reviewSnapshot) valid(b Binding, target, branch string) bool {
 	}
 	switch pr.State {
 	case "OPEN":
-		return pr.HeadRef.Target.OID == pr.HeadRefOID && reviewOID(pr.BaseRef.Target.OID) && (pr.Mergeable == "MERGEABLE" || pr.Mergeable == "UNKNOWN")
+		return pr.HeadRef.Target.OID == pr.HeadRefOID && reviewOID(pr.BaseRef.Target.OID) && (pr.Mergeable == "CONFLICTING" || pr.Mergeable == "MERGEABLE" || pr.Mergeable == "UNKNOWN")
 	case "CLOSED", "MERGED":
 		// GitHub retains the final OIDs even after a branch is deleted.
 		return true

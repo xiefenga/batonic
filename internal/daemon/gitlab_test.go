@@ -33,7 +33,7 @@ type labFixture struct {
 	t                                          *testing.T
 	remote, base, head, finding                string
 	approved, merged, reply                    bool
-	recoverReview, conflict                    bool
+	recoverReview, conflict, revoke, revoked   bool
 	approvals, withdrawals, ciReads, failReads int
 }
 
@@ -77,7 +77,10 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/v4/")
 	w.Header().Set("Content-Type", "application/json")
 	send := func(body string) { _, _ = io.WriteString(w, body) }
-	const issue = `{"id":100,"iid":42,"project_id":41,"state":"opened","title":"task","updated_at":"2026-12-01T12:00:00Z","assignees":[{"id":1,"username":"alex"}],"labels":["implement"]}`
+	issue := `{"id":100,"iid":42,"project_id":41,"state":"opened","title":"task","updated_at":"2026-12-01T12:00:00Z","assignees":[{"id":1,"username":"alex"}],"labels":["implement"]}`
+	if f.revoked {
+		issue = strings.Replace(issue, `"labels":["implement"]`, `"labels":[]`, 1)
+	}
 	state := "opened"
 	if f.merged {
 		state = "merged"
@@ -320,6 +323,17 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 			}
 		}
 	case "review":
+		if f.revoke {
+			for _, removed := range []bool{true, false} {
+				f.mu.Lock()
+				f.revoked = removed
+				f.mu.Unlock()
+				if p.post(ctx, "/7/approve?sha="+p.task.HeadSHA) == nil {
+					t.Fatal("revoked review wrote to GitLab")
+				}
+			}
+			return agent.Turn{StopReason: "end_turn"}, nil
+		}
 		if p.post(ctx, "/7/approve?sha="+strings.Repeat("a", 40)) == nil {
 			t.Fatal("accepted stale approval")
 		}
@@ -345,11 +359,11 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 func TestGitLabForeground(t *testing.T) {
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
+	for _, mode := range []string{"revoke", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			remote, base := offlineRemote(t, "main")
-			f := &labFixture{t: t, remote: remote, base: base, approved: true, recoverReview: mode == "recover"}
+			f := &labFixture{t: t, remote: remote, base: base, approved: true, recoverReview: mode == "recover", revoke: mode == "revoke"}
 			action, stage, _ := strings.Cut(mode, "/")
 			control := action == "pause" || action == "cancel"
 			f.approved = stage != "start"
@@ -616,6 +630,14 @@ func TestGitLabForeground(t *testing.T) {
 				}
 				if f.approvals != 0 || f.withdrawals != wantWithdrawals {
 					t.Fatal("changed remote approval")
+				}
+				return
+			}
+			if mode == "revoke" {
+				for range 2 {
+					if r := pass("Blocked"); r.Reason != "authorization" || f.approvals != 0 || starts != 2 {
+						t.Fatal(r, starts, f.approvals)
+					}
 				}
 				return
 			}

@@ -103,16 +103,12 @@ func (s *TokenSource) DefaultBranch(ctx context.Context, repo string) (string, e
 	if _, err := repoName(repo); err != nil {
 		return "", err
 	}
-	token, err := s.PollingToken(ctx)
-	if err != nil {
-		return "", err
-	}
 	var result struct {
 		ID       int64
 		FullName string `json:"full_name"`
 		Branch   string `json:"default_branch"`
 	}
-	if err := s.api.request(ctx, http.MethodGet, "/repos/"+repo, token, nil, &result); err != nil {
+	if err := s.read(ctx, http.MethodGet, "/repos/"+repo, nil, &result, nil); err != nil {
 		return "", fmt.Errorf("read GitHub repository details: %w", err)
 	}
 	if result.ID != s.binding.RepositoryID || !strings.EqualFold(result.FullName, repo) || result.Branch == "" {
@@ -130,13 +126,9 @@ func (s *TokenSource) Protection(ctx context.Context, repo, branch string) ([]st
 	if branch == "" || branch == "." || branch == ".." || strings.ContainsAny(branch, "*?[]") {
 		return nil, errors.New("specify a target branch")
 	}
-	token, err := s.PollingToken(ctx)
-	if err != nil {
-		return nil, err
-	}
 	var rules []struct{ Type string }
 	path := "/repos/" + repo + "/rules/branches/" + url.PathEscape(branch) + "?per_page=100"
-	err = s.api.request(ctx, http.MethodGet, path, token, nil, &rules)
+	err := s.read(ctx, http.MethodGet, path, nil, &rules, nil)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}

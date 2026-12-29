@@ -50,12 +50,23 @@ func TestRecoveryMigration(t *testing.T) {
 }
 
 func TestRestartControlledExit(t *testing.T) {
-	for _, mode := range []string{"pause", "cancel", "missing", "foreign"} {
+	for _, mode := range []string{"pause", "cancel", "missing", "foreign", "revoked"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
 			db := openStore(t, home)
 			run := ok(db.Begin(ctx, claim(t, db, register(t, db), 42), "agent", t.TempDir(), baseline, "main"))
 			run = ok(db.SaveSession(ctx, run, "exact", map[string]string{"mode": "native"}))
+			want := "interrupted"
+			if mode == "revoked" {
+				run = ok(db.StartTurn(ctx, run))
+				if err := db.RevokeRun(ctx, run); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.StartTurn(ctx, run); !errors.Is(err, ErrStale) {
+					t.Fatal("reserved another prompt", err)
+				}
+				want = "authorization"
+			}
 			controlled := ok(db.SetControls(ctx, run, mode != "cancel", mode == "cancel"))
 			if mode != "missing" {
 				if err := db.ConfirmExit(ctx, run); err != nil {
@@ -83,7 +94,7 @@ func TestRestartControlledExit(t *testing.T) {
 				}
 				return
 			}
-			if saved.RunID != run.RunID || saved.Reason != "interrupted" || saved.Phase != "Blocked" || saved.Paused != controlled.Paused || saved.Cancelled != controlled.Cancelled || saved.Options["mode"] != "native" || rows[0].EndedAt == 0 || (rows[0].Status == "cancelled") != saved.Cancelled {
+			if saved.RunID != run.RunID || saved.Reason != want || saved.Phase != "Blocked" || saved.Paused != controlled.Paused || saved.Cancelled != controlled.Cancelled || saved.Options["mode"] != "native" || rows[0].EndedAt == 0 || (rows[0].Status == "cancelled") != saved.Cancelled {
 				t.Fatal(saved, rows)
 			}
 			checkTask(t, openStore(t, home), saved)

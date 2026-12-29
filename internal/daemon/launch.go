@@ -92,11 +92,12 @@ func (d dispatcher) launchRun(ctx context.Context, t store.Task, id github.Proce
 	if err != nil {
 		return nil, errors.Join(errBeforeLaunch, err)
 	}
-	var guard *githubFollowup
-	if purpose == "review" || purpose == "repair" {
-		guard = &githubFollowup{d: d, run: t}
-		id.AllowToken = guard.allowToken
+	guard := &turnGuard{d: d, run: t}
+	id.Authorize = func(context.Context) (bool, bool) {
+		writing := guard.turn.Load() != nil
+		return ctx.Err() == nil && (writing || purpose == "implement"), writing
 	}
+	id.AllowToken = guard.allowToken
 	env, err := id.Start(ctx, exe, environment(d.cfg.Agents[t.Agent].Env), tokens)
 	if err != nil {
 		return nil, errors.Join(errBeforeLaunch, err)
@@ -104,7 +105,7 @@ func (d dispatcher) launchRun(ctx context.Context, t store.Task, id github.Proce
 	server, err := d.startAgent(ctx, t, purpose, path, env, env.Env, func(dir, ref string) error {
 		return env.Fetch(ctx, dir, id.Repository, t.Target, ref)
 	})
-	if err != nil || guard == nil {
+	if err != nil {
 		return server, err
 	}
 	guard.coder = server

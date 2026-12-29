@@ -33,4 +33,5 @@ type Revision struct {
 	MergedByType        string
 	Merged, Closed      bool
 	OpenThreads         int
+	Conflict            bool
 }

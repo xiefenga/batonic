@@ -10,6 +10,8 @@ import (
 	"io"
 	"net/http"
 	"time"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 type api struct {
@@ -61,11 +63,14 @@ func (a api) requestWithHeaders(ctx context.Context, method, path, bearer string
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return errors.New("GitHub API request failed")
+		return platform.ErrTransient
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || headers != nil && resp.StatusCode != http.StatusOK {
-		return statusError(resp.StatusCode)
+		if resp.StatusCode == 403 && (resp.Header.Get("X-RateLimit-Remaining") == "0" || resp.Header.Get("Retry-After") != "") {
+			return platform.ErrRateLimit
+		}
+		return platform.HTTPFailure(resp.StatusCode, statusError(resp.StatusCode))
 	}
 	limit := int64(1 << 20)
 	if headers != nil {
@@ -74,8 +79,48 @@ func (a api) requestWithHeaders(ctx context.Context, method, path, bearer string
 		*headers = resp.Header
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil || int64(len(data)) > limit || json.Unmarshal(data, result) != nil {
+	if err != nil {
+		return platform.ErrTransient
+	}
+	if int64(len(data)) > limit || json.Unmarshal(data, result) != nil {
 		return errors.New("invalid GitHub API response")
 	}
 	return nil
+}
+
+// Only safe reads (including GraphQL queries) may renew after rejection.
+// A concurrent successful renewal must not be evicted by a late 401.
+func (s *TokenSource) read(ctx context.Context, method, path string, body, result any, headers *http.Header) error {
+	token, err := s.PollingToken(ctx)
+	if err != nil {
+		return err
+	}
+	err = s.api.requestWithHeaders(ctx, method, path, token, body, result, headers)
+	if !errors.Is(err, platform.ErrCredential) || s.key == nil {
+		return err
+	}
+	select {
+	case s.gate <- struct{}{}:
+		if s.poller.token == token {
+			s.poller = credential{}
+		}
+		<-s.gate
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	next, err := s.PollingToken(ctx)
+	if err != nil {
+		return err
+	}
+	return s.api.requestWithHeaders(ctx, method, path, next, body, result, headers)
+}
+
+func graphFailure(rows []json.RawMessage, fallback error) error {
+	for _, row := range rows {
+		var item struct{ Type string }
+		if json.Unmarshal(row, &item) != nil || item.Type != "RATE_LIMITED" {
+			return fallback
+		}
+	}
+	return platform.ErrRateLimit
 }

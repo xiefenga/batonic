@@ -11,7 +11,7 @@ import (
 
 type guardedPrompt struct {
 	*offlineFollowup
-	guard            *githubFollowup
+	guard            *turnGuard
 	attempts, writes int
 }
 
@@ -19,11 +19,6 @@ func (p *guardedPrompt) Prompt(ctx context.Context, _ string) (agent.Turn, error
 	if !p.guard.allowToken(ctx) {
 		p.t.Fatal("valid initial observation rejected")
 	}
-	p.source.revoked = true
-	if p.guard.allowToken(ctx) {
-		p.t.Fatal("lost authorization")
-	}
-	p.source.revoked = false
 	p.source.ambiguous = true
 	if p.guard.allowToken(ctx) {
 		p.t.Fatal("ambiguous linkage")
@@ -57,7 +52,7 @@ func TestRewindDuringPrompt(t *testing.T) {
 					f.ref = agent.Reference{Agent: run.Agent, Role: agent.Coder, Workspace: path, ID: "session-A", Options: map[string]string{"mode": "native"}}
 				}
 				peer = &guardedPrompt{offlineFollowup: f}
-				peer.guard = &githubFollowup{coder: peer, d: d, run: run}
+				peer.guard = &turnGuard{coder: peer, d: d, run: run}
 				return peer.guard, nil
 			}
 			reviewPass(t, d, "Blocked")

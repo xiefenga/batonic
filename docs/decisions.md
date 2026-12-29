@@ -171,4 +171,4 @@ SQLite stores project registrations. Global YAML holds user preferences. Local p
 
 ## 7. Implementation and open questions
 
-Follow the [M0–M8 roadmap](roadmap.md) for sequencing and acceptance. Before release, settle the authorization evidence for each host, the CI detection window, reassignment and reopening policies, and platform-specific service and credential backends.
+Follow the [M0–M8 roadmap](roadmap.md) for sequencing and acceptance. See [polling](polling.md) for reassignment and reopening rules. Before release, validate authorization evidence and CI detection windows on both hosts and settle the platform-specific service and credential backends.

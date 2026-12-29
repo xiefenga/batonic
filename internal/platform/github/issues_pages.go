@@ -15,17 +15,13 @@ import (
 func issuePages[T any](ctx context.Context, s *TokenSource, path, filters string, visit func([]T) error) error {
 	const size = 100
 	for page := 1; ; page++ {
-		token, err := s.PollingToken(ctx)
-		if err != nil {
-			return err
-		}
 		target := fmt.Sprintf("%s?per_page=%d&page=%d", path, size, page)
 		if filters != "" {
 			target += "&" + filters
 		}
 		var items []T
 		var headers http.Header
-		if err := s.api.requestWithHeaders(ctx, http.MethodGet, target, token, nil, &items, &headers); err != nil {
+		if err := s.read(ctx, http.MethodGet, target, nil, &items, &headers); err != nil {
 			return err
 		}
 		if items == nil || len(items) > size {
