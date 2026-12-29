@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
 	"github.com/xiefenga/batonic/internal/workflow"
@@ -387,4 +388,97 @@ func TestMergeBeforeRepairPush(t *testing.T) {
 	d = reopenPoll(t, d)
 	reviewPass(t, d, "Done")
 	checkRetainedRepair(t, d, active, local)
+}
+
+// The linked change already exists when the ACP peer asks for human input
+// or reports that the session's effective options changed.
+type blockedAfterPublish struct {
+	coder
+	err error
+}
+
+func (p blockedAfterPublish) Prompt(ctx context.Context, text string) (agent.Turn, error) {
+	if _, err := p.coder.Prompt(ctx, text); err != nil {
+		return agent.Turn{}, err
+	}
+	return agent.Turn{}, errors.Join(p.err, errors.New("stopped ACP turn"))
+}
+
+func publishThenBlock(t *testing.T, failure error, after func()) (dispatcher, *offlineCoder) {
+	t.Helper()
+	d, c := acceptanceFixture(t, "main")
+	c.after = func(c *offlineCoder) {
+		c.publish()
+		if after != nil {
+			after()
+		}
+	}
+	start := d.start
+	d.start = func(ctx context.Context, task store.Task) (coder, error) {
+		peer, err := start(ctx, task)
+		return blockedAfterPublish{peer, failure}, err
+	}
+	return d, c
+}
+
+func TestPermissionBeforeFinish(t *testing.T) {
+	ctx := t.Context()
+	d, c := publishThenBlock(t, agent.ErrPermission, nil)
+	task, _, err := d.db.Claim(ctx, d.p.ID, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := d.implement(ctx, c.source.issue, &task); out.Reason != "permission" {
+		t.Fatal(out)
+	}
+	// Simulate a crash after Close but before Finish records the block.
+	d.remote = &gates{r: platform.Revision{HeadSHA: c.source.pr.HeadSHA, BaseSHA: task.BaselineSHA}}
+	d = reopenPoll(t, d)
+	for range 2 {
+		if got := reviewPass(t, d, "Blocked"); got.Reason != terminationUnconfirmed {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestPermissionAfterPublication(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		cancel bool
+	}{
+		{"permission", agent.ErrPermission, false},
+		{"options", agent.ErrOptions, false},
+		{"cancelled", agent.ErrPermission, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			run, cancel := context.WithCancel(ctx)
+			defer cancel()
+			var after func()
+			if tc.cancel {
+				after = cancel
+			}
+			d, c := publishThenBlock(t, tc.err, after)
+			initial, err := d.dispatch(run, c.source.issue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			task := recoveryTask(t, d)
+			d.remote = &gates{r: platform.Revision{HeadSHA: c.source.pr.HeadSHA, BaseSHA: task.BaselineSHA}}
+			d.follow = func(context.Context, store.Task, string, string) (coder, error) {
+				t.Error("launched follow-up after permission block")
+				return nil, errors.New("unexpected launch")
+			}
+			for _, issue := range []int64{0, 42, 0} {
+				d = reopenPoll(t, d)
+				got, err := d.run(ctx, issue, Resume{})
+				saved := recoveryTask(t, d)
+				if err != nil || len(got) != 1 || got[0].Phase != "Blocked" || got[0].Reason != "permission" || initial != got[0] ||
+					saved.Version != task.Version || saved.RunID != task.RunID || saved.RepairRounds != 0 || c.starts != 1 || c.turns != 1 || c.closes != 1 || c.writes != 1 {
+					t.Fatal(initial, got, saved, err)
+				}
+			}
+		})
+	}
 }

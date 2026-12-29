@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"time"
 
@@ -12,8 +13,14 @@ import (
 
 // Only the supervisor with the original process group or job handle can
 // certify exit. A restart never signals or adopts a numeric PID.
-func (d dispatcher) closeRun(ctx context.Context, t store.Task, server coder) error {
-	if err := server.Close(); err != nil {
+func (d dispatcher) closeRun(ctx context.Context, t store.Task, server coder, reason string) error {
+	err := server.Close()
+	// Do not publish a standalone exit proof before persisting a permission
+	// block. A crash in that gap would let recovery advance a stopped turn.
+	if reason == "permission" && (err == nil || errors.Is(err, errEnvironmentCleanup)) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)

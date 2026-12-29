@@ -57,7 +57,13 @@ func (s *Server) Prompt(ctx context.Context, text string) (Turn, error) {
 	})
 	stop()
 	if ctx.Err() != nil {
-		return Turn{}, errors.Join(ctx.Err(), s.Close())
+		// A permission request can race cancellation. Wait for shutdown
+		// before reading the final block so the caller cannot resume past it.
+		closeErr := s.Close()
+		state.mu.Lock()
+		blocked := state.blocked
+		state.mu.Unlock()
+		return Turn{}, errors.Join(ctx.Err(), blocked, closeErr)
 	}
 	state.mu.Lock()
 	state.busy = false

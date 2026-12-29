@@ -138,7 +138,7 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 		return blocked(stopReason(err))
 	}
 	defer func() {
-		if err := d.closeRun(ctx, *t, server); err != nil {
+		if err := d.closeRun(ctx, *t, server, out.Reason); err != nil {
 			out = blocked(closeReason(err))
 		}
 	}()
@@ -153,7 +153,7 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 		if prior == nil && t.SessionID == "" {
 			return blocked(startupReason(err, true, false))
 		}
-		return blocked("agent")
+		return blocked(stopReason(err))
 	}
 	if prior != nil && !sameSession(ref, *prior) {
 		return blocked("agent")
@@ -202,6 +202,13 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 			}
 			*t = started
 			turn, err := server.Prompt(ctx, text)
+			// A request for human intervention takes precedence over tree
+			// inspection and any change already published by this turn.
+			if err != nil {
+				if reason := stopReason(err); reason != "agent" {
+					return blocked(reason)
+				}
+			}
 			turnErr = err
 			if turn.StopReason != "end_turn" && err == nil {
 				turnErr = errors.New("interrupted ACP turn")
