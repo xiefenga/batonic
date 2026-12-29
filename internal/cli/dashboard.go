@@ -184,16 +184,16 @@ func (d *dashboard) selectRow() {
 }
 
 func (d *dashboard) banner(w int) string {
-	state := d.paint(amber, "○ Offline") + "  Local snapshot"
+	state := d.paint(amber, d.ui("○ Offline")) + "  Local snapshot"
 	switch {
 	case d.frozen:
-		state = d.paint(amber, "Ⅱ Frozen") + "  View paused"
+		state = d.paint(amber, d.ui("Ⅱ Frozen")) + "  View paused"
 	case d.failed:
 		state = d.paint(amber, "! Stale") + "  Retrying"
 	case d.resuming || d.at.IsZero():
-		state = "○ Connecting…"
+		state = d.ui("○ Connecting…")
 	case d.online:
-		state = d.paint(mint, "● Live") + "  Daemon · 2s"
+		state = d.paint(mint, d.ui("● Live")) + d.ui("  Daemon · 2s")
 	}
 	scope := "All projects"
 	if len(d.data.Projects) == 1 {
@@ -201,12 +201,12 @@ func (d *dashboard) banner(w int) string {
 		scope = project(p.Host, p.Repository)
 	}
 	if d.issue > 0 && d.tab != 1 {
-		scope = fmt.Sprintf("#%d · %s", d.issue, scope)
+		scope = fmt.Sprintf(d.ui("#%d · %s"), d.issue, scope)
 	}
 	if d.all && d.tab == 0 {
-		scope = "All tasks · " + scope
+		scope = d.ui("All tasks · ") + scope
 	}
-	return align(d.paint(mint, "❯❯ ")+d.bold("batonic")+d.paint(muted, "  /  "+scope), state, w)
+	return align(d.paint(mint, d.ui("❯❯ "))+d.bold("batonic")+d.paint(muted, "  /  "+scope), state, w)
 }
 
 func (d *dashboard) footer(w int) string {
@@ -232,25 +232,25 @@ func (d *dashboard) footer(w int) string {
 	}
 	for i, key := range keys {
 		k, label, _ := strings.Cut(key, " ")
-		keys[i] = d.paint(mint, k) + d.paint(muted, " "+label)
+		keys[i] = d.paint(mint, d.ui(k)) + d.paint(muted, " "+label)
 	}
 	return align(strings.Join(keys, "  "), d.paint(mint, "q")+d.paint(muted, " Quit"), w)
 }
 
 func (d *dashboard) details(width, n int) []string {
-	content := dashboardHelp
+	content := d.ui(dashboardHelp)
 	if !d.help {
 		r := d.rows[d.views[d.tab].index]
 		content = r.details
 		if r.task != nil {
 			t := *r.task
-			t.CIState = ci(t)
+			t.CIState = d.ui(ci(t))
 			if t.Status == "running" && !d.live(t) {
 				t.Status = "running (unverified)"
 			}
 			var b strings.Builder
 			writeTask(&b, t, true)
-			content = strings.TrimSpace(b.String()) + "\n  Review: " + review(t) + "\n  Head: " + statusValue(t.HeadSHA)
+			content = strings.TrimSpace(b.String()) + "\n  Review: " + d.ui(review(t)) + "\n  Head: " + statusValue(t.HeadSHA)
 		}
 	}
 	var body []string
@@ -279,7 +279,7 @@ func (d *dashboard) lines(width, height int) []string {
 	d.selectRow()
 	v := &d.views[d.tab]
 	tabs := []string{"1 Tasks", "2 Projects", "3 Runs"}
-	tabs[d.tab] = d.paint(mint, "▸"+d.bold(tabs[d.tab]))
+	tabs[d.tab] = d.paint(mint, d.ui("▸")+d.bold(tabs[d.tab]))
 	nav := strings.Join(tabs, "  ")
 	if v.filter != "" {
 		count = "/" + v.filter + "  " + count
@@ -295,11 +295,11 @@ func (d *dashboard) lines(width, height int) []string {
 			count = strings.ReplaceAll(count, "  ", " ")
 			if _, size = fit(count, 1<<20); size > w-34 {
 				count, _ = fit(count, w-35)
-				count += "…"
+				count += d.ui("…")
 			}
 		}
 	}
-	ruleLine := d.paint(rule, strings.Repeat("─", w))
+	ruleLine := d.paint(rule, strings.Repeat(d.ui("─"), w))
 	var lines []string
 	add := func(bg int, s string) { lines = append(lines, d.line(bg, s, w)) }
 	if h >= 4 {
@@ -384,7 +384,7 @@ func (d *dashboard) lines(width, height int) []string {
 func (d *dashboard) rowLine(r dashboardRow, w int, selected bool) (string, int) {
 	prefix, bg := "  ", canvas
 	if selected {
-		prefix, bg = d.paint(mint, "▸ "), selection
+		prefix, bg = d.paint(mint, d.ui("▸ ")), selection
 	}
 	line := r.line
 	if r.task != nil {

@@ -441,3 +441,44 @@ func TestRecoveryOverview(t *testing.T) {
 		}
 	}
 }
+
+func TestASCIIDashboardPreservesValues(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	for _, term := range []string{"linux", "dumb"} {
+		t.Setenv("TERM", term)
+		u := overview()
+		task := &u.data.Tasks[0]
+		task.Repository = "org/team·one"
+		task.Workspace = "/tmp/team·one/workspaces"
+		task.CoderSession = "run─42"
+		task.ReviewerSession = "review→✓"
+		d := dashboard{theme: terminalTheme()}
+		d.apply(u)
+		check := func(want ...string) {
+			t.Helper()
+			frame := d.frame(120, 32)
+			for _, s := range want {
+				if !strings.Contains(frame, s) {
+					t.Fatalf("%s missing %q in %s", term, s, frame)
+				}
+			}
+		}
+		check(">> batonic", "> #117", task.Repository, "* Reviewing", "k Prev", "| Coder started", "+ Reviewer started")
+		d.key('\r')
+		check(">> batonic", "* Live", ">1 Tasks", "--------", task.Workspace, task.CoderSession, task.ReviewerSession)
+	}
+}
+
+func TestRunningFilterUsesRecordedStatus(t *testing.T) {
+	u := overview()
+	u.data.Runs = []store.RunStatus{{ID: 116, Status: "running"}, {ID: 88, Status: "running"}, {ID: 87, Status: "verified"}}
+	d := dashboard{}
+	d.apply(u)
+	for _, k := range "3/running\r" {
+		d.key(k)
+	}
+	frame := d.frame(120, 32)
+	if len(d.rows) != 2 || !strings.Contains(frame, "● Active") || !strings.Contains(frame, "? Unverified") {
+		t.Fatal(frame)
+	}
+}

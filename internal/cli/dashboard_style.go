@@ -118,10 +118,45 @@ func align(left, right string, w int) string {
 	return pad(left, w-n) + right
 }
 
-func (t theme) line(bg int, s string, w int) string {
-	if t.ascii {
-		s = strings.NewReplacer("×", "x", "❯", ">", "●", "*", "○", "o", "◷", "~", "✓", "+", "▸", ">", "─", "-", "│", "|", "└", "+", "—", "-", "·", ".", "→", ">", "↑", "k", "↓", "j", "↵", "<", "Ⅱ", "=", "…", ".").Replace(s)
+// ui adapts dashboard-owned text before it is combined with recorded values.
+func (t theme) ui(s string) string {
+	if !t.ascii {
+		return s
 	}
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case '×':
+			return 'x'
+		case '❯', '▸', '→':
+			return '>'
+		case '●':
+			return '*'
+		case '○':
+			return 'o'
+		case '◷':
+			return '~'
+		case '✓', '└':
+			return '+'
+		case '─', '—':
+			return '-'
+		case '│':
+			return '|'
+		case '·', '…':
+			return '.'
+		case '↑':
+			return 'k'
+		case '↓':
+			return 'j'
+		case '↵':
+			return '<'
+		case 'Ⅱ':
+			return '='
+		}
+		return r
+	}, s)
+}
+
+func (t theme) line(bg int, s string, w int) string {
 	line := pad(s, w)
 	if !t.color {
 		return line

@@ -47,7 +47,7 @@ func (d *dashboard) phase(t store.TaskStatus) phase {
 		}
 		return p
 	case t.Status == "running" || t.Phase == "RunningReview" || t.Phase == "Coding" || t.Phase == "Repairing":
-		return phase{"?", "Unverified", "unverified", "Recorded " + statusValue(t.Phase) + " · liveness unknown", muted}
+		return phase{"?", "Unverified", "unverified", "Recorded " + statusValue(t.Phase) + d.ui(" · liveness unknown"), muted}
 	case t.Phase == "Reviewing":
 		if ci(t) == "Pending" {
 			return phase{"◷", "Waiting CI", "waiting", "Waiting for checks", amber}
@@ -131,9 +131,9 @@ func (d *dashboard) table() string {
 	switch d.tab {
 	case 1:
 		for _, p := range d.data.Projects {
-			state := "○ disabled"
+			state := d.ui("○ disabled")
 			if p.Enabled {
-				state = "● enabled"
+				state = d.ui("● enabled")
 			}
 			line := fmt.Sprintf("%-11s %4d  %s", state, p.ID, project(p.Host, p.Repository))
 			add(dashboardRow{id: p.ID, line: line, details: "Polling preference  " + line}, line)
@@ -147,15 +147,15 @@ func (d *dashboard) table() string {
 				state = "? Unverified"
 				for _, t := range d.data.Tasks {
 					if t.RunID == r.ID && d.live(t) {
-						state = "● Active"
+						state = d.ui("● Active")
 						now = d.now
 						d.ticking = true
 						break
 					}
 				}
 			}
-			line := fmt.Sprintf("%5d %-12s #%d %s %s/%s %s", r.ID, state, r.Issue, project(r.Host, r.Repository), statusValue(r.Role), statusValue(r.Agent), elapsed(r.StartedAt, r.EndedAt, now))
-			add(dashboardRow{id: r.ID, line: line, details: fmt.Sprintf("Run %s\nStarted %s", line, time.Unix(r.StartedAt, 0).UTC().Format(time.RFC3339))}, line)
+			line := fmt.Sprintf("%5d %-12s #%d %s %s/%s %s", r.ID, state, r.Issue, project(r.Host, r.Repository), statusValue(r.Role), statusValue(r.Agent), d.ui(elapsed(r.StartedAt, r.EndedAt, now)))
+			add(dashboardRow{id: r.ID, line: line, details: fmt.Sprintf("Run %s\nStarted %s", line, time.Unix(r.StartedAt, 0).UTC().Format(time.RFC3339))}, line+" "+r.Status)
 		}
 		return fmt.Sprintf("%d runs (latest 100)", len(d.rows))
 	}
@@ -192,8 +192,8 @@ func (d *dashboard) taskLine(r dashboardRow, w int, selected bool) string {
 			title = fmt.Sprintf("P%d %s", t.ProjectID, title)
 		}
 
-		label = d.paint(r.state.color, r.state.glyph+" "+r.state.label)
-		pr, verdict, checks = change(t), review(t), ci(t)
+		label = d.paint(r.state.color, d.ui(r.state.glyph)+" "+r.state.label)
+		pr, verdict, checks = d.ui(change(t)), d.ui(review(t)), d.ui(ci(t))
 		switch checks {
 		case "Pass":
 			checks = d.paint(mint, checks)
@@ -211,7 +211,7 @@ func (d *dashboard) taskLine(r dashboardRow, w int, selected bool) string {
 			d.ticking = true
 			d.moving = !d.frozen && !d.reduced && !d.ascii
 		}
-		age = elapsed(t.StartedAt, t.EndedAt, now)
+		age = d.ui(elapsed(t.StartedAt, t.EndedAt, now))
 	}
 	tail := pad(label, 16)
 	if w >= 88 {
@@ -231,7 +231,7 @@ func (d *dashboard) taskLine(r dashboardRow, w int, selected bool) string {
 	}
 	if w < 48 {
 		if r.task == nil {
-			return "ID / PROJECT   PHASE · RUN TIME"
+			return d.ui("ID / PROJECT   PHASE · RUN TIME")
 		}
 		return align(pad(id, 8)+label, age, w)
 	}
@@ -242,7 +242,7 @@ func (d *dashboard) events(t store.TaskStatus) []string {
 	var rows []string
 	event := func(at int64, role, action string) {
 		if at > 0 {
-			rows = append(rows, time.Unix(at, 0).UTC().Format("15:04:05")+"  │ "+statusValue(role)+" "+action)
+			rows = append(rows, time.Unix(at, 0).UTC().Format("15:04:05")+d.ui("  │ ")+statusValue(role)+" "+action)
 		}
 	}
 	for _, r := range d.data.Runs {
@@ -256,10 +256,10 @@ func (d *dashboard) events(t store.TaskStatus) []string {
 	event(t.StartedAt, t.Role, "started")
 	event(t.EndedAt, t.Role, "ended")
 	if n := len(rows); n > 0 {
-		rows[n-1] = strings.Replace(rows[n-1], "│", "└", 1)
+		rows[n-1] = strings.Replace(rows[n-1], d.ui("│"), d.ui("└"), 1)
 		rows = rows[max(0, n-3):]
 	}
-	return append([]string{"RECENT EVENTS · UTC"}, rows...)
+	return append([]string{d.ui("RECENT EVENTS · UTC")}, rows...)
 }
 
 func (d *dashboard) summary(r dashboardRow, w int, stack bool) []string {
@@ -271,17 +271,17 @@ func (d *dashboard) summary(r dashboardRow, w int, stack bool) []string {
 			sha = t.Revision
 		}
 		if sha == "" {
-			sha = "—"
+			sha = d.ui("—")
 		}
-		meta = fmt.Sprintf("Run %d · %s / %s · %.7s", t.RunID, statusValue(t.Role), statusValue(t.Agent), statusValue(sha))
+		meta = fmt.Sprintf(d.ui("Run %d · %s / %s · %.7s"), t.RunID, statusValue(t.Role), statusValue(t.Agent), statusValue(sha))
 	}
-	left := []string{d.paint(muted, "SELECTED TASK"), d.bold(fmt.Sprintf("#%d %s", t.Issue, project(t.Host, t.Repository))), d.paint(muted, meta), d.paint(r.state.color, "→ "+r.state.next)}
+	left := []string{d.paint(muted, "SELECTED TASK"), d.bold(fmt.Sprintf("#%d %s", t.Issue, project(t.Host, t.Repository))), d.paint(muted, meta), d.paint(r.state.color, d.ui("→ ")+r.state.next)}
 	right := d.events(t)
 	if w >= 90 && w < 108 {
-		left[0] += d.paint(muted, " · Review "+review(t))
+		left[0] += d.paint(muted, d.ui(" · Review ")+d.ui(review(t)))
 	}
 	if w < 90 {
-		left = append(left, fmt.Sprintf("PR/MR %s   Review %s   CI %s", change(t), review(t), ci(t)))
+		left = append(left, fmt.Sprintf("PR/MR %s   Review %s   CI %s", d.ui(change(t)), d.ui(review(t)), d.ui(ci(t))))
 		if stack {
 			left = append(left, right...)
 			for len(left) < 9 {
@@ -291,7 +291,7 @@ func (d *dashboard) summary(r dashboardRow, w int, stack bool) []string {
 		return left
 	}
 	for i := range left {
-		left[i] = pad(left[i], w*54/100) + d.paint(rule, " │ ")
+		left[i] = pad(left[i], w*54/100) + d.paint(rule, d.ui(" │ "))
 		if i < len(right) {
 			left[i] += d.paint(muted, right[i])
 		}
