@@ -23,6 +23,7 @@ import (
 	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/platform/github"
 	"github.com/xiefenga/batonic/internal/store"
+	"github.com/xiefenga/batonic/internal/workflow"
 )
 
 func controlKey(t *testing.T, d dispatcher, issue int64, action string) ipc.Control {
@@ -35,6 +36,7 @@ func controlKey(t *testing.T, d dispatcher, issue int64, action string) ipc.Cont
 }
 
 func TestWaitingControls(t *testing.T) {
+	t.Parallel()
 	d, r := reviewFixture(t)
 	ctx := t.Context()
 	s := newScheduler(1)
@@ -90,6 +92,7 @@ func TestControlPeer(t *testing.T) {
 }
 
 func TestControlRunningAndQueued(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{"pause", "cancel"} {
 		t.Run(action, func(t *testing.T) {
 			d, _ := acceptanceFixture(t, "main")
@@ -152,6 +155,7 @@ func TestControlRunningAndQueued(t *testing.T) {
 }
 
 func TestConcurrentControls(t *testing.T) {
+	t.Parallel()
 	d, _ := acceptanceFixture(t, "main")
 	ctx := t.Context()
 	s := newScheduler(1)
@@ -184,6 +188,7 @@ func TestConcurrentControls(t *testing.T) {
 }
 
 func TestControlsPreserveBlocks(t *testing.T) {
+	t.Parallel()
 	for _, reason := range []string{"permission", terminationUnconfirmed, "uncertain"} {
 		t.Run(reason, func(t *testing.T) {
 			d, _ := reviewFixture(t)
@@ -401,6 +406,7 @@ func TestControlDuringACP(t *testing.T) {
 	} {
 		for _, action := range []string{"pause", "cancel"} {
 			t.Run(tc.phase+"/"+action+"/"+tc.method, func(t *testing.T) {
+				t.Parallel()
 				ctx := t.Context()
 				var d dispatcher
 				if tc.phase == "Coding" {
@@ -504,6 +510,7 @@ func TestControlDuringACP(t *testing.T) {
 }
 
 func TestControlUnconfirmedInitialize(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	d, _ := acceptanceFixture(t, "main")
 	reached := make(chan struct{})
@@ -639,6 +646,7 @@ func TestControlBeforeFollowupLaunch(t *testing.T) {
 }
 
 func TestResumeVerifiedTarget(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	d, r, _ := controlledFollowup(t, "RunningReview")
 	s := newScheduler(1)
@@ -701,6 +709,7 @@ func (p restoredFirst) Open(_ context.Context, prior *agent.Reference, _ func(co
 }
 
 func TestResumeBeforeFirstPrompt(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{"Coding", "RunningReview", "Repairing"} {
 		t.Run(phase, func(t *testing.T) {
 			ctx := t.Context()
@@ -775,6 +784,148 @@ func TestResumeBeforeFirstPrompt(t *testing.T) {
 				t.Fatal(out, next, err)
 			}
 			rejectStartup(t, d, request)
+		})
+	}
+}
+
+// Return the correct restored reference only after the control has committed.
+type restoredBarrier struct {
+	coder
+	reached chan struct{}
+}
+
+func (p restoredBarrier) Open(ctx context.Context, prior *agent.Reference, save func(context.Context, agent.Reference) error) (agent.Reference, error) {
+	ref, err := p.coder.Open(ctx, prior, save)
+	close(p.reached)
+	<-ctx.Done()
+	return ref, err
+}
+
+func TestControlBeforeRestoredSave(t *testing.T) {
+	for _, purpose := range []string{"review", "repair"} {
+		for _, action := range []string{"pause", "cancel"} {
+			t.Run(purpose+"/"+action, func(t *testing.T) {
+				t.Parallel()
+				ctx := t.Context()
+				d, _, _ := controlledFollowup(t, "Repairing")
+				if purpose == "review" {
+					reviewPass(t, d, "Reviewing")
+				}
+				rounds := recoveryTask(t, d).RepairRounds
+				follow := d.follow
+				launch := func(ctx context.Context, run store.Task, kind, path string) (coder, error) {
+					peer, err := follow(ctx, run, kind, path)
+					peer.(*offlineFollowup).restore = true
+					return peer, err
+				}
+				reached := make(chan struct{})
+				d.follow = func(ctx context.Context, run store.Task, kind, path string) (coder, error) {
+					peer, err := launch(ctx, run, kind, path)
+					return restoredBarrier{peer, reached}, err
+				}
+				s := newScheduler(1)
+				done := make(chan error, 1)
+				go func() { _, err := s.pass(ctx, d, 42, Resume{}); done <- err }()
+				receive(t, reached)
+				if err := s.control(ctx, d.db, controlKey(t, d, 42, action), nil); err != nil {
+					t.Fatal(err)
+				}
+				if err := receive(t, done); err != nil {
+					t.Fatal(err)
+				}
+				d = reopenPoll(t, d)
+				d.follow = launch
+				saved := recoveryTask(t, d)
+				proof, err := d.db.Recovery(ctx, saved)
+				if err != nil || !proof.Exited || saved.Reason != store.StartupResumeSession || saved.Turns != 0 || saved.SessionID != "" || saved.RepairRounds != rounds || saved.Cancelled != (action == "cancel") || saved.Paused != (action == "pause") {
+					t.Fatal(saved, proof, err)
+				}
+				if action == "pause" {
+					resumeStartupOnce(t, d, store.StartupResumeSession, false, purpose == "repair")
+				}
+			})
+		}
+	}
+}
+
+func resumeStartupOnce(t *testing.T, d dispatcher, reason string, coding, repair bool) {
+	t.Helper()
+	ctx := t.Context()
+	load := func(context.Context, int64, string) (dispatcher, error) { return d, nil }
+	if err := newScheduler(1).control(ctx, d.db, controlKey(t, d, 42, "resume"), load); err != nil {
+		t.Fatal(err)
+	}
+	retry := failedStartup(t, d.home, reason)
+	retry.Coding, retry.Repair = coding, repair
+	out, err := d.run(ctx, 42, retry)
+	if err != nil || len(out) != 1 || out[0].Phase != "Reviewing" || recoveryTask(t, d).Turns != 1 {
+		t.Fatal(out, err)
+	}
+	rejectStartup(t, d, retry)
+}
+
+func TestRestartControlledStartup(t *testing.T) {
+	for _, tc := range []struct{ name, stage string }{
+		{"initialize", store.StartupLaunch}, {"session-new", store.StartupSession}, {"review-new", store.StartupSession}, {"repair-load", store.StartupResumeSession},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			coding, repair := tc.name == "initialize" || tc.name == "session-new", tc.name == "repair-load"
+			var d dispatcher
+			var active store.Task
+			var err error
+			if coding {
+				var c *offlineCoder
+				d, c = acceptanceFixture(t, "main")
+				c.after = (*offlineCoder).publish
+				if err = d.db.SetEnabled(ctx, d.p.Path, true); err != nil {
+					t.Fatal(err)
+				}
+				claim, _, e := d.db.Claim(ctx, d.p.ID, 42)
+				if e != nil {
+					t.Fatal(e)
+				}
+				path, e := d.tree(42).CodingPath(ctx, c.source.baseline)
+				if e != nil {
+					t.Fatal(e)
+				}
+				active, err = d.db.Begin(ctx, claim, d.cfg.Coding.Agent, path, c.source.baseline, "main")
+				if err == nil {
+					_, err = d.start(ctx, active)
+				}
+			} else {
+				phase, action := "RunningReview", workflow.Review
+				if repair {
+					phase, action = "Repairing", workflow.Repair
+				}
+				d, _, _ = controlledFollowup(t, phase)
+				task := recoveryTask(t, d)
+				f, why := d.plan(ctx, task, action, repair)
+				if why != "" || !f.prepare(ctx, task) {
+					t.Fatal(why)
+				}
+				active, err = d.db.BeginRun(ctx, task, f.purpose, f.name, f.path)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = d.db.SetControls(ctx, active, true, false); err != nil {
+				t.Fatal(err)
+			}
+			// Simulate a crash at the durable boundary, before FinishStopped.
+			if err = d.confirmExit(ctx, active, tc.stage); err != nil {
+				t.Fatal(err)
+			}
+			if err = d.db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			d = reopenPoll(t, d)
+			saved := recoveryTask(t, d)
+			if saved.Reason != tc.stage || !saved.Paused || saved.Turns != 0 || saved.SessionID != "" || saved.RepairRounds != 0 {
+				t.Fatal(saved)
+			}
+			resumeStartupOnce(t, d, tc.stage, coding, repair)
 		})
 	}
 }

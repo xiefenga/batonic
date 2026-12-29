@@ -12,6 +12,7 @@ import (
 )
 
 func TestCleanup(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"clean", "coding only", "after repair", "never", "dirty coding", "dirty review", "unmanaged review", "unmerged", "stale head", "wrong branch", "wrong coding path", "wrong review path", "cancelled"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()

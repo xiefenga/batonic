@@ -344,12 +344,24 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 func TestGitLabForeground(t *testing.T) {
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup"} {
+	for _, mode := range []string{"auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			remote, base := offlineRemote(t, "main")
 			f := &labFixture{t: t, remote: remote, base: base, approved: true, recoverReview: mode == "recover"}
-			server := httptest.NewServer(f)
+			verify := make(chan struct{}, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if (mode == "pause" || mode == "cancel") && r.Method == "GET" && r.Header.Get("Private-Token") == "fixture-Reviewer" {
+					select {
+					case verify <- struct{}{}:
+					case <-r.Context().Done():
+						return
+					}
+					<-r.Context().Done()
+					return
+				}
+				f.ServeHTTP(w, r)
+			}))
 			defer server.Close()
 			p := store.GitLabProject{Path: t.TempDir(), Version: "test", ProjectID: 41, OwnerID: 1, AuthorName: "Alex", AuthorEmail: "alex@example.org",
 				Project:  gitlab.Project{Host: server.URL, Repository: "team/sub/demo", Owner: "alex", AllowHTTP: true, AllowAdvertisedOriginMismatch: true},
@@ -360,6 +372,9 @@ func TestGitLabForeground(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			// Populate the process-wide mock keyring serially. Once the
+			// parent returns, all independent servers only read the map.
+			t.Parallel()
 			db, err := store.Open(ctx, home)
 			if err != nil {
 				t.Fatal(err)
@@ -541,6 +556,43 @@ func TestGitLabForeground(t *testing.T) {
 				return
 			}
 			pass("Reviewing")
+			if mode == "pause" || mode == "cancel" {
+				db, err := store.Open(ctx, home)
+				if err != nil {
+					t.Fatal(err)
+				}
+				d, err := gitLabDispatcher(ctx, db, p, home, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				s := newScheduler(1)
+				done := make(chan error, 1)
+				runCtx, stop := context.WithCancel(ctx)
+				defer stop()
+				go func() { _, err := s.pass(runCtx, d, 42, Resume{}); done <- err }()
+				receive(t, verify)
+				if err := s.control(ctx, db, controlKey(t, d, 42, mode), nil); err != nil {
+					t.Fatal(err)
+				}
+				if err := receive(t, done); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				reopened := reopenPoll(t, d)
+				saved := recoveryTask(t, reopened)
+				proof, err := reopened.db.Recovery(ctx, saved)
+				if err != nil || proof.Exited || saved.Reason == terminationUnconfirmed || saved.Turns != 0 || saved.Cancelled != (mode == "cancel") || saved.Paused != (mode == "pause") || mode == "pause" && proof.Purpose != "unstarted_review" {
+					t.Fatal(saved, proof, err)
+				}
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				if f.approvals != 0 || f.withdrawals != 0 {
+					t.Fatal("changed remote approval")
+				}
+				return
+			}
 			if mode == "disabled" {
 				if r := pass("Reviewing"); r.Verdict != "APPROVED" || r.CI != "disabled" {
 					t.Fatal(r)

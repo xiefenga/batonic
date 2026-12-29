@@ -22,8 +22,26 @@ PRAGMA user_version=10;`
 // ConfirmExit records the owning supervisor's successful process-tree reap
 // before the separate transaction that finishes the run.
 func (s *Store) ConfirmExit(ctx context.Context, t Task) error {
+	return s.confirmExit(ctx, t, "")
+}
+
+// ConfirmStartupExit records the eligible pre-prompt stage atomically with
+// the supervisor certificate. A zero turn count alone cannot imply a stage.
+func (s *Store) ConfirmStartupExit(ctx context.Context, t Task, stage string) error {
+	if !StartupFailure(stage) || stage == StartupFetch || t.SessionID != "" || t.Turns != 0 {
+		return ErrStale
+	}
+	return s.confirmExit(ctx, t, stage)
+}
+
+func (s *Store) confirmExit(ctx context.Context, t Task, stage string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
 	var id int64
-	err := s.db.QueryRowContext(ctx, `INSERT INTO run_recovery(run_id,writer,exited)
+	err = tx.QueryRowContext(ctx, `INSERT INTO run_recovery(run_id,writer,exited)
  SELECT r.id,r.writer,1 FROM runs r JOIN tasks t ON t.id=r.task_id
  WHERE r.id=? AND t.id=? AND r.writer=? AND r.status='running' AND r.ended_at IS NULL
  AND (t.version=? OR ((t.paused OR t.cancelled) AND t.reason='termination_unconfirmed'))
@@ -31,7 +49,16 @@ func (s *Store) ConfirmExit(ctx context.Context, t Task) error {
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrStale
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if stage != "" {
+		err = tx.QueryRowContext(ctx, `UPDATE runs SET reason=? WHERE id=? AND reason='' AND turns=0 AND session_id='' RETURNING id`, stage, id).Scan(&id)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // Recovery identifies the original reservation, including on repeated polls.
@@ -168,7 +195,7 @@ func recoverControlled(ctx context.Context, tx *sql.Tx) error {
  JOIN run_recovery x ON x.run_id=r.id AND x.writer=r.writer
  WHERE (t.paused OR t.cancelled) AND t.reason='termination_unconfirmed'
  AND t.phase IN ('Coding','RunningReview','Repairing')
- AND r.status='running' AND r.ended_at IS NULL AND r.reason=''
+ AND r.status='running' AND r.ended_at IS NULL
  AND x.exited=1 AND x.observed=0`)
 	if err != nil {
 		return err
@@ -190,7 +217,16 @@ func recoverControlled(ctx context.Context, tx *sql.Tx) error {
 		if err != nil {
 			return err
 		}
-		if _, err = sealControlled(ctx, tx, t, proof, "interrupted", false); err != nil {
+		var reason string
+		if err := tx.QueryRowContext(ctx, "SELECT reason FROM runs WHERE id=?", t.RunID).Scan(&reason); err != nil {
+			return err
+		}
+		if reason == "" {
+			reason = "interrupted"
+		} else if !StartupFailure(reason) || reason == StartupFetch || t.Turns != 0 || t.SessionID != "" {
+			continue
+		}
+		if _, err = sealControlled(ctx, tx, t, proof, reason, false); err != nil {
 			return err
 		}
 	}

@@ -24,27 +24,30 @@ func (d dispatcher) closeRun(ctx context.Context, t store.Task, server coder, re
 	if err != nil {
 		return err
 	}
-	return d.confirmExit(ctx, t)
+	return d.confirmExit(ctx, t, reason)
 }
 
 // Start owns cleanup until it hands off a live server. Only a positive
 // supervisor result can replace the normal closeRun path.
 func (d dispatcher) launchFailure(ctx context.Context, t store.Task, err error, restoring bool) store.Outcome {
 	stopped := errors.Is(err, agent.ErrInitializationStopped) && !errors.Is(err, agent.ErrTerminationUnconfirmed)
-	if stopped && d.confirmExit(ctx, t) != nil {
-		return blocked(terminationUnconfirmed)
-	}
 	reason := startupReason(err, false, restoring)
 	if t.Phase == "Coding" && restoring || t.Phase == "RunningReview" && t.Reviewed || t.Phase == "Repairing" && !stopped {
 		reason = stopReason(err)
+	}
+	if stopped && d.confirmExit(ctx, t, reason) != nil {
+		return blocked(terminationUnconfirmed)
 	}
 	unused := errors.Is(err, errBeforeLaunch) && !stopped && !errors.Is(err, errBaselineFetch) && stopReason(err) == "agent"
 	return store.Outcome{Reason: reason, BeforeLaunch: unused}
 }
 
-func (d dispatcher) confirmExit(ctx context.Context, t store.Task) error {
+func (d dispatcher) confirmExit(ctx context.Context, t store.Task, reason string) error {
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+	if store.StartupFailure(reason) && reason != store.StartupFetch && t.SessionID == "" && t.Turns == 0 {
+		return d.db.ConfirmStartupExit(finish, t, reason)
+	}
 	return d.db.ConfirmExit(finish, t)
 }
 

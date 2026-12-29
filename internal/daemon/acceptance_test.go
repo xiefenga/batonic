@@ -206,6 +206,7 @@ func acceptanceFixture(t *testing.T, target string) (dispatcher, *offlineCoder) 
 }
 
 func TestOfflineIssueToPullRequest(t *testing.T) {
+	t.Parallel()
 	for _, target := range []string{"main", "release/1.5"} {
 		t.Run(target, func(t *testing.T) {
 			d, c := acceptanceFixture(t, target)
@@ -242,6 +243,7 @@ func TestOfflineIssueToPullRequest(t *testing.T) {
 }
 
 func TestOfflineStopConditions(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, reason          string
 		before                func(*offlineSource)
@@ -275,6 +277,7 @@ func TestOfflineStopConditions(t *testing.T) {
 }
 
 func TestOfflineLateEvidence(t *testing.T) {
+	t.Parallel()
 	d, c := acceptanceFixture(t, "main")
 	c.after = func(c *offlineCoder) { c.publish(); c.source.ambiguous = true }
 	r, err := d.poll(t.Context(), 42)
@@ -294,6 +297,7 @@ func TestOfflineLateEvidence(t *testing.T) {
 }
 
 func TestOfflineRejectChangedEvidence(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"moved", "paused", "cancelled", "revoked", "updated target"} {
 		t.Run(scenario, func(t *testing.T) {
 			d, c := acceptanceFixture(t, "main")
@@ -351,6 +355,7 @@ func (c resumedCoder) Prompt(ctx context.Context, text string) (agent.Turn, erro
 }
 
 func TestResumeInterruptedCoding(t *testing.T) {
+	t.Parallel()
 	d, c := acceptanceFixture(t, "main")
 	ctx := t.Context()
 	interrupted, cancel := context.WithCancel(ctx)

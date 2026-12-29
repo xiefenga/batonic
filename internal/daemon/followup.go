@@ -241,7 +241,21 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 		return "", stopReason(err)
 	}
 	if f.prior != nil {
-		if !sameSession(ref, *f.prior) || (t.SessionID == "" && save(ctx, ref) != nil) {
+		if !sameSession(ref, *f.prior) {
+			if f.purpose == "repair" {
+				return "", "permission"
+			}
+			return "", "session"
+		}
+		if t.SessionID == "" && save(ctx, ref) != nil {
+			// Only a persisted control on this reservation can explain a
+			// failed save as an interruption rather than a binding failure.
+			check, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			now, err := d.db.Task(check, t.ProjectID, t.Issue)
+			if err == nil && now.ID == t.ID && now.RunID == t.RunID && (now.Paused || now.Cancelled) && now.Reason == terminationUnconfirmed && now.SessionID == "" && now.Turns == 0 && (f.purpose == "repair" || !now.Reviewed) {
+				return "", store.StartupResumeSession
+			}
 			if f.purpose == "repair" {
 				return "", "permission"
 			}

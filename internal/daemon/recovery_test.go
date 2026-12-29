@@ -49,6 +49,7 @@ func (p pushedSource) BranchSHA(ctx context.Context, repo, branch string) (strin
 }
 
 func TestCrashDuringImplementation(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"claim", "creation", "push", "dirty", "missing", "unknown", "merged", "stale", "ambiguous", "missing session"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
@@ -184,6 +185,7 @@ func TestCrashDuringImplementation(t *testing.T) {
 }
 
 func TestCrashDuringFollowup(t *testing.T) {
+	t.Parallel()
 	for name, action := range map[string]workflow.Action{"review": workflow.Review, "repair": workflow.Repair, "late repair": workflow.Repair, "interrupted review": workflow.Review, "interrupted repair": workflow.Repair} {
 		t.Run(name, func(t *testing.T) {
 			d, r := reviewFixture(t)
@@ -252,6 +254,7 @@ func TestCrashDuringFollowup(t *testing.T) {
 // A surviving process can still access the tree. Polling must leave it
 // untouched and must not infer safe replacement after it disappears.
 func TestLiveOwnerAfterRestart(t *testing.T) {
+	t.Parallel()
 	d, c := acceptanceFixture(t, "main")
 	ctx := t.Context()
 	task, _, err := d.db.Claim(ctx, d.p.ID, 42)
@@ -377,6 +380,7 @@ func checkRetainedRepair(t *testing.T, d dispatcher, active store.Task, local st
 }
 
 func TestMergeBeforeRepairPush(t *testing.T) {
+	t.Parallel()
 	d, r := reviewFixture(t)
 	active, local := unpushedRepair(t, d)
 	d = reopenPoll(t, d)
@@ -422,6 +426,7 @@ func publishThenBlock(t *testing.T, failure error, after func()) (dispatcher, *o
 }
 
 func TestPermissionBeforeFinish(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	d, c := publishThenBlock(t, agent.ErrPermission, nil)
 	task, _, err := d.db.Claim(ctx, d.p.ID, 42)
@@ -442,6 +447,7 @@ func TestPermissionBeforeFinish(t *testing.T) {
 }
 
 func TestPermissionAfterPublication(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		err    error

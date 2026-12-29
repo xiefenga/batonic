@@ -32,6 +32,7 @@ func rejectStartup(t *testing.T, d dispatcher, r Resume) {
 }
 
 func TestStartupBeforeCodingTree(t *testing.T) {
+	t.Parallel()
 	d, c := acceptanceFixture(t, "main")
 	ctx := t.Context()
 	launch := d.start
@@ -101,6 +102,7 @@ func (p failedOpen) Open(context.Context, *agent.Reference, func(context.Context
 func (p failedOpen) Close() error { return p.closeErr }
 
 func TestStartupReview(t *testing.T) {
+	t.Parallel()
 	d, r := reviewFixture(t)
 	ctx := t.Context()
 	var path string
@@ -135,6 +137,7 @@ func TestStartupReview(t *testing.T) {
 }
 
 func TestStartupUnconfirmedClose(t *testing.T) {
+	t.Parallel()
 	d, _ := acceptanceFixture(t, "main")
 	d.start = func(context.Context, store.Task) (coder, error) {
 		return failedOpen{closeErr: errors.New("unknown")}, nil
@@ -154,6 +157,7 @@ func TestStartupRefusesUnsafeFailures(t *testing.T) {
 }
 
 func TestRepairStartup(t *testing.T) {
+	t.Parallel()
 	d, r := reviewFixture(t)
 	ctx := t.Context()
 	d.follow = func(_ context.Context, run store.Task, _ string, path string) (coder, error) {
@@ -196,6 +200,7 @@ func TestRepairStartup(t *testing.T) {
 }
 
 func TestRepairRetryRequiresCurrentCI(t *testing.T) {
+	t.Parallel()
 	d, r := reviewFixture(t)
 	d.cfg.CI.Mode = "auto"
 	d.cfg.CI.Timeout = time.Nanosecond

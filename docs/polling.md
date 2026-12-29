@@ -87,6 +87,8 @@ If the dispatcher confirms that an ordinary review or repair never launched, it 
 
 If the process already started and you pause during ACP initialization or while opening a new or saved session, Batonic waits for the supervisor to confirm cleanup. After resume, use the startup retry shown by `batonic status --issue 42`. An unconfirmed shutdown keeps the writer reserved.
 
+Batonic saves the startup stage and exit proof together so a crash before the run ends preserves the same retry. If a control interrupts saving a restored session, the retry must reopen the exact original session. On GitLab, cancellation during read-only verification can retire an unused reservation. Once approval withdrawal may have started, inspect the remote result before recovery.
+
 Resume requires an enabled project and network access to check registration, issue authorization and any existing target, base, head and session bindings. It only clears the pause. Polling still checks native evidence and verifies sessions and permissions before prompting. Safety blocks remain in effect. For interrupted runs inspect remote writes and local edits before using the specific recovery steps below.
 
 For a linked GitHub PR, resume checks the issue link and head and accepts a target advance only after verifying a fast-forward. The coding baseline stays unchanged. Initial coding and GitLab MRs still require the original target tip.
