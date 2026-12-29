@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/ipc"
@@ -283,13 +284,14 @@ func TestControlBeforeLaunch(t *testing.T) {
 							<-ctx.Done()
 						}
 						_, err := d.workspaceEnv(ctx, task, "implement", task.Workspace, nil, func(dir, ref string) error {
-							cmd := fixtureGitCommand(ctx, dir, "fetch", "--no-tags", "--no-write-fetch-head", c.remote, "refs/heads/"+task.Target+":"+ref)
+							cmd := c.fetchCommand(ctx, dir, task.Target, ref)
 							if stage == "fetch-start" {
 								close(barrier.reached)
 								<-ctx.Done()
 								return agent.RunFetch(cmd)
 							}
 							if err := agent.RunFetch(cmd); err != nil {
+								t.Errorf("supervised fetch: %v", err)
 								return err
 							}
 							close(barrier.reached)
@@ -303,10 +305,10 @@ func TestControlBeforeLaunch(t *testing.T) {
 					d.start = func(ctx context.Context, task store.Task) (coder, error) {
 						tree := d.tree(task.Issue)
 						path, err := tree.FetchBaseline(ctx, task.BaselineSHA, func(dir, ref string) error {
-							cmd := fixtureGitCommand(ctx, dir, "fetch", "--no-tags", "--no-write-fetch-head", c.remote, "refs/heads/"+task.Target+":"+ref)
-							return agent.RunFetch(cmd)
+							return agent.RunFetch(c.fetchCommand(ctx, dir, task.Target, ref))
 						})
 						if err != nil || path != task.Workspace {
+							t.Errorf("prepare baseline before %s: %v", stage, err)
 							return nil, errWorkspace
 						}
 						rev := workspace.Revision{SHA: task.BaselineSHA}
@@ -335,7 +337,13 @@ func TestControlBeforeLaunch(t *testing.T) {
 				done := make(chan error, 1)
 				// A full scan reaches RecheckIssue only after Begin reserves the run.
 				go func() { _, err := s.pass(ctx, d, 0, Resume{}); done <- err }()
-				receive(t, barrier.reached)
+				select {
+				case <-barrier.reached:
+				case err := <-done:
+					t.Fatalf("scheduler exited before barrier: %v, task %+v", err, recoveryTask(t, d))
+				case <-time.After(30 * time.Second):
+					t.Fatal("scheduler stalled before launch")
+				}
 				active := recoveryTask(t, d)
 				if active.Phase != "Coding" || active.RunID == 0 {
 					t.Fatal(active)
@@ -450,6 +458,7 @@ func controlledFollowup(t *testing.T, phase string) (dispatcher, *offlineTrackin
 }
 
 func TestControlDuringACP(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ phase, method, reason string }{
 		{"Coding", "session/prompt", "interrupted"},
 		{"RunningReview", "session/prompt", "interrupted"},
@@ -875,6 +884,7 @@ func (p restoredBarrier) Open(ctx context.Context, prior *agent.Reference, save 
 }
 
 func TestControlBeforeRestoredSave(t *testing.T) {
+	t.Parallel()
 	for _, purpose := range []string{"review", "repair"} {
 		for _, action := range []string{"pause", "cancel"} {
 			t.Run(purpose+"/"+action, func(t *testing.T) {
@@ -938,6 +948,7 @@ func resumeStartupOnce(t *testing.T, d dispatcher, reason string, coding, repair
 }
 
 func TestRestartControlledStartup(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, stage string }{
 		{"initialize", store.StartupLaunch}, {"session-new", store.StartupSession}, {"review-new", store.StartupSession}, {"repair-load", store.StartupResumeSession},
 	} {

@@ -130,7 +130,7 @@ func (d dispatcher) resumeReview(ctx context.Context, number, run int64, head st
 		return Result{}, store.ErrStale
 	}
 	r, err := d.revision(ctx, t)
-	if err != nil || r.Merged || r.Closed || r.Conflict || r.BaseSHA != t.BaselineSHA || r.HeadSHA != head || r.Verdict != "" {
+	if err != nil || strings.EqualFold(r.IssueState, "closed") || r.Merged || r.Closed || r.Conflict || r.BaseSHA != t.BaselineSHA || r.HeadSHA != head || r.Verdict != "" {
 		return Result{}, store.ErrStale
 	}
 	active, err := d.db.ResumeReview(ctx, t)
@@ -294,6 +294,9 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 			return d.verifyRepair(ctx, *t)
 		}
 		r, err := d.revision(ctx, *t)
+		if strings.EqualFold(r.IssueState, "closed") {
+			return "", "authorization"
+		}
 		if err != nil || r.Closed || r.Merged {
 			return "", "uncertain"
 		}
@@ -306,7 +309,7 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 		if r.BaseSHA != t.BaselineSHA {
 			return "", "base_changed"
 		}
-		if strings.EqualFold(r.IssueState, "closed") || !d.authorized(ctx, *t) {
+		if !d.authorized(ctx, *t) {
 			return "", "authorization"
 		}
 		if !f.clean(ctx, *t) {
@@ -341,11 +344,11 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f followup) (b
 		return false, "authorization"
 	}
 	r, err := d.revision(ctx, t)
-	if err != nil || r.Closed || r.Merged {
-		return false, "uncertain"
-	}
 	if strings.EqualFold(r.IssueState, "closed") {
 		return false, "authorization"
+	}
+	if err != nil || r.Closed || r.Merged {
+		return false, "uncertain"
 	}
 	if r.Conflict {
 		return false, "merge_conflict"
@@ -396,6 +399,9 @@ func (d dispatcher) verifyRepair(ctx context.Context, t store.Task) (string, str
 	}
 	t.HeadSHA = rev.SHA
 	r, err := d.revision(ctx, t)
+	if strings.EqualFold(r.IssueState, "closed") {
+		return "", "authorization"
+	}
 	if err != nil || r.Merged || r.Closed || r.Conflict || r.HeadSHA != rev.SHA || r.BaseSHA != t.BaselineSHA {
 		return "", "repair_unverified"
 	}

@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/config"
@@ -158,7 +159,7 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 			}
 		} else {
 			r, err := d.revision(ctx, t)
-			if err != nil || r.Merged || r.Closed || r.Conflict || r.BaseSHA != t.BaselineSHA || r.Verdict != "" {
+			if err != nil || strings.EqualFold(r.IssueState, "closed") || r.Merged || r.Closed || r.Conflict || r.BaseSHA != t.BaselineSHA || r.Verdict != "" {
 				return nil, gitLabSetupError(ctx, gitlab.ErrPullRequestUncertain)
 			}
 		}
@@ -211,7 +212,7 @@ func (s *gitLabSource) checkRevision(ctx context.Context, t store.Task, allowRet
 	p := labPull(t)
 	reviewer := s.project.Reviewer.ID
 	r, id, err := s.Revision(ctx, p, t.Issue, reviewer)
-	if err != nil || r.Merged || r.Closed || r.Conflict || r.BaseSHA != t.BaselineSHA || r.HeadSHA != t.HeadSHA {
+	if err != nil || strings.EqualFold(r.IssueState, "closed") || r.Merged || r.Closed || r.Conflict || r.BaseSHA != t.BaselineSHA || r.HeadSHA != t.HeadSHA {
 		return 0, gitlab.ErrPullRequestUncertain
 	}
 	round := gitlab.ReviewRound{HeadSHA: t.HeadSHA, Number: int(t.RunID)}

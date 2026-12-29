@@ -33,14 +33,7 @@ func (g *gates) ObserveCI(context.Context, string, string) (github.CI, error) {
 func gatedTask(t *testing.T) (dispatcher, *gates, store.Task) {
 	t.Helper()
 	d, c := acceptanceFixture(t, "main")
-	c.after = (*offlineCoder).publish
-	if _, err := d.poll(t.Context(), 42); err != nil {
-		t.Fatal(err)
-	}
-	task, err := d.db.Task(t.Context(), d.p.ID, 42)
-	if err != nil {
-		t.Fatal(err)
-	}
+	task := seedReview(t, d, c)
 	g := &gates{r: github.Revision{BaseSHA: task.BaselineSHA, HeadSHA: task.HeadSHA, Verdict: "APPROVED", IssueState: "OPEN"}, ci: github.CI{State: "absent", HeadSHA: task.HeadSHA}}
 	d.remote = g
 	return d, g, task

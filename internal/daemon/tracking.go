@@ -174,17 +174,26 @@ func (d dispatcher) evaluate(t store.Task, r platform.Revision, ciHead string, f
 	return facts.Decide()
 }
 
+// Persist confirmed revocation even when the observation deadline expires.
+func (d dispatcher) blockAuthorization(ctx context.Context, t store.Task, state string) (Result, error) {
+	if t.Phase == "Blocked" && t.Reason != "uncertain" {
+		return result(t), nil
+	}
+	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	next, err := d.db.Transition(finish, t, "Blocked", "authorization", state)
+	return result(next), err
+}
+
 func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Result, error) {
 	if t.Paused || t.Cancelled {
 		return result(t), nil
 	}
 	r, ci, err := d.observe(ctx, t, attempt)
-	if err != nil && strings.EqualFold(r.IssueState, "closed") {
-		if t.Phase == "Blocked" {
-			return result(t), nil
-		}
-		blocked, e := d.db.Transition(ctx, t, "Blocked", "authorization", r.IssueState)
-		return result(blocked), e
+	// A complete terminal observation can settle the PR. An uncertain
+	// block must also survive a later reopening of both issue and PR.
+	if strings.EqualFold(r.IssueState, "closed") && (err != nil || !r.Merged && (!r.Closed || t.Phase == "Blocked" || ctx.Err() != nil)) {
+		return d.blockAuthorization(ctx, t, r.IssueState)
 	}
 	if errors.Is(err, github.ErrMergeabilityPending) {
 		if attempt < d.cfg.Execution.MaxRetries {
@@ -195,8 +204,11 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		return result(t), nil
 	}
 	var allowed bool
-	if err == nil && !r.Merged && !r.Closed && t.Phase != "Blocked" && r.HeadSHA == t.HeadSHA && r.BaseSHA == t.BaselineSHA && !r.Conflict && !strings.EqualFold(r.IssueState, "closed") {
+	if err == nil && !r.Merged && !r.Closed && t.Phase != "Blocked" && r.HeadSHA == t.HeadSHA && r.BaseSHA == t.BaselineSHA && !r.Conflict {
 		allowed, err = d.authority(ctx, t)
+		if err == nil && !allowed {
+			return d.blockAuthorization(ctx, t, r.IssueState)
+		}
 	}
 	if errors.Is(err, errRetryObservation) || platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
 		return Result{}, errRetryObservation
@@ -252,7 +264,11 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	}
 	// A completed review may already have changed the visible verdict.
 	if step.Action == workflow.Review && next.Phase == "Reviewing" {
-		if current, e := d.revision(ctx, next); e == nil && current.HeadSHA == next.HeadSHA && current.BaseSHA == next.BaselineSHA {
+		current, e := d.revision(ctx, next)
+		if strings.EqualFold(current.IssueState, "closed") && (e != nil || !current.Merged) {
+			return d.blockAuthorization(ctx, next, current.IssueState)
+		}
+		if e == nil && current.HeadSHA == next.HeadSHA && current.BaseSHA == next.BaselineSHA {
 			r = current
 		}
 	}

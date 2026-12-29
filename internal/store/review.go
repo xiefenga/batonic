@@ -357,7 +357,8 @@ func (s *Store) Transition(ctx context.Context, t Task, phase, reason, issueStat
 	}
 	return s.change(ctx, t, func(_ *sql.Tx, current *Task) error {
 		mergedWhileBlocked := current.Phase == "Blocked" && current.PullRequest > 0 && phase == "Done"
-		if current.Paused || !current.waiting() && !mergedWhileBlocked {
+		revoked := current.Phase == "Blocked" && current.Reason == "uncertain" && current.PullRequest > 0 && phase == "Blocked" && reason == "authorization"
+		if current.Paused || !current.waiting() && !mergedWhileBlocked && !revoked {
 			return ErrStale
 		}
 		current.Phase, current.Reason = phase, reason

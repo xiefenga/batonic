@@ -113,6 +113,11 @@ func acceptanceGit(t *testing.T, dir string, args ...string) string {
 	return fixtureGit(t.Context(), t, dir, args...)
 }
 
+// Match production fetch options and keep both ends private to this case.
+func (c *offlineCoder) fetchCommand(ctx context.Context, dir, target, ref string) *exec.Cmd {
+	return fixtureGitCommand(ctx, dir, "fetch", "--no-auto-maintenance", "--no-recurse-submodules", "--no-tags", "--no-write-fetch-head", c.remote, "refs/heads/"+target+":"+ref)
+}
+
 func fixtureGitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "user.name=Fixture", "-c", "user.email=test@example.org", "-c", "core.hooksPath=/dev/null"}, args...)...)
 	cmd.Dir = dir
@@ -197,8 +202,7 @@ func acceptanceFixture(t *testing.T, target string) (dispatcher, *offlineCoder) 
 		c.task = task
 		path := task.Workspace
 		env, err := d.workspaceEnv(ctx, task, "implement", path, nil, func(dir, ref string) error {
-			fixtureGit(ctx, t, dir, "fetch", "--no-tags", "--no-write-fetch-head", remote, "refs/heads/"+task.Target+":"+ref)
-			return nil
+			return c.fetchCommand(ctx, dir, task.Target, ref).Run()
 		})
 		if err == nil {
 			checkCoderRoots(ctx, t, env, path, d.tree(task.Issue).Repository)

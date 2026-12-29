@@ -182,12 +182,14 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 	expected := d.recoverHead(ctx, t, run, local, clean)
 	o := store.Observation{Outcome: blocked("uncertain")}
 	var rev platform.Revision
-	matched := false
+	matched, closed := false, false
 	if expected.PullRequest > 0 {
 		// Read saved GitLab receipts without entering the live approval path.
 		expected.Phase = "Reviewing"
 		var err error
 		rev, err = d.revision(ctx, expected)
+		// Validated issue state survives incomplete revision and fallback reads.
+		closed = strings.EqualFold(rev.IssueState, "closed")
 		matched = err == nil && rev.HeadSHA == expected.HeadSHA
 		// A local repair may never have reached the platform. GitHub can
 		// return the saved head and GitLab rejects the mismatched candidate.
@@ -195,7 +197,9 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 		if !matched && run.IsRepair() && expected.HeadSHA != t.HeadSHA {
 			saved := t
 			saved.Phase = "Reviewing"
-			if prior, e := d.revision(ctx, saved); e == nil && prior.Merged && !prior.Closed && prior.HeadSHA == saved.HeadSHA {
+			prior, e := d.revision(ctx, saved)
+			closed = closed || strings.EqualFold(prior.IssueState, "closed")
+			if e == nil && prior.Merged && !prior.Closed && prior.HeadSHA == saved.HeadSHA {
 				expected, rev, matched = saved, prior, true
 			}
 		}
@@ -221,7 +225,10 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 		o.Merged, o.Outcome = true, linked
 	case workflow.WriteStopped(t.Reason):
 		o.Reason = t.Reason
-	case (authErr == nil && !authorized) || (matched && strings.EqualFold(rev.IssueState, "closed")):
+	case (authErr == nil && !authorized) || closed:
+		if closed {
+			o.IssueState = "closed"
+		}
 		o.Reason = "authorization"
 	case !exact:
 		o.Reason = "session"
@@ -250,6 +257,11 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 	if t.Reason == "interrupted" && (o.Reason == "uncertain" || o.Reason == "workspace") && o.HeadSHA == "" && !o.Merged {
 		o.Reason = "interrupted"
 	}
+	if o.Reason == "authorization" {
+		finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer stop()
+		ctx = finish
+	}
 	next, err := d.db.Reconcile(ctx, t, run, o)
 	if err != nil {
 		return Result{}, err
@@ -271,7 +283,15 @@ func (d dispatcher) recoverFirstReview(ctx context.Context, t store.Task, tip st
 	if err != nil {
 		return Result{}, err
 	}
-	if !run.Exited || run.Purpose != "implementation" || !d.exactRun(ctx, t, run) || !d.registered(ctx) || !d.authorized(ctx, t) {
+	if !run.Exited || run.Purpose != "implementation" || !d.exactRun(ctx, t, run) || !d.registered(ctx) {
+		return result(t), nil
+	}
+	allowed, err := d.authority(ctx, t)
+	if err == nil && !allowed {
+		return d.blockAuthorization(ctx, t, "")
+	}
+	if !allowed {
+		// An incomplete authorization read leaves the existing block in place.
 		return result(t), nil
 	}
 	if _, ok := d.inspectRun(ctx, t, run); !ok {

@@ -66,11 +66,53 @@ func reviewPass(t *testing.T, d dispatcher, phase string) Result {
 func reviewFixture(t *testing.T) (dispatcher, *offlineTracking) {
 	t.Helper()
 	d, c := acceptanceFixture(t, "release/1.5")
+	seedReview(t, d, c)
+	return trackingFixture(t, d, c)
+}
 
+// Set up follow-up tests with a real managed worktree and a completed run.
+// Avoid replaying every implementation guard for each independent poll case.
+func seedReview(t *testing.T, d dispatcher, c *offlineCoder) store.Task {
+	t.Helper()
+	ctx := t.Context()
+	task, claimed, err := d.db.Claim(ctx, d.p.ID, 42)
+	if err != nil || !claimed {
+		t.Fatal(task, err)
+	}
+	path, err := d.tree(42).FetchBaseline(ctx, c.source.baseline, func(dir, ref string) error {
+		return c.fetchCommand(ctx, dir, c.source.target, ref).Run()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.task, err = d.db.Begin(ctx, task, d.cfg.Coding.Agent, path, c.source.baseline, c.source.target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err = d.db.SaveSession(ctx, c.task, "session-A", map[string]string{"mode": "native"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err = d.db.StartTurn(ctx, task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.publish()
+	if err = d.db.ConfirmExit(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	task, err = d.db.Finish(ctx, task, store.Outcome{Branch: "topic", HeadSHA: c.source.pr.HeadSHA, PullRequest: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return task
+}
+
+func trackingFixture(t *testing.T, d dispatcher, c *offlineCoder) (dispatcher, *offlineTracking) {
+	t.Helper()
 	d.cfg.Execution.MaxRetries = 0
 	d.cfg.CI.Mode = "required"
-	c.after = (*offlineCoder).publish
-	reviewPass(t, d, "Reviewing")
+
 	r := &offlineTracking{offlineCoder: c,
 		revision: github.Revision{HeadSHA: c.source.pr.HeadSHA, BaseSHA: c.source.baseline, IssueState: "open", OpenThreads: 1},
 		ci:       github.CI{HeadSHA: c.source.pr.HeadSHA, State: "failed"}}
@@ -147,7 +189,10 @@ func TestOfflineCombinedRepair(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"resume", "fresh"} {
 		t.Run(mode, func(t *testing.T) {
-			d, r := reviewFixture(t)
+			d, c := acceptanceFixture(t, "release/1.5")
+			c.after = (*offlineCoder).publish
+			reviewPass(t, d, "Reviewing")
+			d, r := trackingFixture(t, d, c)
 			d.cfg.Review.Session = mode
 			d.cfg.Repair.MaxRounds = 1
 			initial := r.source.pr.HeadSHA
@@ -437,9 +482,6 @@ func TestBlockedTargetAdvanceGuards(t *testing.T) {
 	}
 	check()
 	r.revision.TargetSHA = strings.Repeat("a", 40)
-	r.source.revoked = true
-	check()
-	r.source.revoked = false
 	r.source.ambiguous = true
 	check()
 	r.source.ambiguous = false
@@ -451,6 +493,18 @@ func TestBlockedTargetAdvanceGuards(t *testing.T) {
 	r.revision.Verdict = ""
 	r.revision.TargetSHA = task.BaselineSHA
 	check()
+
+	// Confirmed loss of authority permanently closes the recovery path.
+	r.revision.TargetSHA = strings.Repeat("a", 40)
+	r.source.revoked = true
+	for range 2 {
+		got := reviewPass(t, d, "Blocked")
+		saved := recoveryTask(t, d)
+		if got.Reason != "authorization" || saved.Reason != got.Reason || saved.Version != blocked.Version+1 || saved.RunID != task.RunID || saved.RepairRounds != 0 {
+			t.Fatal(got, saved)
+		}
+		r.source.revoked = false
+	}
 }
 
 func TestTargetRewrittenBeforeReviewPrompt(t *testing.T) {

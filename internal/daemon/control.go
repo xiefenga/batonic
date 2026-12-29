@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"strings"
 
 	"github.com/xiefenga/batonic/internal/ipc"
 	"github.com/xiefenga/batonic/internal/store"
@@ -133,7 +134,7 @@ func (d dispatcher) canResume(ctx context.Context, t store.Task) bool {
 		return err == nil && pr == nil && (store.StartupFailure(t.Reason) || tree.Verify(ctx, t.Workspace, workspace.Revision{SHA: t.BaselineSHA}) == nil)
 	}
 	r, err := d.revision(ctx, t)
-	if err != nil || r.Merged || r.Closed || r.Conflict || r.HeadSHA != t.HeadSHA || r.BaseSHA != t.BaselineSHA || tree.Verify(ctx, t.Workspace, workspace.Revision{SHA: t.HeadSHA, Branch: t.Branch}) != nil {
+	if err != nil || strings.EqualFold(r.IssueState, "closed") || r.Merged || r.Closed || r.Conflict || r.HeadSHA != t.HeadSHA || r.BaseSHA != t.BaselineSHA || tree.Verify(ctx, t.Workspace, workspace.Revision{SHA: t.HeadSHA, Branch: t.Branch}) != nil {
 		return false
 	}
 	coder, err := d.db.Session(ctx, t, "Coder")

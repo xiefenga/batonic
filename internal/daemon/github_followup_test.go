@@ -67,12 +67,20 @@ func TestRewindDuringPrompt(t *testing.T) {
 
 type reopeningPull struct {
 	*gates
-	reads int
+	reads    int
+	cancel   context.CancelFunc
+	fallback bool
 }
 
 func (r *reopeningPull) ObservePullRequest(ctx context.Context, repo string, issue, pr, reviewer int64, target, branch string) (github.Revision, error) {
 	r.reads++
-	if r.reads == 1 {
+	if r.fallback && r.reads == 1 {
+		return github.Revision{}, github.ErrReviewUncertain
+	}
+	if r.reads == 1 || r.fallback && r.reads == 2 {
+		if r.cancel != nil {
+			r.cancel()
+		}
 		return github.Revision{IssueState: "CLOSED"}, github.ErrMergeabilityPending
 	}
 	return r.gates.ObservePullRequest(ctx, repo, issue, pr, reviewer, target, branch)
@@ -126,5 +134,26 @@ func TestClosedIssueStopsPollRetry(t *testing.T) {
 	}
 	if remote.reads != 2 {
 		t.Fatal("unexpected retry", remote.reads)
+	}
+}
+
+func TestCancelledClosureWhileTracking(t *testing.T) {
+	t.Parallel()
+	d, g, task := gatedTask(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var err error
+	task, err = d.db.Transition(ctx, task, "Blocked", "uncertain", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.remote = &reopeningPull{gates: g, cancel: cancel}
+	if got, err := d.track(ctx, task, 0); err != nil || got.Reason != "authorization" || ctx.Err() == nil {
+		t.Fatal(got, err)
+	}
+	for range 2 {
+		if got := reviewPass(t, d, "Blocked"); got.Reason != "authorization" {
+			t.Fatal(got)
+		}
 	}
 }

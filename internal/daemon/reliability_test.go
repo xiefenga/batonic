@@ -29,6 +29,7 @@ func (f *flakyRevision) ObservePullRequest(context.Context, string, int64, int64
 }
 
 func TestReadAttempts(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		failures []error
@@ -69,6 +70,7 @@ func TestReadAttempts(t *testing.T) {
 }
 
 func TestCancelReadBackoff(t *testing.T) {
+	t.Parallel()
 	d, g, task := gatedTask(t)
 	d.remote = &flakyRevision{gates: g, failures: []error{platform.ErrRateLimit}}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -81,6 +83,7 @@ func TestCancelReadBackoff(t *testing.T) {
 }
 
 func TestStoppedHistory(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, reason string }{
 		{"reassigned or label removed", "authorization"}, {"closed issue", "authorization"}, {"unexpected merged head", "uncertain"}, {"unexpected push", "head_changed"}, {"conflict", "merge_conflict"}, {"base drift", "uncertain"},
 	} {
@@ -122,22 +125,72 @@ func TestStoppedHistory(t *testing.T) {
 }
 
 func TestLateOutcomeAfterRevocation(t *testing.T) {
-	d, c := acceptanceFixture(t, "release/1.5")
-	c.after = func(c *offlineCoder) { c.publish(); c.source.ambiguous = true }
-	if _, err := d.run(t.Context(), 42, Resume{}); err != nil {
-		t.Fatal(err)
+	t.Parallel()
+	for _, kind := range []string{"authority", "incomplete", "cancelled"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			d, c := acceptanceFixture(t, "release/1.5")
+			c.after = func(c *offlineCoder) { c.publish(); c.source.ambiguous = true }
+			if _, err := d.run(t.Context(), 42, Resume{}); err != nil {
+				t.Fatal(err)
+			}
+			task := recoveryTask(t, d)
+			c.source.ambiguous = false
+			g := &gates{r: platform.Revision{HeadSHA: task.HeadSHA, BaseSHA: task.BaselineSHA, IssueState: "OPEN"}}
+			d.cfg.CI.Mode = "disabled"
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if kind == "authority" {
+				c.source.revoked = true
+				d.remote = g
+			} else {
+				remote := &reopeningPull{gates: g}
+				if kind == "cancelled" {
+					remote.cancel = cancel
+				}
+				d.remote = remote
+			}
+			if _, err := d.run(ctx, 42, Resume{}); err != nil && (kind != "cancelled" || !errors.Is(err, context.Canceled)) {
+				t.Fatal(err)
+			}
+			if saved := recoveryTask(t, d); saved.Reason != "authorization" || kind != "authority" && saved.IssueState != "closed" {
+				t.Fatal(saved)
+			}
+			c.source.revoked = false
+			d = reopenPoll(t, d)
+			for range 2 {
+				results, err := d.run(t.Context(), 42, Resume{})
+				if err != nil || len(results) != 1 || results[0].Reason != "authorization" || c.starts != 1 || c.writes != 1 {
+					t.Fatal(results, err)
+				}
+			}
+		})
 	}
-	task := recoveryTask(t, d)
-	c.source.ambiguous = false
-	c.source.revoked = true
-	d.remote = &gates{r: platform.Revision{HeadSHA: task.HeadSHA, BaseSHA: task.BaselineSHA, IssueState: "OPEN"}}
-	d.cfg.CI.Mode = "disabled"
-	for range 2 {
-		results, err := d.run(t.Context(), 42, Resume{})
-		if err != nil || len(results) != 1 || results[0].Reason != "authorization" || c.starts != 1 || c.writes != 1 {
-			t.Fatal(results, err)
-		}
-		c.source.revoked = false
+}
+
+func TestRepairFallbackRevocation(t *testing.T) {
+	t.Parallel()
+	for _, stage := range []string{"candidate", "saved"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
+			d, g, _ := gatedTask(t)
+			active, local := unpushedRepair(t, d)
+			if err := d.db.ConfirmExit(t.Context(), active); err != nil {
+				t.Fatal(err)
+			}
+			g.r.HeadSHA = local
+			g.r.Verdict = ""
+			d.remote = &reopeningPull{gates: g, fallback: stage == "saved"}
+			d.cfg.CI.Mode = "disabled"
+			for range 3 {
+				if got := reviewPass(t, d, "Blocked"); got.Reason != "authorization" {
+					t.Fatal(got)
+				}
+				if saved := recoveryTask(t, d); saved.RunID != active.RunID || saved.HeadSHA != active.HeadSHA {
+					t.Fatal(saved)
+				}
+			}
+		})
 	}
 }
 
@@ -163,6 +216,7 @@ func (s *flakySource) BranchSHA(ctx context.Context, repo, branch string) (strin
 }
 
 func TestClaimSurvivesReadFailures(t *testing.T) {
+	t.Parallel()
 	d, c := acceptanceFixture(t, "release/1.5")
 	c.after = (*offlineCoder).publish
 	src := &flakySource{offlineSource: c.source}
@@ -244,6 +298,7 @@ func TestCredentialGuard(t *testing.T) {
 }
 
 func TestRepairCredentialRevision(t *testing.T) {
+	t.Parallel()
 	d, g, task := gatedTask(t)
 	active, local := unpushedRepair(t, d)
 	for _, tc := range []struct {
