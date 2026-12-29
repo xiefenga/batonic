@@ -160,3 +160,39 @@ func (s *Store) Reconcile(ctx context.Context, t Task, r Recovery, o Observation
 	}
 	return next, err
 }
+
+// A crash can separate ConfirmExit from FinishStopped. Only the latest
+// controlled run with its own writer's exit certificate can be sealed.
+func recoverControlled(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, taskQuery+`
+ JOIN run_recovery x ON x.run_id=r.id AND x.writer=r.writer
+ WHERE (t.paused OR t.cancelled) AND t.reason='termination_unconfirmed'
+ AND t.phase IN ('Coding','RunningReview','Repairing')
+ AND r.status='running' AND r.ended_at IS NULL AND r.reason=''
+ AND x.exited=1 AND x.observed=0`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	var tasks []Task
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return err
+		}
+		tasks = append(tasks, t)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, t := range tasks {
+		proof, err := readRecovery(ctx, tx, t)
+		if err != nil {
+			return err
+		}
+		if _, err = sealControlled(ctx, tx, t, proof, "interrupted", false); err != nil {
+			return err
+		}
+	}
+	return nil
+}

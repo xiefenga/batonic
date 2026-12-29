@@ -82,3 +82,18 @@ func TestRepairRetryArguments(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+func TestResumeSessionArguments(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	task := store.TaskStatus{Issue: 42, Phase: "Blocked", Role: "Coder", Status: "blocked", RunID: 4, Version: 8, Revision: sha, Reason: "interrupted", ResumeSession: true}
+	if out := formatStatus([]store.TaskStatus{task}, false, 42); !strings.Contains(out, "--issue 42 --resume-session 4.8@"+sha) || strings.Contains(out, "--retry-") {
+		t.Fatal(out)
+	}
+	got, err := parseRecovery("resume-session", "4.8@"+sha, 42)
+	if err != nil || got != (daemon.Resume{Run: 4, Version: 8, SHA: sha, Session: true}) {
+		t.Fatal(got, err)
+	}
+	if _, err := parseRecovery("resume-session", "4@"+sha, 42); err == nil {
+		t.Fatal("missing version")
+	}
+}

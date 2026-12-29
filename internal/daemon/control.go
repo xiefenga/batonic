@@ -102,7 +102,7 @@ func (d dispatcher) canResume(ctx context.Context, t store.Task) bool {
 		}
 		if t.Reason == "interrupted" {
 			r, err := d.db.Recovery(ctx, t)
-			if err != nil || !r.Exited || !d.exactRun(ctx, t, r) {
+			if err != nil || !r.Exited || !d.unprompted(t, r) && !d.exactRun(ctx, t, r) {
 				return false
 			}
 		}

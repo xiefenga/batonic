@@ -109,3 +109,38 @@ func (s *Store) retryStartup(ctx context.Context, t Task, coding, repair bool, p
 		return nil
 	})
 }
+
+// ResumeSession reserves the first prompt in a saved, unprompted session.
+// Copy the binding from the certified run, never from caller-provided options.
+func (s *Store) ResumeSession(ctx context.Context, t Task) (Task, error) {
+	return s.change(ctx, t, func(tx *sql.Tx, c *Task) error {
+		if c.Phase != "Blocked" || c.Reason != "interrupted" || c.Paused || c.Pending || c.Turns != 0 || c.SessionID == "" || c.SessionID != t.SessionID || !maps.Equal(c.Options, t.Options) || c.Agent != t.Agent || c.RunWorkspace != t.RunWorkspace {
+			return ErrStale
+		}
+		proof, err := readRecovery(ctx, tx, *c)
+		if err != nil || !proof.Exited || proof.Observed || proof.PullRequest != c.PullRequest {
+			return ErrStale
+		}
+		phase, purpose := "", ""
+		switch {
+		case proof.Role == "Coder" && c.PullRequest == 0 && proof.Baseline == c.BaselineSHA && c.Workspace == c.RunWorkspace && (proof.Purpose == "implementation" || proof.Purpose == "retry_coding"):
+			phase, purpose = "Coding", "retry_coding"
+		case proof.Role == "Coder" && c.PullRequest > 0 && proof.Baseline == c.HeadSHA && c.Workspace == c.RunWorkspace && proof.IsRepair():
+			phase, purpose = "Repairing", "retry_repair"
+		case proof.Role == "Reviewer" && c.PullRequest > 0 && proof.Baseline == c.HeadSHA && !c.Reviewed && c.Workspace != c.RunWorkspace && (proof.Purpose == "review" || proof.Purpose == "retry_review" || proof.Purpose == "retry_fresh_review"):
+			phase, purpose = "RunningReview", "retry_review"
+		default:
+			return ErrStale
+		}
+		err = tx.QueryRowContext(ctx, `INSERT INTO runs(task_id,writer,role,purpose,agent,baseline_sha,workspace,pull_request,session_id,options)
+ SELECT task_id,?,role,?,agent,baseline_sha,workspace,pull_request,session_id,options FROM runs
+ WHERE id=? AND status='blocked' AND reason='interrupted' AND ended_at IS NOT NULL AND head_sha=?
+ AND NOT EXISTS(SELECT 1 FROM runs old WHERE old.task_id=runs.task_id AND old.role=runs.role AND old.baseline_sha=runs.baseline_sha AND old.turns>0)
+ ON CONFLICT DO NOTHING RETURNING id`, s.writer, purpose, c.RunID, c.HeadSHA).Scan(&c.RunID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrStale
+		}
+		c.Phase, c.Reason, c.writer = phase, "", s.writer
+		return err
+	})
+}

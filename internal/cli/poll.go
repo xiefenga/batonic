@@ -22,7 +22,7 @@ func pollCommand() *cobra.Command {
 	var resume daemon.Resume
 	cmd := &cobra.Command{Use: "poll <path>", Short: "Run one coding or review pass in a registered GitHub or GitLab project",
 		Args: func(cmd *cobra.Command, args []string) error {
-			for _, flag := range []string{"resume-coding", "resume-review", "retry-coding", "retry-review", "retry-repair"} {
+			for _, flag := range []string{"resume-coding", "resume-review", "retry-coding", "retry-review", "retry-repair", "resume-session"} {
 				if !cmd.Flags().Changed(flag) {
 					continue
 				}
@@ -39,7 +39,7 @@ func pollCommand() *cobra.Command {
 		},
 		RunE: func(cmd *cobra.Command, args []string) error { return pollProject(cmd, args[0], number, resume) },
 	}
-	cmd.SetHelpTemplate("Usage:\n  batonic project poll <path> [--issue number [--resume-review RUN_ID@SHA | --resume-coding RUN_ID@SHA | --retry-coding RUN_ID.VERSION@SHA | --retry-review RUN_ID.VERSION@SHA | --retry-repair RUN_ID.VERSION@SHA]]\n\nRun one pass for eligible issues and tracked PRs or MRs. This can publish reviews, push branches and open PRs or MRs. Use only trusted projects.\n\n{{.LocalFlags.FlagUsages}}")
+	cmd.SetHelpTemplate("Usage:\n  batonic project poll <path> [--issue number [--resume-review RUN_ID@SHA | --resume-coding RUN_ID@SHA | --retry-coding RUN_ID.VERSION@SHA | --retry-review RUN_ID.VERSION@SHA | --retry-repair RUN_ID.VERSION@SHA | --resume-session RUN_ID.VERSION@SHA]]\n\nRun one pass for eligible issues and tracked PRs or MRs. This can publish reviews, push branches and open PRs or MRs. Use only trusted projects.\n\n{{.LocalFlags.FlagUsages}}")
 	cmd.SetFlagErrorFunc(func(*cobra.Command, error) error {
 		return registrationFailure("Check flags with 'batonic project poll --help'.")
 	})
@@ -49,7 +49,8 @@ func pollCommand() *cobra.Command {
 	cmd.Flags().StringVar(&value, "retry-coding", "", "Retry initial Coder startup with RUN_ID.VERSION@BASE_SHA")
 	cmd.Flags().StringVar(&value, "retry-review", "", "Retry Reviewer startup with RUN_ID.VERSION@HEAD_SHA")
 	cmd.Flags().StringVar(&value, "retry-repair", "", "Retry opening the original repair session with RUN_ID.VERSION@HEAD_SHA")
-	cmd.MarkFlagsMutuallyExclusive("resume-review", "resume-coding", "retry-coding", "retry-review", "retry-repair")
+	cmd.Flags().StringVar(&value, "resume-session", "", "Restore a saved session before its first prompt with RUN_ID.VERSION@SHA")
+	cmd.MarkFlagsMutuallyExclusive("resume-review", "resume-coding", "retry-coding", "retry-review", "retry-repair", "resume-session")
 	return cmd
 }
 
@@ -59,7 +60,8 @@ func parseRecovery(flag, value string, issue int64) (daemon.Resume, error) {
 	r.Coding = strings.HasSuffix(flag, "-coding")
 	id, sha, _ := strings.Cut(value, "@")
 	format := "RUN_ID@FULL_SHA"
-	if strings.HasPrefix(flag, "retry-") {
+	r.Session = flag == "resume-session"
+	if r.Session || strings.HasPrefix(flag, "retry-") {
 		format = "RUN_ID.VERSION@FULL_SHA"
 		run, version, _ := strings.Cut(id, ".")
 		n, err := strconv.ParseInt(version, 10, 64)

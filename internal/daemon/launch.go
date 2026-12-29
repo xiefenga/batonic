@@ -183,6 +183,9 @@ func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, pat
 	}
 	bare, admin, err := tree.CoderDirectories(ctx, path, rev)
 	if err != nil {
+		if purpose == "repair" && ctx.Err() != nil {
+			return nil, errors.Join(errBeforeLaunch, ctx.Err())
+		}
 		return nil, errWorkspace
 	}
 	return append(env, "BATONIC_MANAGED_GIT_DIR="+bare, "BATONIC_CODER_GIT_DIR="+admin), nil

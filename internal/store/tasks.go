@@ -428,6 +428,15 @@ func (s *Store) FinishStopped(ctx context.Context, t Task, reason string, before
 	if !beforeLaunch && !proof.Exited || reason == "termination_unconfirmed" {
 		return c, nil
 	}
+	final, err := sealControlled(ctx, tx, c, proof, reason, beforeLaunch)
+	if err != nil {
+		return Task{}, err
+	}
+	return final, tx.Commit()
+}
+
+func sealControlled(ctx context.Context, tx *sql.Tx, c Task, proof Recovery, reason string, beforeLaunch bool) (Task, error) {
+	var err error
 	status := "blocked"
 	if c.Cancelled {
 		status = "cancelled"
@@ -453,5 +462,5 @@ func (s *Store) FinishStopped(ctx context.Context, t Task, reason string, before
 	if err = tx.QueryRowContext(ctx, `UPDATE tasks SET phase=?,reason=?,version=version+1 WHERE id=? RETURNING version`, c.Phase, c.Reason, c.ID).Scan(&c.Version); err != nil {
 		return Task{}, err
 	}
-	return c, tx.Commit()
+	return c, nil
 }

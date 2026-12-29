@@ -33,11 +33,11 @@ type Result struct {
 }
 
 // Resume identifies a run and its expected revision. A positive Version
-// requests a zero-turn startup retry instead of a continuation.
+// binds a zero-turn recovery to the current task snapshot.
 type Resume struct {
-	Run, Version   int64
-	SHA            string
-	Coding, Repair bool
+	Run, Version            int64
+	SHA                     string
+	Coding, Repair, Session bool
 }
 
 // Poll runs one explicit foreground pass. A nonzero number scopes the pass to

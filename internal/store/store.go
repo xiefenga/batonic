@@ -169,6 +169,9 @@ PRAGMA user_version=11;`); err != nil {
 	default:
 		return errors.New("unsupported batonic.db version; use a compatible Batonic release")
 	}
+	if err := recoverControlled(ctx, tx); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 

@@ -241,7 +241,7 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 		return "", stopReason(err)
 	}
 	if f.prior != nil {
-		if !sameSession(ref, *f.prior) || save(ctx, ref) != nil {
+		if !sameSession(ref, *f.prior) || (t.SessionID == "" && save(ctx, ref) != nil) {
 			if f.purpose == "repair" {
 				return "", "permission"
 			}

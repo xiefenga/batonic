@@ -552,7 +552,7 @@ func (b followupBarrier) RecheckIssue(ctx context.Context, repo string, number i
 }
 
 func TestControlBeforeFollowupLaunch(t *testing.T) {
-	for _, tc := range []struct{ phase, stage string }{{"RunningReview", "issue"}, {"Repairing", "issue"}, {"RunningReview", "identity"}, {"Repairing", "identity"}} {
+	for _, tc := range []struct{ phase, stage string }{{"RunningReview", "issue"}, {"Repairing", "issue"}, {"RunningReview", "identity"}, {"Repairing", "identity"}, {"Repairing", "workspace"}} {
 		phase := tc.phase
 		for _, action := range []string{"pause", "cancel"} {
 			t.Run(phase+"/"+tc.stage+"/"+action, func(t *testing.T) {
@@ -561,13 +561,21 @@ func TestControlBeforeFollowupLaunch(t *testing.T) {
 				previous := *launches
 				barrier := followupBarrier{d.source, d.db, d.p.ID, phase, make(chan struct{})}
 				follow := d.follow
-				if tc.stage == "identity" {
+				switch tc.stage {
+				case "workspace":
+					d.follow = func(ctx context.Context, run store.Task, purpose, path string) (coder, error) {
+						close(barrier.reached)
+						<-ctx.Done()
+						_, err := d.workspaceEnv(ctx, run, purpose, path, nil, nil)
+						return nil, err
+					}
+				case "identity":
 					role := github.Reviewer
 					if phase == "Repairing" {
 						role = github.Coder
 					}
 					d.follow = blockIdentity(t, d, role, barrier.reached)
-				} else {
+				default:
 					d.source = barrier
 				}
 				s := newScheduler(1)
@@ -660,5 +668,113 @@ func TestResumeVerifiedTarget(t *testing.T) {
 	r.revision.TargetSHA = r.source.baseline
 	if s.control(ctx, d.db, controlKey(t, d, 42, "resume"), load) == nil {
 		t.Fatal("target rewind")
+	}
+}
+
+type savedBarrier struct {
+	source
+	db      *store.Store
+	project int64
+	reached chan struct{}
+}
+
+func (b savedBarrier) RecheckIssue(ctx context.Context, repo string, number int64, labels []string) (platform.Issue, error) {
+	task, err := b.db.Task(ctx, b.project, number)
+	if err == nil && task.SessionID != "" && task.Turns == 0 {
+		close(b.reached)
+		<-ctx.Done()
+		return platform.Issue{}, ctx.Err()
+	}
+	return b.source.RecheckIssue(ctx, repo, number, labels)
+}
+
+type restoredFirst struct {
+	coder
+	expected agent.Reference
+}
+
+func (p restoredFirst) Open(_ context.Context, prior *agent.Reference, _ func(context.Context, agent.Reference) error) (agent.Reference, error) {
+	if prior == nil || !sameSession(*prior, p.expected) {
+		return agent.Reference{}, agent.ErrOptions
+	}
+	return *prior, nil
+}
+
+func TestResumeBeforeFirstPrompt(t *testing.T) {
+	for _, phase := range []string{"Coding", "RunningReview", "Repairing"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx := t.Context()
+			var d dispatcher
+			var src *offlineSource
+			if phase == "Coding" {
+				var c *offlineCoder
+				d, c = acceptanceFixture(t, "main")
+				c.after = (*offlineCoder).publish
+				src = c.source
+				if err := d.db.SetEnabled(ctx, d.p.Path, true); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				var r *offlineTracking
+				d, r, _ = controlledFollowup(t, phase)
+				src = r.source
+			}
+			barrier := savedBarrier{d.source, d.db, d.p.ID, make(chan struct{})}
+			d.source = barrier
+			s := newScheduler(1)
+			done := make(chan error, 1)
+			go func() { _, err := s.pass(ctx, d, 42, Resume{}); done <- err }()
+			receive(t, barrier.reached)
+			active := recoveryTask(t, d)
+			if active.Phase != phase || active.SessionID == "" || active.Turns != 0 {
+				t.Fatal(active)
+			}
+			if err := s.control(ctx, d.db, controlKey(t, d, 42, "pause"), nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := receive(t, done); err != nil {
+				t.Fatal(err)
+			}
+			d.source = barrier.source
+			d = reopenPoll(t, d)
+			load := func(context.Context, int64, string) (dispatcher, error) { return d, nil }
+			if err := newScheduler(1).control(ctx, d.db, controlKey(t, d, 42, "resume"), load); err != nil {
+				t.Fatal(err, recoveryTask(t, d))
+			}
+			rows, err := store.ReadStatus(ctx, d.home, true, 42)
+			if err != nil || len(rows) != 1 || !rows[0].ResumeSession || rows[0].RetryRepair || rows[0].RepairRounds != 0 {
+				t.Fatal(rows, err)
+			}
+			request := Resume{Session: true, Run: active.RunID, Version: rows[0].Version, SHA: rows[0].Revision}
+			src.revoked = true
+			rejectStartup(t, d, request)
+			src.revoked = false
+			wrong := request
+			wrong.SHA = strings.Repeat("9", 40)
+			rejectStartup(t, d, wrong)
+			if phase == "Coding" {
+				start := d.start
+				d.start = func(ctx context.Context, run store.Task) (coder, error) {
+					peer, err := start(ctx, run)
+					return restoredFirst{peer, *savedReference(active, agent.Coder)}, err
+				}
+			} else {
+				follow := d.follow
+				d.follow = func(ctx context.Context, run store.Task, purpose, path string) (coder, error) {
+					peer, err := follow(ctx, run, purpose, path)
+					role := agent.Reviewer
+					if phase == "Repairing" {
+						role = agent.Coder
+					}
+					return restoredFirst{peer, *savedReference(active, role)}, err
+				}
+			}
+			out, err := d.run(ctx, 42, request)
+			next := recoveryTask(t, d)
+			if err != nil || len(out) != 1 || next.Phase != "Reviewing" || next.Turns != 1 || next.SessionID != active.SessionID || next.RunID == active.RunID || (next.RepairRounds == 1) != (phase == "Repairing") {
+				t.Fatal(out, next, err)
+			}
+			rejectStartup(t, d, request)
+		})
 	}
 }

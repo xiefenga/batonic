@@ -187,6 +187,16 @@ Some sandboxes protect nested Git directories separately. Require both paths, ch
 
 All tasks in a project share objects, refs and worktree metadata. A Coder with write access to the bare repository can affect other tasks and review metadata. Use only trusted code and agents. These grants do not provide isolation between tasks or authorize network access.
 
+## Restore a saved session before its first prompt
+
+If you paused after Batonic saved a session but before it reserved the first prompt, resume the task with its current control key. Stop foreground polling, then check `batonic status --once --issue 42` for `First prompt`. Replace the example arguments after the checkout with that value.
+
+```sh
+batonic project poll ./checkout --issue 42 --resume-session 31.18@89abcdef0123456789abcdef0123456789abcdef
+```
+
+This command requires confirmed process-tree exit and rechecks the task version, authorization, revision and worktree. It restores only the saved role, agent, session ID and options. Repairs must still pass current review and CI policy and count only when a prompt is reserved. If Batonic crashes after recording exit but before ending the run, the next writable database open checks the run and writer and preserves pause or cancellation. Missing or mismatched proof keeps the writer reserved.
+
 ## Retry a startup failure before the first prompt
 
 Stop foreground polling. Fix the local startup problem, check that the old process tree has exited and inspect the remote project for outstanding writes. Keep `workspace-write` and the existing role permissions. Read the latest local record for the registered project.
