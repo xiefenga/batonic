@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [Requirements](requirements.md) · [Architecture](architecture.md) · [Decisions and validation](decisions.md) · [简体中文](zh/roadmap.md)
 
-**Current position — M0, M1, M3 and M4 complete.** M2 still needs [#23](https://github.com/xiefenga/batonic/issues/23). M5 is in progress. M6 implementation is complete with live and cross-platform validation pending. M7 is in progress. M8 is planned. Standalone [integration experiments](decisions.md) inform the design. A milestone passes when Batonic itself meets its exit criteria.
+**Current position — M0, M1, M3 and M4 complete.** M2 still needs [#23](https://github.com/xiefenga/batonic/issues/23). M5 is in progress. M6 implementation is complete with live and cross-platform validation pending. M7 is complete with offline recovery verified. M8 is planned. Standalone [integration experiments](decisions.md) inform the design. A milestone passes when Batonic itself meets its exit criteria.
 
 M1 and M2 can proceed in parallel after M0. M3 uses both implementations. Its sandbox results do not establish M2 branch protection or organization approval. Run the first GitHub workflow in the foreground for one project. Add GitLab before scaling to a global daemon. Cover macOS, Windows and Linux throughout development.
 
@@ -99,7 +99,7 @@ M0-1 is independent. M0-3 and M0-4 follow M0-2. M0-5 follows M0-4.
 - [x] [#125](https://github.com/xiefenga/batonic/issues/125) · [#122](https://github.com/xiefenga/batonic/issues/122) · Show recorded phases, verified prompt activity, task controls and recovery diagnostics in the read-only task overview.
 - [x] [#108](https://github.com/xiefenga/batonic/issues/108) · Reload validated settings, preserve task session bindings and apply redacted log retention.
 - [x] [#127](https://github.com/xiefenga/batonic/issues/127) · Show searchable issue titles, current-head review and CI progress, and the three latest local events in the offline task overview.
-- [ ] Support run history and blocking diagnostics.
+- [x] [#109](https://github.com/xiefenga/batonic/issues/109) · Show bounded run history and redacted blocking guidance. Verify [all eight recovery scenarios](polling.md#m7-offline-recovery-checks) offline for both providers.
 
 **Exit** — Inject crashes around claim, coding, push, PR/MR creation, review, CI, repair and merge. Recovery preserves changes, avoids duplicate work and blocks on uncertainty.
 

@@ -28,6 +28,10 @@ func TestStatusCommand(t *testing.T) {
 		}
 	}
 	check("--help", false, "--issue")
+	check("--history --issue 42 --limit 1", false, "No matching")
+	for _, arg := range []string{"--limit 1", "--history --limit 0", "--history --limit 101", "--history --limit secret", "--history --all"} {
+		check(arg, true, "")
+	}
 	check("", false, "No unfinished")
 	check("--once", false, "No unfinished")
 	check("--all", false, "No local tasks")
@@ -69,5 +73,78 @@ func TestFormatStatus(t *testing.T) {
 		if !strings.Contains(detail, want) {
 			t.Errorf("missing %q in %s", want, detail)
 		}
+	}
+}
+
+func TestHistoryGuidance(t *testing.T) {
+	for _, tc := range []struct {
+		reason, want string
+		lab          bool
+	}{
+		{"termination_unconfirmed", "do not start another writer", false},
+		{"uncertain", "Do not repeat", true},
+		{"repair_unverified", "Do not repeat", false},
+		{"permission", "bot permissions", true},
+		{"session", "Never substitute", false},
+		{"review_missing", "formal verdict", false},
+		{"review_missing", "blocking discussions", true},
+		{"retry_exhausted", "do not consume", false},
+		{"startup_resume_session", "guarded startup retry", true},
+		{"repair_limit", "limit was reached", false},
+		{"unknown", "manually", false},
+	} {
+		e := store.HistoryEntry{ID: 2, TaskID: 1, ProjectID: 5, Issue: 42, Phase: "Blocked", Block: tc.reason, Status: "blocked", Role: "Coder", Purpose: "retry_repair", Rounds: 1, PullRequest: 7, GitLab: tc.lab}
+		old := e
+		old.ID, old.Reason = 1, "startup_resume_launch"
+		got := formatHistory([]store.HistoryEntry{e, old})
+		label := "PR #7"
+		if tc.lab {
+			label = "MR !7"
+		}
+		for _, want := range []string{"unverified", "Run 2", "Run 1", "Coder retry_repair", "reason startup_resume_launch", tc.want, label} {
+			if !strings.Contains(got, want) {
+				t.Errorf("missing %q in %s", want, got)
+			}
+		}
+		if strings.Count(got, "repair rounds 1") != 1 || strings.Contains(got, "--retry-") {
+			t.Error(got)
+		}
+	}
+	if !strings.Contains(nextStep("startup_launch", false, true, false), "permanent") || !strings.Contains(nextStep("", true, false, false), "control key") {
+		t.Fatal("ignored controls")
+	}
+}
+
+func TestHistoryRedactsPrivateDetails(t *testing.T) {
+	ctx, home := t.Context(), t.TempDir()
+	t.Setenv("BATONIC_HOME", home)
+	t.Setenv("PATH", "")
+	t.Setenv("GH_TOKEN", "secret-environment")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	db, err := store.Open(ctx, home)
+	check(err)
+	defer func() { _ = db.Close() }()
+	id, err := db.Register(ctx, store.Project{Path: t.TempDir(), Host: "github.com", Repository: "org/secret", RepositoryID: 1, OwnerID: 2, OwnerLogin: "alex", AuthorName: "Alex", AuthorEmail: "alex@example.test",
+		Coder:    store.App{AppID: 3, BotID: 4, InstallationID: 5, Slug: "coder", BotLogin: "coder[bot]", KeyRef: "github.com/2/3/Coder"},
+		Reviewer: store.App{AppID: 6, BotID: 7, InstallationID: 8, Slug: "reviewer", BotLogin: "reviewer[bot]", KeyRef: "github.com/2/6/Reviewer"}})
+	check(err)
+	task, _, err := db.Claim(ctx, id, 42)
+	check(err)
+	check(db.SaveTitle(ctx, id, 42, "secret-remote-title"))
+	task, err = db.Begin(ctx, task, "secret-agent", filepath.Join(home, "secret-path"), strings.Repeat("a", 40), "main")
+	check(err)
+	task, err = db.SaveSession(ctx, task, "secret-session", map[string]string{"mode": "secret-option"})
+	check(err)
+	_, err = db.Finish(ctx, task, store.Outcome{Reason: "uncertain"})
+	check(err)
+	var out, diag bytes.Buffer
+	check(Execute(ctx, []string{"status", "--issue", "42", "--history", "--limit", "1"}, "test", &out, &diag))
+	if diag.Len() != 0 || strings.Contains(out.String(), "secret") || !strings.Contains(out.String(), "Coder implementation") || !strings.Contains(out.String(), "Do not repeat the write") {
+		t.Fatal("missing history or leaked private details")
 	}
 }

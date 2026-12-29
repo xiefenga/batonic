@@ -2,7 +2,7 @@
 
 [项目首页](../../README.md) · [需求与验收标准](requirements.md) · [架构设计](architecture.md) · [技术选型与验证](decisions.md) · [English](../roadmap.md)
 
-**M0、M1、M3 和 M4 已完成。** M2 仍有 [#23](https://github.com/xiefenga/batonic/issues/23) 待验收，M5 正在开发，M6 已实现，仍待真实环境及跨平台验证，M7 正在开发，M8 待开发。独立[技术实验](decisions.md)为设计提供依据。每个阶段都要用 Batonic 自身完成相应验收。
+**M0、M1、M3 和 M4 已完成。** M2 仍有 [#23](https://github.com/xiefenga/batonic/issues/23) 待验收，M5 正在开发，M6 已实现，仍待真实环境及跨平台验证，M7 已完成并通过离线恢复验收，M8 待开发。独立[技术实验](decisions.md)为设计提供依据。每个阶段都要用 Batonic 自身完成相应验收。
 
 M0 后可并行推进 M1 和 M2，M3 使用两者的实现，其沙箱结果不能证明 M2 的分支保护或组织审批生效。先以前台单项目方式跑通 GitHub，再接入 GitLab，随后扩展为全局 Daemon。开发全过程覆盖 macOS、Windows 和 Linux。
 
@@ -99,7 +99,7 @@ M0-1 可独立推进。M0-3 和 M0-4 依赖 M0-2，M0-5 依赖 M0-4。
 - [x] [#125](https://github.com/xiefenga/batonic/issues/125) · [#122](https://github.com/xiefenga/batonic/issues/122) · 在只读任务概览中区分已记录的阶段和在线提示活动，显示任务控制与恢复诊断。
 - [x] [#108](https://github.com/xiefenga/batonic/issues/108) · 重载经校验的配置，保留任务会话绑定，并应用脱敏日志保留期。
 - [x] [#127](https://github.com/xiefenga/batonic/issues/127) · 在离线任务概览中显示可搜索的议题标题、当前提交的审核和 CI 进度，以及最近三条本地记录。
-- [ ] 支持执行历史和阻塞诊断。
+- [x] [#109](https://github.com/xiefenga/batonic/issues/109) · 显示有数量上限的执行历史和脱敏阻塞建议，完成两个平台的[八项离线恢复验证](polling.md#m7-离线恢复验证)。
 
 **验收** — 在领取、编码、推送、创建 PR/MR、审查、CI、返修和合并前后注入故障。恢复时保留现场，不重复执行，结果不明则阻塞。
 

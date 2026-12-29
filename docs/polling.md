@@ -35,6 +35,23 @@ Only the original supervisor can record that the process tree exited. On macOS, 
 
 GitHub requires a formal verdict from the registered Reviewer on the exact head. GitLab also requires a saved receipt for that Reviewer, MR, run and head to verify approval. A retained approval alone cannot advance the task. If a write remains uncertain, poll again to check for late evidence. Recovery never repeats a prompt or creates another PR or MR.
 
+### M7 offline recovery checks
+
+Run `go test ./internal/daemon -run '^TestProcessRecovery$' -count=1`. Each stage opens the scenario’s temporary SQLite database in a fresh test process and exits without deferred cleanup. The test uses real managed Git worktrees, simulated ACP peers and exit certificates, GitHub facts from a test adapter and a loopback GitLab REST server.
+
+| Interruption | Evidence checked after restart |
+|---|---|
+| Claim | Recheck authorization and start implementation once. |
+| Coding | Retain uncommitted edits and block replacement without exit proof. |
+| Push | Retain the branch and commit, stay blocked without a link and refuse writes after trigger revocation. |
+| PR/MR creation | Recover the same link and head without restarting the Coder. |
+| Review | Check a formal GitHub verdict or a saved GitLab receipt with current approval. |
+| CI | Move from pending to failed, interrupt after recording the result and dispatch one repair on restart. |
+| Repair | Restore the original Coder session and options, verify the new commit and retain one round. |
+| Merge | Observe a human merge before persisting completion, then reach Done and retain the repair with cleanup set to `never`. |
+
+The full offline suite also exercises role restrictions on startup retries, permission denial, pause, resume, cancellation and redacted log rotation and expiry. These checks do not establish live platform writes, pusher identity, agent service behavior or OS service restart. Live acceptance in #23 and #72 and per-OS validation in M8 remain separate.
+
 ### When a GitHub target branch advances
 
 Batonic keeps the original coding baseline and worktree. For an open PR, GitHub must report it as mergeable. If the same target branch advances, Batonic checks ancestry from the last verified tip, the recorded PR base, issue linkage, authorization, repository, Coder, branches and exact head. Each further advance must extend the last verified tip. Review and CI still apply to the current PR head. Target movement alone never spends a repair round, rebases, pushes or merges.
@@ -171,6 +188,10 @@ batonic status --once
 batonic status --all
 batonic status --issue 42
 ```
+
+Use `batonic status --history --issue 42 --limit 10` for a redacted text snapshot. Omit `--issue` for all projects. Filtering precedes the limit of 1 to 100 runs (default 20), newest run ID first. Finished and cancelled tasks are included automatically. Output uses numeric identifiers, UTC times, counts, fixed labels and guidance. It omits titles, paths, sessions, agent names and raw content. Use `batonic status --once` for tasks without runs.
+
+The latest row for each task shows its current local phase and cumulative repair rounds. `retry_*` identifies a startup retry or an explicit first prompt in a saved session. Read retries cost no rounds. A recorded `running` state cannot prove liveness. Verify uncertain writes remotely before intervening and never repeat them blindly. Inspect `batonic status --once --issue 42` privately for recovery options because it includes paths and session IDs. Role, version, revision and session checks still apply at execution.
 
 The default view lists unfinished tasks across registered projects, with runs marked `running` first. The single snapshot and expanded details show the repository and issue, phase, PR or MR when present, recorded CI state, repair count and any blocking reason. The latest run shows its ID, role, agent, recorded status and UTC start time. Tasks without runs remain visible. A dash means no value is recorded.
 

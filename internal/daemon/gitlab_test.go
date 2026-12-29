@@ -30,14 +30,14 @@ import (
 // GitLab and the ACP peer are local fixtures. Each pass reopens the database,
 // credentials, transport, reader and dispatcher, including after approval.
 type labFixture struct {
-	mu                                         sync.Mutex
-	t                                          *testing.T
-	remote, base, head, finding                string
-	approved, merged, reply                    bool
-	recoverReview, conflict, revoke, revoked   bool
-	revocation                                 string
-	revokedReads                               int
-	approvals, withdrawals, ciReads, failReads int
+	mu                                             sync.Mutex
+	t                                              *testing.T
+	remote, base, head, finding                    string
+	approved, merged, reply, pushedOnly, pendingCI bool
+	recoverReview, conflict, revoke, revoked       bool
+	revocation                                     string
+	revokedReads                                   int
+	approvals, withdrawals, ciReads, failReads     int
 }
 
 func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -137,7 +137,7 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				f.t.Error("unexpected MR creation")
 			}
 			send(`{"iid":7}`)
-		} else if f.head == "" {
+		} else if f.head == "" || f.pushedOnly {
 			send("[]")
 		} else {
 			send("[" + mr + "]")
@@ -219,7 +219,9 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		status := "failed"
-		if f.reply {
+		if f.pendingCI {
+			status = "running"
+		} else if f.reply {
 			status = "success"
 		}
 		send(fmt.Sprintf(`[{"id":6,"project_id":41,"sha":%q,"ref":"topic","status":%q}]`, f.head, status))
@@ -376,7 +378,16 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 	return agent.Turn{StopReason: "end_turn"}, nil
 }
 
+func offlineLabProject(t *testing.T, host string) store.GitLabProject {
+	return store.GitLabProject{Path: t.TempDir(), Version: "test", ProjectID: 41, OwnerID: 1, AuthorName: "Alex", AuthorEmail: "alex@example.org",
+		Project:  gitlab.Project{Host: host, Repository: "team/sub/demo", Owner: "alex", AllowHTTP: true, AllowAdvertisedOriginMismatch: true},
+		Coder:    gitlab.Bot{ID: 2, Username: "project_41_bot_2", Name: "alex Batonic Coder", Email: "bot2@example.org"},
+		Reviewer: gitlab.Bot{ID: 3, Username: "project_41_bot_3", Name: "alex Batonic Reviewer", Email: "bot3@example.org"}}
+}
+
 func TestGitLabForeground(t *testing.T) {
+	// Initialize once. Each push still targets an independent repository.
+	seed, base := offlineRemote(t, "main")
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
 	for _, mode := range []string{"revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
@@ -406,10 +417,7 @@ func TestGitLabForeground(t *testing.T) {
 				f.ServeHTTP(w, r)
 			}))
 			defer server.Close()
-			p := store.GitLabProject{Path: t.TempDir(), Version: "test", ProjectID: 41, OwnerID: 1, AuthorName: "Alex", AuthorEmail: "alex@example.org",
-				Project:  gitlab.Project{Host: server.URL, Repository: "team/sub/demo", Owner: "alex", AllowHTTP: true, AllowAdvertisedOriginMismatch: true},
-				Coder:    gitlab.Bot{ID: 2, Username: "project_41_bot_2", Name: "alex Batonic Coder", Email: "bot2@example.org"},
-				Reviewer: gitlab.Bot{ID: 3, Username: "project_41_bot_3", Name: "alex Batonic Reviewer", Email: "bot3@example.org"}}
+			p := offlineLabProject(t, server.URL)
 			for _, role := range []string{"Coder", "Reviewer"} {
 				if err := p.Token(role).Set("fixture-" + role); err != nil {
 					t.Fatal(err)
@@ -418,7 +426,10 @@ func TestGitLabForeground(t *testing.T) {
 			// Populate the process-wide mock keyring serially. Once the
 			// parent returns, all independent servers only read the map.
 			t.Parallel()
-			remote, base := offlineRemote(t, "main")
+			remote := t.TempDir()
+			if err := os.CopyFS(remote, os.DirFS(seed)); err != nil {
+				t.Fatal(err)
+			}
 			f.mu.Lock()
 			f.remote, f.base = remote, base
 			f.mu.Unlock()

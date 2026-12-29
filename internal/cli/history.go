@@ -1,0 +1,90 @@
+package cli
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/xiefenga/batonic/internal/store"
+)
+
+func formatHistory(entries []store.HistoryEntry) string {
+	if len(entries) == 0 {
+		return "No matching local runs recorded.\n"
+	}
+	var out strings.Builder
+	out.WriteString("Recorded runs, newest first. Process liveness and platform facts are unverified.\nStartup and read retries do not add repair rounds. Round counts are current task totals.\n")
+	seen := make(map[int64]bool)
+	for _, e := range entries {
+		end := "unrecorded"
+		if e.Ended != 0 {
+			end = time.Unix(e.Ended, 0).UTC().Format(time.RFC3339)
+		}
+		fmt.Fprintf(&out, "Run %d  task %d  project %d #%d  %s %s  %s  turns %d  start %s  end %s", e.ID, e.TaskID, e.ProjectID, e.Issue, e.Role, e.Purpose, e.Status, e.Turns, time.Unix(e.Started, 0).UTC().Format(time.RFC3339), end)
+		if e.Reason != "" {
+			fmt.Fprintf(&out, "  reason %s", e.Reason)
+		}
+		out.WriteByte('\n')
+		if seen[e.TaskID] {
+			continue
+		}
+		seen[e.TaskID] = true
+		fmt.Fprintf(&out, "  Current local task %s  repair rounds %d", e.Phase, e.Rounds)
+		if e.PullRequest > 0 {
+			label := "PR #"
+			if e.GitLab {
+				label = "MR !"
+			}
+			fmt.Fprintf(&out, "  %s%d", label, e.PullRequest)
+		}
+		if e.Cancelled {
+			out.WriteString(" (cancelled)")
+		} else if e.Paused {
+			out.WriteString(" (paused)")
+		}
+		if e.Block != "" {
+			fmt.Fprintf(&out, "  reason %s", e.Block)
+		}
+		out.WriteByte('\n')
+		if e.Block != "" || e.Paused || e.Cancelled {
+			fmt.Fprintf(&out, "  %s\n", nextStep(e.Block, e.Paused, e.Cancelled, e.GitLab))
+		}
+	}
+	return out.String()
+}
+
+func nextStep(reason string, paused, cancelled, lab bool) string {
+	switch {
+	case reason == "termination_unconfirmed":
+		return "Verify the original process tree has stopped. Preserve the workspace and do not start another writer."
+	case cancelled:
+		return "Cancellation is permanent. Preserve local work and inspect any remote changes."
+	case reason == "uncertain" || reason == "ambiguous" || reason == "repair_unverified":
+		return "Write outcome unknown. Compare the branch, linked change and exact head on the platform. Do not repeat the write."
+	case reason == "authorization" || reason == "permission" || reason == "authentication":
+		return "Check the owner, trigger labels and registered bot permissions. Keep the original role and credentials isolated."
+	case reason == "session" || reason == "interrupted":
+		return "Check the exact role, saved session and worktree. Use only a confirmed recovery option from 'batonic status --once --issue N'. Never substitute a session."
+	case store.StartupFailure(reason):
+		return "Check agent setup and baseline access. Inspect 'batonic status --once --issue N' for a guarded startup retry before any prompt."
+	case reason == "ci_timeout" || reason == "ci_infrastructure" || reason == "retry_exhausted" || reason == "rate_limit":
+		return "Check service availability and current-head CI. Read retries do not consume repair rounds."
+	case strings.HasPrefix(reason, "review_"):
+		if lab {
+			return "Check the MR revision, Reviewer approval and blocking discussions."
+		}
+		return "Check the registered Reviewer's formal verdict on the exact PR head."
+	case reason == "repair_limit" || reason == "turn_limit":
+		return "Inspect outstanding findings and failed jobs manually. The execution limit was reached."
+	case reason == "workspace" || reason == "head_changed" || reason == "base_changed" || reason == "merge_conflict":
+		return "Preserve local edits and compare the worktree, source and target revisions before recovery."
+	case reason == "configuration":
+		return "Check project settings and original agent bindings before recovery."
+	case reason == "closed_unmerged" || reason == "issue_closed":
+		return "Verify the issue and linked change state with the owner before further work."
+	case reason == "" && paused:
+		return "Check 'batonic status --once --issue N' for the current control key before resuming."
+	default:
+		return "Preserve the workspace and inspect local and remote state manually before recovery."
+	}
+}
