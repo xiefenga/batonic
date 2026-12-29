@@ -482,3 +482,83 @@ func TestRunningFilterUsesRecordedStatus(t *testing.T) {
 		t.Fatal(frame)
 	}
 }
+
+func TestTaskColumnFrames(t *testing.T) {
+	sgr := regexp.MustCompile("\x1b\\[[0-9;]+m")
+	for _, ascii := range []bool{false, true} {
+		d := dashboard{theme: theme{ascii: ascii, color: true, trueColor: true, known: true}}
+		mark, spinner, next, coder, dash := "…", "⠋", "⠙", "⠼", "—"
+		if ascii {
+			mark, spinner, next, coder, dash = "...", "*", "*", "*", "-"
+		}
+		for _, width := range []int{120, 100, 80, 120} {
+			u := overview()
+			tasks := u.data.Tasks
+			tasks[0].Agent = "claude"
+			tasks[1].Agent = "pi"
+			tasks[2].Agent, tasks[2].Title = "Local 7", "Short"
+			tasks[3].RunID, tasks[3].Agent, tasks[3].EndedAt = 99, "codex", 35999
+			tasks[3].Title = "Waiting for checks"
+			// Account for the project prefix and place a wide grapheme across the cut.
+			cells := map[int]int{120: 40, 100: 31, 80: 29}[width]
+			prefix := strings.Repeat("a", cells-3-uniseg.StringWidth(mark)-1)
+			tasks[4].Title = prefix + "zoverflow"
+			tasks[0].Title = prefix + "👩‍💻 hidden-tail"
+			tasks[1].Title = strings.Repeat("b", cells-6) + "工e\u0301"
+			d.tick = 0
+			d.apply(u)
+			lines := d.lines(width, 32)
+			plain := func(i int) string { return sgr.ReplaceAllString(lines[i], "") }
+			header := plain(3)
+			phaseAt, clientAt := strings.Index(header, "PHASE"), strings.Index(header, "CLIENT")
+			if phaseAt != 10+cells+2 || clientAt != phaseAt+16 {
+				t.Fatalf("unexpected columns %q", header)
+			}
+			check := func(i, col int, want string) {
+				t.Helper()
+				row := plain(i)
+				before, found := fit(row, col)
+				if found != col || !strings.HasPrefix(row[len(before):], want) || uniseg.StringWidth(row) != width {
+					t.Fatalf("width %d ascii %t: want %q at %d in %q", width, ascii, want, col, row)
+				}
+			}
+			check(4, 0, d.ui("▸ ")+"#117    P1 "+prefix+mark+"   "+spinner+" Reviewing")
+			check(5, 10, "P2 "+tasks[1].Title+"  "+coder+" Coding")
+			check(6, 10, "P2 Short ")
+			check(7, phaseAt, d.ui("◷ Waiting CI"))
+			check(8, 10, "P1 "+prefix+"z"+mark+"  "+d.ui("✓ Ready"))
+			for i, name := range []string{"Claude Code", "Pi", "Local 7", "Codex", dash} {
+				check(i+4, clientAt, name+" ")
+			}
+			d.tick++
+			lines = d.animate(lines, width)
+			check(4, phaseAt-3, "   "+next+" Reviewing")
+			check(4, clientAt, "Claude Code ")
+			d.apply(u)
+			lines = d.lines(width, 32)
+			check(4, clientAt, "Claude Code ")
+		}
+	}
+}
+
+func TestTaskTitleFilterAndDetails(t *testing.T) {
+	u := overview()
+	task := &u.data.Tasks[0]
+	task.Title = "Expose run history and actionable blocking reasons"
+	task.Agent = "claude"
+	d := dashboard{}
+	d.apply(u)
+	for _, key := range "/blocking\r" {
+		d.key(key)
+	}
+	frame := d.frame(60, 24)
+	if len(d.rows) != 1 || !strings.Contains(frame, "P1 Expose run history…  ⠋") ||
+		strings.Contains(frame, "CLIENT") || !strings.Contains(frame, "Reviewer / Claude Code") {
+		t.Fatal(frame)
+	}
+	d.key('\r')
+	details := d.frame(60, 32)
+	if !strings.Contains(details, task.Title) || !strings.Contains(details, "Claude Code") {
+		t.Fatal(details)
+	}
+}

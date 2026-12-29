@@ -245,6 +245,7 @@ func (d *dashboard) details(width, n int) []string {
 		if r.task != nil {
 			t := *r.task
 			t.CIState = d.ui(ci(t))
+			t.Agent = d.taskClient(t)
 			if t.Title != "" {
 				content = store.DisplayTitle(t.Title) + "\n"
 			}
@@ -366,7 +367,7 @@ func (d *dashboard) lines(width, height int) []string {
 			add(bg, line)
 			if twoLines {
 				t := r.task
-				add(bg, "  "+d.issueTitle(*t))
+				add(bg, "  "+d.issueCell(d.issueTitle(*t), max(0, w-2)))
 			}
 		}
 		if len(summary) > 0 {
