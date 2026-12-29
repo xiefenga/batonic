@@ -6,6 +6,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"strings"
 
 	"github.com/xiefenga/batonic/internal/agent"
@@ -133,6 +134,7 @@ func (d dispatcher) startAgent(ctx context.Context, t store.Task, purpose, path 
 	return managed{server, env}, nil
 }
 
+var errBaselineFetch = errors.New("cannot fetch initial baseline")
 var errWorkspace = errors.New("cannot verify managed workspace")
 
 func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, path string, env []string, fetch func(string, string) error) ([]string, error) {
@@ -143,7 +145,22 @@ func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, pat
 	rev := workspace.Revision{SHA: t.HeadSHA, Branch: t.Branch}
 	if purpose == "implement" {
 		rev = workspace.Revision{SHA: t.BaselineSHA}
-		prepared, err := tree.FetchBaseline(ctx, rev.SHA, fetch)
+		prepared, err := tree.FetchBaseline(ctx, rev.SHA, func(dir, ref string) error {
+			if err := fetch(dir, ref); err != nil {
+				// RunFetch reports a completed failure only after checking
+				// the tree. A raw exit status provides no such guarantee.
+				var exit *exec.ExitError
+				interrupted := ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+				if interrupted || errors.As(err, &exit) {
+					return errors.Join(errBaselineFetch, agent.ErrTerminationUnconfirmed)
+				}
+				return errors.Join(errBaselineFetch, err)
+			}
+			return nil
+		})
+		if errors.Is(err, errBaselineFetch) {
+			return nil, err
+		}
 		if err != nil || prepared != path {
 			return nil, errWorkspace
 		}

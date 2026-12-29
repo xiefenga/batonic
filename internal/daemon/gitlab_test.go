@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -342,7 +343,7 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 func TestGitLabForeground(t *testing.T) {
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"auto", "disabled", "missing", "retry_limit", "recover"} {
+	for _, mode := range []string{"auto", "disabled", "missing", "retry_limit", "recover", "startup"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			remote, base := offlineRemote(t, "main")
@@ -372,10 +373,10 @@ func TestGitLabForeground(t *testing.T) {
 				t.Fatal(err)
 			}
 			cfg.GitLab.Trigger.Labels = []string{"implement"}
-			if mode == "missing" || mode == "disabled" {
+			if mode == "missing" || mode == "startup" || mode == "disabled" {
 				cfg.CI.Mode = "disabled"
 			}
-			if mode == "missing" {
+			if mode == "missing" || mode == "startup" {
 				exe, err := os.Executable()
 				if err != nil {
 					t.Fatal(err)
@@ -408,7 +409,13 @@ func TestGitLabForeground(t *testing.T) {
 				}
 				d.lab.launch = func(d dispatcher, ctx context.Context, task store.Task, purpose, path string) (coder, error) {
 					starts++
-					if purpose == "review" && mode == "missing" {
+					if purpose == "review" && (mode == "missing" || mode == "startup") {
+						if mode == "startup" && starts == 2 {
+							cfg := d.cfg.Agents[task.Agent]
+							cfg.Args = []string{"-test.run=^TestSilentReviewer$", "--", "fail-session"}
+							d.cfg.Agents = maps.Clone(d.cfg.Agents)
+							d.cfg.Agents[task.Agent] = cfg
+						}
 						return d.launchGitLab(ctx, task, purpose, path)
 					}
 					env, err := d.gitLabEnv(ctx, task, purpose, path)
@@ -475,6 +482,24 @@ func TestGitLabForeground(t *testing.T) {
 				if r := pass("Blocked"); r.Reason != "review_missing" {
 					t.Fatal(r)
 				}
+				return
+			}
+			if mode == "startup" {
+				if r := pass("Blocked"); r.Reason != store.StartupSession {
+					t.Fatal(r)
+				}
+				resume = failedStartup(t, home, store.StartupSession)
+				f.mu.Lock()
+				f.approved = true
+				f.mu.Unlock()
+				pass("rejected")
+				f.mu.Lock()
+				f.approved = false
+				f.mu.Unlock()
+				if r := pass("Blocked"); r.Reason != "review_missing" || starts != 3 || f.withdrawals != 1 || f.approvals != 0 {
+					t.Fatal(r, starts, f.withdrawals)
+				}
+				pass("rejected")
 				return
 			}
 			if mode == "missing" {
@@ -590,7 +615,8 @@ func osOrigin(env []string) string {
 // TestSilentReviewer exercises the shared ACP launch path. Neither a message
 // claiming approval nor repeated end_turn results can approve the MR.
 func TestSilentReviewer(t *testing.T) {
-	if os.Args[len(os.Args)-1] != "silent-review" {
+	mode := os.Args[len(os.Args)-1]
+	if mode != "silent-review" && mode != "fail-session" {
 		return
 	}
 	if os.Getenv("BATONIC_ROLE") != "Reviewer" || os.Getenv("BATONIC_MANAGED_GIT_DIR") != "" || os.Getenv("BATONIC_CODER_GIT_DIR") != "" || os.Getenv("GITLAB_TOKEN") == "" || os.Getenv("GITLAB_TOKEN") == "fixture-Reviewer" {
@@ -610,6 +636,9 @@ func TestSilentReviewer(t *testing.T) {
 		case "initialize":
 			result = `{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}`
 		case "session/new":
+			if mode == "fail-session" {
+				os.Exit(1)
+			}
 			result = `{"sessionId":"review-only"}`
 		case "session/prompt":
 			fmt.Println(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"review-only","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"APPROVED"}}}}`)

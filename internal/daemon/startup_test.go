@@ -1,0 +1,149 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	"github.com/xiefenga/batonic/internal/agent"
+	"github.com/xiefenga/batonic/internal/store"
+)
+
+func failedStartup(t *testing.T, home string, reason string) Resume {
+	t.Helper()
+	rows, err := store.ReadStatus(t.Context(), home, false, 42)
+	if err != nil || len(rows) != 1 || rows[0].Reason != reason || rows[0].Status != "blocked" {
+		t.Fatal(rows, err)
+	}
+	s := rows[0]
+	return Resume{Run: s.RunID, Version: s.Version, Coding: s.Role == "Coder", SHA: s.Revision}
+}
+
+func rejectStartup(t *testing.T, d dispatcher, r Resume) {
+	t.Helper()
+	if _, err := d.run(t.Context(), 42, r); !errors.Is(err, store.ErrStale) {
+		t.Fatal("expected stale retry", err)
+	}
+}
+
+func TestStartupBeforeCodingTree(t *testing.T) {
+	d, c := acceptanceFixture(t, "main")
+	ctx := t.Context()
+	launch := d.start
+	d.start = func(context.Context, store.Task) (coder, error) { return nil, errors.New("sensitive diagnostics") }
+	for range 2 {
+		out, err := d.run(ctx, 42, Resume{})
+		if err != nil || len(out) != 1 || out[0].Reason != store.StartupLaunch {
+			t.Fatal(out, err)
+		}
+	}
+	r := failedStartup(t, d.home, store.StartupLaunch)
+	path, err := d.tree(42).CodingPath(ctx, r.SHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatal("expected absent coding tree")
+	}
+	stale := r
+	stale.Version++
+	rejectStartup(t, d, stale)
+	stale = r
+	stale.Coding = false
+	rejectStartup(t, d, stale)
+	c.source.revoked = true
+	rejectStartup(t, d, r)
+	c.source.revoked = false
+	c.source.ambiguous = true
+	rejectStartup(t, d, r)
+	c.source.ambiguous = false
+	// A subsequent read-only fetch can also fail before tree creation.
+	d.start = func(ctx context.Context, task store.Task) (coder, error) {
+		_, err := d.workspaceEnv(ctx, task, "implement", task.Workspace, nil, func(string, string) error {
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFetchHelper$", "--", "fetch-error")
+			cmd.Env = []string{}
+			err := agent.RunFetch(cmd)
+			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 128 {
+				t.Errorf("expected a completed fetch with exit code 128, got %v", err)
+			}
+			return err
+		})
+		return nil, err
+	}
+	if _, err := d.run(ctx, 42, r); err != nil {
+		t.Fatal(err)
+	}
+	rejectStartup(t, d, r)
+	r = failedStartup(t, d.home, store.StartupFetch)
+	d.start = launch
+	c.after = (*offlineCoder).publish
+	d.db = c.observer
+	out, err := d.run(ctx, 42, r)
+	if err != nil || len(out) != 1 || out[0].Phase != "Reviewing" || c.starts != 1 || c.turns != 1 || c.writes != 1 {
+		t.Fatal(out, err)
+	}
+	rejectStartup(t, d, r)
+}
+
+type failedOpen struct {
+	coder
+	closeErr error
+}
+
+func (p failedOpen) Open(context.Context, *agent.Reference, func(context.Context, agent.Reference) error) (agent.Reference, error) {
+	return agent.Reference{}, errors.New("private session response")
+}
+func (p failedOpen) Close() error { return p.closeErr }
+
+func TestStartupReview(t *testing.T) {
+	d, r := reviewFixture(t)
+	ctx := t.Context()
+	var path string
+	d.follow = func(_ context.Context, _ store.Task, _ string, dir string) (coder, error) {
+		path = dir
+		return failedOpen{}, nil
+	}
+	reviewPass(t, d, "Blocked")
+	retry := failedStartup(t, d.home, store.StartupSession)
+	r.revision.Verdict = "APPROVED"
+	rejectStartup(t, d, retry)
+	r.revision.Verdict = ""
+	dirty := filepath.Join(path, "dirty")
+	if err := os.WriteFile(dirty, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rejectStartup(t, d, retry)
+	if err := os.Remove(dirty); err != nil {
+		t.Fatal(err)
+	}
+	d.follow = func(_ context.Context, run store.Task, _ string, dir string) (coder, error) {
+		return &offlineFollowup{offlineTracking: r, run: run, ref: agent.Reference{Role: agent.Reviewer, Agent: run.Agent, Workspace: dir, ID: "new"}}, nil
+	}
+	out, err := d.run(ctx, 42, retry)
+	if err != nil || len(out) != 1 || out[0].Phase != "Reviewing" || r.revision.Verdict != "CHANGES_REQUESTED" {
+		t.Fatal(out, err)
+	}
+	rejectStartup(t, d, retry)
+}
+
+func TestStartupUnconfirmedClose(t *testing.T) {
+	d, _ := acceptanceFixture(t, "main")
+	d.start = func(context.Context, store.Task) (coder, error) {
+		return failedOpen{closeErr: errors.New("unknown")}, nil
+	}
+	if out, err := d.run(t.Context(), 42, Resume{}); err != nil || len(out) != 1 || out[0].Reason != terminationUnconfirmed {
+		t.Fatal(out, err)
+	}
+	rejectStartup(t, d, failedStartup(t, d.home, terminationUnconfirmed))
+}
+
+func TestStartupRefusesUnsafeFailures(t *testing.T) {
+	for _, err := range []error{agent.ErrTerminationUnconfirmed, agent.ErrPermission, agent.ErrOptions, errReviewPreparation, errWorkspace} {
+		if store.StartupFailure(startupReason(err, false, false)) || store.StartupFailure(startupReason(err, true, true)) {
+			t.Fatal(err)
+		}
+	}
+}

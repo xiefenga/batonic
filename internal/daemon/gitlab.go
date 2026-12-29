@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/config"
 	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/platform/gitlab"
@@ -26,9 +27,9 @@ type gitLabSource struct {
 	project store.GitLabProject
 	db      *store.Store
 	// Only the current serialized review may use in-memory approval evidence.
-	review            *gitlab.ReviewSession
-	run               int64
-	freshRun, freshMR int64
+	review                     *gitlab.ReviewSession
+	run                        int64
+	freshRun, freshMR, retryMR int64
 }
 
 func gitLabDispatcher(ctx context.Context, db *store.Store, p store.GitLabProject, home string, cfg config.Settings) (dispatcher, error) {
@@ -110,6 +111,8 @@ func (d dispatcher) launchGitLab(ctx context.Context, t store.Task, purpose, pat
 	return d.startAgent(ctx, t, purpose, path, env, env.Env, func(dir, ref string) error { return env.Fetch(ctx, dir, t.Target, ref) })
 }
 
+var errReviewPreparation = errors.New("cannot verify GitLab review preparation")
+
 func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path string) (*gitlab.ProcessEnv, error) {
 	p := d.lab.project
 	role := "Coder"
@@ -128,7 +131,7 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 	if role == "Reviewer" {
 		current, warnings, err := p.Verify(ctx, role, token)
 		if err != nil || current != b || len(warnings) > 0 || !d.authorized(ctx, t) {
-			return nil, errors.New("verify GitLab Reviewer")
+			return nil, agent.ErrAuthentication
 		}
 		var expected int64
 		if t.RunID == d.lab.freshRun {
@@ -146,9 +149,14 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 				return nil, gitlab.ErrPullRequestUncertain
 			}
 		}
-		session, err = d.lab.PrepareReviewAt(ctx, labPull(t), gitlab.ReviewRound{HeadSHA: t.HeadSHA, Number: int(t.RunID)}, b, token, true, expected)
+		round := gitlab.ReviewRound{HeadSHA: t.HeadSHA, Number: int(t.RunID)}
+		if d.lab.retryMR != 0 {
+			session, err = d.lab.RetryReviewAt(ctx, labPull(t), round, b, token, d.lab.retryMR)
+		} else {
+			session, err = d.lab.PrepareReviewAt(ctx, labPull(t), round, b, token, true, expected)
+		}
 		if err != nil {
-			return nil, err
+			return nil, errReviewPreparation
 		}
 		d.lab.review, d.lab.run = session, t.RunID
 	}
@@ -172,6 +180,14 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 // freshRevision permits a retained approval only for withdrawal. Check
 // independent blocking signals before authorizing any remote mutation.
 func (s *gitLabSource) freshRevision(ctx context.Context, t store.Task) (int64, error) {
+	return s.checkRevision(ctx, t, true)
+}
+
+func (s *gitLabSource) retryRevision(ctx context.Context, t store.Task) (int64, error) {
+	return s.checkRevision(ctx, t, false)
+}
+
+func (s *gitLabSource) checkRevision(ctx context.Context, t store.Task, allowRetained bool) (int64, error) {
 	p := labPull(t)
 	reviewer := s.project.Reviewer.ID
 	r, id, err := s.Revision(ctx, p, t.Issue, reviewer)
@@ -183,7 +199,9 @@ func (s *gitLabSource) freshRevision(ctx context.Context, t store.Task) (int64, 
 	if err != nil {
 		return 0, err
 	}
-	evidence.ApprovedBy = nil
+	if allowRetained {
+		evidence.ApprovedBy = nil
+	}
 	if evidence.Verdict(round, reviewer) != "" {
 		return 0, gitlab.ErrPullRequestUncertain
 	}

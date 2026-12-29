@@ -31,11 +31,12 @@ type Result struct {
 	OpenThreads, Rounds                int
 }
 
-// Resume identifies one interrupted run and its expected revision.
+// Resume identifies a run and its expected revision. A positive Version
+// requests a zero-turn startup retry instead of a continuation.
 type Resume struct {
-	Run    int64
-	SHA    string
-	Coding bool
+	Run, Version int64
+	SHA          string
+	Coding       bool
 }
 
 // Poll runs one explicit foreground pass. A nonzero number scopes the pass to
@@ -141,6 +142,9 @@ func (d dispatcher) process(ctx context.Context, item candidate, attempt int) (R
 	}
 	number := item.issue.Number
 	if r := item.resume; r != (Resume{}) {
+		if r.Version != 0 {
+			return d.retryStartup(ctx, number, r)
+		}
 		if r.Coding {
 			return d.resumeCoding(ctx, number, r.Run, r.SHA)
 		}

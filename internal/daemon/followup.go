@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/xiefenga/batonic/internal/agent"
+	"github.com/xiefenga/batonic/internal/platform/github"
+	"github.com/xiefenga/batonic/internal/platform/gitlab"
 	"github.com/xiefenga/batonic/internal/prompt"
 	"github.com/xiefenga/batonic/internal/store"
 	"github.com/xiefenga/batonic/internal/workflow"
@@ -17,7 +19,7 @@ type followup struct {
 	tree                workspace.Tree
 	prior               *agent.Reference
 	messages            prompt.Coding
-	failed              bool
+	failed, prepared    bool
 }
 
 func (d dispatcher) plan(ctx context.Context, t store.Task, action workflow.Action, failed bool) (followup, string) {
@@ -134,7 +136,7 @@ func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f fol
 	head, reason := d.runFollowup(ctx, &active, f)
 	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer stop()
-	if ctx.Err() != nil && reason != terminationUnconfirmed {
+	if interrupted(ctx, reason) {
 		reason = "interrupted"
 	}
 	final, err := d.db.EndRun(finish, active, head, reason)
@@ -161,6 +163,8 @@ func stopReason(err error) string {
 	switch {
 	case errors.Is(err, agent.ErrTerminationUnconfirmed):
 		return terminationUnconfirmed
+	case errors.Is(err, errReviewPreparation), errors.Is(err, gitlab.ErrPullRequestUncertain), errors.Is(err, github.ErrPullRequestUncertain), errors.Is(err, github.ErrReviewUncertain):
+		return "uncertain"
 	case errors.Is(err, errWorkspace):
 		return "workspace"
 	case errors.Is(err, agent.ErrAuthentication):
@@ -173,7 +177,7 @@ func stopReason(err error) string {
 }
 
 func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup) (head, reason string) {
-	if !f.prepare(ctx, *t) {
+	if !f.prepared && !f.prepare(ctx, *t) {
 		return "", "workspace"
 	}
 	// A fresh GitLab review checks retained approval and the exact MR
@@ -188,6 +192,9 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup) 
 	}
 	server, err := d.follow(ctx, *t, f.purpose, f.path)
 	if err != nil {
+		if f.purpose == "review" && !t.Reviewed {
+			return "", startupReason(err, false, f.prior != nil)
+		}
 		return "", stopReason(err)
 	}
 	defer func() {
@@ -204,6 +211,9 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup) 
 	}
 	ref, err := server.Open(ctx, f.prior, save)
 	if err != nil {
+		if f.purpose == "review" && !t.Reviewed && t.SessionID == "" {
+			return "", startupReason(err, true, f.prior != nil)
+		}
 		if f.prior != nil && stopReason(err) == "agent" {
 			return "", "session"
 		}

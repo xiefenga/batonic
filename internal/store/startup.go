@@ -1,0 +1,87 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"maps"
+)
+
+// Startup reasons are recorded only after a failed launch or session open
+// with confirmed shutdown. Legacy agent/interrupted blocks lack that proof.
+const (
+	StartupFetch         = "startup_fetch"
+	StartupLaunch        = "startup_launch"
+	StartupSession       = "startup_session"
+	StartupResumeLaunch  = "startup_resume_launch"
+	StartupResumeSession = "startup_resume_session"
+)
+
+// StartupFailure reports whether the reason identifies a stopped pre-prompt failure.
+func StartupFailure(reason string) bool {
+	switch reason {
+	case StartupFetch, StartupLaunch, StartupSession, StartupResumeLaunch, StartupResumeSession:
+		return true
+	}
+	return false
+}
+
+// RetryStartup reserves a replacement for an ended, sessionless run.
+// The failed run remains intact. The unique active_run index also excludes
+// writers from other store handles. A restored review must keep its binding.
+func (s *Store) RetryStartup(ctx context.Context, t Task, coding bool, prior Session) (Task, error) {
+	return s.change(ctx, t, func(tx *sql.Tx, c *Task) error {
+		if c.Phase != "Blocked" || c.Paused || c.Pending || c.Turns != 0 || c.SessionID != "" || !StartupFailure(c.Reason) ||
+			c.Reason != t.Reason || c.Agent != t.Agent || c.RunWorkspace != t.RunWorkspace || c.PullRequest != t.PullRequest || c.CoderID != t.CoderID || c.Target != t.Target || c.Branch != t.Branch {
+			return ErrStale
+		}
+		role, phase, original, purpose, sha := "Reviewer", "RunningReview", "review", "retry_review", c.HeadSHA
+		restore := c.Reason == StartupResumeLaunch || c.Reason == StartupResumeSession
+		if coding {
+			if restore || c.PullRequest != 0 || c.HeadSHA != "" || c.Branch != "" || c.RunWorkspace != c.Workspace {
+				return ErrStale
+			}
+			role, phase, original, purpose, sha = "Coder", "Coding", "implementation", "retry_coding", c.BaselineSHA
+		} else if c.Reason == StartupFetch || c.PullRequest <= 0 || c.Reviewed || c.RunWorkspace == c.Workspace {
+			return ErrStale
+		}
+		if !fullSHA(sha) || restore != (prior.ID != "") {
+			return ErrStale
+		}
+		if !coding && !restore {
+			purpose = "retry_fresh_review"
+		}
+		if restore {
+			saved, err := session(ctx, tx, *c, role)
+			if err != nil {
+				return err
+			}
+			// Never fall back to an older conversation if the previous
+			// prompted review has lost its session binding.
+			var exact bool
+			err = tx.QueryRowContext(ctx, `SELECT baseline_sha=? AND session_id=? FROM runs
+ WHERE task_id=? AND role='Reviewer' AND turns>0 ORDER BY id DESC LIMIT 1`, c.ReviewSHA, prior.ID, c.ID).Scan(&exact)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if !exact || prior.Agent != c.Agent || prior.Workspace != c.RunWorkspace || saved.ID != prior.ID || saved.Agent != c.Agent || saved.Workspace != c.RunWorkspace || !maps.Equal(saved.Options, prior.Options) {
+				return ErrStale
+			}
+		}
+		err := tx.QueryRowContext(ctx, `INSERT INTO runs(task_id,writer,role,purpose,agent,baseline_sha,workspace,pull_request)
+ SELECT task_id,?,role,?,agent,baseline_sha,workspace,pull_request FROM runs
+ WHERE id=? AND task_id=? AND role=? AND purpose IN (?,?)
+ AND status='blocked' AND reason=? AND ended_at IS NOT NULL AND turns=0 AND session_id=''
+ AND baseline_sha=? AND pull_request=? AND head_sha=?
+ AND NOT EXISTS(SELECT 1 FROM runs old WHERE old.task_id=? AND old.role=? AND old.baseline_sha=? AND old.turns>0)
+ ON CONFLICT DO NOTHING RETURNING id`, s.writer, purpose, c.RunID, c.ID, role, original, purpose, c.Reason, sha, c.PullRequest, c.HeadSHA, c.ID, role, sha).Scan(&c.RunID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrStale
+		}
+		if err != nil {
+			return err
+		}
+		c.Phase, c.Reason, c.writer = phase, "", s.writer
+		return nil
+	})
+}

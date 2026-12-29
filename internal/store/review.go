@@ -138,12 +138,13 @@ func verifySession(ctx context.Context, tx *sql.Tx, t Task, id string, options m
 	if err != nil {
 		return err
 	}
-	var reused bool
+	var reused, restore bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs old JOIN runs active ON old.task_id=active.task_id
- WHERE active.id=? AND active.purpose='fresh_review' AND old.role='Reviewer' AND old.session_id=?)`, t.RunID, id).Scan(&reused); err != nil {
+ WHERE active.id=? AND active.purpose IN ('fresh_review','retry_fresh_review') AND old.role='Reviewer' AND old.session_id=?),
+ (SELECT purpose='retry_review' FROM runs WHERE id=?)`, t.RunID, id, t.RunID).Scan(&reused, &restore); err != nil {
 		return err
 	}
-	if reused {
+	if reused || restore && prior.ID != id {
 		return ErrStale
 	}
 	if prior.ID == id && (prior.Agent != t.Agent || !maps.Equal(prior.Options, options)) {
@@ -195,7 +196,7 @@ func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace 
 				return ErrStale
 			}
 			var ok bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND task_id=? AND purpose IN ('review','resume_review','fresh_review')
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND task_id=? AND purpose IN ('review','retry_review','retry_fresh_review','resume_review','fresh_review')
  AND role='Reviewer' AND status='blocked' AND reason=? AND ended_at IS NOT NULL AND baseline_sha=? AND pull_request=? AND turns>0
  AND (reason='interrupted' OR (head_sha=baseline_sha AND EXISTS(SELECT 1 FROM gitlab_bots WHERE project_id=?))))`, current.RunID, current.ID, recovery, current.HeadSHA, current.PullRequest, current.ProjectID).Scan(&ok); err != nil {
 				return err
@@ -239,7 +240,7 @@ func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace 
 
 func safeReason(reason string) bool {
 	switch reason {
-	case "authorization", "workspace", "ambiguous", "agent", "turn_limit", "uncertain", "interrupted", "termination_unconfirmed", "configuration",
+	case StartupFetch, StartupLaunch, StartupSession, StartupResumeLaunch, StartupResumeSession, "authorization", "workspace", "ambiguous", "agent", "turn_limit", "uncertain", "interrupted", "termination_unconfirmed", "configuration",
 		"review_missing", "review_dismissed", "review_conflict", "ci_timeout", "ci_infrastructure", "repair_limit",
 		"head_changed", "closed_unmerged", "session", "permission", "base_changed", "repair_unverified", "authentication", "issue_closed":
 		return true

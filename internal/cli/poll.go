@@ -18,22 +18,19 @@ import (
 
 func pollCommand() *cobra.Command {
 	var number int64
-	var review, coding string
+	var value string
 	var resume daemon.Resume
 	cmd := &cobra.Command{Use: "poll <path>", Short: "Run one coding or review pass in a registered GitHub or GitLab project",
 		Args: func(cmd *cobra.Command, args []string) error {
-			if cmd.Flags().Changed("resume-review") || cmd.Flags().Changed("resume-coding") {
-				value := review
-				if cmd.Flags().Changed("resume-coding") {
-					value = coding
-					resume.Coding = true
+			for _, flag := range []string{"resume-coding", "resume-review", "retry-coding", "retry-review"} {
+				if !cmd.Flags().Changed(flag) {
+					continue
 				}
-				id, sha, _ := strings.Cut(value, "@")
-				n, err := strconv.ParseInt(id, 10, 64)
-				if _, bad := hex.DecodeString(sha); bad != nil || len(sha) != 40 || number <= 0 || err != nil || n <= 0 {
-					return registrationFailure("Specify --issue and a resume flag with RUN_ID@FULL_SHA.")
+				var err error
+				resume, err = parseRecovery(flag, value, number)
+				if err != nil {
+					return err
 				}
-				resume.Run, resume.SHA = n, sha
 			}
 			if len(args) != 1 || cmd.Flags().Changed("issue") && number <= 0 {
 				return registrationFailure("Specify a registered checkout and an optional positive --issue number.")
@@ -42,15 +39,39 @@ func pollCommand() *cobra.Command {
 		},
 		RunE: func(cmd *cobra.Command, args []string) error { return pollProject(cmd, args[0], number, resume) },
 	}
-	cmd.SetHelpTemplate("Usage:\n  batonic project poll <path> [--issue number [--resume-review RUN_ID@SHA | --resume-coding RUN_ID@SHA]]\n\nRun one pass for eligible issues and tracked PRs or MRs. This can publish reviews, push branches and open PRs or MRs. Use only trusted projects.\n\n{{.LocalFlags.FlagUsages}}")
+	cmd.SetHelpTemplate("Usage:\n  batonic project poll <path> [--issue number [--resume-review RUN_ID@SHA | --resume-coding RUN_ID@SHA | --retry-coding RUN_ID.VERSION@SHA | --retry-review RUN_ID.VERSION@SHA]]\n\nRun one pass for eligible issues and tracked PRs or MRs. This can publish reviews, push branches and open PRs or MRs. Use only trusted projects.\n\n{{.LocalFlags.FlagUsages}}")
 	cmd.SetFlagErrorFunc(func(*cobra.Command, error) error {
 		return registrationFailure("Check flags with 'batonic project poll --help'.")
 	})
 	cmd.Flags().Int64Var(&number, "issue", 0, "Limit polling to one issue and verify all triggers")
-	cmd.Flags().StringVar(&review, "resume-review", "", "Resume an interrupted review or start a fresh uncertain GitLab review at this exact head")
-	cmd.Flags().StringVar(&coding, "resume-coding", "", "Resume an interrupted implementation at a clean detached baseline")
-	cmd.MarkFlagsMutuallyExclusive("resume-review", "resume-coding")
+	cmd.Flags().StringVar(&value, "resume-review", "", "Resume an interrupted review or start a fresh uncertain GitLab review at this exact head")
+	cmd.Flags().StringVar(&value, "resume-coding", "", "Resume an interrupted implementation at a clean detached baseline")
+	cmd.Flags().StringVar(&value, "retry-coding", "", "Retry initial Coder startup with RUN_ID.VERSION@BASE_SHA")
+	cmd.Flags().StringVar(&value, "retry-review", "", "Retry Reviewer startup with RUN_ID.VERSION@HEAD_SHA")
+	cmd.MarkFlagsMutuallyExclusive("resume-review", "resume-coding", "retry-coding", "retry-review")
 	return cmd
+}
+
+func parseRecovery(flag, value string, issue int64) (daemon.Resume, error) {
+	var r daemon.Resume
+	r.Coding = strings.HasSuffix(flag, "-coding")
+	id, sha, _ := strings.Cut(value, "@")
+	format := "RUN_ID@FULL_SHA"
+	if strings.HasPrefix(flag, "retry-") {
+		format = "RUN_ID.VERSION@FULL_SHA"
+		run, version, _ := strings.Cut(id, ".")
+		n, err := strconv.ParseInt(version, 10, 64)
+		if err != nil || n <= 0 {
+			return r, registrationFailure("Specify --issue and --" + flag + " " + format + ".")
+		}
+		r.Version, id = n, run
+	}
+	n, err := strconv.ParseInt(id, 10, 64)
+	if _, bad := hex.DecodeString(sha); bad != nil || len(sha) != 40 || issue <= 0 || err != nil || n <= 0 {
+		return r, registrationFailure("Specify --issue and --" + flag + " " + format + ".")
+	}
+	r.Run, r.SHA = n, sha
+	return r, nil
 }
 
 func pollProject(cmd *cobra.Command, path string, number int64, resume daemon.Resume) error {

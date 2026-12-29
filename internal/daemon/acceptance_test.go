@@ -159,7 +159,7 @@ func acceptanceFixture(t *testing.T, target string) (dispatcher, *offlineCoder) 
 	db := open()
 	p := store.Project{Path: repo, Host: "github.com", Repository: "org/project", RepositoryID: 1, OwnerID: 2, OwnerLogin: "owner", AuthorName: "Fixture", AuthorEmail: "test@example.org",
 		Coder:    store.App{AppID: 3, BotID: 4, InstallationID: 5, Slug: "coder", BotLogin: "coder[bot]", KeyRef: "github.com/2/3/Coder"},
-		Reviewer: store.App{AppID: 6, BotID: 7, InstallationID: 8, Slug: "reviewer", BotLogin: "reviewer[bot]", KeyRef: "github.com/2/6/Reviewer"},
+		Reviewer: store.App{AppID: 6, BotID: 23, InstallationID: 8, Slug: "reviewer", BotLogin: "reviewer[bot]", KeyRef: "github.com/2/6/Reviewer"},
 	}
 	var err error
 	p.ID, err = db.Register(ctx, p)

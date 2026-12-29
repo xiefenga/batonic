@@ -129,7 +129,7 @@ func TestSchedulerMixedProjects(t *testing.T) {
 	}
 	for _, j := range jobs {
 		receive(t, j.done)
-		if j.err != nil || j.result.Reason != "agent" {
+		if j.err != nil || j.result.Reason != store.StartupLaunch {
 			t.Fatal(j.result, j.err)
 		}
 	}
@@ -342,7 +342,7 @@ func TestSchedulerCIBackoff(t *testing.T) {
 	for _, j := range jobs {
 		receive(t, j.done)
 	}
-	if !errors.Is(jobs[0].err, store.ErrStale) || g.calls != 1 || jobs[1].result.Reason != "agent" {
+	if !errors.Is(jobs[0].err, store.ErrStale) || g.calls != 1 || jobs[1].result.Reason != store.StartupLaunch {
 		t.Fatal(jobs[0].err, g.calls, jobs[1].result)
 	}
 }
@@ -385,7 +385,7 @@ func TestSchedulerSharedWorkspace(t *testing.T) {
 	close(release)
 	for _, j := range jobs {
 		receive(t, j.done)
-		if j.err != nil || j.result.Reason != "agent" {
+		if j.err != nil || j.result.Reason != store.StartupLaunch {
 			t.Fatal(j.result, j.err)
 		}
 	}
