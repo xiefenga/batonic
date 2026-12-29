@@ -102,6 +102,21 @@ func (d dispatcher) canResume(ctx context.Context, t store.Task) bool {
 		}
 	} else if t.Phase != "Reviewing" && t.Phase != "AwaitingMerge" {
 		return false
+	} else if t.Turns == 0 && t.RunID > 0 {
+		prior, err := d.db.Recovery(ctx, t)
+		if err != nil {
+			return false
+		}
+		switch prior.Purpose {
+		case "unstarted_review":
+			if t.Agent != d.cfg.Review.Agent {
+				return false
+			}
+		case "unstarted_repair":
+			if t.Agent != d.cfg.Coding.Agent || t.RunWorkspace != t.Workspace {
+				return false
+			}
+		}
 	}
 	tree := d.tree(t.Issue)
 	if t.PullRequest == 0 {

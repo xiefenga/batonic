@@ -65,6 +65,10 @@ batonic task cancel 1.42.7.14 --live
 
 如果在 Batonic 预留首次编码运行之后、启动 Coder 之前暂停，调度方可以结束未使用的预留。恢复后，请用 `batonic status --issue 42` 查看显式重试命令 `--retry-coding`。提示次数为零本身无法证明进程未启动。
 
+如果调度方确认常规评审或返修从未启动，它会结束未使用的预留，任务保持暂停并回到 `Reviewing`。恢复后的下一轮轮询会重新核对当前提交、评审和 CI。只有 Coder 预留提示时才会消耗返修轮次。
+
+如果进程已经启动，在 ACP 初始化期间暂停时，Batonic 会等待监管方确认清理完成。恢复后，请使用 `batonic status --issue 42` 显示的启动重试命令。无法确认进程退出时，仍会保留写入者。
+
 恢复需要项目已启用，并会联网检查注册、议题授权和已有版本的目标分支、基线、头提交及会话绑定。恢复只解除暂停。轮询时仍需检查平台证据，发送提示前仍需验证会话和权限。安全阻塞不会消失。若运行中断，请检查远端写入和本地修改，再按下文的专用恢复步骤操作。
 
 ### Daemon 诊断
@@ -182,7 +186,7 @@ batonic project poll ./checkout --issue 42 --retry-coding 17.3@0123456789abcdef0
 batonic project poll ./checkout --issue 42 --retry-review 28.11@89abcdef0123456789abcdef0123456789abcdef
 ```
 
-若返修时无法打开原 Coder 会话（`startup_resume_session`，旧记录为 `session`），请使用以下独立命令。必须有原进程树退出记录，失败的运行没有会话和提示，且没有结果未明的写入。Batonic 会核对原 Coder 最近一次有效会话的 ID、代理、选项、工作树、分支、基线和头提交，并重新检查授权、原生评审和 CI。只有当前 CI 策略允许返修时，Batonic 才会预留重试运行。例如，从 `auto` 切换到 `required` 后，缺少检查时不能重试。GitHub 使用当前提交的正式评审，GitLab 使用 MR 的评审记录和讨论。新运行记为 `retry_repair`，只在预留提示时计入返修轮次。禁止切换写入者。
+若返修时 ACP 初始化失败（`startup_resume_launch`）或无法打开原 Coder 会话（`startup_resume_session`，旧记录为 `session`），请使用以下独立命令。必须有原进程树退出记录，失败的运行没有会话和提示，且没有结果未明的写入。Batonic 会核对原 Coder 最近一次有效会话的 ID、代理、选项、工作树、分支、基线和头提交，并重新检查授权、原生评审和 CI。只有当前 CI 策略允许返修时，Batonic 才会预留重试运行。例如，从 `auto` 切换到 `required` 后，缺少检查时不能重试。GitHub 使用当前提交的正式评审，GitLab 使用 MR 的评审记录和讨论。新运行记为 `retry_repair`，只在预留提示时计入返修轮次。禁止切换写入者。
 
 ```sh
 batonic project poll ./checkout --issue 42 --retry-repair 31.16@89abcdef0123456789abcdef0123456789abcdef

@@ -47,7 +47,7 @@ func ReadStatus(ctx context.Context, home string, all bool, issue int64) ([]Task
 	if version >= 10 {
 		repairProof = `EXISTS(SELECT 1 FROM run_recovery x WHERE x.run_id=r.id AND x.writer=r.writer AND x.exited=1 AND x.observed=0
  AND r.purpose IN ('repair','retry_repair') AND r.turns=0 AND r.session_id='' AND r.ended_at IS NOT NULL AND r.reason=t.reason
- AND r.reason IN ('session','startup_resume_session'))`
+ AND r.reason IN ('session','startup_resume_session','startup_resume_launch'))`
 	}
 	rows, err := db.QueryContext(ctx, `
  SELECT t.id,t.project_id,p.host,p.repository,b.project_id IS NOT NULL,t.issue,t.phase,t.pull_request,

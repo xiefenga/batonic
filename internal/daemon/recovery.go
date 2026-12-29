@@ -6,6 +6,7 @@ import (
 	"maps"
 	"time"
 
+	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
 	"github.com/xiefenga/batonic/internal/workspace"
@@ -23,6 +24,23 @@ func (d dispatcher) closeRun(ctx context.Context, t store.Task, server coder, re
 	if err != nil {
 		return err
 	}
+	return d.confirmExit(ctx, t)
+}
+
+// Start owns cleanup until it hands off a live server. Only a positive
+// supervisor result can replace the normal closeRun path.
+func (d dispatcher) launchFailure(ctx context.Context, t store.Task, err error, restoring bool) string {
+	stopped := errors.Is(err, agent.ErrInitializationStopped) && !errors.Is(err, agent.ErrTerminationUnconfirmed)
+	if stopped && d.confirmExit(ctx, t) != nil {
+		return terminationUnconfirmed
+	}
+	if t.Phase == "Coding" && restoring || t.Phase == "RunningReview" && t.Reviewed || t.Phase == "Repairing" && !stopped {
+		return stopReason(err)
+	}
+	return startupReason(err, false, restoring)
+}
+
+func (d dispatcher) confirmExit(ctx context.Context, t store.Task) error {
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	return d.db.ConfirmExit(finish, t)

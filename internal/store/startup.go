@@ -33,7 +33,7 @@ func (s *Store) RetryStartup(ctx context.Context, t Task, coding bool, prior Ses
 	return s.retryStartup(ctx, t, coding, false, prior)
 }
 
-// RetryRepair reserves only the exact original Coder after a failed open.
+// RetryRepair reserves only the exact original Coder after failed initialization or session open.
 func (s *Store) RetryRepair(ctx context.Context, t Task, prior Session) (Task, error) {
 	return s.retryStartup(ctx, t, false, true, prior)
 }
@@ -48,7 +48,8 @@ func (s *Store) retryStartup(ctx context.Context, t Task, coding, repair bool, p
 		restore := c.Reason == StartupResumeLaunch || c.Reason == StartupResumeSession
 		if repair {
 			proof, err := readRecovery(ctx, tx, *c)
-			if err != nil || !proof.Exited || proof.Observed || proof.Uncertain || c.Reason != StartupResumeSession && c.Reason != "session" || c.PullRequest <= 0 || c.RunWorkspace != c.Workspace || !branchName(c.Branch) || c.Branch == c.Target {
+			if err != nil || !proof.Exited || proof.Observed || proof.Uncertain || !restore && c.Reason != "session" ||
+				c.PullRequest <= 0 || c.RunWorkspace != c.Workspace || !branchName(c.Branch) || c.Branch == c.Target {
 				return ErrStale
 			}
 			role, phase, original, purpose = "Coder", "Repairing", "repair", "retry_repair"

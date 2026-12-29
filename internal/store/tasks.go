@@ -435,11 +435,22 @@ func (s *Store) FinishStopped(ctx context.Context, t Task, reason string, before
 	if reason == "" || !safeReason(reason) {
 		reason = "interrupted"
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE runs SET status=?,reason=?,ended_at=unixepoch(),head_sha=? WHERE id=? AND status='running'`, status, reason, c.HeadSHA, c.RunID); err != nil {
+	purpose := proof.Purpose
+	c.Phase, c.Reason = "Blocked", reason
+	// Retire only unused ordinary reservations from the revision_run index.
+	// Explicit retries and continuations must never become automatic work.
+	if beforeLaunch && c.Paused && reason == "interrupted" && c.SessionID == "" && (purpose == "review" || purpose == "repair") {
+		purpose = "unstarted_" + purpose
+		reason = "not_launched"
+		c.Phase, c.Reason = "Reviewing", ""
+		if err := track(ctx, tx, c); err != nil {
+			return Task{}, err
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE runs SET purpose=?,status=?,reason=?,ended_at=unixepoch(),head_sha=? WHERE id=? AND status='running'`, purpose, status, reason, c.HeadSHA, c.RunID); err != nil {
 		return Task{}, err
 	}
-	c.Phase, c.Reason = "Blocked", reason
-	if err = tx.QueryRowContext(ctx, `UPDATE tasks SET phase='Blocked',reason=?,version=version+1 WHERE id=? RETURNING version`, reason, c.ID).Scan(&c.Version); err != nil {
+	if err = tx.QueryRowContext(ctx, `UPDATE tasks SET phase=?,reason=?,version=version+1 WHERE id=? RETURNING version`, c.Phase, c.Reason, c.ID).Scan(&c.Version); err != nil {
 		return Task{}, err
 	}
 	return c, tx.Commit()

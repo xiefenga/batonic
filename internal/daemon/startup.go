@@ -19,6 +19,15 @@ func interrupted(ctx context.Context, reason string) bool {
 	return !errors.Is(ctx.Err(), context.DeadlineExceeded) || !store.StartupFailure(reason)
 }
 
+// A controlled stop can retain a failed initialization reason only after
+// FinishStopped verifies the owning supervisor's exit certificate.
+func controlledReason(reason, original string) string {
+	if original == store.StartupLaunch || original == store.StartupResumeLaunch {
+		return original
+	}
+	return reason
+}
+
 // Startup reasons are positive evidence, never inferred from a zero counter.
 // Close errors override them before the run can be persisted.
 func startupReason(err error, opening, restoring bool) string {

@@ -77,6 +77,15 @@ func (d dispatcher) executeFollowup(ctx context.Context, t store.Task, action wo
 	if reason != "" {
 		return d.db.Transition(ctx, t, "Blocked", reason, "")
 	}
+	// A paused re-review may already have advanced its detached tree.
+	// Only the recorded unused reservation can account for that advance.
+	if action == workflow.Review && t.ReviewSHA != "" && t.ReviewSHA != t.HeadSHA && f.clean(ctx, t) {
+		prior, err := d.db.Recovery(ctx, t)
+		if err != nil || prior.Purpose != "unstarted_review" || prior.Baseline != t.HeadSHA || t.RunWorkspace != f.path || t.Agent != f.name {
+			return store.Task{}, store.ErrStale
+		}
+		f.prepared = true
+	}
 	active, err := d.db.BeginRun(ctx, t, f.purpose, f.name, f.path)
 	if err != nil {
 		return store.Task{}, err
@@ -141,12 +150,13 @@ func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f fol
 	}
 	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer stop()
+	launchReason := reason
 	if interrupted(ctx, reason) {
 		reason = "interrupted"
 	}
 	final, err := d.db.EndRun(finish, active, head, reason)
 	if errors.Is(err, store.ErrStale) && active.RunID > 0 {
-		final, err = d.db.FinishStopped(finish, active, reason, beforeLaunch)
+		final, err = d.db.FinishStopped(finish, active, controlledReason(reason, launchReason), beforeLaunch)
 	}
 	if reason == terminationUnconfirmed {
 		err = errors.Join(err, agent.ErrTerminationUnconfirmed)
@@ -204,10 +214,7 @@ func (d dispatcher) prepareFollowup(ctx context.Context, t store.Task, f followu
 func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup) (head, reason string) {
 	server, err := d.follow(ctx, *t, f.purpose, f.path)
 	if err != nil {
-		if f.purpose == "review" && !t.Reviewed {
-			return "", startupReason(err, false, f.prior != nil)
-		}
-		return "", stopReason(err)
+		return "", d.launchFailure(ctx, *t, err, f.prior != nil)
 	}
 	defer func() {
 		if err := d.closeRun(ctx, *t, server, reason); err != nil {
