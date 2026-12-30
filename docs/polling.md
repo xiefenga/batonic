@@ -31,7 +31,7 @@ batonic project enable ./checkout
 batonic daemon
 ```
 
-Batonic snapshots enabled roots and the global limit at startup. Each project checks its registration, Git identity, remotes and settings before each pass. The first pass starts immediately. After it finishes, the project waits for `scheduler.poll_interval` (default `30s`, overridable per project). Failures double the delay up to 16 times the interval. A successful pass resets it. Other projects continue independently.
+Batonic snapshots enabled roots and the global limit at startup. Each project checks its registration, Git identity, remotes and settings before each pass. The first pass starts immediately. Each project starts a new observation pass every `scheduler.poll_interval` (default `30s`, overridable per project). Only one pass runs per project. If a pass takes longer than the interval, the daemon skips missed ticks and waits one interval before polling again. Failures double the delay up to 16 times the interval. A successful pass resets it. Other projects continue independently.
 
 Press Ctrl+C to cancel work and wait for workers to exit. On macOS and Linux you can also send SIGTERM. Stop polling before running `batonic project disable ./checkout`, enabling another project or using an explicit project poll or run recovery. The OS releases the account lock on exit. Changing `HOME`, `USERPROFILE`, temporary directories or `BATONIC_HOME` does not allow a second poller.
 
@@ -149,6 +149,8 @@ If stderr reports `daemon.log_failed`, polling continues with stderr alone. Chec
 ## Foreground concurrency limits
 
 The daemon shares one scheduler across enabled projects. Initial coding, independent review, repairs and explicit resumes share execution slots within the process. The global `scheduler.max_concurrent_runs` defaults to 4. The `scheduler.max_concurrent_runs_per_project` setting defaults to 2 and allows a project override. The lower limit applies to a single project.
+
+Issue discovery and PR or MR observations run independently of agent slots. Even at capacity, the daemon saves new eligible issues as `Pending` and updates merge, review and CI evidence for other tasks. It skips runs it owns through process cleanup. After a restart, the normal recovery checks apply. A free slot admits queued work immediately after fresh validation. The manual `batonic project poll` command still waits for its runs to finish.
 
 A shared scheduler rotates among runnable projects and deduplicates work by project and issue number. Each pass launches at most one agent per issue. Waiting for CI or a human merge releases the slot until a later poll. During retry delays the task stays reserved and other work can use the slot. On readmission, Batonic rechecks the task and revision.
 

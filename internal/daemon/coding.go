@@ -43,6 +43,12 @@ func (d dispatcher) pending(ctx context.Context, i platform.Issue, t store.Task,
 		if reason != "" {
 			return d.waitFor(ctx, t, reason)
 		}
+		// Live polls persist dependency waits without consuming capacity.
+		// Admission repeats authorization and dependency checks.
+		if d.queueRun != nil {
+			d.queueRun(t)
+			return result(t), nil
+		}
 		baseline, err = d.source.BranchSHA(ctx, d.p.Repository, target)
 	}
 	if err != nil {

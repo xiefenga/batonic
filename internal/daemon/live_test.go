@@ -1,0 +1,210 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/xiefenga/batonic/internal/platform"
+	"github.com/xiefenga/batonic/internal/platform/gitlab"
+	"github.com/xiefenga/batonic/internal/store"
+)
+
+type liveSource struct {
+	queueSource
+	n               int64
+	entered, resume chan struct{}
+}
+
+func (s *liveSource) RecheckIssue(ctx context.Context, repo string, n int64, labels []string) (platform.Issue, error) {
+	if n == 42 && s.entered != nil {
+		close(s.entered)
+		select {
+		case <-ctx.Done():
+			return platform.Issue{}, ctx.Err()
+		case <-s.resume:
+		}
+		s.entered = nil
+	}
+	return s.queueSource.RecheckIssue(ctx, repo, n, labels)
+}
+
+func (s *liveSource) PollIssues(context.Context, string, []string) ([]platform.Issue, error) {
+	var out []platform.Issue
+	for i := int64(1); i <= s.n; i++ {
+		out = append(out, queuedIssue(i).issue)
+	}
+	return out, nil
+}
+
+type liveGates struct{ *gates }
+
+func (g liveGates) ObservePullRequest(_ context.Context, _ string, issue, _, _ int64, _, _ string) (platform.Revision, error) {
+	r := g.r
+	r.TargetSHA = r.BaseSHA
+	r.Merged = issue == 43
+	return r, nil
+}
+
+func TestLivePollingAtCapacity(t *testing.T) {
+	for _, provider := range []string{"github", "gitlab"} {
+		t.Run(provider, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			d := offlineProject(t)
+			f := &labFixture{t: t, base: strings.Repeat("a", 40), head: strings.Repeat("b", 40), pendingCI: true}
+			src := &liveSource{queueSource: queueSource{&offlineSource{target: "main", baseline: f.base, pr: &platform.PullRequest{HeadSHA: f.head}}}, n: 2}
+			starts := make(chan int64, 8)
+			release := make(chan struct{})
+			d.start = func(ctx context.Context, task store.Task) (coder, error) {
+				starts <- task.Issue
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				return nil, errors.New("offline")
+			}
+			if provider == "gitlab" {
+				server := httptest.NewServer(f)
+				defer server.Close()
+				p := offlineLabProject(t, server.URL)
+				var err error
+				p.ID, err = d.db.RegisterGitLab(ctx, p, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				reader, err := gitlab.NewReader(p.Binding("Coder"), "fixture-Coder", "implement")
+				if err != nil {
+					t.Fatal(err)
+				}
+				d.p = project{ID: p.ID, Path: p.Path, RepositoryID: p.ProjectID, Host: p.Host, Repository: p.Repository, CoderID: p.Coder.ID, ReviewerID: p.Reviewer.ID}
+				d.lab = &gitLabSource{Reader: reader, project: p, db: d.db, launch: func(_ dispatcher, ctx context.Context, task store.Task, _, _ string) (coder, error) {
+					return d.start(ctx, task)
+				}}
+			}
+			d.source = src
+			g := &gates{r: platform.Revision{BaseSHA: f.base, HeadSHA: f.head, IssueState: "OPEN"}, ci: platform.CI{HeadSHA: f.head, State: "pending"}}
+			d.remote = liveGates{g}
+			s := newScheduler(2)
+			ticks := make(chan time.Time, 1)
+			delays := make(chan time.Duration, 1)
+			s.after = func(delay time.Duration) <-chan time.Time { delays <- delay; return ticks }
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				s.pollProject(ctx, d.p.ID, d.p.Path, d.cfg.Scheduler.Poll, slog.New(slog.DiscardHandler), func(context.Context, int64, string) (dispatcher, error) { return d, nil })
+			}()
+			defer func() { cancel(); receive(t, done) }()
+			receive(t, delays)
+			a, b := receive(t, starts), receive(t, starts)
+			if a+b != 3 || a == b {
+				t.Fatal(a, b)
+			}
+			task := func(n int64) store.Task {
+				v, err := d.db.Task(ctx, d.p.ID, n)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return v
+			}
+			first, second := task(a), task(b)
+			seed := func(n int64) {
+				path, err := d.tree(n).CodingPath(ctx, f.base)
+				if err != nil {
+					t.Fatal(err)
+				}
+				claimed, ok, err := d.claimTask(ctx, n)
+				if err != nil || !ok {
+					t.Fatal(err)
+				}
+				run := publishedRun(ctx, t, d, &offlineCoder{t: t, source: src.offlineSource}, claimed, path)
+				if _, err = d.db.Finish(ctx, run, store.Outcome{Branch: "topic", HeadSHA: f.head, PullRequest: n - 35}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			seed(42)
+			// Delay authorization across two controls. Even though the task
+			// is runnable again, the old observation must lose its CAS.
+			entered := make(chan struct{})
+			src.entered, src.resume = entered, make(chan struct{})
+			ticks <- time.Now()
+			receive(t, entered)
+			paused, err := d.db.SetControls(ctx, task(42), true, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resumed, err := d.db.SetControls(ctx, paused, false, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(delays) != 0 {
+				t.Fatal("overlapping observation")
+			}
+			close(src.resume)
+			if delay := receive(t, delays); delay != 2*d.cfg.Scheduler.Poll || task(42).Version != resumed.Version {
+				t.Fatal("stale observation", delay, task(42))
+			}
+
+			advance := func() {
+				t.Helper()
+				ticks <- time.Now()
+				if delay := receive(t, delays); delay <= 0 || delay > d.cfg.Scheduler.Poll {
+					t.Fatal(delay)
+				}
+			}
+			advance()
+			if v := task(42); v.CIState != "pending" || v.Phase != "Reviewing" {
+				t.Fatal(v)
+			}
+			src.n = 4
+			if provider == "github" {
+				seed(43)
+				g.r.Verdict = "APPROVED"
+				g.ci.State = "passed"
+			} else {
+				f.mu.Lock()
+				f.merged = true
+				f.mu.Unlock()
+			}
+			advance()
+			advance()
+			if provider == "github" {
+				view, err := store.ReadDashboard(ctx, d.home, 42)
+				if err != nil || len(view.Tasks) != 1 || view.Tasks[0].Review != "approved" || task(42).CIState != "passed" || task(42).Phase != "AwaitingMerge" || task(43).Phase != "Done" {
+					t.Fatal(view, err, task(42), task(43))
+				}
+			} else if v := task(42); v.Phase != "Done" {
+				t.Fatal(v)
+			}
+			if v := task(3); !v.Pending || v.RunID != 0 || len(starts) != 0 || task(a).Version != first.Version || task(b).Version != second.Version {
+				t.Fatal(v)
+			}
+			release <- struct{}{}
+			if n := receive(t, starts); n != 3 {
+				t.Fatal(n)
+			}
+			cancel()
+			receive(t, done)
+			if s.active != 0 || len(s.projects) != 0 || len(starts) != 0 {
+				t.Fatal("shutdown left live jobs")
+			}
+
+			// A fresh scheduler recovers the durable pending claim once.
+			restarted, stop := context.WithCancel(t.Context())
+			s2 := newScheduler(2)
+			joined := make(chan struct{})
+			go func() {
+				defer close(joined)
+				s2.pollProject(restarted, d.p.ID, d.p.Path, d.cfg.Scheduler.Poll, slog.New(slog.DiscardHandler), func(context.Context, int64, string) (dispatcher, error) { return d, nil })
+			}()
+			defer func() { stop(); receive(t, joined) }()
+			if n := receive(t, starts); n != 4 {
+				t.Fatal("unexpected run after restart", n)
+			}
+		})
+	}
+}

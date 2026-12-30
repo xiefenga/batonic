@@ -268,6 +268,9 @@ func (s *scheduler) schedule(ctx context.Context, d dispatcher, items []candidat
 	if limit < 1 || d.cfg.Scheduler.Project < 1 {
 		return nil, errors.New("scheduler limits must be positive")
 	}
+	if d.live != nil {
+		return d.live.observe(ctx, s, d, items)
+	}
 	return s.wait(ctx, d.p.ID, s.admit(ctx, d, items))
 }
 
