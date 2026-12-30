@@ -74,11 +74,19 @@ func (s *scheduler) runJob(j *job) {
 	if errors.As(j.err, &read) {
 		j.saved, j.delay, j.err = s.plan(j.ctx, j.d, taskRetry(*j.tracked), j.attempt, read)
 		j.attempt++
-	} else if j.err == nil && j.saved.Stage == "mergeability" {
-		// GitHub may still be computing mergeability after the final read.
-		// This completes the poll without a task transition to clear its timer.
-		j.err = j.d.db.ClearRetry(j.ctx, j.saved)
+	} else if j.err == nil {
+		j.err = j.d.finishObservation(j.ctx, j.saved, j.tracked, j.result)
 	}
+}
+
+// An unchanged dependency wait or pending mergeability can complete a poll
+// without a version change. Only retire the timer consumed by this read.
+// A queued run still needs the same budget for its dispatch checks.
+func (d dispatcher) finishObservation(ctx context.Context, saved store.Retry, t *store.Task, out Result) error {
+	if saved.Attempt > 0 && (saved.Stage == "mergeability" || t != nil && t.Pending && out.Phase == "Waiting") {
+		return d.db.ClearRetry(ctx, saved)
+	}
+	return nil
 }
 
 // A failed discovery has no task to block. Keep its spent budget until

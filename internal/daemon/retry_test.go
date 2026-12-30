@@ -353,3 +353,92 @@ func TestLiveDependencyExhaustion(t *testing.T) {
 		}
 	}
 }
+
+func TestUnchangedDependencyWaitResetsRetry(t *testing.T) {
+	for _, mode := range []string{"manual", "live"} {
+		t.Run(mode, func(t *testing.T) {
+			d := offlineProject(t)
+			d.cfg.Execution.MaxRetries = 1
+			src := &dependencySource{offlineSource: &offlineSource{issue: platform.Issue{Number: 42, ID: 100, Eligible: true}}, links: map[int64][]int64{42: {41}}}
+			d.source = src
+			now := time.Unix(1700000000, 0)
+			s := newScheduler(1)
+			s.now = func() time.Time { return now }
+			if mode == "live" {
+				d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
+			}
+			wait := func() {
+				t.Helper()
+				results, err := s.pass(t.Context(), d, 42, Resume{})
+				if err != nil || len(results) != 1 || results[0].Phase != "Waiting" || results[0].Reason != "awaiting merge #41" {
+					t.Fatal(results, err)
+				}
+			}
+			wait()
+			task := recoveryTask(t, d)
+			src.failure = platform.HTTPFailure(503, nil)
+			if d.live != nil {
+				if _, err := s.pass(t.Context(), d, 42, Resume{}); err != nil || len(d.live.retries) != 1 {
+					t.Fatal(err, d.live.retries)
+				}
+				now = now.Add(d.cfg.Execution.RetryInterval)
+				src.failure = nil
+			} else {
+				s.after = func(delay time.Duration) <-chan time.Time {
+					now = now.Add(delay)
+					src.failure = nil
+					return time.After(0)
+				}
+			}
+			wait()
+			if got := recoveryTask(t, d); got.Version != task.Version {
+				t.Fatal("wait changed task version", got)
+			}
+			d.db = openOfflineStore(t, d.home)
+			s = newScheduler(1)
+			s.now = func() time.Time { return now }
+			src.failure = platform.HTTPFailure(503, nil)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if mode == "live" {
+				d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
+			}
+			s.after = func(time.Duration) <-chan time.Time { cancel(); return nil }
+			results, err := s.pass(ctx, d, 42, Resume{})
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+			saved, err := d.db.ReadRetry(t.Context(), taskRetry(task))
+			if err != nil || saved.Stage != "dependencies" || saved.Attempt != 1 || !saved.Due.Equal(now.Add(d.cfg.Execution.RetryInterval)) {
+				t.Fatal(results, saved, err)
+			}
+		})
+	}
+}
+
+func TestLiveDependencyHandoffKeepsRetry(t *testing.T) {
+	d := offlineProject(t)
+	d.cfg.Execution.MaxRetries = 1
+	src := &dependencySource{offlineSource: &offlineSource{issue: platform.Issue{Number: 42, ID: 100, Eligible: true}}, failure: platform.HTTPFailure(503, nil)}
+	d.source = src
+	d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
+	now := time.Unix(1700000000, 0)
+	s := newScheduler(1)
+	s.now = func() time.Time { return now }
+	s.active = 1
+	ctx, cancel := context.WithCancel(t.Context())
+	defer func() { cancel(); s.cancelPending(d.p.ID) }()
+	if _, err := s.pass(ctx, d, 42, Resume{}); err != nil {
+		t.Fatal(err)
+	}
+	task := recoveryTask(t, d)
+	now = now.Add(d.cfg.Execution.RetryInterval)
+	src.failure = nil
+	if _, err := s.pass(ctx, d, 42, Resume{}); err != nil || d.live.jobs[42] == nil {
+		t.Fatal(err, d.live.jobs)
+	}
+	saved, err := d.db.ReadRetry(ctx, taskRetry(task))
+	if err != nil || saved.Attempt != 1 || !saved.Due.Equal(now) {
+		t.Fatal(saved, err)
+	}
+}

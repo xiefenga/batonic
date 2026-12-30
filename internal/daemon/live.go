@@ -170,8 +170,8 @@ func (p *liveProjectPoll) finishRead(ctx context.Context, s *scheduler, d dispat
 	}
 	var failure retryRead
 	if !errors.As(read.err, &failure) {
-		if read.err == nil && read.saved.Stage == "mergeability" && read.next == nil {
-			read.err = d.db.ClearRetry(ctx, read.saved)
+		if read.err == nil && read.next == nil {
+			read.err = d.finishObservation(ctx, read.saved, item.tracked, read.result)
 		}
 		return read.result, read.err
 	}
