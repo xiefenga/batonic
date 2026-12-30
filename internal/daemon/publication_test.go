@@ -85,6 +85,24 @@ func (s *publicationSource) BranchSHA(ctx context.Context, repo, branch string) 
 	return s.offlineSource.BranchSHA(ctx, repo, branch)
 }
 
+// Seed the state immediately before recovery. Each case gets a private
+// worktree, database, prompted session and exit proof without repeating the
+// initial fetch and coding turn. The compatible case exercises both turns.
+func seedUnpublished(t *testing.T, d dispatcher, c *offlineCoder) {
+	t.Helper()
+	ctx := t.Context()
+	task, created, err := d.claimTask(ctx, 42)
+	if err != nil || !created {
+		t.Fatal(task, err)
+	}
+	task.IssueDigest = issueDigest(c.source.issue)
+	seed := fixtureSeed(t, c.source.target)
+	task = publishedRun(ctx, t, d, c, task, seed.codingTree(ctx, t, d))
+	if _, err = d.db.Finish(ctx, task, store.Outcome{Reason: "uncertain", Branch: "topic", HeadSHA: seed.head}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestResumeUnpublished(t *testing.T) {
 	for _, mode := range []string{"compatible", "conflict", "late", "during open", "delayed", "rate_limit", "retry_exhausted", "foreign push", "deleted push"} {
 		t.Run(mode, func(t *testing.T) {
@@ -93,9 +111,17 @@ func TestResumeUnpublished(t *testing.T) {
 			d, c := acceptanceFixture(t, "main")
 			s := &publicationSource{offlineSource: c.source, err: platform.ErrBranchMissing}
 			d.source = s
-			c.after = func(c *offlineCoder) { c.publishCommit(ctx); c.source.pr = nil }
-			if out, err := d.claim(ctx, &candidate{issue: s.issue}); err != nil || out.Reason != "uncertain" {
-				t.Fatal(out, err)
+			if mode == "compatible" {
+				c.after = func(c *offlineCoder) { c.publishCommit(ctx); c.source.pr = nil }
+				if out, err := d.claim(ctx, &candidate{issue: s.issue}); err != nil || out.Reason != "uncertain" {
+					t.Fatal(out, err)
+				}
+			} else {
+				seedUnpublished(t, d, c)
+			}
+			initialStarts := c.starts
+			if mode == "compatible" && initialStarts != 1 {
+				t.Fatal("expected one initial Coder", initialStarts)
 			}
 			d = reopenPoll(t, d)
 			task := recoveryTask(t, d)
@@ -103,27 +129,34 @@ func TestResumeUnpublished(t *testing.T) {
 			r := Resume{Coding: true, Run: task.RunID, Version: task.Version, Branch: task.Branch, SHA: task.HeadSHA}
 			reject := func(bad Resume) {
 				t.Helper()
-				if _, err := d.run(ctx, 42, bad); err == nil || c.starts != 1 {
+				if _, err := d.run(ctx, 42, bad); err == nil || c.starts != initialStarts {
 					t.Fatal("unsafe continuation", bad, err)
 				}
 			}
-			bad := r
-			bad.Version++
-			reject(bad)
-			bad = r
-			bad.Branch = "other"
-			reject(bad)
-			bad = r
-			bad.SHA = task.BaselineSHA
-			reject(bad)
-			s.revoked = true
-			reject(r)
-			s.revoked = false
-			s.issue.ID++
-			reject(r)
-			s.issue.ID--
-			s.err = platform.ErrTransient
-			reject(r)
+			// These checks all precede the mode-specific platform effects.
+			if mode == "compatible" {
+				bad := r
+				bad.Version++
+				reject(bad)
+				bad = r
+				bad.Branch = "other"
+				reject(bad)
+				bad = r
+				bad.SHA = task.BaselineSHA
+				reject(bad)
+				s.revoked = true
+				reject(r)
+				s.revoked = false
+				s.issue.ID++
+				reject(r)
+				s.issue.ID--
+				s.err = platform.ErrTransient
+				reject(r)
+				s.err = platform.ErrBranchMissing
+				s.ambiguous = true
+				reject(r)
+				s.ambiguous = false
+			}
 			if mode == "late" {
 				s.err = nil
 				s.remote = task.HeadSHA
@@ -133,12 +166,6 @@ func TestResumeUnpublished(t *testing.T) {
 				s.remote = ""
 				s.err = platform.ErrBranchMissing
 				reject(r)
-			}
-			s.err = platform.ErrBranchMissing
-			s.ambiguous = true
-			reject(r)
-			s.ambiguous = false
-			if mode == "late" {
 				s.pr = &platform.PullRequest{Number: 7, Branch: r.Branch, Target: "main", HeadSHA: r.SHA}
 				s.remote, s.err = r.SHA, nil
 			}
@@ -243,7 +270,7 @@ func TestResumeUnpublished(t *testing.T) {
 				d = reopenPoll(t, d)
 				blocked := recoveryTask(t, d)
 				r.Run, r.Version = blocked.RunID, blocked.Version
-				if _, err = d.run(ctx, 42, r); !errors.Is(err, store.ErrStale) || c.starts != 2 {
+				if _, err = d.run(ctx, 42, r); !errors.Is(err, store.ErrStale) || c.starts != initialStarts+1 {
 					t.Fatal("replayed after restart", err)
 				}
 				return
@@ -252,7 +279,10 @@ func TestResumeUnpublished(t *testing.T) {
 				t.Fatal(out, err)
 			}
 			saved := recoveryTask(t, d)
-			if (mode == "during open" || lateReason != "") && (saved.Turns != 0 || saved.RunID == task.RunID || c.starts != 2) {
+			if mode == "late" && c.starts != initialStarts {
+				t.Fatal("started Coder for existing PR")
+			}
+			if (mode == "during open" || lateReason != "") && (saved.Turns != 0 || saved.RunID == task.RunID || c.starts != initialStarts+1) {
 				t.Fatal(saved)
 			}
 			if saved.HeadSHA != s.pr.HeadSHA || saved.BaselineSHA != task.BaselineSHA || mode != "conflict" && saved.HeadSHA != task.HeadSHA {
@@ -363,10 +393,7 @@ func TestInterruptedPublicationBinding(t *testing.T) {
 	d, c := acceptanceFixture(t, "main")
 	s := &publicationSource{offlineSource: c.source, err: platform.ErrBranchMissing}
 	d.source = s
-	c.after = func(c *offlineCoder) { c.publishCommit(ctx); s.pr = nil }
-	if out, err := d.claim(ctx, &candidate{issue: s.issue}); err != nil || out.Reason != "uncertain" {
-		t.Fatal(out, err)
-	}
+	seedUnpublished(t, d, c)
 	task := recoveryTask(t, d)
 	r := Resume{Coding: true, Run: task.RunID, Version: task.Version, Branch: task.Branch, SHA: task.HeadSHA}
 	d.start = func(_ context.Context, active store.Task) (coder, error) {
@@ -394,7 +421,7 @@ func TestInterruptedPublicationBinding(t *testing.T) {
 		t.Helper()
 		bad := r
 		bad.Branch, bad.SHA = git("branch", "--show-current"), git("rev-parse", "HEAD")
-		if _, err := d.run(ctx, 42, bad); !errors.Is(err, store.ErrStale) || c.starts != 2 {
+		if _, err := d.run(ctx, 42, bad); !errors.Is(err, store.ErrStale) || c.starts != 1 {
 			t.Fatal(bad, err)
 		}
 	}
@@ -412,7 +439,7 @@ func TestInterruptedPublicationBinding(t *testing.T) {
 	c.after = func(*offlineCoder) {
 		s.pr = &platform.PullRequest{Number: 7, Branch: r.Branch, Target: "main", HeadSHA: r.SHA}
 	}
-	if out, err := d.run(ctx, 42, r); err != nil || len(out) != 1 || out[0].Phase != "Reviewing" || c.starts != 3 {
+	if out, err := d.run(ctx, 42, r); err != nil || len(out) != 1 || out[0].Phase != "Reviewing" || c.starts != 2 {
 		t.Fatal(out, err)
 	}
 }
@@ -425,10 +452,7 @@ func TestInterruptedMergeAfterTransientRead(t *testing.T) {
 			d, c := acceptanceFixture(t, "main")
 			s := &publicationSource{offlineSource: c.source, err: platform.ErrBranchMissing}
 			d.source = s
-			c.after = func(c *offlineCoder) { c.publishCommit(ctx); s.pr = nil }
-			if out, err := d.claim(ctx, &candidate{issue: s.issue}); err != nil || out.Reason != "uncertain" {
-				t.Fatal(out, err)
-			}
+			seedUnpublished(t, d, c)
 			task := recoveryTask(t, d)
 			git := func(args ...string) string { return fixtureGit(ctx, t, task.Workspace, args...) }
 			write := func(text string) {
@@ -480,7 +504,7 @@ func TestInterruptedMergeAfterTransientRead(t *testing.T) {
 			}
 			s.targetErr = nil
 			r.Run, r.Version, r.SHA = blocked.RunID, blocked.Version, head
-			if _, err := d.run(ctx, 42, r); !errors.Is(err, store.ErrStale) || c.starts != 2 {
+			if _, err := d.run(ctx, 42, r); !errors.Is(err, store.ErrStale) || c.starts != 1 {
 				t.Fatal("allowed repeat publication", err)
 			}
 			s.remote, s.err = head, nil
@@ -491,7 +515,7 @@ func TestInterruptedMergeAfterTransientRead(t *testing.T) {
 				t.Fatal(out, err)
 			}
 			saved := recoveryTask(t, d)
-			if saved.HeadSHA != head || saved.Branch != task.Branch || saved.BaselineSHA != task.BaselineSHA || saved.RunID != stopped.RunID || saved.RepairRounds != 0 || c.starts != 2 {
+			if saved.HeadSHA != head || saved.Branch != task.Branch || saved.BaselineSHA != task.BaselineSHA || saved.RunID != stopped.RunID || saved.RepairRounds != 0 || c.starts != 1 {
 				t.Fatal(saved)
 			}
 		})
