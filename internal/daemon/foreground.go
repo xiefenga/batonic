@@ -37,6 +37,9 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 	if err != nil {
 		return err
 	}
+	if err := db.ExpireMessages(ctx); err != nil {
+		return err
+	}
 	server, err := endpoint.Listen(ctx)
 	if err != nil {
 		return err
@@ -51,6 +54,13 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 		return ok
 	})
 	var active sync.Map
+	server.SetMessage(home, func(ctx context.Context, target store.MessageTarget, id, body string) error {
+		value, ok := active.Load(target.Activity)
+		if !ok {
+			return store.ErrStale
+		}
+		return value.(livePrompt).queue(ctx, target, id, body)
+	})
 	server.Active = func() []string { return activePrompts(&active) }
 	done := make(chan error, 1)
 
@@ -92,7 +102,7 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 func activePrompts(prompts *sync.Map) []string {
 	var ids []string
 	prompts.Range(func(key, value any) bool {
-		if value.(func() bool)() {
+		if value.(livePrompt).active() {
 			ids = append(ids, key.(string))
 		}
 		return true

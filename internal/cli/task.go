@@ -40,5 +40,6 @@ func taskCommand() *cobra.Command {
 		cmd.SetHelpTemplate("Usage:\n  batonic task " + action + " PROJECT.ISSUE.TASK.VERSION [--live]\n\nCopy the key from batonic status --issue N. Cancellation is permanent.\n")
 		root.AddCommand(cmd)
 	}
+	root.AddCommand(messageCommand())
 	return root
 }

@@ -118,6 +118,22 @@ Batonic 同时保存启动阶段和退出凭证，即使在结束运行前崩溃
 
 对于已关联的 GitHub PR，恢复时会核对议题关联和头提交，只有经过验证的目标分支快进才会被接受，编码基线保持不变。首次编码和 GitLab MR 仍要求目标分支指向原基线。
 
+### 向运行中的智能体补充上下文
+
+在已启用的项目检出根目录运行 `batonic status --once --issue 148`，核对接收方。前台 Daemon 运行时，任选一种输入方式。查询时将 `RECEIPT_ID` 替换为返回的回执 ID。
+
+```sh
+batonic task message 148 "Check the new host verification comment on PR #149 and continue the review."
+batonic task message 148 --stdin < private-context.txt
+batonic task message 148 --status RECEIPT_ID
+```
+
+初次编码或评审期间，若还有可用轮次，每个正在执行的提示可排队一条消息。Batonic 绑定项目、任务版本、运行、角色、会话和修订。当前提示不变。只有工作流独立授权下一轮时，例如平台仍缺少正式评审结论时，才会传递上下文。返修、已结束的运行和安全阻塞均不接受消息。暂停会暂缓投递。取消、运行结束（包括因暂停而退出）、提交或角色变化以及 Daemon 重启都会使待投递消息失效。重新发送前请核对新目标。
+
+回执初始为 `queued`。ACP 成功响应后变为 `delivered`，丢弃后变为 `expired`。投递成功不能证明评审或 CI 通过。若未收到响应，请查询回执。`uncertain` 表示 ACP 可能已收到消息。请先核实会话和平台状态。Batonic 不会自动重发。
+
+使用不超过 4096 字节、非空白且不含 NUL 的 UTF-8 文本。优先使用标准输入，避免写入命令历史或进程参数。切勿包含密钥。私有本地 SQLite 数据库以明文保存排队内容，交付或失效时清空正文，保留回执元数据。删除不会清除备份、SQLite 日志或智能体会话记录。Batonic 不会将正文写入诊断、历史或公开更新。上下文不会授予额外权限，也不能更改全局提示、身份、凭据、目标、合并策略或返修上限。
+
 ### Daemon 诊断
 
 `batonic daemon` 将可读事件写入标准错误，并将私有 JSON Lines 文件写入 `$BATONIC_HOME/logs/`（默认 `~/.batonic/logs/`）。标准输出保留给命令结果。仅 Daemon 写日志文件。启动或重载后，全局 `config.yaml` 中的配置对两种输出同时生效。
