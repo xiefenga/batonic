@@ -232,10 +232,25 @@ func (d dispatcher) retryImplementation(ctx context.Context, t store.Task, r Res
 	return d.finishCoding(ctx, active, outcome)
 }
 
+type fetchDependencyWait string
+
+func (w fetchDependencyWait) Error() string { return string(w) }
+
 type fetchVerifier interface {
 	VerifyCoder(context.Context) error
 	CheckFetchWork(context.Context, string, int64, string, string, string) error
 	VerifyAdvance(context.Context, string, string, string) error
+}
+
+func (d dispatcher) fetchTip(ctx context.Context, i platform.Issue, expected string) (string, error) {
+	target, err := d.codingTarget(ctx, i)
+	if err != nil {
+		return "", err
+	}
+	if target != expected {
+		return "", store.ErrStale
+	}
+	return d.source.BranchSHA(ctx, d.p.Repository, target)
 }
 
 // The caller supplies only the failed revision. Pin the provider's tip and
@@ -245,8 +260,8 @@ func (d dispatcher) retryFetch(ctx context.Context, t store.Task) (Result, error
 	if err != nil || !i.Eligible || i.Number != t.Issue {
 		return Result{}, fetchReadError(err)
 	}
-	target, tip, err := d.baseline(ctx, i)
-	if err != nil || target != t.Target {
+	tip, err := d.fetchTip(ctx, i, t.Target)
+	if err != nil {
 		return Result{}, fetchReadError(err)
 	}
 	messages, err := d.codingPrompt(t.Issue, t.Target)
@@ -256,6 +271,10 @@ func (d dispatcher) retryFetch(ctx context.Context, t store.Task) (Result, error
 	candidate := t
 	candidate.BaselineSHA = tip
 	if err := d.fetchReady(ctx, candidate, i, t.BaselineSHA); err != nil {
+		var wait fetchDependencyWait
+		if errors.As(err, &wait) {
+			return Result{Issue: t.Issue, Phase: "Waiting", Reason: string(wait)}, nil
+		}
 		return Result{}, err
 	}
 	active, err := d.observations.commit(func() (store.Task, error) { return d.db.RetryFetch(ctx, t, tip) })
@@ -292,6 +311,15 @@ func (d dispatcher) fetchReady(ctx context.Context, t store.Task, i platform.Iss
 		if err := verifier.VerifyAdvance(ctx, d.p.Repository, from, t.BaselineSHA); err != nil {
 			return fetchReadError(err)
 		}
+	}
+	// Dependency reads share the fetch budget. A confirmed wait before
+	// reservation leaves the version-bound retry intact for the next poll.
+	reason, lookupErr := d.dependencyWait(ctx, i, t.Target)
+	if platform.Retryable(lookupErr) {
+		return lookupErr
+	}
+	if reason != "" {
+		return fetchDependencyWait(reason)
 	}
 	// A transient read after reservation can leave the effective baseline
 	// advanced even though no Coder started. Cover the entire interval again.

@@ -476,3 +476,35 @@ func TestFetchMergedDuringBackoff(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestFetchDependencyWait(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	d, c := acceptanceFixture(t, "main")
+	start := d.start
+	d.start = transientStart(d)
+	now := time.Unix(1800000000, 0)
+	d.now = func() time.Time { return now }
+	if _, err := d.run(ctx, 42, Resume{}); err != nil {
+		t.Fatal(err)
+	}
+	failed := recoveryTask(t, d)
+	now = time.UnixMilli(failed.FetchDue)
+	src := &dependencySource{offlineSource: c.source, links: map[int64][]int64{42: {41}}}
+	d.source, d.start = src, start
+	c.after = (*offlineCoder).publish
+	for _, r := range []Resume{failedStartup(t, d.home, store.StartupFetch), {}} {
+		out, err := d.run(ctx, 42, r)
+		if err != nil || len(out) != 1 || out[0].Phase != "Waiting" || out[0].Reason != "awaiting merge #41" {
+			t.Fatal(out, err)
+		}
+		if got := recoveryTask(t, d); got.Version != failed.Version || got.RunID != failed.RunID || got.FetchDue != failed.FetchDue || c.starts != 0 {
+			t.Fatal(got)
+		}
+	}
+	src.links = nil
+	out, err := d.run(ctx, 42, Resume{})
+	if err != nil || len(out) != 1 || out[0].Phase != "Reviewing" || c.turns != 1 {
+		t.Fatal(out, err)
+	}
+}
