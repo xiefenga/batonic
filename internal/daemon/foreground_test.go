@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
 )
@@ -123,7 +125,7 @@ func TestForegroundMixedProjects(t *testing.T) {
 
 func TestPromptActivityLifetime(t *testing.T) {
 	d, c := acceptanceFixture(t, "main")
-	d.prompts = new(sync.Map)
+	d.activities = new(sync.Map)
 	start := d.start
 	d.start = func(ctx context.Context, task store.Task) (coder, error) {
 		server, err := start(ctx, task)
@@ -138,16 +140,79 @@ func TestPromptActivityLifetime(t *testing.T) {
 			t.Fatal("snapshot", err)
 		}
 		id = data.Tasks[0].Activity
-		if ids := activePrompts(d.prompts); len(ids) != 1 || ids[0] != id || id == "" {
+		if ids := sampleActivity(d.activities, 256).Active; len(ids) != 1 || ids[0] != id || id == "" {
 			t.Fatal("missing active prompt")
 		}
 		cancel()
-		if len(activePrompts(d.prompts)) != 0 {
+		if len(sampleActivity(d.activities, 256).Active) != 0 {
 			t.Fatal("cancelled prompt still visible during cleanup")
 		}
 	}
 	_, _ = d.poll(ctx, 42)
-	if _, ok := d.prompts.Load(id); ok || id == "" {
+	if _, ok := d.activities.Load(id); ok || id == "" {
 		t.Fatal("prompt lifetime")
+	}
+}
+
+type activityPeer struct {
+	coder
+	observe func()
+}
+
+func (p activityPeer) Prompt(context.Context, string) (agent.Turn, error) {
+	p.observe()
+	return agent.Turn{StopReason: "end_turn"}, nil
+}
+
+func TestBetweenTurnActivity(t *testing.T) {
+	for _, role := range []string{"Coder", "Reviewer"} {
+		t.Run(role, func(t *testing.T) {
+			var d dispatcher
+			var id string
+			var sequence []runActivity
+			observe := func() {
+				a := sampleActivity(d.activities, 256)
+				switch {
+				case slices.Contains(a.Active, id):
+					sequence = append(sequence, prompting)
+				case slices.Contains(a.Verifying, id):
+					sequence = append(sequence, verifying)
+				case slices.Contains(a.Waiting, id):
+					sequence = append(sequence, waiting)
+				}
+			}
+			guard := func(run store.Task, peer coder) coder {
+				id = run.ActivityID()
+				return &turnGuard{coder: activityPeer{peer, observe}, d: d, run: run}
+			}
+			if role == "Coder" {
+				d, _ = acceptanceFixture(t, "main")
+				start := d.start
+				d.start = func(ctx context.Context, run store.Task) (coder, error) {
+					peer, err := start(ctx, run)
+					return guard(run, peer), err
+				}
+			} else {
+				var r *offlineTracking
+				d, r = reviewFixture(t)
+				d.follow = func(_ context.Context, run store.Task, _, path string) (coder, error) {
+					peer := &offlineFollowup{offlineTracking: r, run: run, ref: agent.Reference{Agent: run.Agent, Role: agent.Reviewer, Workspace: path, ID: "review-A"}}
+					return guard(run, peer), nil
+				}
+			}
+			d.activities = new(sync.Map)
+			// Sample at policy rechecks on either side of each prompt.
+			d.policy = func(context.Context, map[string][32]byte) bool { observe(); return true }
+			if _, err := d.run(t.Context(), 0, Resume{}); err != nil {
+				t.Fatal(err)
+			}
+			want := []runActivity{prompting, verifying, waiting, prompting, verifying}
+			if !slices.Equal(slices.Compact(sequence), want) {
+				t.Fatal(sequence)
+			}
+			if _, ok := d.activities.Load(id); ok {
+				t.Fatal("activity survived run exit")
+			}
+		})
 	}
 }

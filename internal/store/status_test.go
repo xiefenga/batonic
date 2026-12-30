@@ -134,3 +134,10 @@ func TestHistoryProjection(t *testing.T) {
 		t.Fatalf("unexpected history %+v %v", rows, err)
 	}
 }
+
+func TestActivityIDScope(t *testing.T) {
+	id := activityID("writer-a", 183)
+	if id == "" || id == activityID("writer-b", 183) || id == activityID("writer-a", 184) || activityID("", 183) != "" || activityID("writer-a", 0) != "" {
+		t.Fatal("activity must identify one run and writer generation")
+	}
+}

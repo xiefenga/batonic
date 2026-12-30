@@ -14,11 +14,15 @@ type phase struct {
 	color                     int
 }
 
-func (d *dashboard) live(t store.TaskStatus) bool {
-	if !d.online || d.failed || d.resuming || t.Paused || t.Cancelled || t.Status != "running" || t.EndedAt != 0 || t.Activity == "" || !slices.Contains(d.active, t.Activity) {
+func (d *dashboard) eligible(t store.TaskStatus) bool {
+	if !d.online || d.failed || d.resuming || t.Paused || t.Cancelled || t.Status != "running" || t.EndedAt != 0 || t.RunID <= 0 || t.Activity == "" {
 		return false
 	}
 	return t.Role == "Coder" && (t.Phase == "Coding" || t.Phase == "Repairing") || t.Role == "Reviewer" && t.Phase == "RunningReview"
+}
+
+func (d *dashboard) prompting(t store.TaskStatus) bool {
+	return d.eligible(t) && slices.Contains(d.Active, t.Activity)
 }
 
 func (d *dashboard) phase(t store.TaskStatus) phase {
@@ -33,16 +37,24 @@ func (d *dashboard) phase(t store.TaskStatus) phase {
 			next = statusValue(t.Reason)
 		}
 		return phase{"Ⅱ", "Paused", "paused", next, amber}
+	case t.Phase == "Waiting":
+		return phase{"◷", "Waiting", "waiting", statusValue(t.Reason), amber}
 	case t.Phase == "Blocked":
 		return blockedPhase(t.Reason, t.GitLab)
 	case t.Phase == "Done":
 		return phase{"✓", "Done", "done", "Finished", muted}
 	case t.Phase == "AwaitingMerge" && review(t) == "Approved" && (ci(t) == "Pass" || ci(t) == "Absent") && !t.HasFailure:
 		return phase{"✓", "Ready", "ready", "Ready for human merge", mint}
-	case d.live(t):
+	case d.eligible(t) && slices.Contains(d.Verifying, t.Activity):
+		return phase{"◷", "Verifying", "running", "Verifying platform evidence", cyan}
+	case d.prompting(t) || d.eligible(t) && slices.Contains(d.Waiting, t.Activity):
 		p := phase{"●", t.Phase, "running", "Waiting for the Coder", cyan}
 		if t.Role == "Reviewer" {
 			p.label, p.color, p.next = "Reviewing", lavender, "Waiting for the Reviewer verdict"
+		}
+		if !d.prompting(t) {
+			p.glyph, p.next = "◷", "Waiting for the next "+t.Role+" turn"
+			return p
 		}
 		if t.RetryRun {
 			p.next = "Retrying " + p.label + " with " + t.Role
@@ -183,8 +195,15 @@ func (d *dashboard) table() string {
 			if state == "running" {
 				state = "? Unverified"
 				for _, t := range d.data.Tasks {
-					if t.RunID == r.ID && d.live(t) {
-						state = d.ui("● Active")
+					if t.RunID == r.ID && t.ID == r.TaskID && r.Role == t.Role && r.EndedAt == 0 {
+						p := d.phase(t)
+						if p.group != "running" {
+							break
+						}
+						state = d.ui(p.glyph + " " + p.label)
+						if d.prompting(t) {
+							state = d.ui("● Active")
+						}
 						now = d.now
 						d.ticking = true
 						break
@@ -274,6 +293,9 @@ func (d *dashboard) taskLine(r dashboardRow, w int, selected bool) string {
 		t := *r.task
 		id = fmt.Sprintf("#%d", t.Issue)
 		title = d.issueTitle(t)
+		if t.Phase == "Waiting" {
+			title = d.ui(statusValue(t.Reason)+" · ") + title
+		}
 		client = statusValue(d.taskClient(t))
 
 		label = d.paint(r.state.color, d.ui(r.state.glyph)+" "+r.state.label)
@@ -298,13 +320,17 @@ func (d *dashboard) taskLine(r dashboardRow, w int, selected bool) string {
 		if r.state.group == "running" {
 			now = d.now
 			d.ticking = true
-			d.moving = !d.frozen && !d.reduced && !d.ascii
+			d.moving = d.moving || d.prompting(t) && !d.frozen && !d.reduced && !d.ascii
 		}
 		age = d.ui(elapsed(t.StartedAt, t.EndedAt, now))
 	}
 	if w < 48 {
 		if r.task == nil {
 			return d.ui("ID / ISSUE   PHASE · RUN TIME")
+		}
+		_, cells := fit(label, w)
+		if w < 8+cells+1+len(age) {
+			return pad(id, min(8, max(0, w-cells-1))) + label
 		}
 		return align(pad(id, 8)+label, age, w)
 	}

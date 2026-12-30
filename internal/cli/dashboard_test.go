@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"github.com/rivo/uniseg"
+	"github.com/xiefenga/batonic/internal/ipc"
 	"github.com/xiefenga/batonic/internal/store"
 )
 
@@ -203,7 +204,7 @@ func TestControlGuidance(t *testing.T) {
 func (d *dashboard) frame(w, h int) string { return strings.Join(d.lines(w, h), "\n") }
 
 func overview() update {
-	return update{online: true, at: time.Unix(36000, 0), active: []string{"first", "second"}, data: store.Dashboard{
+	return update{online: true, at: time.Unix(36000, 0), Activity: ipc.Activity{Active: []string{"first", "second"}}, data: store.Dashboard{
 		Projects: []store.ProjectStatus{{ID: 1, Host: "github.com", Repository: "org/工具e\u0301"}, {ID: 2, Host: "gitlab.com", Repository: "org/工具e\u0301"}},
 		Tasks: []store.TaskStatus{
 			{ID: 1, ProjectID: 1, Issue: 117, Host: "github.com", Repository: "org/工具e\u0301", Phase: "RunningReview", Role: "Reviewer", Agent: "Codex", Activity: "first", RunID: 116, StartedAt: 35874, Status: "running", PullRequest: 118, CIState: "passed", HeadSHA: "af2dfe62"},
@@ -286,7 +287,7 @@ func TestOverviewEvidence(t *testing.T) {
 			d.apply(u)
 			u.failed = true
 		case "saved":
-			u.active = nil
+			u.Active = nil
 		case "paused":
 			task.Paused = true
 		case "cancelled":
@@ -473,7 +474,7 @@ func TestASCIIDashboardPreservesValues(t *testing.T) {
 
 func TestRunningFilterUsesRecordedStatus(t *testing.T) {
 	u := overview()
-	u.data.Runs = []store.RunStatus{{ID: 116, Status: "running"}, {ID: 88, Status: "running"}, {ID: 87, Status: "verified"}}
+	u.data.Runs = []store.RunStatus{{ID: 116, TaskID: 1, Role: "Reviewer", Status: "running"}, {ID: 88, Status: "running"}, {ID: 87, Status: "verified"}}
 	d := dashboard{}
 	d.apply(u)
 	for _, k := range "3/running\r" {
@@ -564,4 +565,65 @@ func TestTaskTitleFilterAndDetails(t *testing.T) {
 	if !strings.Contains(details, task.Title) || !strings.Contains(details, "Claude Code") {
 		t.Fatal(details)
 	}
+}
+
+func TestBetweenTurnFrames(t *testing.T) {
+	for _, label := range []string{"Reviewing", "Coding", "Repairing"} {
+		u := overview()
+		u.data.Tasks = u.data.Tasks[:1]
+		task := &u.data.Tasks[0]
+		if label != "Reviewing" {
+			task.Phase, task.Role = label, "Coder"
+		}
+		u.data.Runs = []store.RunStatus{{ID: task.RunID, TaskID: task.ID, Role: task.Role, Status: "running"}, {ID: task.RunID - 1, TaskID: task.ID, Role: task.Role, Status: "running"}}
+		d := dashboard{}
+		ids := []string{task.Activity}
+		for _, step := range []struct {
+			sample     ipc.Activity
+			phase, run string
+			moves      bool
+		}{
+			{ipc.Activity{Active: ids}, label, "Active", true},
+			{ipc.Activity{Verifying: ids}, "Verifying", "Verifying", false},
+			{ipc.Activity{Waiting: ids}, label, label, false},
+			{ipc.Activity{Active: ids}, label, "Active", true},
+			{ipc.Activity{Verifying: []string{"other-generation"}}, "Unverified", "Unverified", false},
+			{ipc.Activity{}, "Unverified", "Unverified", false},
+		} {
+			u.Activity = step.sample
+			d.apply(u)
+			d.tab = 0
+			for _, width := range []int{24, 40, 80, 120} {
+				lines := d.lines(width, 24)
+				if !strings.Contains(lines[4], step.phase) || uniseg.StringWidth(lines[4]) != width || d.moving != step.moves {
+					t.Fatal(label, width, lines[4], d.moving)
+				}
+			}
+			d.detail = true
+			if frame := d.frame(100, 24); !strings.Contains(strings.ToLower(frame), strings.ToLower(step.phase)) || strings.Contains(frame, "waiting for next turn") != (step.sample.Waiting != nil) {
+				t.Fatal(frame)
+			}
+			d.detail = false
+			d.tab = 2
+			lines := d.lines(40, 24)
+			if !strings.Contains(lines[4], step.run) || !strings.Contains(lines[5], "Unverified") {
+				t.Fatal(lines)
+			}
+		}
+	}
+}
+
+func TestExpiredActivityResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &timedScreen{}
+		err := runDashboard(t.Context(), s, dashboard{}, func(context.Context) update {
+			u := overview()
+			u.at = time.Now().Add(-4 * time.Second)
+			u.Activity = ipc.Activity{Verifying: []string{"first"}, Waiting: []string{"second"}}
+			return u
+		})
+		if err != nil || !strings.Contains(s.String(), "Stale") || !strings.Contains(s.String(), "Unverified") || strings.Contains(s.String(), "Verifying") {
+			t.Fatal(err, s.String())
+		}
+	})
 }

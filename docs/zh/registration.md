@@ -8,7 +8,7 @@
 
 ## 准备工作
 
-- 安装 Git、`gh` 和已配置的 ACP 命令，并加入 PATH。两个角色默认使用 `codex-acp`。CLI 检查可执行文件是否存在，不会启动代理。
+- 安装 Git、`gh` 和已配置的 ACP 命令，并加入 PATH。两个角色默认使用 `codex-acp`。轮询前先检查 [Coder 的完全访问权限并登录 Reviewer](polling.md#codex-acp)。CLI 检查可执行文件是否存在，不会启动代理。
 - 工作目录应恰好配置一个 GitHub.com 远端。可识别 HTTPS 和 Git SSH 地址。拉取和推送必须指向同一仓库。移除 URL 中的凭据，核对生效的 Git 作者姓名和邮箱。
 - 解锁[系统凭据库](decisions.md)。组织项目也要使用个人 GitHub 登录名作为所有者，两个 App 都必须归该账号所有。
 

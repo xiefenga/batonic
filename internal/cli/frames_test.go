@@ -114,6 +114,15 @@ func TestTaskPhaseEvidence(t *testing.T) {
 	check("Repairing")
 	task.RetryRun = true
 	check("Retrying")
+	d.Active = nil
+	d.Verifying = []string{task.Activity}
+	check("Verifying")
+	d.Verifying = nil
+	d.Waiting = []string{task.Activity}
+	check("Repairing")
+	if got := d.phase(task); got.glyph != "◷" || !strings.Contains(got.next, "next Coder turn") {
+		t.Fatal(got)
+	}
 	d.failed = true
 	check("Unverified")
 	d.failed = false
