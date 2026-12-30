@@ -157,44 +157,91 @@ func (s *TokenSource) CheckFetchWork(ctx context.Context, repo string, issue int
 		return nil
 	}
 	reference := issueReference(repo, issue)
-	var pages pullPages
-	var defaultBranch string
-	seen := make(map[int64]bool)
-	for {
-		result, err := s.pullQuery(ctx, targetMerges, map[string]any{"target": target, "after": pages.cursor}, repo)
+	// A PR can both close and mention the issue. Compare it once per
+	// preflight, retaining only its identity and merge evidence.
+	seen := make(map[int64]fetchPull)
+	check := func(node fetchPull) error {
+		node.Body, node.Kind = nil, ""
+		if previous, ok := seen[node.Number]; ok {
+			if previous != node {
+				return ErrPullRequestUncertain
+			}
+			return nil
+		}
+		seen[node.Number] = node
+		return s.checkLinkedMerge(ctx, repo, target, initial, tip, node)
+	}
+	var closing, mentions pullPages
+	var issueID int64
+	moreClosing, moreMentions := true, true
+	for moreClosing || moreMentions {
+		result, err := s.pullQuery(ctx, fetchLinks, map[string]any{
+			"number": issue, "closing": moreClosing, "mentions": moreMentions,
+			"afterClosing": closing.cursor, "afterMentions": mentions.cursor,
+		}, repo)
 		if err != nil {
 			return err
 		}
-		if defaultBranch != "" && defaultBranch != result.DefaultBranchRef.Name {
+		row := result.FetchIssue
+		id, err := row.FullDatabaseID.Int64()
+		if err != nil || id <= 0 || row.Number != issue || issueID != 0 && issueID != id {
 			return ErrPullRequestUncertain
 		}
-		defaultBranch = result.DefaultBranchRef.Name
-		for _, node := range result.PullRequests.Nodes {
-			if node.Number <= 0 || seen[node.Number] || node.State != "MERGED" || node.Body == nil ||
-				node.BaseRepository.DatabaseID != s.binding.RepositoryID || node.BaseRefName != target {
-				return ErrPullRequestUncertain
-			}
-			seen[node.Number] = true
-			linked, err := s.linksIssue(ctx, repo, defaultBranch, node, issue)
+		issueID = id
+		if moreClosing {
+			moreClosing, err = row.Closing.advance(&closing)
 			if err != nil {
 				return err
 			}
-			if !linked && !reference.MatchString(*node.Body) {
-				continue
-			}
-			merge := node.MergeCommit.OID
-			if !reviewOID(merge) || merge == tip {
-				return ErrPullRequestUncertain
-			}
-			if merge != initial {
-				if err := s.fastForward(ctx, repo, merge, initial); err != nil {
+			for _, node := range row.Closing.Nodes {
+				if err := check(node); err != nil {
 					return err
 				}
 			}
 		}
-		more, err := result.PullRequests.advance(&pages)
-		if err != nil || !more {
-			return err
+		if moreMentions {
+			moreMentions, err = row.Mentions.advance(&mentions)
+			if err != nil {
+				return err
+			}
+			for _, event := range row.Mentions.Nodes {
+				node := event.Source
+				if node.Kind == "Issue" {
+					continue
+				}
+				if node.Kind != "PullRequest" || node.Body == nil || node.BaseRepository.DatabaseID <= 0 {
+					return ErrPullRequestUncertain
+				}
+				if node.BaseRepository.DatabaseID == s.binding.RepositoryID && reference.MatchString(*node.Body) {
+					if err := check(node); err != nil {
+						return err
+					}
+				}
+			}
 		}
 	}
+	return nil
+}
+
+func (s *TokenSource) checkLinkedMerge(ctx context.Context, repo, target, initial, tip string, node fetchPull) error {
+	if node.Number <= 0 || node.BaseRepository.DatabaseID != s.binding.RepositoryID || node.BaseRefName == "" {
+		return ErrPullRequestUncertain
+	}
+	if node.State == "CLOSED" {
+		return nil
+	}
+	if node.State != "MERGED" {
+		return ErrPullRequestUncertain
+	}
+	if node.BaseRefName != target {
+		return nil
+	}
+	merge := node.MergeCommit.OID
+	if !reviewOID(merge) || merge == tip {
+		return ErrPullRequestUncertain
+	}
+	if merge == initial {
+		return nil
+	}
+	return s.fastForward(ctx, repo, merge, initial)
 }

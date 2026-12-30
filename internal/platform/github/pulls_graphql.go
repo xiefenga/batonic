@@ -47,18 +47,44 @@ const listHistory = `query PullHistory($owner: String!, $name: String!, $branch:
   }
 }`
 
-const targetMerges = `query TargetMerges($owner: String!, $name: String!, $target: String!, $after: String) {
+// Closing references alone miss explicit mentions on non-default branches.
+// Page the two issue connections independently without scanning branch history.
+const fetchLinks = `query FetchLinks($owner: String!, $name: String!, $number: Int!,
+  $closing: Boolean!, $mentions: Boolean!, $afterClosing: String, $afterMentions: String) {
   repository(owner: $owner, name: $name) {
     databaseId nameWithOwner defaultBranchRef { name }
-    pullRequests(states: [MERGED], baseRefName: $target, first: 8, after: $after, orderBy: {field: CREATED_AT, direction: ASC}) {
-      nodes {` + pullFields + `
-        mergeCommit { oid }
-        closingIssuesReferences(first: 50) ` + issueLinks + `
+    fetchIssue: issue(number: $number) {
+      number fullDatabaseId
+      closing: closedByPullRequestsReferences(first: 50, after: $afterClosing, includeClosedPrs: true) @include(if: $closing) {
+        nodes { ...FetchPull }
+        pageInfo { endCursor hasNextPage }
       }
-      pageInfo { endCursor hasNextPage }
+      mentions: timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], first: 8, after: $afterMentions) @include(if: $mentions) {
+        nodes { ... on CrossReferencedEvent { source { __typename ... on PullRequest { body ...FetchPull } } } }
+        pageInfo { endCursor hasNextPage }
+      }
     }
   }
+}
+fragment FetchPull on PullRequest {
+  number state baseRefName baseRepository { databaseId } mergeCommit { oid }
 }`
+
+type fetchPull struct {
+	Kind               string `json:"__typename"`
+	Number             int64
+	State, BaseRefName string
+	BaseRepository     struct{ DatabaseID int64 }
+	MergeCommit        struct{ OID string }
+	Body               *string
+}
+
+type fetchIssue struct {
+	Number         int64
+	FullDatabaseID json.Number
+	Closing        pullConnection[fetchPull]
+	Mentions       pullConnection[struct{ Source fetchPull }]
+}
 
 const moreLinks = `query ClosingIssues($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
   repository(owner: $owner, name: $name) {
@@ -71,6 +97,7 @@ const moreLinks = `query ClosingIssues($owner: String!, $name: String!, $number:
 
 type pullRepository struct {
 	Issue            dependencyIssue
+	FetchIssue       fetchIssue
 	DatabaseID       int64
 	NameWithOwner    string
 	DefaultBranchRef struct{ Name string }
@@ -80,7 +107,6 @@ type pullRepository struct {
 
 type pullNode struct {
 	pullIdentity
-	MergeCommit             struct{ OID string }
 	Body                    *string
 	ClosingIssuesReferences pullConnection[issueLink]
 }
