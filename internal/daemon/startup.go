@@ -283,6 +283,14 @@ func (d dispatcher) retryFetch(ctx context.Context, t store.Task) (Result, error
 	}
 	if err := d.fetchReady(ctx, active, i, t.BaselineSHA); err != nil {
 		// No fetch or ACP process started on this reservation.
+		var wait fetchDependencyWait
+		if errors.As(err, &wait) {
+			saved, err := d.finishCoding(ctx, active, store.Outcome{Reason: store.StartupFetch, BeforeLaunch: true, FetchDeferred: true})
+			if err == nil && saved.Reason == store.StartupFetch {
+				saved.Phase, saved.Reason = "Waiting", string(wait)
+			}
+			return saved, err
+		}
 		if platform.Retryable(err) && ctx.Err() == nil {
 			return d.finishCoding(ctx, active, store.Outcome{Reason: store.StartupFetch, BeforeLaunch: true, FetchCategory: "transport", FetchDue: d.fetchDeadline(active.FetchAttempt)})
 		}

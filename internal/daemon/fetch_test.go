@@ -508,3 +508,76 @@ func TestFetchDependencyWait(t *testing.T) {
 		t.Fatal(out, err)
 	}
 }
+
+type lateFetchBlocker struct {
+	*dependencySource
+	checks int
+}
+
+func (s *lateFetchBlocker) Blockers(ctx context.Context, repo string, issue int64) ([]platform.Dependency, error) {
+	if issue == 42 {
+		s.checks++
+		if s.checks == 2 {
+			s.links = map[int64][]int64{42: {41}}
+		}
+	}
+	return s.dependencySource.Blockers(ctx, repo, issue)
+}
+
+func TestFetchDependencyAfterReservation(t *testing.T) {
+	for _, mode := range []string{"automatic", "explicit"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			d, c := acceptanceFixture(t, "main")
+			start := d.start
+			d.start = transientStart(d)
+			d.cfg.Execution.MaxRetries = 1
+			if mode == "explicit" {
+				d.cfg.Execution.MaxRetries = 0
+			}
+			now := time.Unix(1800000000, 0)
+			d.now = func() time.Time { return now }
+			if _, err := d.run(ctx, 42, Resume{}); err != nil {
+				t.Fatal(err)
+			}
+			failed := recoveryTask(t, d)
+			old := failedStartup(t, d.home, store.StartupFetch)
+			var retry Resume
+			if mode == "explicit" {
+				retry = old
+			} else {
+				now = time.UnixMilli(failed.FetchDue)
+			}
+			src := &lateFetchBlocker{dependencySource: &dependencySource{offlineSource: c.source}}
+			d.source, d.start = src, start
+			c.after = (*offlineCoder).publish
+			out, err := d.run(ctx, 42, retry)
+			if err != nil || len(out) != 1 || out[0].Phase != "Waiting" || out[0].Reason != "awaiting merge #41" || src.checks != 2 {
+				t.Fatal(out, err, src.checks)
+			}
+			d.db = openOfflineStore(t, d.home)
+			waiting := recoveryTask(t, d)
+			if waiting.RunID == failed.RunID || waiting.Reason != store.StartupFetch || waiting.FetchDue != failed.FetchDue ||
+				waiting.FetchAttempt != failed.FetchAttempt || waiting.FetchCategory != failed.FetchCategory || waiting.Turns != 0 || c.starts != 0 {
+				t.Fatal(waiting)
+			}
+			rejectStartup(t, d, old)
+			src.links = nil
+			if mode == "explicit" {
+				if _, err := d.run(ctx, 0, Resume{}); err != nil || c.starts != 0 {
+					t.Fatal("unexpected automatic retry", err)
+				}
+				retry = failedStartup(t, d.home, store.StartupFetch)
+			}
+			var issue int64
+			if mode == "explicit" {
+				issue = 42
+			}
+			out, err = d.run(ctx, issue, retry)
+			if err != nil || len(out) != 1 || out[0].Phase != "Reviewing" || c.starts != 1 || c.turns != 1 || c.writes != 1 {
+				t.Fatal(out, err, c.starts, c.turns)
+			}
+		})
+	}
+}
