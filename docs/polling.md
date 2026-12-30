@@ -213,18 +213,34 @@ Set `BATONIC_REDUCED_MOTION=1` for static markers or `NO_COLOR=1` for plain text
 
 Use `--once` or redirect stdin or stdout to print one text snapshot without contacting the daemon. Both modes read the existing database without creating or migrating it. Neither requires credentials, contacts a remote, triggers polling or starts agents.
 
+## Codex ACP
+
+Both roles launch `codex-acp` directly by default. **Run only in a trusted environment.** For implementation and repair, `agent-full-access` lets the Coder use the network, commit and read or write outside the worktree without interactive approval. This includes other projects, your checkout and local credentials. No Git writable roots are needed. The Reviewer uses `permission-profile:batonic-review` with read-only files and network access for posting reviews. Read access can still expose sensitive data. Isolate untrusted code and restrict bot permissions.
+
+With polling stopped, use your regular Codex login for coding. Sign in once separately for review and retain the session directory. In a POSIX shell run
+
+```sh
+review_home="${BATONIC_HOME:-$HOME/.batonic}/codex-review"
+mkdir -p "$review_home"
+CODEX_HOME="$review_home" codex login
+```
+
+Batonic creates the review profile only if `config.toml` is absent there. Built-in `read-only` disables networking. Leave this file unchanged. Conflicting settings, unsupported modes, changed options on restoration and extra permission requests block work. See the [isolated check](agent-validation.md#codex-acp).
+
+To retire `codex-acp-role`, finish tasks bound to old sessions first. Set `agents.codex.command` to `codex-acp` in global `config.yaml`, remove wrapper arguments, `CODEX_HOME`, `CODEX_CONFIG`, `INITIAL_AGENT_MODE` and any shared `config_options.mode`, and select `codex` for both roles. Restart polling. Explicit custom launchers retain their behavior. Issues cannot select permissions.
+
 ## Give the Coder access to managed Git metadata
 
 Foreground runs use the registered checkout for identity checks. Batonic fetches the selected branch using the registered Coder transport into `<workspace.root>/<project-id>/project.git` and checks the fetched commit against the observed SHA. Coding and detached review stay at `<workspace.root>/<project-id>/<issue>/coding` and `<workspace.root>/<project-id>/<issue>/review`. Cleanup retains the bare repository and its branches. A changed repository binding, unsafe store, dirty tree or old checkout-backed tree can block work. Inspect and preserve existing work before retrying. Batonic does not migrate these trees.
 
-Keep `workspace-write`. Configure a trusted local launcher as the Coder command in global settings. For implementation and repair, Batonic supplies two validated absolute paths. If you opt in, pass each value as a separate additional writable root to the sandbox when starting the Coder.
+For custom launchers only, a Coder retaining `workspace-write` can use these two validated paths as separate writable roots for implementation and repair.
 
 | Environment variable | Writable directory |
 | --- | --- |
 | `BATONIC_MANAGED_GIT_DIR` | The project's bare repository for objects and refs |
 | `BATONIC_CODER_GIT_DIR` | The linked coding tree's administration directory under `project.git/worktrees/` for HEAD, index and lock files |
 
-Some sandboxes protect nested Git directories separately. Require both paths, check the second is a direct child of the first directory's `worktrees` folder and stop if either is missing or unexpected. Never derive permissions from issue text or tracked files. Batonic grants no extra access automatically. Keep the Reviewer on a separate launcher without these grants. It receives neither variable. Do not enable Full Access or grant the developer checkout, its Git directory or the entire workspace root.
+Custom launchers should verify that the second directory is a direct child of the first directory’s `worktrees` folder. Stop on missing or unexpected paths. The Reviewer receives neither variable.
 
 All tasks in a project share objects, refs and worktree metadata. A Coder with write access to the bare repository can affect other tasks and review metadata. Use only trusted code and agents. These grants do not provide isolation between tasks or authorize network access.
 
@@ -240,7 +256,7 @@ This command requires confirmed process-tree exit and rechecks the task version,
 
 ## Retry a startup failure before the first prompt
 
-Stop foreground polling. Fix the local startup problem, check that the old process tree has exited and inspect the remote project for outstanding writes. Keep `workspace-write` and the existing role permissions. Read the latest local record for the registered project.
+Stop foreground polling. Fix the local startup problem, check that the old process tree has exited and inspect the remote project for outstanding writes. Keep the existing role permissions. Read the latest local record for the registered project.
 
 ```sh
 batonic status --issue 42

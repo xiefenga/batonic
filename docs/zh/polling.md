@@ -213,18 +213,34 @@ CI 等待期间，`5/7` 表示本次完整观测的七个有效单元中有五�
 
 使用 `--once` 或重定向标准输入或标准输出时，只打印一次文本快照，不连接 Daemon。两种模式均只读现有数据库，不创建或迁移数据库，不访问远端、不触发轮询、不启动代理，也无需凭据。
 
+## Codex ACP
+
+默认配置直接为两个角色启动 `codex-acp`。**仅在可信环境运行。** Coder 在实现和返修时默认使用 `agent-full-access`，无需交互审批即可联网、提交并读写工作树之外的文件，包括其他项目、开发者工作目录和本机凭据。无需添加 Git 可写根目录。Reviewer 使用 `permission-profile:batonic-review`，文件系统只读，可联网提交评审。只读权限仍可读取敏感数据。请隔离不可信代码并限制机器人权限。
+
+在停止轮询后，用普通 Codex 登录配置 Coder。为 Reviewer 单独登录一次，保留其会话目录。以下示例适用于 POSIX shell。
+
+```sh
+review_home="${BATONIC_HOME:-$HOME/.batonic}/codex-review"
+mkdir -p "$review_home"
+CODEX_HOME="$review_home" codex login
+```
+
+Batonic 仅在该目录缺少 `config.toml` 时创建评审配置。内置 `read-only` 会禁用网络。不要修改该文件。配置冲突、适配器不支持模式、恢复时选项变化或请求额外授权都会阻塞任务。参见[隔离验证](agent-validation.md#codex-acp)。
+
+从 `codex-acp-role` 迁移时，先完成旧会话对应的任务。将全局 `config.yaml` 的 `agents.codex.command` 改为 `codex-acp`，移除包装程序的参数、`CODEX_HOME`、`CODEX_CONFIG`、`INITIAL_AGENT_MODE` 和共享的 `config_options.mode`，两个角色都选择 `codex`。重启轮询。显式指定的其他启动器保留原行为。Issue 不能选择权限。
+
 ## 允许 Coder 访问托管的 Git 元数据
 
 前台工作流使用注册的工作目录核验身份。Batonic 通过已注册的 Coder 传输通道 将所选分支获取到 `<workspace.root>/<project-id>/project.git`，并核对获取的提交与观测到的 SHA 是否一致。编码和分离式评审工作树仍位于 `<workspace.root>/<project-id>/<issue>/coding` 和 `<workspace.root>/<project-id>/<issue>/review`。清理时保留裸仓库及其分支。仓库绑定变化、存储不安全、工作树有本地改动或旧工作树仍依赖开发者工作目录时，任务可能受阻。重试前请检查并保留已有工作。Batonic 不会迁移这些工作树。
 
-保留 `workspace-write`。在全局设置中将可信的本地启动器配置为 Coder 命令。实现和返修时，Batonic 提供两个已验证的绝对路径。若明确选择授权，请在启动 Coder 时将这两个值分别作为额外的可写根目录传给沙箱。
+仅自定义启动器需要考虑以下路径。若 Coder 保留 `workspace-write`，可在实现和返修时将以下两个已验证的路径分别作为可写根目录。
 
 | 环境变量 | 可写目录 |
 | --- | --- |
 | `BATONIC_MANAGED_GIT_DIR` | 项目的裸仓库，用于保存对象和引用 |
 | `BATONIC_CODER_GIT_DIR` | `project.git/worktrees/` 下编码工作树的管理目录，用于保存 HEAD、索引和锁文件 |
 
-某些沙箱会单独保护嵌套的 Git 目录。要求两个路径都存在，并核实第二个目录是第一个目录中 `worktrees` 文件夹的直接子目录。任一路径缺失或异常时立即停止。切勿根据 Issue 文本或受版本控制的文件决定权限。Batonic 不会自动授予额外权限。请为 Reviewer 使用独立的启动器，不授予这些权限。Reviewer 不会收到这两个变量。请勿启用 Full Access，也不要授予开发者工作目录、其 Git 目录或整个工作区根目录的写权限。
+自定义启动器应验证第二个目录是第一个目录下 `worktrees` 的直接子目录。路径缺失或异常时停止。Reviewer 不接收这两个变量。
 
 同一项目的所有任务共享对象、引用和工作树元数据。具有裸仓库写权限的 Coder 可以影响其他任务和评审元数据。请仅使用可信的代码和代理。这些授权不提供任务间隔离，也不授予网络访问权限。
 
@@ -240,7 +256,7 @@ batonic project poll ./checkout --issue 42 --resume-session 31.18@89abcdef012345
 
 ## 在首次提示前重试启动失败的运行
 
-停止前台轮询。排除本地启动故障，确认原进程树已退出，并检查远端项目是否有结果未明的写入。保持 `workspace-write` 和现有角色权限。查看已注册项目的最新本地记录。
+停止前台轮询。排除本地启动故障，确认原进程树已退出，并检查远端项目是否有结果未明的写入。保持现有角色权限。查看已注册项目的最新本地记录。
 
 ```sh
 batonic status --issue 42
