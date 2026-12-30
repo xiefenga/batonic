@@ -83,10 +83,18 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 	server.SetControl(home, func(request context.Context, c ipc.Control) error {
 		return s.control(request, db, c, load)
 	})
+	server.SetRetry(home, func(request context.Context, c ipc.Control) ipc.RetryResult {
+		if paths[c.Project] == "" {
+			return ipc.RetryResult{Outcome: "disabled"}
+		}
+		return s.requestRetry(request, ctx, db, c, load)
+	})
 	go func() { done <- server.Serve(ctx, cancel, db, len(paths)) }()
 	s.runProjects(ctx, paths, cfg.Scheduler.Poll, log, load)
 	cancel()
-	return <-done
+	err = <-done
+	s.retryWorkers.Wait()
+	return err
 }
 
 func activePrompts(prompts *sync.Map) []string {

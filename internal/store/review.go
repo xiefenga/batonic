@@ -68,7 +68,7 @@ func (s *Store) ListTracked(ctx context.Context, projectID int64) ([]Task, error
 // ListPoll includes claims and runs even when the issue disappeared from the feed.
 func (s *Store) ListPoll(ctx context.Context, projectID int64) ([]Task, error) {
 	return s.listTasks(ctx, projectID, `t.phase!='Done' AND (
- a.kind IS NOT NULL OR r.status='running' OR t.pull_request>0 OR
+ retry.step IS NOT NULL OR a.kind IS NOT NULL OR r.status='running' OR t.pull_request>0 OR
  (t.phase='Blocked' AND (t.reason='termination_unconfirmed' OR
  EXISTS(SELECT 1 FROM run_recovery x WHERE x.run_id=r.id AND x.writer=r.writer
  AND (x.observed=1 OR `+uncertainRun+`)))))`)

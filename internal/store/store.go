@@ -63,7 +63,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 13
+const currentSchemaVersion = 14
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
@@ -177,6 +177,15 @@ PRAGMA user_version=11;`); err != nil {
 	case 12:
 		if _, err := tx.ExecContext(ctx, evidenceSchema); err != nil {
 			return fmt.Errorf("migrate status evidence: %w", err)
+		}
+		fallthrough
+	case 13:
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS task_retries (
+ task_id INTEGER PRIMARY KEY REFERENCES tasks(id), version INTEGER NOT NULL,
+ run_id INTEGER NOT NULL REFERENCES runs(id), head TEXT NOT NULL, step TEXT NOT NULL
+) STRICT;
+PRAGMA user_version=14;`); err != nil {
+			return fmt.Errorf("migrate task retries: %w", err)
 		}
 	case currentSchemaVersion:
 	default:

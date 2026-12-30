@@ -16,6 +16,7 @@ import (
 // Share one scheduler across concurrent project passes. Only admitted tasks
 // get goroutines. The mutex serializes admission with short control updates.
 type scheduler struct {
+	retryWorkers               sync.WaitGroup
 	reloadMu                   sync.Mutex
 	settings                   map[int64]projectSettings
 	changed                    chan struct{}
@@ -28,12 +29,14 @@ type scheduler struct {
 
 type projectQueue struct {
 	limit, active, quarantined int
+	backoff                    map[int64]*job
 	pending                    []*job
 	stops                      map[int64]context.CancelFunc
 	seen                       map[int64]bool // present while reserved, true when quarantined
 }
 
 type candidate struct {
+	retry   bool
 	issue   platform.Issue
 	tracked *store.Task
 	resume  Resume
@@ -41,12 +44,14 @@ type candidate struct {
 
 type job struct {
 	candidate
-	attempt int
-	ctx     context.Context
-	d       dispatcher
-	done    chan struct{}
-	result  Result
-	err     error
+	wake     chan struct{}
+	advanced bool
+	attempt  int
+	ctx      context.Context
+	d        dispatcher
+	done     chan struct{}
+	result   Result
+	err      error
 }
 
 func newScheduler(global int) *scheduler {
@@ -58,6 +63,10 @@ func newScheduler(global int) *scheduler {
 func (s *scheduler) submit(ctx context.Context, d dispatcher, items []candidate) []*job {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.submitLocked(ctx, d, items)
+}
+
+func (s *scheduler) submitLocked(ctx context.Context, d dispatcher, items []candidate) []*job {
 	if len(items) == 0 || ctx.Err() != nil {
 		return nil
 	}
@@ -73,7 +82,7 @@ func (s *scheduler) submit(ctx context.Context, d dispatcher, items []candidate)
 		if p, ok := s.settings[d.p.ID]; ok {
 			limit = p.cfg.Scheduler.Project
 		}
-		q = &projectQueue{limit: limit, seen: make(map[int64]bool), stops: make(map[int64]context.CancelFunc)}
+		q = &projectQueue{backoff: make(map[int64]*job), limit: limit, seen: make(map[int64]bool), stops: make(map[int64]context.CancelFunc)}
 		s.projects[d.p.ID] = q
 	}
 	var jobs []*job
@@ -176,6 +185,8 @@ func (s *scheduler) complete(q *projectQueue, j *job) {
 	// Keep the task key, but let another project run throughout backoff.
 	// Re-enter through normal admission and reload the original snapshot
 	// before repeating any platform reads.
+	j.wake = make(chan struct{})
+	q.backoff[j.issue.Number] = j
 	s.fill()
 	s.mu.Unlock()
 	s.retry(q, j)
@@ -187,10 +198,12 @@ func (s *scheduler) retry(q *projectQueue, j *job) {
 	select {
 	case <-j.ctx.Done():
 	case <-j.d.observations.done():
+	case <-j.wake:
 	case <-s.after(delay):
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(q.backoff, j.issue.Number)
 	if j.err = j.ctx.Err(); j.err != nil {
 		s.finish(q, j)
 		return

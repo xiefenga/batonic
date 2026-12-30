@@ -61,7 +61,7 @@ PRAGMA user_version=2;`
 // Task is one durable task snapshot, including its most recent run.
 // Use the newly returned version after each successful operation.
 type Task struct {
-	SettingsDigest                               string
+	SettingsDigest, RetryStep                    string
 	ID, ProjectID, Issue, CoderID                int64
 	Version, RunID, PullRequest                  int64
 	Phase, Agent, Workspace, SessionID           string
@@ -152,8 +152,10 @@ const taskQuery = `SELECT t.id,t.project_id,t.issue,t.coder_id,t.version,t.phase
  coalesce(r.id,0),coalesce(r.writer,''),coalesce(r.agent,''),coalesce((SELECT baseline_sha FROM runs WHERE task_id=t.id ORDER BY id LIMIT 1),''),
  coalesce(r.session_id,''),coalesce(r.options,'{}'),coalesce(r.turns,0),coalesce(r.status='running' AND r.reason='authorization',0)
 , coalesce((SELECT digest FROM task_settings WHERE task_id=t.id),'')
+, coalesce(retry.step,'')
  FROM tasks t LEFT JOIN pending_actions a ON a.task_id=t.id
  LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE task_id=t.id)
+ LEFT JOIN task_retries retry ON retry.task_id=t.id AND retry.version=t.version AND retry.run_id=r.id AND retry.head=t.head_sha
 `
 
 func readTask(ctx context.Context, r reader, projectID, issue int64) (Task, error) {
@@ -167,7 +169,7 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 		&task.ID, &task.ProjectID, &task.Issue, &task.CoderID, &task.Version, &task.Phase, &task.Paused, &task.Cancelled,
 		&task.Workspace, &task.Target, &task.Branch, &task.HeadSHA, &task.PullRequest, &task.Reason, &task.Pending,
 		&task.RepairRounds, &task.CIStarted, &task.CIState, &task.ReviewSHA, &task.IssueState, &task.RunWorkspace,
-		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest)
+		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest, &task.RetryStep)
 	if err != nil {
 		return Task{}, err
 	}
@@ -211,6 +213,7 @@ func (s *Store) change(ctx context.Context, expected Task, apply func(*sql.Tx, *
 	if err != nil {
 		return Task{}, err
 	}
+	task.RetryStep = ""
 	if task.PullRequest > 0 {
 		if err := track(ctx, tx, task); err != nil {
 			return Task{}, err

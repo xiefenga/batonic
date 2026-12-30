@@ -125,7 +125,7 @@ func (s *scheduler) pass(ctx context.Context, d dispatcher, number int64, resume
 	var items []candidate
 	for _, t := range tracked {
 		if number == 0 || number == t.Issue {
-			items = append(items, candidate{issue: platform.Issue{Number: t.Issue}, tracked: &t})
+			items = append(items, candidate{issue: platform.Issue{Number: t.Issue}, tracked: &t, retry: t.RetryStep != "" && d.policy != nil})
 		}
 	}
 	if number != 0 && len(items) > 0 {
@@ -199,6 +199,9 @@ func (d dispatcher) process(ctx context.Context, item *candidate, attempt int) (
 		}
 		if t.Version != expected.Version || t.ID != expected.ID || t.HeadSHA != expected.HeadSHA {
 			return Result{}, store.ErrStale
+		}
+		if item.retry {
+			return d.dispatchRetry(ctx, t)
 		}
 		return d.pollTask(ctx, t, attempt)
 	}

@@ -17,7 +17,7 @@ type Control struct {
 func ParseControl(action, key string) (Control, error) {
 	c := Control{Action: action}
 	switch action {
-	case "pause", "resume", "cancel":
+	case "pause", "resume", "cancel", "retry":
 	default:
 		return Control{}, errProtocol
 	}
@@ -54,7 +54,7 @@ func (e Endpoint) Apply(ctx context.Context, home string, c Control) error {
 func (s *Server) SetControl(home string, apply func(context.Context, Control) error) {
 	s.control = func(ctx context.Context, cmd string) bool {
 		c, ok := parseCommand(cmd)
-		return ok && c.command(home) == cmd && apply(ctx, c) == nil
+		return ok && c.Action != "retry" && c.command(home) == cmd && apply(ctx, c) == nil
 	}
 }
 
@@ -77,4 +77,44 @@ func (e Endpoint) Reload(ctx context.Context, home string) (bool, error) {
 func (s *Server) SetReload(home string, apply func(context.Context) bool) {
 	s.reloadCommand = reloadCommand(home)
 	s.reload = apply
+}
+
+// RetryResult describes admission only. No local or remote diagnostics cross IPC.
+type RetryResult struct{ Step, Outcome string }
+
+func (r RetryResult) valid() bool {
+	switch r.Outcome {
+	case "accepted", "already queued":
+		switch r.Step {
+		case "retry-coding", "retry-review", "retry-repair", "resume-session", "resume-coding", "resume-review", "verify", "check":
+			return true
+		}
+	case "stale", "paused", "cancelled", "disabled", "busy", "unsupported", "configuration", "review missing":
+		return r.Step == ""
+	}
+	return false
+}
+
+// Retry requests recovery of one exact snapshot from the running daemon.
+func (e Endpoint) Retry(ctx context.Context, home string, c Control) (RetryResult, error) {
+	if c.Action != "retry" {
+		return RetryResult{}, errProtocol
+	}
+	r, err := e.Call(ctx, c.command(home))
+	if err != nil {
+		return RetryResult{}, err
+	}
+	return *r.Retry, nil
+}
+
+// SetRetry binds retry admission to the daemon's home before Serve.
+func (s *Server) SetRetry(home string, apply func(context.Context, Control) RetryResult) {
+	s.retry = func(ctx context.Context, cmd string) *RetryResult {
+		c, ok := parseCommand(cmd)
+		if !ok || c.Action != "retry" || c.command(home) != cmd {
+			return nil
+		}
+		r := apply(ctx, c)
+		return &r
+	}
 }

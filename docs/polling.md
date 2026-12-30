@@ -104,6 +104,17 @@ batonic task resume 1.42.7.13
 batonic task cancel 1.42.7.14 --live
 ```
 
+To retry one blocked task without stopping the daemon, copy its current key and run the following command from the same account and home. The project must be enabled. `retry` always uses live IPC. Use `resume` to clear a pause first, then refresh the key.
+
+```sh
+batonic status --once --issue 42
+batonic task retry 1.42.7.18
+```
+
+The response names the step and says `accepted` or `already queued`. Check status for the outcome. If the reply is lost, resend the same key. A newer version invalidates the old request. The daemon recovers pending requests on restart and rechecks permissions, configuration, revision and workspace before launching under normal capacity limits.
+
+Eligible steps include a safe startup retry, the first prompt in a saved session, or continuation of an interrupted implementation or review in its exact session. Confirm there are no outstanding writes before requesting continuation. A completed review with a missing verdict requires manual inspection. A verification retry (`verify`) can restore polling after a read or CI failure on a verified revision. During backoff, `check` advances the next read once without adding attempts. Existing explicit recovery commands remain available with polling stopped.
+
 Pause and cancel persist across restarts and work even for disabled projects. Batonic removes queued work and requests shutdown of running work. The writer remains reserved until the process tree exits. Success acknowledges the recorded request. Recheck status, especially after a timeout. For `termination_unconfirmed`, inspect the original processes and worktrees manually. Cancellation is permanent and preserves branches and uncommitted edits. Completed and cancelled tasks reject further controls.
 
 If you pause after Batonic reserves an initial coding run but before it starts the Coder, the dispatcher can close the unused reservation. After resuming, check `batonic status --issue 42` for the explicit `--retry-coding` command. This includes a pause during identity checks, before the fetch starts, or after a successful fetch while Batonic verifies the baseline and coding directories or hands off to ACP. A mismatched baseline still blocks coding. If the fetch process tree might still be running, the writer stays reserved. Zero turns alone cannot prove that no process started.
