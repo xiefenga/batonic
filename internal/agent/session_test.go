@@ -82,6 +82,11 @@ func serveSessions(ctx context.Context, scanner *bufio.Scanner, mode string, id 
 		if params.Cwd != os.Getenv("EXPECTED_DIR") {
 			os.Exit(1)
 		}
+		if mode == "session-codex" && (msg.Method == "session/new" || msg.Method == "session/resume") {
+			value := os.Getenv("TEST_ACP_MODE")
+			reply(msg.ID, fmt.Sprintf(`{"sessionId":"A","configOptions":[{"id":"mode","name":"Mode","type":"select","currentValue":%q,"options":[{"name":"Codex","value":%q}]}]}`, value, value))
+			continue
+		}
 		switch msg.Method {
 		case "session/new":
 			if mode == "session-auth" {

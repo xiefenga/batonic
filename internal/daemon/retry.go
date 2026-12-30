@@ -89,9 +89,18 @@ func (s *scheduler) discover(ctx context.Context, d dispatcher, number int64, on
 	if err != nil {
 		return nil, err
 	}
+	if d.live != nil {
+		d.live.discoveryDue = time.Time{}
+	}
 	delay := saved.Due.Sub(s.now())
 	for attempt := saved.Attempt; ; attempt++ {
 		if delay > 0 {
+			// The live loop can keep observing known issues while discovery
+			// waits. A manual poll owns its timers until the pass completes.
+			if d.live != nil {
+				d.live.discoveryDue = saved.Due
+				return nil, nil
+			}
 			if onWait != nil {
 				onWait()
 				onWait = nil

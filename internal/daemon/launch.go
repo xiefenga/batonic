@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/xiefenga/batonic/internal/agent"
@@ -126,7 +127,28 @@ func (d dispatcher) startAgent(ctx context.Context, t store.Task, purpose, path 
 			_ = env.Close()
 		}
 	}()
-	cfg := d.cfg.Agents[t.Agent]
+	launchEnv, err := d.workspaceEnv(ctx, t, purpose, path, values, fetch)
+	if err != nil {
+		return nil, err
+	}
+	// A baseline fetch or remote identity check may have taken a long time.
+	if ctx.Err() == nil && !d.compatible(ctx, t) {
+		return nil, errRevoked
+	}
+	command, err := d.agentCommand(t.Agent, purpose, path, launchEnv)
+	if err != nil {
+		return nil, err
+	}
+	server, err := agent.Start(ctx, command)
+	if err != nil {
+		return nil, err
+	}
+	success = true
+	return managed{server, env}, nil
+}
+
+func (d dispatcher) agentCommand(name, purpose, path string, launchEnv []string) (agent.Command, error) {
+	cfg := d.cfg.Agents[name]
 	options := maps.Clone(cfg.Options)
 	role, model := agent.Coder, d.cfg.Coding.Model
 	if purpose == "review" {
@@ -137,27 +159,27 @@ func (d dispatcher) startAgent(ctx context.Context, t store.Task, purpose, path 
 			options = map[string]string{}
 		}
 		if v, ok := options["model"]; ok && v != model {
-			return nil, agent.ErrOptions
+			return agent.Command{}, agent.ErrOptions
 		}
 		options["model"] = model
 	}
-	launchEnv, err := d.workspaceEnv(ctx, t, purpose, path, values, fetch)
-	if err != nil {
-		return nil, err
-	}
-	// A baseline fetch or remote identity check may have taken a long time.
-	if ctx.Err() == nil && !d.compatible(ctx, t) {
-		return nil, errRevoked
-	}
-	server, err := agent.Start(ctx, agent.Command{
-		Agent: t.Agent, Role: role, Path: cfg.Command, Args: cfg.Args, Dir: path,
+	command := agent.Command{
+		Agent: name, Role: role, Path: cfg.Command, Args: cfg.Args, Dir: path,
 		Env: launchEnv, Options: options, MaxTurns: d.cfg.Execution.MaxTurns,
-	})
-	if err != nil {
-		return nil, err
 	}
-	success = true
-	return managed{server, env}, nil
+	if err := command.ApplyCodexDefaults(d.home); err != nil {
+		return agent.Command{}, err
+	}
+	// GitLab isolates HOME in a per-run temporary directory. Keep Codex
+	// sessions across repairs without changing the Git or glab environment.
+	if d.lab != nil && role == agent.Coder && (cfg.Command == "codex-acp" || cfg.Command == "codex-acp.exe") && cfg.Env["CODEX_HOME"] == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || !filepath.IsAbs(home) {
+			return agent.Command{}, agent.ErrOptions
+		}
+		command.Env = append(command.Env, "CODEX_HOME="+filepath.Join(home, ".codex"))
+	}
+	return command, nil
 }
 
 var errBaselineFetch = errors.New("cannot fetch initial baseline")

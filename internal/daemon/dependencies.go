@@ -16,6 +16,8 @@ import (
 // Bound traversal even if the provider keeps returning new issue identities.
 const maxDependencyIssues = 64
 
+const dependencyReaders = 4
+
 func unavailable(n int64) string { return fmt.Sprintf("evidence unavailable #%d", n) }
 
 func (d dispatcher) dependencyWait(ctx context.Context, i platform.Issue, target string) (string, error) {
@@ -117,6 +119,10 @@ func (d dispatcher) screen(ctx context.Context, item candidate, attempt int) (Re
 	if !i.Eligible {
 		return Result{}, nil
 	}
+	return d.screenIssue(ctx, i, t, attempt)
+}
+
+func (d dispatcher) screenIssue(ctx context.Context, i platform.Issue, t *store.Task, attempt int) (Result, error) {
 	lookup, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
 	defer cancel()
 	reason, err := d.dependencyWait(lookup, i, "")
@@ -144,7 +150,6 @@ func (d dispatcher) screen(ctx context.Context, item candidate, attempt int) (Re
 // its reads finish, but retain discovery order for the caller. A worker only
 // writes its own result index and hands retryable reads to the task scheduler.
 func (s *scheduler) admit(ctx context.Context, d dispatcher, items []candidate) []*job {
-	const readers = 4
 	jobs := make([]*job, len(items))
 	submit := func(index int) {
 		if started := s.submit(ctx, d, items[index:index+1]); len(started) > 0 {
@@ -167,7 +172,7 @@ func (s *scheduler) admit(ctx context.Context, d dispatcher, items []candidate) 
 		close(work)
 
 		var workers sync.WaitGroup
-		for range min(readers, len(pending)) {
+		for range min(dependencyReaders, len(pending)) {
 			workers.Go(func() {
 				for index := range work {
 					if ctx.Err() != nil || d.observations.stale() {
