@@ -2,6 +2,7 @@ package ipc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"math/rand/v2"
@@ -192,7 +193,7 @@ func TestStatusActivity(t *testing.T) {
 	}{
 		{"status", []string{id}, true}, {"status", []string{"invalid"}, false}, {"tasks", []string{id}, false}, {"status", make([]string, maxRows+1), false},
 	} {
-		r := Response{Command: tc.cmd, Active: tc.ids}
+		r := Response{Command: tc.cmd, Activity: Activity{Active: tc.ids}}
 		if r.valid(tc.cmd) != tc.valid {
 			t.Fatalf("command %s, %d IDs", tc.cmd, len(tc.ids))
 		}
@@ -207,6 +208,10 @@ func TestControlCapabilityAndRefusal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	verifying, waiting := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	s.Activity = func(int) Activity {
+		return Activity{Verifying: []string{verifying}, Waiting: []string{waiting}}
+	}
 	s.SetControl("home", func(_ context.Context, c Control) error {
 		if c.Action == "pause" {
 			return store.ErrStale
@@ -218,6 +223,10 @@ func TestControlCapabilityAndRefusal(t *testing.T) {
 	if e.SupportsControls(ctx, "other") || !e.SupportsControls(ctx, "home") {
 		t.Fatal("wrong home")
 	}
+	status, err := e.Call(ctx, "status")
+	if err != nil || len(status.Verifying) != 1 || status.Verifying[0] != verifying || len(status.Waiting) != 1 || status.Waiting[0] != waiting {
+		t.Fatalf("activity with controls enabled: %+v, %v", status.Activity, err)
+	}
 	c, _ := ParseControl("pause", "1.2.3.4")
 	if err := e.Apply(ctx, "home", c); !errors.Is(err, ErrRefused) {
 		t.Fatal(err)
@@ -228,4 +237,28 @@ func TestControlCapabilityAndRefusal(t *testing.T) {
 	}
 	cancel()
 	joined(t, done)
+}
+
+func TestStatusActivityCompatibility(t *testing.T) {
+	id := strings.Repeat("a", 32)
+	other := strings.Repeat("b", 32)
+	// Call requires an exact canonical round trip, including field order.
+	for _, suffix := range []string{"", `,"Active":["` + id + `"]`, `,"Verifying":["` + id + `"],"Waiting":["` + other + `"]`} {
+		wire := `{"Command":"status","Enabled":1,"Projects":null,"Tasks":null,"More":false` + suffix + "}"
+		var r Response
+		if err := json.Unmarshal([]byte(wire), &r); err != nil || !r.valid("status") {
+			t.Fatal(wire, err)
+		}
+		if encoded, err := json.Marshal(r); err != nil || string(encoded) != wire {
+			t.Fatal(string(encoded), err)
+		}
+	}
+	for _, sample := range []Activity{{Waiting: []string{"raw"}}, {Verifying: []string{"invalid"}}, {Active: []string{id}, Waiting: []string{id}}, {Verifying: []string{id}, Waiting: make([]string, maxRows)}} {
+		if (Response{Command: "status", Activity: sample}).valid("status") {
+			t.Fatal("invalid sample accepted")
+		}
+	}
+	if (Response{Command: "tasks", Activity: Activity{Verifying: []string{id}}}).valid("tasks") {
+		t.Fatal("activity outside status")
+	}
 }

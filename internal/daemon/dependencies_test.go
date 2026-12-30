@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -230,6 +231,11 @@ func (s slowDependencySource) Blockers(ctx context.Context, _ string, n int64) (
 }
 
 func TestDependencyScreeningDoesNotDelayReadyJobs(t *testing.T) {
+	t.Run("live", func(t *testing.T) { testDependencyScreening(t, true) })
+	t.Run("manual", func(t *testing.T) { testDependencyScreening(t, false) })
+}
+
+func testDependencyScreening(t *testing.T, live bool) {
 	for _, slowFirst := range []bool{true, false} {
 		d := offlineProject(t)
 		release := make(chan struct{})
@@ -246,8 +252,16 @@ func TestDependencyScreeningDoesNotDelayReadyJobs(t *testing.T) {
 			items[0], items[1] = items[1], items[0]
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		if live {
+			d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
+		}
 		results, err := newScheduler(1).schedule(ctx, d, items)
 		cancel()
+		if live {
+			for _, j := range d.live.jobs {
+				receive(t, j.done)
+			}
+		}
 		if err != nil || len(results) != 2 {
 			t.Fatal(results, err)
 		}

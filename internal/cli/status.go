@@ -55,7 +55,7 @@ func statusCommand() *cobra.Command {
 					at := time.Now()
 					data, err := store.ReadDashboard(ctx, home, issue)
 					reply, ipcErr := controlEndpoint.Call(ctx, "status")
-					return update{data: data, online: ipcErr == nil, active: reply.Active, failed: err != nil, at: at, controls: ipcErr == nil && controlEndpoint.SupportsControls(ctx, home)}
+					return update{data: data, online: ipcErr == nil, Activity: reply.Activity, failed: err != nil, at: at, controls: ipcErr == nil && controlEndpoint.SupportsControls(ctx, home)}
 				})
 			}
 			tasks, err := store.ReadStatus(cmd.Context(), home, all, issue)

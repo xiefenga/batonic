@@ -84,7 +84,7 @@ Issue 在编码、等待 CI、返修和等待人工合并期间都可能保持�
 
 - [会话恢复](https://agentclientprotocol.com/protocol/v1/session-setup)优先使用不回放历史的 `session/resume`，兼容 `session/load`。Coder 和默认复审角色必须支持至少一种精确恢复方式。只用 `fresh` 的 Reviewer 可不要求恢复能力。
 - [回合结束](https://agentclientprotocol.com/protocol/v1/prompt-turn)只说明 Agent 停止处理当前 Prompt。按外部事实决定完成、等待、继续或阻塞，不要求固定业务输出。
-- [会话配置选项](https://agentclientprotocol.com/protocol/v1/session-config-options)由不同 Agent 暴露。默认继承实际设置，支持用户全局显式覆盖。遇到[权限请求](https://agentclientprotocol.com/protocol/v1/tool-calls)不统一自动批准。
+- [会话配置选项](https://agentclientprotocol.com/protocol/v1/session-config-options)由不同 Agent 暴露。直接启动 Codex 时采用[按角色设置的权限](polling.md#codex-acp)，其他启动器默认继承实际设置，支持全局显式覆盖。遇到[权限请求](https://agentclientprotocol.com/protocol/v1/tool-calls)不统一自动批准。
 - 同一角色的复审默认复用会话以保留问题背景。需要独立重新检查时可选 `fresh`。无论是否复用，Reviewer 都要重新核对当前提交，不能继承 Coder 的对话。
 
 ### 已有实验及限制
