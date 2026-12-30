@@ -234,6 +234,7 @@ func (d dispatcher) retryImplementation(ctx context.Context, t store.Task, r Res
 
 type fetchVerifier interface {
 	VerifyCoder(context.Context) error
+	CheckFetchWork(context.Context, string, int64, string, string, string) error
 	VerifyAdvance(context.Context, string, string, string) error
 }
 
@@ -292,8 +293,9 @@ func (d dispatcher) fetchReady(ctx context.Context, t store.Task, i platform.Iss
 			return fetchReadError(err)
 		}
 	}
-	pr, err := d.source.DiscoverPullRequest(ctx, d.p.Repository, t.Issue, t.Target, "", "")
-	if err != nil || pr != nil {
+	// A transient read after reservation can leave the effective baseline
+	// advanced even though no Coder started. Cover the entire interval again.
+	if err := verifier.CheckFetchWork(ctx, d.p.Repository, t.Issue, t.Target, t.InitialSHA, t.BaselineSHA); err != nil {
 		return fetchReadError(err)
 	}
 	current, err := d.checkCurrent(ctx, i, t)

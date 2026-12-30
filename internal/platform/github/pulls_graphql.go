@@ -47,6 +47,19 @@ const listHistory = `query PullHistory($owner: String!, $name: String!, $branch:
   }
 }`
 
+const targetMerges = `query TargetMerges($owner: String!, $name: String!, $target: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    databaseId nameWithOwner defaultBranchRef { name }
+    pullRequests(states: [MERGED], baseRefName: $target, first: 8, after: $after, orderBy: {field: CREATED_AT, direction: ASC}) {
+      nodes {` + pullFields + `
+        mergeCommit { oid }
+        closingIssuesReferences(first: 50) ` + issueLinks + `
+      }
+      pageInfo { endCursor hasNextPage }
+    }
+  }
+}`
+
 const moreLinks = `query ClosingIssues($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
   repository(owner: $owner, name: $name) {
     databaseId nameWithOwner defaultBranchRef { name }
@@ -67,6 +80,7 @@ type pullRepository struct {
 
 type pullNode struct {
 	pullIdentity
+	MergeCommit             struct{ OID string }
 	Body                    *string
 	ClosingIssuesReferences pullConnection[issueLink]
 }

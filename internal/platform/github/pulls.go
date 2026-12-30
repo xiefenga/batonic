@@ -139,3 +139,62 @@ func localIssuePattern(repo string, issue int64) string {
 	full := regexp.QuoteMeta(repo)
 	return fmt.Sprintf(`((%s)?#|https://github\.com/%s/issues/)%d($|[[:space:])\],.;:!?），。；：！？])`, full, full, issue)
 }
+
+// CheckFetchWork rejects open work and any linked merge into the selected
+// target that cannot be proved to predate the initial coding attempt.
+func (s *TokenSource) CheckFetchWork(ctx context.Context, repo string, issue int64, target, initial, tip string) error {
+	if !reviewOID(initial) || !reviewOID(tip) {
+		return ErrPullRequestUncertain
+	}
+	pr, err := s.DiscoverPullRequest(ctx, repo, issue, target, "", "")
+	if err != nil {
+		return err
+	}
+	if pr != nil {
+		return ErrPullRequestUncertain
+	}
+	if initial == tip {
+		return nil
+	}
+	reference := issueReference(repo, issue)
+	var pages pullPages
+	var defaultBranch string
+	seen := make(map[int64]bool)
+	for {
+		result, err := s.pullQuery(ctx, targetMerges, map[string]any{"target": target, "after": pages.cursor}, repo)
+		if err != nil {
+			return err
+		}
+		if defaultBranch != "" && defaultBranch != result.DefaultBranchRef.Name {
+			return ErrPullRequestUncertain
+		}
+		defaultBranch = result.DefaultBranchRef.Name
+		for _, node := range result.PullRequests.Nodes {
+			if node.Number <= 0 || seen[node.Number] || node.State != "MERGED" || node.Body == nil ||
+				node.BaseRepository.DatabaseID != s.binding.RepositoryID || node.BaseRefName != target {
+				return ErrPullRequestUncertain
+			}
+			seen[node.Number] = true
+			linked, err := s.linksIssue(ctx, repo, defaultBranch, node, issue)
+			if err != nil {
+				return err
+			}
+			if !linked && !reference.MatchString(*node.Body) {
+				continue
+			}
+			merge := node.MergeCommit.OID
+			if !reviewOID(merge) || merge == tip {
+				return ErrPullRequestUncertain
+			}
+			if merge != initial {
+				if err := s.fastForward(ctx, repo, merge, initial); err != nil {
+					return err
+				}
+			}
+		}
+		more, err := result.PullRequests.advance(&pages)
+		if err != nil || !more {
+			return err
+		}
+	}
+}

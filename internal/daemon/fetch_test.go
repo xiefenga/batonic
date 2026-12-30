@@ -413,3 +413,66 @@ func TestFetchReadBudget(t *testing.T) {
 		t.Fatal("retry budget reset", err)
 	}
 }
+
+func (s *offlineSource) CheckFetchWork(ctx context.Context, repo string, issue int64, target, _, _ string) error {
+	pr, err := s.DiscoverPullRequest(ctx, repo, issue, target, "", "")
+	if pr != nil {
+		return store.ErrStale
+	}
+	return err
+}
+
+type mergedFetchSource struct {
+	advancingSource
+	checks int
+	t      *testing.T
+}
+
+func (s *mergedFetchSource) CheckFetchWork(_ context.Context, _ string, issue int64, target, initial, tip string) error {
+	if issue != 42 || target != "release/1.5" || initial != s.from || tip != s.baseline || initial == tip {
+		s.t.Fatal("lost the target or original fetch interval")
+	}
+	s.checks++
+	switch s.checks {
+	case 1:
+		return nil
+	case 2:
+		return platform.ErrTransient
+	default:
+		return store.ErrStale
+	}
+}
+
+func TestFetchMergedDuringBackoff(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	d, c := acceptanceFixture(t, "release/1.5")
+	start := d.start
+	d.start = transientStart(d)
+	d.cfg.Execution.MaxRetries = 3
+	now := time.Unix(1800000000, 0)
+	d.now = func() time.Time { return now }
+	if _, err := d.run(ctx, 42, Resume{}); err != nil {
+		t.Fatal(err)
+	}
+	failed := recoveryTask(t, d)
+	c.source.baseline = strings.Repeat("b", 40)
+	src := &mergedFetchSource{advancingSource: advancingSource{c.source, failed.BaselineSHA}, t: t}
+	d.source, d.start = src, start
+	now = time.UnixMilli(failed.FetchDue)
+	if _, err := d.run(ctx, 42, Resume{}); err != nil {
+		t.Fatal(err)
+	}
+	d.db = openOfflineStore(t, d.home)
+	reserved := recoveryTask(t, d)
+	if reserved.FetchDue == 0 || reserved.BaselineSHA != src.baseline || reserved.RunID == failed.RunID || src.checks != 2 {
+		t.Fatal(reserved)
+	}
+	now = time.UnixMilli(reserved.FetchDue)
+	if _, err := d.run(ctx, 42, Resume{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := recoveryTask(t, d); got.RunID != reserved.RunID || got.Phase != "Blocked" || got.FetchDue != 0 || src.checks != 3 || c.starts != 0 || c.turns != 0 {
+		t.Fatal(got)
+	}
+}
