@@ -48,6 +48,7 @@ func (s *TokenSource) discover(ctx context.Context, repo string, issue int64, ta
 	}
 	seen := make(map[int64]pullIdentity)
 	reference := issueReference(repo, issue)
+	closing := closingDirective(repo, issue)
 	var match *PullRequest
 	var defaultBranch string
 	var pages pullPages
@@ -78,7 +79,14 @@ func (s *TokenSource) discover(ctx context.Context, repo string, issue int64, ta
 			if err != nil {
 				return nil, err
 			}
-			explicit := reference.MatchString(*node.Body)
+			// Default-target PRs can mention other work in prose. A closing
+			// directive without its native link may still be propagating,
+			// so keep it as a candidate but never accept it by itself.
+			bodyEvidence := reference
+			if target == defaultBranch && node.BaseRefName == defaultBranch && node.BaseRepository.DatabaseID == s.binding.RepositoryID {
+				bodyEvidence = closing
+			}
+			explicit := bodyEvidence.MatchString(*node.Body)
 			// A matching branch with a missing link is a possible partial
 			// success. Never ask the Coder to open a second PR for it.
 			sameBranch := branch != "" && node.HeadRefName == branch
@@ -119,6 +127,14 @@ func (pr pullIdentity) matches(binding Binding, target, sha string) bool {
 // Require a complete local shorthand, qualified name or GitHub issue URL.
 // A suffix of another repository's reference is never local evidence.
 func issueReference(repo string, issue int64) *regexp.Regexp {
+	return regexp.MustCompile(`(?i)(^|[[:space:](\[,:（，：])` + localIssuePattern(repo, issue))
+}
+
+func closingDirective(repo string, issue int64) *regexp.Regexp {
+	return regexp.MustCompile(`(?i)\b(close[sd]?|fix(es|ed)?|resolve[sd]?)\b[[:space:]]*:?[[:space:]]*` + localIssuePattern(repo, issue))
+}
+
+func localIssuePattern(repo string, issue int64) string {
 	full := regexp.QuoteMeta(repo)
-	return regexp.MustCompile(fmt.Sprintf(`(?i)(^|[[:space:](\[,:（，：])((%s)?#|https://github\.com/%s/issues/)%d($|[[:space:])\],.;:!?），。；：！？])`, full, full, issue))
+	return fmt.Sprintf(`((%s)?#|https://github\.com/%s/issues/)%d($|[[:space:])\],.;:!?），。；：！？])`, full, full, issue)
 }
