@@ -253,12 +253,9 @@ func (d *dashboard) details(width, n int) []string {
 				t.Status = "running (unverified)"
 			}
 			var b strings.Builder
-			writeTask(&b, t, true)
-			verdict := d.ui(review(t))
-			if verdict == "Changes" {
-				verdict = "Changes requested"
-			}
-			content += strings.TrimSpace(b.String()) + "\n  Review: " + verdict + "\n  Head: " + statusValue(t.HeadSHA)
+			r.task = &t
+			d.writeTask(&b, r, true)
+			content += strings.TrimSpace(b.String())
 		}
 	}
 	var body []string

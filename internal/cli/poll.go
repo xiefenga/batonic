@@ -157,6 +157,9 @@ func taskDetail(r daemon.Result, gitLab bool) string {
 	if r.Cleanup != "" {
 		parts = append(parts, r.Cleanup)
 	}
+	if r.Phase == "Blocked" {
+		parts = append(parts, "["+blockedPhase(r.Reason, gitLab).label+"]", nextStep(r.Reason, false, false, gitLab))
+	}
 	return strings.Join(parts, " ")
 }
 

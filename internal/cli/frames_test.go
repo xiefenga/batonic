@@ -67,3 +67,88 @@ func TestDashboardTitleSafety(t *testing.T) {
 		t.Fatal(frame)
 	}
 }
+
+func TestTaskActionGroups(t *testing.T) {
+	d := dashboard{}
+	u := overview()
+	tasks := u.data.Tasks
+	tasks[2].Reason = "review_missing"
+	tasks[3].Phase, tasks[3].Reason = "Blocked", "repair_limit"
+	u.data.Tasks = append(tasks, store.TaskStatus{ID: 6, Phase: "Done"}, store.TaskStatus{ID: 7, Cancelled: true})
+	d.apply(u)
+	if got := d.table(); got != "2 input  2 running  1 ready" || d.rows[0].id != 3 || d.rows[1].id != 4 {
+		t.Fatal(got, d.rows)
+	}
+	d.views[0].filter = "#117"
+	d.frame(40, 18)
+	d.key('j')
+	d.key('\r')
+	tasks = u.data.Tasks
+	tasks[0].Phase, tasks[0].Reason = "Blocked", "configuration"
+	tasks[1].Phase, tasks[1].Reason = "Blocked", "review_conflict"
+	d.apply(u)
+	frame := d.frame(40, 24)
+	if d.views[0].id != 2 || d.views[0].index != 0 || !strings.Contains(frame, "gitlab.com") || !strings.Contains(frame, "review_conflict") || d.table() != "1 input  1 attention" {
+		t.Fatal(frame)
+	}
+	d.key(27)
+	d.views[0].filter = ""
+	d.key('a')
+	if got := d.table(); got != "3 input  1 attention  1 ready  1 done  1 cancelled" {
+		t.Fatal(got)
+	}
+}
+
+func TestTaskPhaseEvidence(t *testing.T) {
+	u := overview()
+	d := dashboard{theme: theme{ascii: true, reduced: true}}
+	d.apply(u)
+	task := u.data.Tasks[1]
+	check := func(want string) {
+		t.Helper()
+		if got := d.phase(task); got.label != want {
+			t.Fatalf("%+v: got %+v, want %s", task, got, want)
+		}
+	}
+	task.Phase = "Repairing"
+	check("Repairing")
+	task.RetryRun = true
+	check("Retrying")
+	d.failed = true
+	check("Unverified")
+	d.failed = false
+	d.online = false
+	check("Unverified")
+	task = u.data.Tasks[4]
+	check("Ready")
+	task.Review = "dismissed"
+	check("Verifying")
+	task.Review = "approved"
+	task.CIState = "pending"
+	check("Waiting CI")
+	task.CIState = "failed"
+	check("Verifying")
+	task.CIState = "absent"
+	check("Ready")
+	task.HeadSHA = ""
+	check("Verifying")
+	for _, reason := range []string{"permission", "authentication", "authorization", "workspace", "configuration", "termination_unconfirmed", "retry_exhausted"} {
+		task = store.TaskStatus{Phase: "Blocked", Reason: reason}
+		check("Needs attention")
+	}
+}
+
+func TestOnceActionDiagnostics(t *testing.T) {
+	tasks := overview().data.Tasks[:2]
+	tasks[1].Phase, tasks[1].Reason, tasks[1].Status = "Blocked", "review_missing", "blocked"
+	tasks[1].Events = []store.StatusEvent{{At: 10, Fact: "Review pending"}}
+	got := formatStatus(tasks, false, 117)
+	for _, want := range []string{"1 input  1 unverified", "[Needs input]", "reason review_missing", "MR revision", "Review pending", "Head: af2dfe62", "liveness unknown"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in %s", want, got)
+		}
+	}
+	if strings.Index(got, "gitlab.com") > strings.Index(got, "github.com") {
+		t.Fatal(got)
+	}
+}

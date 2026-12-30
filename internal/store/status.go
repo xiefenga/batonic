@@ -22,6 +22,7 @@ type TaskStatus struct {
 	ID, ProjectID, EndedAt                                int64
 	Host, Repository, Phase, CIState, Reason              string
 	Issue, PullRequest, RepairRounds                      int64
+	RetryRun                                              bool
 	GitLab, Paused, Cancelled, RetryRepair, ResumeSession bool
 	RunID, StartedAt, Version                             int64
 	Role, Agent, Status, Revision                         string
@@ -101,7 +102,8 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 	rows, err := db.QueryContext(ctx, `
  SELECT t.id,t.project_id,coalesce(r.ended_at,0),p.host,p.repository,b.project_id IS NOT NULL,t.issue,t.phase,t.pull_request,
  `+fields+`,t.repair_rounds,t.reason,t.paused,t.cancelled,
- `+recoveryFlags+`, t.head_sha,CASE WHEN ?3 AND r.status='running' AND r.reason!='authorization' THEN r.writer ELSE '' END,t.version,coalesce(r.baseline_sha,''),coalesce(r.id,0),coalesce(r.role,''),coalesce(r.agent,''),coalesce(r.status,''),coalesce(r.started_at,0),
+ `+recoveryFlags+`, coalesce(r.purpose IN ('retry_coding','retry_review','retry_fresh_review','retry_repair'),0),
+ t.head_sha,CASE WHEN ?3 AND r.status='running' AND r.reason!='authorization' THEN r.writer ELSE '' END,t.version,coalesce(r.baseline_sha,''),coalesce(r.id,0),coalesce(r.role,''),coalesce(r.agent,''),coalesce(r.status,''),coalesce(r.started_at,0),
  CASE WHEN ?3 THEN t.workspace ELSE '' END,
  CASE WHEN ?3 THEN coalesce((SELECT session_id FROM runs
  WHERE task_id=t.id AND role='Coder' AND session_id<>'' ORDER BY id DESC LIMIT 1),'') ELSE '' END,
@@ -122,7 +124,7 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 		var writer, events string
 		if err := rows.Scan(&t.ID, &t.ProjectID, &t.EndedAt, &t.Host, &t.Repository, &t.GitLab, &t.Issue, &t.Phase, &t.PullRequest,
 			&t.Title, &t.Review, &t.Passed, &t.Total, &t.HasFailure, &t.CIState, &events, &t.RepairRounds, &t.Reason, &t.Paused, &t.Cancelled,
-			&t.RetryRepair, &t.ResumeSession, &t.HeadSHA, &writer, &t.Version, &t.Revision, &t.RunID, &t.Role, &t.Agent, &t.Status, &t.StartedAt, &t.Workspace, &t.CoderSession, &t.ReviewerSession); err != nil {
+			&t.RetryRepair, &t.ResumeSession, &t.RetryRun, &t.HeadSHA, &writer, &t.Version, &t.Revision, &t.RunID, &t.Role, &t.Agent, &t.Status, &t.StartedAt, &t.Workspace, &t.CoderSession, &t.ReviewerSession); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(events), &t.Events); err != nil {

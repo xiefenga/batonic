@@ -23,6 +23,8 @@ func (d *dashboard) live(t store.TaskStatus) bool {
 
 func (d *dashboard) phase(t store.TaskStatus) phase {
 	switch {
+	case t.Reason == "termination_unconfirmed":
+		return blockedPhase(t.Reason, t.GitLab)
 	case t.Cancelled:
 		return phase{"×", "Cancelled", "cancelled", "Cancelled", muted}
 	case t.Paused:
@@ -32,15 +34,19 @@ func (d *dashboard) phase(t store.TaskStatus) phase {
 		}
 		return phase{"Ⅱ", "Paused", "paused", next, amber}
 	case t.Phase == "Blocked":
-		return phase{"!", "Blocked", "blocked", statusValue(t.Reason), rose}
+		return blockedPhase(t.Reason, t.GitLab)
 	case t.Phase == "Done":
 		return phase{"✓", "Done", "done", "Finished", muted}
-	case t.Phase == "AwaitingMerge":
+	case t.Phase == "AwaitingMerge" && review(t) == "Approved" && (ci(t) == "Pass" || ci(t) == "Absent") && !t.HasFailure:
 		return phase{"✓", "Ready", "ready", "Ready for human merge", mint}
 	case d.live(t):
 		p := phase{"●", t.Phase, "running", "Waiting for the Coder", cyan}
 		if t.Role == "Reviewer" {
 			p.label, p.color, p.next = "Reviewing", lavender, "Waiting for the Reviewer verdict"
+		}
+		if t.RetryRun {
+			p.next = "Retrying " + p.label + " with " + t.Role
+			p.label = "Retrying"
 		}
 		if !d.frozen && !d.reduced && !d.ascii {
 			p.glyph = string([]rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")[(d.tick+d.offsets[t.ID])%10])
@@ -48,17 +54,32 @@ func (d *dashboard) phase(t store.TaskStatus) phase {
 		return p
 	case t.Status == "running" || t.Phase == "RunningReview" || t.Phase == "Coding" || t.Phase == "Repairing":
 		return phase{"?", "Unverified", "unverified", "Recorded " + statusValue(t.Phase) + d.ui(" · liveness unknown"), muted}
-	case t.Phase == "Reviewing":
-		if t.CIState == "pending" && t.HeadSHA != "" {
-			return phase{"◷", "Waiting CI", "waiting", "Waiting for checks", amber}
+	case t.Phase == "Pending":
+		return phase{"◷", "Queued", "waiting", "Waiting for dispatch", amber}
+	case t.Phase == "Reviewing" || t.Phase == "AwaitingMerge":
+		if t.HeadSHA != "" && t.CIState == "pending" {
+			return phase{"◷", "Waiting CI", "waiting", "Waiting for current-head checks", amber}
 		}
-		if t.Review == "changes requested" {
-			return phase{"◷", "Changes", "waiting", "Reviewer requested changes", amber}
+		next := "Waiting for current-head review evidence"
+		switch review(t) {
+		case "Changes":
+			next = "Reviewer requested changes - checking repair eligibility"
+		case "Approved":
+			next = "Checking CI and merge requirements for this head"
 		}
-		return phase{"◷", "Wait review", "waiting", "Waiting for review evidence", amber}
+		return phase{"◷", "Verifying", "waiting", next, amber}
 	default:
-		return phase{"◷", "Pending", "waiting", "Waiting for dispatch", amber}
+		return phase{"?", "Unverified", "unverified", "Unknown recorded phase", muted}
 	}
+}
+
+func blockedPhase(reason string, lab bool) phase {
+	next := statusValue(reason) + " - " + nextStep(reason, false, false, lab)
+	switch reason {
+	case "review_missing", "review_dismissed", "review_conflict", "repair_limit", "turn_limit", "merge_conflict", "closed_unmerged", "issue_closed":
+		return phase{"!", "Needs input", "input", next, amber}
+	}
+	return phase{"!", "Needs attention", "attention", next, rose}
 }
 
 func ci(t store.TaskStatus) string {
@@ -188,12 +209,19 @@ func (d *dashboard) table() string {
 		}
 	}
 	var totals []string
-	colors := [...]int{cyan, rose, amber, mint, muted, amber, muted, muted}
-	for i, g := range []string{"running", "blocked", "waiting", "ready", "unverified", "paused", "cancelled", "done"} {
-		if counts[g] == 0 && len(totals) >= 4 {
+	groups := []string{"input", "attention", "running", "waiting", "unverified", "paused", "ready", "done", "cancelled"}
+	colors := [...]int{amber, rose, cyan, amber, muted, amber, mint, muted, muted}
+	slices.SortStableFunc(d.rows, func(a, b dashboardRow) int {
+		return slices.Index(groups, a.state.group) - slices.Index(groups, b.state.group)
+	})
+	for i, g := range groups {
+		if counts[g] == 0 {
 			continue
 		}
 		totals = append(totals, d.paint(colors[i], fmt.Sprintf("%d %s", counts[g], g)))
+	}
+	if len(totals) == 0 {
+		return "0 tasks"
 	}
 	return strings.Join(totals, "  ")
 }
@@ -280,7 +308,7 @@ func (d *dashboard) taskLine(r dashboardRow, w int, selected bool) string {
 		}
 		return align(pad(id, 8)+label, age, w)
 	}
-	tail := pad(label, 16)
+	tail := pad(label, 18)
 	if w >= 68 {
 		tail += pad(client, 11) + "  "
 	}
