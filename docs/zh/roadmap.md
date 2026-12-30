@@ -113,6 +113,7 @@ M0-1 可独立推进。M0-3 和 M0-4 依赖 M0-2，M0-5 依赖 M0-4。
 - [ ] 在其余目标上原生验证安装和升级，并检查服务与数据库结构兼容性。
 - [x] [#137](https://github.com/xiefenga/batonic/issues/137) · 完成[发布准备指南](readiness.md)并补充离线验收测试。
 - [x] [#142](https://github.com/xiefenga/batonic/issues/142) · 记录 [2026-12-30 本地检查](readiness.md#2026-12-30-本地检查)的部分验收结果。
+- [x] [#144](https://github.com/xiefenga/batonic/issues/144) · 记录 [Windows 与 WSL 2 离线证据](readiness.md#2026-12-30-windows-与-wsl-2)。仅授权在独立审核和 CI 通过并合并后发布 `v0.1.0-beta.1` 预览版。稳定版仍暂缓发布。
 - [ ] [#140](https://github.com/xiefenga/batonic/issues/140) · 在三个操作系统上完成两个平台的原生与真实环境验收。继续暂停真实 GitLab CI 验证。
 
-**验收** — 在 macOS、Windows、Linux 上对两个平台执行[验收场景](requirements.md)。发布前记录已验证版本和限制。
+**验收** — 在 macOS、Windows、Linux 上对两个平台执行[验收场景](requirements.md)。稳定版发布前记录已验证版本和限制。

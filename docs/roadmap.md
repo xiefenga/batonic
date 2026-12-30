@@ -113,6 +113,7 @@ M0-1 is independent. M0-3 and M0-4 follow M0-2. M0-5 follows M0-4.
 - [ ] Verify native installation and upgrades on remaining targets, including service and schema compatibility.
 - [x] [#137](https://github.com/xiefenga/batonic/issues/137) · Document [release readiness](readiness.md) and extend offline acceptance tests.
 - [x] [#142](https://github.com/xiefenga/batonic/issues/142) · Record partial acceptance results from the [2026-12-30 local checks](readiness.md#local-checks-on-2026-12-30).
+- [x] [#144](https://github.com/xiefenga/batonic/issues/144) · Record [Windows and WSL 2 offline evidence](readiness.md#windows-and-wsl-2-on-2026-12-30). Only the `v0.1.0-beta.1` preview is authorized after independent review, passing CI and merge. Stable release remains on hold.
 - [ ] [#140](https://github.com/xiefenga/batonic/issues/140) · Complete native and live acceptance for both providers on all three operating systems. Live GitLab CI remains on hold.
 
-**Exit** — Run the [acceptance scenarios](requirements.md) across both platforms on macOS, Windows and Linux. Record verified versions and any limitations before publishing.
+**Exit** — Run the [acceptance scenarios](requirements.md) across both platforms on macOS, Windows and Linux. Record verified versions and any limitations before publishing a stable release.
