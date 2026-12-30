@@ -209,12 +209,44 @@ func (d *dashboard) issueTitle(t store.TaskStatus) string {
 	return title
 }
 
+func (d *dashboard) taskClient(t store.TaskStatus) string {
+	if t.RunID == 0 || t.Agent == "" {
+		return d.ui("—")
+	}
+	switch strings.ToLower(t.Agent) {
+	case "codex":
+		return "Codex"
+	case "claude", "claude-code":
+		return "Claude Code"
+	case "pi":
+		return "Pi"
+	default:
+		return t.Agent
+	}
+}
+
+func (d *dashboard) issueCell(title string, width int) string {
+	part, used := fit(title, width)
+	if part != title {
+		mark := "…"
+		if d.ascii {
+			mark = "..."
+		}
+		mark, cells := fit(mark, width)
+		part, used = fit(title, width-cells)
+		part += mark
+		used += cells
+	}
+	return part + strings.Repeat(" ", width-used)
+}
+
 func (d *dashboard) taskLine(r dashboardRow, w int, selected bool) string {
-	id, title, label, pr, verdict, checks, age := "ID", "ISSUE", "PHASE", "PR/MR", "REVIEW", "CI", "RUN TIME"
+	id, title, label, client, pr, verdict, checks, age := "ID", "ISSUE", "PHASE", "CLIENT", "PR/MR", "REVIEW", "CI", "RUN TIME"
 	if r.task != nil {
 		t := *r.task
 		id = fmt.Sprintf("#%d", t.Issue)
 		title = d.issueTitle(t)
+		client = statusValue(d.taskClient(t))
 
 		label = d.paint(r.state.color, d.ui(r.state.glyph)+" "+r.state.label)
 		pr, verdict, checks = d.ui(change(t)), d.ui(review(t)), d.ui(ci(t))
@@ -242,7 +274,16 @@ func (d *dashboard) taskLine(r dashboardRow, w int, selected bool) string {
 		}
 		age = d.ui(elapsed(t.StartedAt, t.EndedAt, now))
 	}
+	if w < 48 {
+		if r.task == nil {
+			return d.ui("ID / ISSUE   PHASE · RUN TIME")
+		}
+		return align(pad(id, 8)+label, age, w)
+	}
 	tail := pad(label, 16)
+	if w >= 68 {
+		tail += pad(client, 11) + "  "
+	}
 	if w >= 88 {
 		tail += pad(pr, 9)
 	}
@@ -252,19 +293,14 @@ func (d *dashboard) taskLine(r dashboardRow, w int, selected bool) string {
 	if w >= 88 {
 		tail += pad(checks, 9)
 	}
+	age, _ = fit(age, 10)
 	tail += align("", age, 10)
 	_, size := fit(tail, 100)
-	title = pad(title, max(0, w-size-9))
+	title = d.issueCell(title, w-size-10)
 	if selected {
 		title = d.bold(title)
 	}
-	if w < 48 {
-		if r.task == nil {
-			return d.ui("ID / ISSUE   PHASE · RUN TIME")
-		}
-		return align(pad(id, 8)+label, age, w)
-	}
-	return pad(id, 8) + title + " " + tail
+	return pad(id, 8) + title + "  " + tail
 }
 
 func (d *dashboard) events(t store.TaskStatus) []string {
@@ -308,7 +344,7 @@ func (d *dashboard) summary(r dashboardRow, w int, stack bool) []string {
 		if sha == "" {
 			sha = d.ui("—")
 		}
-		meta = fmt.Sprintf(d.ui("Run %d · %s / %s · %.7s"), t.RunID, statusValue(t.Role), statusValue(t.Agent), statusValue(sha))
+		meta = fmt.Sprintf(d.ui("Run %d · %s / %s · %.7s"), t.RunID, statusValue(t.Role), statusValue(d.taskClient(t)), statusValue(sha))
 	}
 	left := []string{d.paint(muted, "SELECTED TASK"), d.bold(fmt.Sprintf("#%d %s", t.Issue, d.issueTitle(t))), d.paint(muted, meta), d.paint(r.state.color, d.ui("→ ")+r.state.next)}
 	right := d.events(t)
