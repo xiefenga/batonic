@@ -39,7 +39,7 @@ type Result struct {
 // binds a zero-turn recovery to the current task snapshot.
 type Resume struct {
 	Run, Version            int64
-	SHA                     string
+	SHA, Branch             string
 	Coding, Repair, Session bool
 }
 
@@ -190,6 +190,9 @@ func (d dispatcher) process(ctx context.Context, item *candidate, attempt int) (
 		if err != nil || !d.compatible(ctx, t) {
 			return Result{}, store.ErrStale
 		}
+		if r.Branch != "" && r.Coding && r.Version > 0 {
+			return d.resumePublication(ctx, t, r)
+		}
 		if r.Version != 0 {
 			return d.retryStartup(ctx, number, r, attempt)
 		}
@@ -279,24 +282,8 @@ func (d dispatcher) current(ctx context.Context, i platform.Issue, t store.Task)
 }
 
 func (d dispatcher) checkCurrent(ctx context.Context, i platform.Issue, t store.Task) (bool, error) {
-	now, err := d.source.RecheckIssue(ctx, d.p.Repository, i.Number, d.labels())
-	if err == nil && now.Number == i.Number && now.ID == i.ID && now.Title != i.Title {
-		_ = d.db.SaveTitle(ctx, t.ProjectID, t.Issue, now.Title)
-	}
-	if err != nil || !now.Eligible || now.Number != i.Number || now.ID != i.ID ||
-		(t.Turns == 0 && !now.UpdatedAt.Equal(i.UpdatedAt)) || now.Title != i.Title || now.Body != i.Body {
-		return false, err
-	}
-	def, err := d.source.DefaultBranch(ctx, d.p.Repository)
-	if err != nil {
-		return false, err
-	}
-	target, err := targetBranch(now.Body, def)
-	if err != nil || target != t.Target {
-		return false, err
-	}
-	sha, err := d.source.BranchSHA(ctx, d.p.Repository, target)
-	return err == nil && sha == t.BaselineSHA, err
+	_, err := d.publication(ctx, t, &i)
+	return err == nil, err
 }
 
 func (d dispatcher) tree(issue int64) workspace.Tree {

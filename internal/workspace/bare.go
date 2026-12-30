@@ -207,6 +207,12 @@ func (t Tree) validateStoreOnce(ctx context.Context, check func(string) (bool, e
 // FetchBaseline pins the fetched target in a task-specific ref. Checking for
 // object existence alone could accept a stale commit from an earlier fetch.
 func (t Tree) FetchBaseline(ctx context.Context, sha string, fetch func(dir, ref string) error) (string, error) {
+	return t.FetchCodingBaseline(ctx, sha, fetch, nil)
+}
+
+// FetchCodingBaseline accepts an advanced fetch only with both local ancestry
+// and independent provider confirmation of the exact fetched commit.
+func (t Tree) FetchCodingBaseline(ctx context.Context, sha string, fetch func(dir, ref string) error, verified func(string) bool) (string, error) {
 	path, err := t.CodingPath(ctx, sha)
 	if err != nil {
 		return "", err
@@ -237,7 +243,7 @@ func (t Tree) FetchBaseline(ctx context.Context, sha string, fetch func(dir, ref
 	if err != nil {
 		return "", err
 	}
-	if got != sha {
+	if got != sha && (verified == nil || !t.Advances(ctx, sha, got) || !verified(got)) {
 		return "", errors.New("fetched target differs from observed baseline")
 	}
 	return t.Prepare(ctx, Revision{SHA: sha})

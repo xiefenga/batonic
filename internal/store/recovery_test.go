@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -98,6 +99,53 @@ func TestRestartControlledExit(t *testing.T) {
 				t.Fatal(saved, rows)
 			}
 			checkTask(t, openStore(t, home), saved)
+		})
+	}
+}
+
+func TestLegacyPublicationProof(t *testing.T) {
+	for _, mode := range []string{"legacy", "no exit", "revoked"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, ok := t.Context(), mustTask(t)
+			db := openStore(t, t.TempDir())
+			task := claim(t, db, register(t, db), 42)
+			digest := strings.Repeat("a", 64)
+			if mode == "revoked" {
+				task.IssueDigest = digest
+			}
+			run := ok(db.Begin(ctx, task, "agent", t.TempDir(), baseline, "main"))
+			run = ok(db.SaveSession(ctx, run, "exact", map[string]string{"mode": "native"}))
+			run = ok(db.StartTurn(ctx, run))
+			if err := db.RevokeRun(ctx, run); err != nil {
+				t.Fatal(err)
+			}
+			if mode != "no exit" {
+				if err := db.ConfirmExit(ctx, run); err != nil {
+					t.Fatal(err)
+				}
+			}
+			blocked := ok(db.Finish(ctx, run, Outcome{Reason: "authorization"}))
+			if _, err := db.RecoverPublication(ctx, blocked, "topic", head, digest, baseline, 0); !errors.Is(err, ErrStale) {
+				t.Fatal(err)
+			}
+			tip := strings.Repeat("c", 40)
+			if err := db.AdvanceGitHubTarget(ctx, blocked, baseline, tip); err != nil {
+				t.Fatal(err)
+			}
+			resumed, err := db.RecoverPublication(ctx, blocked, "topic", head, digest, tip, 0)
+			if mode != "legacy" {
+				if !errors.Is(err, ErrStale) {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err != nil || resumed.SessionID != "exact" || resumed.HeadSHA != head || resumed.BaselineSHA != baseline || resumed.RunID == run.RunID || resumed.IssueDigest != digest {
+				t.Fatal(resumed, err)
+			}
+			checkTask(t, db, resumed)
+			if _, err := db.RecoverPublication(ctx, blocked, "topic", head, digest, tip, 0); !errors.Is(err, ErrStale) {
+				t.Fatal("duplicate", err)
+			}
 		})
 	}
 }

@@ -152,8 +152,11 @@ func (d dispatcher) recoverHead(ctx context.Context, t store.Task, r store.Recov
 	}
 	if err == nil && pr != nil && pr.Number > 0 && pr.Branch == local.Branch && pr.HeadSHA == local.SHA && pr.Target == t.Target {
 		t.PullRequest, t.Branch, t.HeadSHA = pr.Number, local.Branch, local.SHA
-	} else if remote, e := d.source.BranchSHA(ctx, d.p.Repository, local.Branch); e == nil && remote == local.SHA {
-		t.Branch, t.HeadSHA = local.Branch, local.SHA
+	} else if remote, e := d.source.BranchSHA(ctx, d.p.Repository, local.Branch); e == nil {
+		if remote == local.SHA {
+			t.Branch, t.HeadSHA = local.Branch, local.SHA
+		}
+		return t, errors.Join(err, d.db.RecordPublicationEffect(ctx, t))
 	}
 	return t, err
 }
@@ -166,7 +169,18 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 	}
 	local, clean := d.inspectRun(ctx, t, run)
 	exact := d.exactRun(ctx, t, run)
-	authorized, authErr := d.authority(ctx, t)
+	var authorized bool
+	var authErr error
+	if t.PullRequest == 0 {
+		_, authErr = d.publication(ctx, t, nil)
+		if errors.Is(authErr, platform.ErrTriggerRevoked) {
+			authErr = nil
+		} else {
+			authorized = authErr == nil
+		}
+	} else {
+		authorized, authErr = d.authority(ctx, t)
+	}
 	expected, discoveryErr := d.recoverHead(ctx, t, run, local, clean)
 	o := store.Observation{Outcome: blocked("uncertain")}
 	var rev platform.Revision
@@ -228,7 +242,7 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 	case !clean:
 		o.Reason = "workspace"
 	case authErr != nil:
-		o.Reason = failureReason(authErr)
+		o.Reason = codingFailure(authErr)
 	case expected.PullRequest == 0:
 		o.Branch, o.HeadSHA = expected.Branch, expected.HeadSHA
 	case matched && rev.Closed:

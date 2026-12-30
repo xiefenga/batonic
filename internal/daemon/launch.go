@@ -191,9 +191,9 @@ func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, pat
 	}
 	tree := d.tree(t.Issue)
 	rev := workspace.Revision{SHA: t.HeadSHA, Branch: t.Branch}
-	if purpose == "implement" {
+	if purpose == "implement" && t.HeadSHA == "" {
 		rev = workspace.Revision{SHA: t.BaselineSHA}
-		prepared, err := tree.FetchBaseline(ctx, rev.SHA, func(dir, ref string) error {
+		prepared, err := tree.FetchCodingBaseline(ctx, rev.SHA, func(dir, ref string) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -211,6 +211,9 @@ func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, pat
 				return errors.Join(errBaselineFetch, err)
 			}
 			return nil
+		}, func(fetched string) bool {
+			tip, err := d.publication(ctx, t, nil)
+			return err == nil && tip == fetched && d.active(ctx, t)
 		})
 		if errors.Is(err, errBaselineFetch) {
 			return nil, err
@@ -221,7 +224,7 @@ func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, pat
 		if prepared != path {
 			return nil, errWorkspace
 		}
-	} else if purpose != "repair" {
+	} else if purpose != "repair" && purpose != "implement" {
 		return nil, errWorkspace
 	}
 	return preparedCoderEnv(ctx, tree, path, rev, env)
