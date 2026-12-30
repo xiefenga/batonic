@@ -97,3 +97,14 @@ func TestResumeSessionArguments(t *testing.T) {
 		t.Fatal("missing version")
 	}
 }
+
+func TestPublicationArguments(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	r, err := parseRecovery("resume-coding", "4.8@"+sha+":fix/topic", 42)
+	if err != nil || r != (daemon.Resume{Run: 4, Version: 8, Coding: true, SHA: sha, Branch: "fix/topic"}) {
+		t.Fatal(r, err)
+	}
+	if _, err := parseRecovery("resume-coding", "4.8@"+sha, 42); err == nil {
+		t.Fatal("missing branch")
+	}
+}

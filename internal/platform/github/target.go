@@ -2,7 +2,10 @@ package github
 
 import (
 	"context"
+	"errors"
 	"net/http"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 // VerifyTarget proves that the live tip extends the last verified target and
@@ -37,6 +40,9 @@ func (s *TokenSource) fastForward(ctx context.Context, repo, from, to string) er
 	path := "/repos/" + repo + "/compare/" + from + "..." + to + "?per_page=1"
 	if err := s.read(ctx, http.MethodGet, path, nil, &comparison, nil); err != nil {
 		return err
+	}
+	if comparison.Base.SHA == from && (comparison.Status == "behind" || comparison.Status == "diverged") {
+		return errors.Join(ErrReviewUncertain, platform.ErrTargetChanged)
 	}
 	if comparison.Status != "ahead" || comparison.Base.SHA != from || comparison.MergeBase.SHA != from ||
 		comparison.Ahead == nil || *comparison.Ahead <= 0 || comparison.Behind == nil || *comparison.Behind != 0 {

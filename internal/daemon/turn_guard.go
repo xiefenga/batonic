@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -18,10 +19,13 @@ var errRevoked = errors.New("run authorization revoked")
 // reserved prompt, including when an installation token is cached.
 type turnGuard struct {
 	coder
-	d       dispatcher
-	run     store.Task
-	turn    atomic.Pointer[store.Task]
-	revoked atomic.Bool
+	d             dispatcher
+	run           store.Task
+	turn          atomic.Pointer[store.Task]
+	revoked       atomic.Bool
+	publicationMu sync.Mutex
+	publishedHead string
+	stopped       bool
 }
 
 func (g *turnGuard) Prompt(ctx context.Context, text string) (agent.Turn, error) {
@@ -76,12 +80,54 @@ func (g *turnGuard) allowToken(ctx context.Context) bool {
 	}
 	var tip string
 	if t.PullRequest == 0 {
-		base, err := d.source.BranchSHA(ctx, d.p.Repository, t.Target)
+		var err error
+		tip, err = d.publication(ctx, *t, nil)
+		if errors.Is(err, platform.ErrTriggerRevoked) {
+			return g.deny(ctx, nil)
+		}
 		if err != nil {
 			return g.deny(ctx, err)
 		}
-		if base != t.BaselineSHA {
+		tree := d.tree(t.Issue)
+		rev, err := tree.Inspect(ctx, t.BaselineSHA)
+		if err != nil || t.RunWorkspace != t.Workspace || tree.Verify(ctx, t.Workspace, rev) != nil || rev.Branch == t.Target ||
+			(rev.Branch == "" && rev.SHA != t.BaselineSHA) ||
+			(rev.SHA != t.BaselineSHA && !tree.Advances(ctx, t.BaselineSHA, rev.SHA)) || !d.validContinuation(ctx, *t, rev) {
 			return false
+		}
+		if t.HeadSHA != "" {
+			g.publicationMu.Lock()
+			defer g.publicationMu.Unlock()
+			if g.stopped {
+				return false
+			}
+			pr, err := d.source.RecoverPullRequest(ctx, d.p.Repository, t.Issue, t.Target, rev.Branch, rev.SHA)
+			if errors.Is(err, platform.ErrTriggerRevoked) {
+				return g.deny(ctx, nil)
+			}
+			if err != nil {
+				return g.deny(ctx, err)
+			}
+			if pr != nil {
+				g.rememberRemote(ctx, *t, pr.HeadSHA)
+				g.stopped = true
+				return false
+			}
+			remote, err := d.source.BranchSHA(ctx, d.p.Repository, rev.Branch)
+			if err != nil && !errors.Is(err, platform.ErrBranchMissing) {
+				return g.deny(ctx, err)
+			}
+			// The Coder still needs to open the change after its own push.
+			if err == nil {
+				g.rememberRemote(ctx, *t, remote)
+			}
+			if g.stopped || g.publishedHead != "" && (err != nil || remote != rev.SHA || g.publishedHead != remote) {
+				g.stopped = true
+				return false
+			}
+			if after, err := tree.Inspect(ctx, t.BaselineSHA); err != nil || after != rev {
+				return false
+			}
 		}
 	} else {
 		r, err := g.revision(ctx, *t)
@@ -98,11 +144,13 @@ func (g *turnGuard) allowToken(ctx context.Context) bool {
 		tip = r.TargetSHA
 	}
 	// Check the trigger after any wait for mergeability.
-	ok, err := d.authority(ctx, *t)
-	if !ok {
-		return g.deny(ctx, err)
+	if t.PullRequest != 0 {
+		ok, err := d.authority(ctx, *t)
+		if !ok {
+			return g.deny(ctx, err)
+		}
 	}
-	if d.lab == nil && t.PullRequest != 0 {
+	if d.lab == nil || t.PullRequest == 0 {
 		current, err := d.db.GitHubTarget(ctx, *t)
 		if err != nil || current != tip {
 			return false
@@ -112,6 +160,20 @@ func (g *turnGuard) allowToken(ctx context.Context) bool {
 		return g.deny(ctx, ctx.Err())
 	}
 	return !g.revoked.Load() && d.active(ctx, *t) && g.turn.Load() == t
+}
+
+// Called under publicationMu. Retain the first remote observation across
+// helper disconnects and fail closed even if its durable marker fails.
+func (g *turnGuard) rememberRemote(ctx context.Context, t store.Task, sha string) {
+	if g.publishedHead != "" {
+		return
+	}
+	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	g.publishedHead = sha
+	if sha == "" || g.d.db.RecordPublicationEffect(finish, t) != nil {
+		g.stopped = true
+	}
 }
 
 // Persist revocation even if the helper disconnects. The in-memory guard
@@ -142,7 +204,7 @@ func (g *turnGuard) revision(ctx context.Context, t store.Task) (platform.Revisi
 				return r, err
 			}
 		}
-		r, _, err = d.lab.Revision(ctx, p, t.Issue, d.p.ReviewerID)
+		r, _, err = d.lab.pinnedRevision(ctx, t, p, d.p.ReviewerID)
 	} else {
 		r, err = d.revision(ctx, t)
 	}
