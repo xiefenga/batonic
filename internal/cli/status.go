@@ -152,14 +152,16 @@ func writeTask(out *strings.Builder, t store.TaskStatus, details bool) {
 			switch {
 			case !t.Paused:
 				fmt.Fprintf(out, "  batonic task pause %s\n", key)
-			case t.Reason == "termination_unconfirmed" || (t.Phase == "Blocked" && !retry && t.Reason != "interrupted"):
+			case t.Reason == "termination_unconfirmed" || (t.Phase == "Blocked" && !retry && t.Reason != "interrupted" && t.Reason != store.ReviewStalled):
 				out.WriteString("  Manual recovery required before resume.\n")
 			default:
 				fmt.Fprintf(out, "  batonic task resume %s\n", key)
 			}
 			fmt.Fprintf(out, "  batonic task cancel %s\n", key)
 		}
-		if t.ResumeSession && t.Status == "blocked" && !t.Paused && !t.Cancelled {
+		if t.Reason == store.ReviewStalled && t.Status == "blocked" && !t.Paused && !t.Cancelled {
+			fmt.Fprintf(out, "  After new owner evidence with review.session=resume: --issue %d --resume-review %d@%s\n", t.Issue, t.RunID, statusValue(t.HeadSHA))
+		} else if t.ResumeSession && t.Status == "blocked" && !t.Paused && !t.Cancelled {
 			fmt.Fprintf(out, "  First prompt: --issue %d --resume-session %d.%d@%s\n", t.Issue, t.RunID, t.Version, statusValue(t.Revision))
 		} else if retry && t.Status == "blocked" && !t.Paused && !t.Cancelled {
 			flag := "--retry-review"

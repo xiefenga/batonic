@@ -30,6 +30,7 @@ type CI struct {
 
 // Revision contains observed platform facts.
 type Revision struct {
+	ReviewInputs        ReviewInputs
 	IssueTitle          string
 	ReviewObserved      bool
 	HeadSHA, BaseSHA    string

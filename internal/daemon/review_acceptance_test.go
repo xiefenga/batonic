@@ -592,3 +592,83 @@ func TestRepairAdmissionProjectsRerun(t *testing.T) {
 		r.ci.State = "passed"
 	}
 }
+
+type silentReview struct {
+	*offlineFollowup
+	completed func()
+}
+
+func (p *silentReview) Prompt(context.Context, string) (agent.Turn, error) {
+	p.completed()
+	return agent.Turn{StopReason: "end_turn"}, nil
+}
+
+func TestReviewProgress(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		limit, want int
+	}{
+		{"unchanged", 10, 2}, {"smaller limit", 1, 1}, {"new evidence", 10, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d, r := reviewFixture(t)
+			d.cfg.Execution.MaxTurns = tc.limit
+			d.cfg.Review.Session = "resume"
+			r.revision.ReviewInputs = "a b"
+			turns, starts := 0, 0
+			d.follow = func(_ context.Context, run store.Task, _ string, path string) (coder, error) {
+				starts++
+				peer := &offlineFollowup{offlineTracking: r, run: run, restore: starts > 1, ref: agent.Reference{Role: agent.Reviewer, Agent: run.Agent, Workspace: path, ID: "review-A", Options: map[string]string{"mode": "native"}}}
+				return &silentReview{peer, func() {
+					turns++
+					r.revision.ReviewInputs = "b a b"
+					if tc.name == "new evidence" && turns == 2 {
+						r.revision.ReviewInputs = "c"
+					}
+				}}, nil
+			}
+			if got := reviewPass(t, d, "Blocked"); got.Reason != store.ReviewStalled || turns != tc.want || got.Rounds != 0 {
+				t.Fatal(got, turns)
+			}
+			d = reopenPoll(t, d)
+			blocked := recoveryTask(t, d)
+			if got := reviewPass(t, d, "Blocked"); got.Reason != store.ReviewStalled {
+				t.Fatal(got)
+			}
+			resume := func() error { _, err := d.resumeReview(t.Context(), 42, blocked.RunID, blocked.HeadSHA); return err }
+			if resume() == nil {
+				t.Fatal("replayed inputs")
+			}
+			r.revision.ReviewInputs = "d"
+			r.revision.HeadSHA = blocked.BaselineSHA
+			if resume() == nil {
+				t.Fatal("stale revision")
+			}
+			r.revision.HeadSHA = blocked.HeadSHA
+			r.revision.Verdict = "APPROVED"
+			if resume() == nil {
+				t.Fatal("late verdict ignored")
+			}
+			if tc.name == "unchanged" {
+				reviewPass(t, d, "Reviewing")
+				if starts != 1 {
+					t.Fatal("duplicated review")
+				}
+				return
+			}
+			r.revision.Verdict = ""
+			if err := resume(); err != nil {
+				t.Fatal(err)
+			}
+			if resume() == nil || starts != 2 || turns != tc.want+1 {
+				t.Fatal("duplicate resume", starts, turns)
+			}
+			blocked = recoveryTask(t, d)
+			if resume() == nil || blocked.RepairRounds != 0 {
+				t.Fatal("reused prior evidence")
+			}
+		})
+	}
+}

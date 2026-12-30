@@ -85,7 +85,7 @@ func labPull(t store.Task) platform.PullRequest {
 func (s *gitLabSource) revision(ctx context.Context, t store.Task) (platform.Revision, error) {
 	p := labPull(t)
 	r, id, err := s.Revision(ctx, p, t.Issue, s.project.Reviewer.ID)
-	if err != nil || r.Conflict || r.Closed || r.Merged || t.Phase == "Blocked" && t.Reason != "interrupted" {
+	if err != nil || r.Conflict || r.Closed || r.Merged || t.Phase == "Blocked" && t.Reason != "interrupted" && t.Reason != store.ReviewStalled {
 		return r, err
 	}
 	reviewer := s.project.Reviewer.ID
@@ -109,6 +109,11 @@ func (s *gitLabSource) revision(ctx context.Context, t store.Task) (platform.Rev
 	if err != nil {
 		return r, err
 	}
+	// A stalled continuation must never withdraw a late approval.
+	if t.Phase == "Blocked" && t.Reason == store.ReviewStalled {
+		s.retryMR = id
+	}
+	r.ReviewInputs = evidence.Inputs
 	r.ReviewObserved = evidence.Observed == round
 	r.Verdict = evidence.Verdict(round, reviewer)
 	r.OpenThreads = len(evidence.Notes)

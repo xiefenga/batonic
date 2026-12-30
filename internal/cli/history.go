@@ -69,6 +69,8 @@ func nextStep(reason string, paused, cancelled, lab bool) string {
 		return "Check agent setup and baseline access. Inspect 'batonic status --once --issue N' for a guarded startup retry before any prompt."
 	case reason == "ci_timeout" || reason == "ci_infrastructure" || reason == "retry_exhausted" || reason == "rate_limit":
 		return "Check service availability and current-head CI. Read retries do not consume repair rounds."
+	case reason == store.ReviewStalled:
+		return "No native verdict. Check remote writes. Have the owner comment 'batonic-evidence FULL_SHA RESULT' on the PR or MR, then use batonic project poll PATH --issue N --resume-review RUN_ID@FULL_SHA with review.session=resume."
 	case strings.HasPrefix(reason, "review_"):
 		if lab {
 			return "Check the MR revision, Reviewer approval and blocking discussions."

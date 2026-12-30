@@ -282,6 +282,24 @@ batonic project poll ./checkout --issue 42 --resume-review <run-id>@<full-head-s
 
 Batonic rechecks authorization, the clean review worktree, target and source commits, MR links, discussions and change requests. Conflicting evidence blocks recovery. A new run preserves the old record. Before opening an independent session, Batonic withdraws only the assigned Reviewer’s retained approval if present and confirms absence. Approval requires a new explicit SHA-guarded action. Poll normally to recheck review and CI.
 
+## Resume a stalled review
+
+On one head, the Reviewer gets an initial turn and one continuation with the same evidence. If both finish normally without a native verdict, Batonic blocks with `review_stalled`. New evidence before dispatch starts another pair within the same run. The total never exceeds `execution.max_turns`, even when set to one. Agent messages, CI activity and thread counts do not reset the limit.
+
+Check the platform for pending writes first. A normal poll can reconcile a late verdict. To supply a host test result, the registered human owner can post a top-level PR comment or ordinary MR note in this form, replacing the placeholder with the full current head SHA.
+
+```text
+batonic-evidence <full-head-sha> macOS host ran go test ./... successfully
+```
+
+Batonic compares fingerprints of whitespace-normalized result text available before prompts. Reordering, deleting or reposting the same result cannot grant another turn. A comment never establishes a verdict. With `review.session: resume`, use the latest blocked run ID from `batonic status --history --issue 42` and the same SHA.
+
+```sh
+batonic project poll ./checkout --issue 42 --resume-review <run-id>@<full-head-sha>
+```
+
+This reserves one turn in a new run and retains the old record. Batonic requires confirmed process exit, the saved session, a clean tree, valid authorization, matching revision, new evidence and no existing or conflicting verdict. If that turn also stalls, another result and the new run ID are required.
+
 ## Resume an interrupted run
 
 Use the latest interrupted run ID shown as `run=` and the full 40-character SHA. Both commands recheck authorization and reserve at most one prompt per interrupted run. Only the local operator can change permissions. Recheck the bot login against `BATONIC_BOT_LOGIN` before any write.

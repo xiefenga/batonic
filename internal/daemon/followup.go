@@ -22,6 +22,25 @@ type followup struct {
 	prior               *agent.Reference
 	messages            prompt.Coding
 	prepared            bool
+	progress            *reviewProgress
+}
+
+// Count prompts against the inputs available at dispatch. A completed prompt
+// with new inputs starts a new pair. Only end_turn can reach the next check.
+type reviewProgress struct {
+	seen    platform.ReviewInputs
+	turns   int
+	resumed bool
+}
+
+func (p *reviewProgress) admit(inputs platform.ReviewInputs) bool {
+	if p.seen.Merge(inputs) {
+		p.turns = 0
+	} else if p.resumed && p.turns == 0 || p.turns >= 2 {
+		return false
+	}
+	p.turns++
+	return true
 }
 
 func (d dispatcher) plan(ctx context.Context, t store.Task, action workflow.Action, failed bool) (followup, string) {
@@ -109,7 +128,9 @@ func (d dispatcher) resumeReview(ctx context.Context, number, run int64, head st
 		return Result{}, store.ErrStale
 	}
 	fresh := d.lab != nil && t.Reason == "uncertain" && d.cfg.Review.Session == "fresh"
-	if !fresh && (t.Reason != "interrupted" || d.cfg.Review.Session != "resume") {
+	stalled := t.Reason == store.ReviewStalled
+	canResume := (stalled || t.Reason == "interrupted") && d.cfg.Review.Session == "resume"
+	if !fresh && !canResume {
 		return Result{}, store.ErrStale
 	}
 	f, why := d.plan(ctx, t, workflow.Review, false)
@@ -145,7 +166,25 @@ func (d dispatcher) resumeReview(ctx context.Context, number, run int64, head st
 	if !d.compatible(ctx, t) {
 		return Result{}, store.ErrStale
 	}
-	active, err := d.db.ResumeReview(ctx, t)
+	var active store.Task
+	if stalled {
+		var prior string
+		prior, err = d.db.StalledInputs(ctx, t)
+		if err != nil {
+			return Result{}, err
+		}
+		seen := platform.ReviewInputs(prior)
+		f.progress = &reviewProgress{seen: seen, resumed: true}
+		if !seen.Merge(r.ReviewInputs) {
+			return Result{}, store.ErrStale
+		}
+		if d.lab != nil && d.lab.retryMR <= 0 {
+			return Result{}, store.ErrStale
+		}
+		active, err = d.db.ResumeStalledReview(ctx, t)
+	} else {
+		active, err = d.db.ResumeReview(ctx, t)
+	}
 	if err != nil {
 		return Result{}, err
 	}
@@ -157,6 +196,9 @@ func (d dispatcher) resumeReview(ctx context.Context, number, run int64, head st
 
 func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f followup) (store.Task, error) {
 	reason := d.prepareFollowup(ctx, active, f)
+	if f.purpose == "review" && f.progress == nil {
+		f.progress = &reviewProgress{}
+	}
 	beforeLaunch := reason != ""
 	var head string
 	if !beforeLaunch {
@@ -174,7 +216,13 @@ func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f fol
 	if interrupted(ctx, reason) {
 		reason = "interrupted"
 	}
-	final, err := d.db.EndRun(finish, active, head, reason)
+	var final store.Task
+	var err error
+	if reason == store.ReviewStalled {
+		final, err = d.db.StallReview(finish, active, string(f.progress.seen))
+	} else {
+		final, err = d.db.EndRun(finish, active, head, reason)
+	}
 	if errors.Is(err, store.ErrStale) && active.RunID > 0 {
 		final, err = d.db.FinishStopped(finish, active, controlledReason(reason, launchReason, beforeLaunch), beforeLaunch)
 	}
@@ -225,6 +273,8 @@ func (d dispatcher) prepareFollowup(ctx context.Context, t store.Task, f followu
 	if !f.prepared && !f.prepare(ctx, t) {
 		return "workspace"
 	}
+	// Only a pre-prompt observation consumes inputs.
+	f.progress = nil
 	// A fresh GitLab review checks retained approval and the exact MR
 	// in gitLabEnv before authorizing withdrawal.
 	if d.lab == nil || d.lab.freshRun != t.RunID {
@@ -344,7 +394,7 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 			return "", "review_conflict"
 		}
 	}
-	return "", "review_missing"
+	return "", store.ReviewStalled
 }
 
 func (f followup) clean(ctx context.Context, t store.Task) bool {
@@ -414,6 +464,12 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f followup) (b
 	}
 	if !f.clean(ctx, t) {
 		return false, "workspace"
+	}
+	if f.progress != nil && !f.progress.admit(r.ReviewInputs) {
+		if t.Turns == 0 {
+			return false, "uncertain"
+		}
+		return false, store.ReviewStalled
 	}
 	return false, ""
 }

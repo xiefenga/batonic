@@ -171,6 +171,23 @@ func (s *Store) BeginRun(ctx context.Context, t Task, purpose, agent, workspace 
 	return s.beginRun(ctx, t, purpose, agent, workspace, "")
 }
 
+// ReviewStalled identifies completed turns without a verdict or further progress.
+const ReviewStalled = "review_stalled"
+
+// StalledInputs returns the evidence already consumed by a stopped Reviewer.
+func (s *Store) StalledInputs(ctx context.Context, t Task) (string, error) {
+	var inputs string
+	err := s.db.QueryRowContext(ctx, `SELECT i.fingerprints FROM review_inputs i
+ JOIN runs r ON r.id=i.run_id JOIN run_recovery x ON x.run_id=r.id AND x.writer=r.writer
+ WHERE r.id=? AND r.task_id=? AND r.baseline_sha=? AND r.reason=? AND x.exited=1`, t.RunID, t.ID, t.HeadSHA, ReviewStalled).Scan(&inputs)
+	return inputs, err
+}
+
+// ResumeStalledReview reserves a continuation after the dispatcher verifies new evidence.
+func (s *Store) ResumeStalledReview(ctx context.Context, t Task) (Task, error) {
+	return s.beginRun(ctx, t, "review", t.Agent, t.RunWorkspace, ReviewStalled)
+}
+
 // ResumeReview reserves a new run for the last interrupted Reviewer session.
 // Keep the old run and review SHA intact for audit and cleanup.
 func (s *Store) ResumeReview(ctx context.Context, t Task) (Task, error) {
@@ -210,7 +227,10 @@ func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace 
 			var ok bool
 			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND task_id=? AND purpose IN ('review','retry_review','retry_fresh_review','resume_review','fresh_review')
  AND role='Reviewer' AND status='blocked' AND reason=? AND ended_at IS NOT NULL AND baseline_sha=? AND pull_request=? AND turns>0
- AND (reason='interrupted' OR (head_sha=baseline_sha AND EXISTS(SELECT 1 FROM gitlab_bots WHERE project_id=?))))`, current.RunID, current.ID, recovery, current.HeadSHA, current.PullRequest, current.ProjectID).Scan(&ok); err != nil {
+ AND (reason='interrupted' OR (reason='review_stalled' AND head_sha=baseline_sha AND EXISTS(
+ SELECT 1 FROM run_recovery x JOIN review_inputs i ON i.run_id=x.run_id
+ WHERE x.run_id=runs.id AND x.writer=runs.writer AND x.exited=1))
+ OR (reason='uncertain' AND head_sha=baseline_sha AND EXISTS(SELECT 1 FROM gitlab_bots WHERE project_id=?))))`, current.RunID, current.ID, recovery, current.HeadSHA, current.PullRequest, current.ProjectID).Scan(&ok); err != nil {
 				return err
 			}
 			if !ok {
@@ -253,7 +273,7 @@ func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace 
 func safeReason(reason string) bool {
 	switch reason {
 	case StartupFetch, StartupLaunch, StartupSession, StartupResumeLaunch, StartupResumeSession, "authorization", "workspace", "ambiguous", "agent", "turn_limit", "uncertain", "interrupted", "termination_unconfirmed", "configuration",
-		"review_missing", "review_dismissed", "review_conflict", "ci_timeout", "ci_infrastructure", "repair_limit",
+		ReviewStalled, "review_missing", "review_dismissed", "review_conflict", "ci_timeout", "ci_infrastructure", "repair_limit",
 		"rate_limit", "retry_exhausted", "merge_conflict", "head_changed", "closed_unmerged", "session", "permission", "base_changed", "repair_unverified", "authentication", "issue_closed":
 		return true
 	}
@@ -263,12 +283,36 @@ func safeReason(reason string) bool {
 // EndRun records the verified result or a fixed blocking reason. A repair
 // advances only to a new head and resets observations for that revision.
 func (s *Store) EndRun(ctx context.Context, t Task, newHead, reason string) (Task, error) {
+	if reason == ReviewStalled {
+		return Task{}, ErrStale
+	}
+	return s.endRun(ctx, t, newHead, reason, "")
+}
+
+// StallReview seals the evidence and blocked run in the same transaction.
+func (s *Store) StallReview(ctx context.Context, t Task, inputs string) (Task, error) {
+	return s.endRun(ctx, t, "", ReviewStalled, inputs)
+}
+
+func (s *Store) endRun(ctx context.Context, t Task, newHead, reason, inputs string) (Task, error) {
 	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
 		if !s.owns(current) || current.Phase == "Coding" {
 			return ErrStale
 		}
 		if current.Revoked && reason != "termination_unconfirmed" {
 			reason = "authorization"
+		}
+		if reason == ReviewStalled {
+			r, err := readRecovery(ctx, tx, *current)
+			if err != nil {
+				return err
+			}
+			if !r.Exited || current.Phase != "RunningReview" || !current.Reviewed || current.Turns == 0 {
+				return ErrStale
+			}
+			if _, err = tx.ExecContext(ctx, `INSERT INTO review_inputs(run_id,fingerprints) VALUES(?,?)`, current.RunID, inputs); err != nil {
+				return err
+			}
 		}
 		status, phase := "verified", "Reviewing"
 		switch {

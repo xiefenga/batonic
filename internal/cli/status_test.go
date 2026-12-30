@@ -86,6 +86,7 @@ func TestHistoryGuidance(t *testing.T) {
 		{"repair_unverified", "Do not repeat", false},
 		{"permission", "bot permissions", true},
 		{"session", "Never substitute", false},
+		{"review_stalled", "--resume-review", false},
 		{"review_missing", "formal verdict", false},
 		{"review_missing", "blocking discussions", true},
 		{"retry_exhausted", "do not consume", false},

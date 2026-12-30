@@ -303,6 +303,9 @@ func (s *ReviewSession) signals(ctx context.Context, e *ReviewEvidence) error {
 			return errReview
 		}
 		if !*n.Resolvable {
+			if n.ID > 0 && n.System != nil && !*n.System && n.Author.ID > 0 && n.Author.ID == s.reader.binding.OwnerID {
+				e.Inputs.AddOwnerComment(s.round.HeadSHA, n.Body)
+			}
 			continue
 		}
 		if n.Resolved == nil || n.Author.ID <= 0 || n.System == nil {

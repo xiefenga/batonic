@@ -282,6 +282,24 @@ batonic project poll ./checkout --issue 42 --resume-review <run-id>@<full-head-s
 
 Batonic 会重新核验授权、评审工作树是否干净、目标与源提交、MR 关联、讨论和变更请求。证据冲突会阻止恢复。新运行会保留原运行记录。开启独立会话前，若指定 Reviewer 仍在批准名单中，Batonic 只撤销该机器人的批准，并确认名单中已无该机器人。再次批准必须显式提交带 SHA 校验的请求。随后正常轮询以复查评审和 CI。
 
+## 恢复停滞的评审
+
+同一提交上的证据不变时，Reviewer 首轮结束后可以继续一次。两轮都正常结束但平台仍无有效评审结论时，Batonic 会以 `review_stalled` 为由阻塞任务。派发前发现新证据时，可在同一次运行中重新计算这两轮。总轮数始终受 `execution.max_turns` 限制，设为 1 时只执行一轮。代理消息、CI 动态和讨论数量不会重置计数。
+
+请先检查平台上是否有尚未确认的写入。常规轮询可以核对迟到的评审结论。登记的人类所有者可按以下格式发布 PR 顶层评论或 MR 普通留言，提供宿主机测试结果。请将占位符替换为当前源提交的完整 SHA。
+
+```text
+batonic-evidence <full-head-sha> macOS host ran go test ./... successfully
+```
+
+Batonic 会统一结果文本的空白字符，再比较每轮派发前可见的结果指纹。调整顺序、删除或重复发布同一结果都不会增加轮次。评论不能充当评审结论。使用 `review.session: resume` 时，从 `batonic status --history --issue 42` 查出最近一次被阻塞的运行 ID，配合同一 SHA 执行以下命令。
+
+```sh
+batonic project poll ./checkout --issue 42 --resume-review <run-id>@<full-head-sha>
+```
+
+该命令会保留原记录，在新运行中预留一轮。Batonic 必须确认原进程已退出、会话已保存、工作树干净、授权有效、版本一致、有新证据且没有已有或冲突的评审结论。若这一轮仍停滞，再次恢复需要新结果和新的运行 ID。
+
 ## 恢复中断的运行
 
 使用 `run=` 显示的最近一次中断运行编号和完整的 40 位 SHA。两条命令都会重新核验授权，每个中断运行最多允许再发送一次提示。只有本地操作人员可以更改权限。写入前请核对机器人登录名与 `BATONIC_BOT_LOGIN` 是否一致。

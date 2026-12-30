@@ -330,3 +330,24 @@ func TestFreshGitLabReviewHistory(t *testing.T) {
 		t.Fatal(count, err)
 	}
 }
+
+func TestStalledReviewRequiresExit(t *testing.T) {
+	ctx, ok := t.Context(), mustTask(t)
+	s := openStore(t, t.TempDir())
+	active := ok(s.BeginRun(ctx, trackedPR(t, s), "review", "codex", t.TempDir()))
+	active = ok(s.SaveSession(ctx, active, "review-A", nil))
+	active = ok(s.StartTurn(ctx, active))
+	if _, err := s.StallReview(ctx, active, ""); !errors.Is(err, ErrStale) {
+		t.Fatal(err)
+	}
+	if err := s.ConfirmExit(ctx, active); err != nil {
+		t.Fatal(err)
+	}
+	blocked := ok(s.StallReview(ctx, active, ""))
+	if _, err := s.db.ExecContext(ctx, "UPDATE run_recovery SET exited=0 WHERE run_id=?", blocked.RunID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ResumeStalledReview(ctx, blocked); !errors.Is(err, ErrStale) {
+		t.Fatal(err)
+	}
+}
