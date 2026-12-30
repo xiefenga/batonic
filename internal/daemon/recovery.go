@@ -59,8 +59,8 @@ func (d dispatcher) launchFailure(ctx context.Context, t store.Task, err error, 
 		}
 		outcome := blocked(reason)
 		outcome.FetchCategory = category
-		if category == "transport" && t.FetchAttempt < d.cfg.Execution.MaxRetries && ctx.Err() == nil {
-			outcome.FetchDue = d.fetchTime().Add(retryDelay(d.cfg.Execution.RetryInterval, t.FetchAttempt)).UnixMilli()
+		if category == "transport" && ctx.Err() == nil {
+			outcome.FetchDue = d.fetchDeadline(t.FetchAttempt)
 		}
 		return outcome
 	}
@@ -95,13 +95,18 @@ func (d dispatcher) pollTask(ctx context.Context, t store.Task, attempt int) (Re
 			return result(t), nil
 		}
 		if t.FetchAttempt >= d.cfg.Execution.MaxRetries {
-			stopped, err := d.db.StopFetchRetry(ctx, t)
+			stopped, err := d.db.UpdateFetchRetry(ctx, t, t.FetchAttempt, 0)
 			return result(stopped), err
 		}
 		r := Resume{Run: t.RunID, Version: t.Version, SHA: t.BaselineSHA, Coding: true}
 		next, err := d.retryStartup(ctx, t.Issue, r, attempt)
+		if platform.Retryable(err) && ctx.Err() == nil {
+			attempt := t.FetchAttempt + 1
+			saved, err := d.db.UpdateFetchRetry(ctx, t, attempt, d.fetchDeadline(attempt))
+			return result(saved), err
+		}
 		if errors.Is(err, store.ErrStale) && ctx.Err() == nil {
-			stopped, err := d.db.StopFetchRetry(ctx, t)
+			stopped, err := d.db.UpdateFetchRetry(ctx, t, t.FetchAttempt, 0)
 			return result(stopped), err
 		}
 		return next, err
@@ -348,7 +353,7 @@ func (d dispatcher) recoverFirstReview(ctx context.Context, t store.Task, tip st
 	if err != nil {
 		return Result{}, err
 	}
-	if !run.Exited || run.Purpose != "implementation" || !d.exactRun(ctx, t, run) || !d.registered(ctx) {
+	if !run.Exited || (run.Purpose != "implementation" && run.Purpose != "retry_coding") || !d.exactRun(ctx, t, run) || !d.registered(ctx) {
 		return result(t), nil
 	}
 	allowed, err := d.authority(ctx, t)
@@ -409,4 +414,11 @@ func (d dispatcher) fetchTime() time.Time {
 		return d.now()
 	}
 	return time.Now()
+}
+
+func (d dispatcher) fetchDeadline(attempt int) int64 {
+	if attempt >= d.cfg.Execution.MaxRetries {
+		return 0
+	}
+	return d.fetchTime().Add(retryDelay(d.cfg.Execution.RetryInterval, attempt)).UnixMilli()
 }

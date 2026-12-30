@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -239,6 +240,18 @@ func TestFetchAdvance(t *testing.T) {
 		t.Fatal(got)
 	}
 	rejectStartup(t, d, retry)
+	// Another target advance after the verified retry must restore observation
+	// without prompting a second Coder or starting a Reviewer on this pass.
+	if _, err := d.db.Transition(ctx, got, "Blocked", "uncertain", ""); err != nil {
+		t.Fatal(err)
+	}
+	d, r := trackingFixture(t, d, c)
+	r.revision.TargetSHA = strings.Repeat("a", 40)
+	reviewPass(t, d, "Reviewing")
+	restored := recoveryTask(t, d)
+	if restored.RunID != got.RunID || restored.BaselineSHA != got.BaselineSHA || c.starts != 1 || c.turns != 1 {
+		t.Fatal(restored)
+	}
 }
 
 func TestFetchBudget(t *testing.T) {
@@ -335,5 +348,68 @@ func TestFetchMissingRegisteredTree(t *testing.T) {
 	}
 	if tree.CodingAbsent(ctx, c.source.baseline) {
 		t.Fatal("lost registration treated as absent")
+	}
+}
+
+type fetchReadFixture struct {
+	*offlineSource
+	issueError    error
+	verifyFailure int
+}
+
+func (s *fetchReadFixture) RecheckIssue(ctx context.Context, repo string, issue int64, labels []string) (platform.Issue, error) {
+	if s.issueError != nil {
+		return platform.Issue{}, s.issueError
+	}
+	return s.offlineSource.RecheckIssue(ctx, repo, issue, labels)
+}
+
+func (s *fetchReadFixture) VerifyCoder(ctx context.Context) error {
+	if s.verifyFailure > 0 {
+		s.verifyFailure--
+		if s.verifyFailure == 0 {
+			return platform.ErrTransient
+		}
+	}
+	return s.offlineSource.VerifyCoder(ctx)
+}
+
+func TestFetchReadBudget(t *testing.T) {
+	t.Parallel()
+	d, c := acceptanceFixture(t, "main")
+	d.cfg.Execution.MaxRetries = 4
+	d.start = transientStart(d)
+	now := time.Unix(1800000000, 0)
+	d.now = func() time.Time { return now }
+	src := &fetchReadFixture{offlineSource: c.source}
+	d.source = src
+	var prior int64
+	for attempt := 0; attempt <= 4; attempt++ {
+		switch attempt {
+		case 1:
+			src.issueError = platform.ErrTransient
+		case 2:
+			src.issueError = nil
+			src.verifyFailure = 1
+		case 3:
+			src.verifyFailure = 2
+		}
+		if _, err := d.run(t.Context(), 42, Resume{}); err != nil {
+			t.Fatal(err)
+		}
+		d.db = openOfflineStore(t, d.home)
+		task := recoveryTask(t, d)
+		readOnly := attempt == 1 || attempt == 2
+		if (task.RunID == prior) != readOnly || task.Reason != store.StartupFetch || task.FetchAttempt != attempt || task.RepairRounds != 0 || task.Turns != 0 {
+			t.Fatal(attempt, task)
+		}
+		prior = task.RunID
+		now = now.Add(d.cfg.Execution.RetryInterval << attempt)
+		if attempt < 4 && task.FetchDue != now.UnixMilli() || attempt == 4 && task.FetchDue != 0 {
+			t.Fatal(attempt, task)
+		}
+	}
+	if _, err := d.run(t.Context(), 42, Resume{}); err != nil || recoveryTask(t, d).RunID != prior {
+		t.Fatal("retry budget reset", err)
 	}
 }

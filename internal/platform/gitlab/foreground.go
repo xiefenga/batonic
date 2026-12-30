@@ -151,7 +151,16 @@ func (r *Reader) VerifyCoder(ctx context.Context) error {
 	if r.binding.Role != "Coder" {
 		return ErrPullRequestUncertain
 	}
-	current, warnings, err := r.binding.Verify(ctx, "Coder", r.token)
+	// Registration provides operator guidance, but recovery also needs the
+	// original read category, including failures to read branch protection.
+	var readErr error
+	current, warnings, err := r.binding.verifyBinding("Coder", r.token, func(path string, out any) bool {
+		_, readErr = r.request(ctx, "GET", r.binding.Host+"/api/v4/"+path, r.token, out)
+		return readErr == nil
+	})
+	if readErr != nil {
+		return readErr
+	}
 	if err != nil {
 		return err
 	}

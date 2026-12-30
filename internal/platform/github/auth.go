@@ -221,6 +221,7 @@ func (a api) bot(ctx context.Context, slug string) (actor, error) {
 }
 
 type installation struct {
+	Permissions map[string]string
 	ID          int64
 	AppID       int64      `json:"app_id"`
 	SuspendedAt *time.Time `json:"suspended_at"`
@@ -243,11 +244,11 @@ func (s *TokenSource) VerifyCoder(ctx context.Context) error {
 	if s.binding.Role != Coder {
 		return errors.New("expected GitHub Coder")
 	}
-	_, err := s.installationJWT(ctx)
+	_, err := s.installationJWT(ctx, Coder.permissions(false))
 	return err
 }
 
-func (s *TokenSource) installationJWT(ctx context.Context) (string, error) {
+func (s *TokenSource) installationJWT(ctx context.Context, required map[string]string) (string, error) {
 	b := s.binding
 	jwt, err := signJWT(s.key, b.AppID, s.now())
 	if err != nil {
@@ -264,12 +265,15 @@ func (s *TokenSource) installationJWT(ctx context.Context) (string, error) {
 	if install.ID != b.InstallationID || install.AppID != b.AppID || install.SuspendedAt != nil || install.Selection != "selected" {
 		return "", errors.New("verify the active GitHub App installation and select only authorized repositories")
 	}
+	if required != nil && !maps.Equal(install.Permissions, required) {
+		return "", errors.New("verify GitHub installation permissions for the registered Coder")
+	}
 	return jwt, nil
 }
 
 func (s *TokenSource) issue(ctx context.Context, polling bool) (credential, error) {
 	b := s.binding
-	jwt, err := s.installationJWT(ctx)
+	jwt, err := s.installationJWT(ctx, nil)
 	if err != nil {
 		return credential{}, err
 	}

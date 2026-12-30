@@ -178,14 +178,16 @@ func (s *Store) ResumeSession(ctx context.Context, t Task) (Task, error) {
 	})
 }
 
-// StopFetchRetry disarms a stale wakeup without touching a newer reservation.
-func (s *Store) StopFetchRetry(ctx context.Context, t Task) (Task, error) {
+// UpdateFetchRetry charges a transient provider read to the same budget as
+// Git failures. A zero due time disarms the wakeup.
+func (s *Store) UpdateFetchRetry(ctx context.Context, t Task, attempt int, due int64) (Task, error) {
 	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
-		if current.Phase != "Blocked" || current.Reason != StartupFetch || current.FetchDue == 0 {
+		if current.Phase != "Blocked" || current.Reason != StartupFetch || current.FetchCategory != "transport" || current.FetchDue == 0 || current.Paused ||
+			(attempt != current.FetchAttempt+1 && (attempt != current.FetchAttempt || due != 0)) {
 			return ErrStale
 		}
-		current.FetchDue = 0
-		_, err := tx.ExecContext(ctx, `UPDATE fetch_failures SET due=0 WHERE run_id=? AND version=?`, t.RunID, t.Version)
+		current.FetchAttempt, current.FetchDue = attempt, due
+		_, err := tx.ExecContext(ctx, `UPDATE fetch_failures SET attempt=?,due=?,version=? WHERE run_id=? AND version=?`, attempt, due, t.Version+1, t.RunID, t.Version)
 		return err
 	})
 }

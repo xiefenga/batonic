@@ -242,11 +242,11 @@ type fetchVerifier interface {
 func (d dispatcher) retryFetch(ctx context.Context, t store.Task) (Result, error) {
 	i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
 	if err != nil || !i.Eligible || i.Number != t.Issue {
-		return Result{}, store.ErrStale
+		return Result{}, fetchReadError(err)
 	}
 	target, tip, err := d.baseline(ctx, i)
 	if err != nil || target != t.Target {
-		return Result{}, store.ErrStale
+		return Result{}, fetchReadError(err)
 	}
 	messages, err := d.codingPrompt(t.Issue, t.Target)
 	if err != nil {
@@ -254,40 +254,63 @@ func (d dispatcher) retryFetch(ctx context.Context, t store.Task) (Result, error
 	}
 	candidate := t
 	candidate.BaselineSHA = tip
-	if !d.fetchReady(ctx, candidate, i, t.BaselineSHA) {
-		return Result{}, store.ErrStale
+	if err := d.fetchReady(ctx, candidate, i, t.BaselineSHA); err != nil {
+		return Result{}, err
 	}
 	active, err := d.observations.commit(func() (store.Task, error) { return d.db.RetryFetch(ctx, t, tip) })
 	if err != nil {
 		return Result{}, err
 	}
-	if !d.fetchReady(ctx, active, i, t.BaselineSHA) {
+	if err := d.fetchReady(ctx, active, i, t.BaselineSHA); err != nil {
+		// No fetch or ACP process started on this reservation.
+		if platform.Retryable(err) && ctx.Err() == nil {
+			return d.finishCoding(ctx, active, store.Outcome{Reason: store.StartupFetch, BeforeLaunch: true, FetchCategory: "transport", FetchDue: d.fetchDeadline(active.FetchAttempt)})
+		}
 		return d.finishCoding(ctx, active, store.Outcome{Reason: "uncertain", BeforeLaunch: true})
 	}
 	out := d.code(ctx, i, &active, messages, nil)
 	return d.finishCoding(ctx, active, out)
 }
 
-func (d dispatcher) fetchReady(ctx context.Context, t store.Task, i platform.Issue, from string) bool {
-	verifier, ok := d.source.(fetchVerifier)
-	if !ok || verifier.VerifyCoder(ctx) != nil {
-		return false
+func fetchReadError(err error) error {
+	if platform.Retryable(err) {
+		return err
 	}
-	if t.BaselineSHA != from && verifier.VerifyAdvance(ctx, d.p.Repository, from, t.BaselineSHA) != nil {
-		return false
+	return store.ErrStale
+}
+
+func (d dispatcher) fetchReady(ctx context.Context, t store.Task, i platform.Issue, from string) error {
+	verifier, ok := d.source.(fetchVerifier)
+	if !ok {
+		return store.ErrStale
+	}
+	if err := verifier.VerifyCoder(ctx); err != nil {
+		return fetchReadError(err)
+	}
+	if t.BaselineSHA != from {
+		if err := verifier.VerifyAdvance(ctx, d.p.Repository, from, t.BaselineSHA); err != nil {
+			return fetchReadError(err)
+		}
 	}
 	pr, err := d.source.DiscoverPullRequest(ctx, d.p.Repository, t.Issue, t.Target, "", "")
-	if err != nil || pr != nil || !d.current(ctx, i, t) || !d.compatible(ctx, t) {
-		return false
+	if err != nil || pr != nil {
+		return fetchReadError(err)
+	}
+	current, err := d.checkCurrent(ctx, i, t)
+	if err != nil || !current || !d.compatible(ctx, t) {
+		return fetchReadError(err)
 	}
 	tree := d.tree(t.Issue)
 	path, err := tree.CodingPath(ctx, t.BaselineSHA)
 	if err != nil || path != t.Workspace || path != t.RunWorkspace {
-		return false
+		return store.ErrStale
 	}
 	_, err = os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return from == t.BaselineSHA || tree.CodingAbsent(ctx, t.BaselineSHA)
+	if errors.Is(err, os.ErrNotExist) && (from == t.BaselineSHA || tree.CodingAbsent(ctx, t.BaselineSHA)) {
+		return nil
 	}
-	return err == nil && from == t.BaselineSHA && tree.Verify(ctx, path, workspace.Revision{SHA: from}) == nil
+	if err == nil && from == t.BaselineSHA && tree.Verify(ctx, path, workspace.Revision{SHA: from}) == nil {
+		return nil
+	}
+	return store.ErrStale
 }
