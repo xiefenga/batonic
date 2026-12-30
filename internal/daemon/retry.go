@@ -27,7 +27,7 @@ func (s *scheduler) requestRetry(ctx, lifetime context.Context, db *store.Store,
 	if t.Paused {
 		return ipc.RetryResult{Outcome: "paused"}
 	}
-	if t.RetryStep != "" && (c.Version == t.Version-1 || c.Version == t.Version) {
+	if t.RetryStep != "" && c.Version == t.Version-1 {
 		return ipc.RetryResult{Step: t.RetryStep, Outcome: "already queued"}
 	}
 	if t.Version != c.Version {
@@ -53,30 +53,44 @@ func (s *scheduler) requestRetry(ctx, lifetime context.Context, db *store.Store,
 	if current.Version != t.Version || lifetime.Err() != nil {
 		return ipc.RetryResult{Outcome: "stale"}
 	}
-	if p := s.sleeping[c.Project]; p != nil {
-		if r, ok := p.retries[c.Issue]; ok && !r.policy.stale() && r.item.tracked != nil && r.item.tracked.ID == t.ID && r.item.tracked.Version == t.Version {
-			if r.item.advanced {
-				return ipc.RetryResult{Step: "check", Outcome: "already queued"}
-			}
-			r.item.advanced = true
-			r.due = time.Time{}
-			p.retries[c.Issue] = r
+	if current.Backoff.Advanced {
+		return ipc.RetryResult{Step: "check", Outcome: "already queued"}
+	}
+	q := s.projects[c.Project]
+	var worker *job
+	if q != nil {
+		worker = q.backoff[c.Issue]
+	}
+	p := s.sleeping[c.Project]
+	var read readRetry
+	if p != nil {
+		read = p.retries[c.Issue]
+	}
+	matches := func(expected *store.Task) bool {
+		return expected != nil && expected.ID == current.ID && expected.Version == current.Version && expected.RunID == current.RunID && expected.HeadSHA == current.HeadSHA
+	}
+	wakeWorker := worker != nil && matches(worker.tracked) && !worker.d.observations.stale()
+	wakeRead := matches(read.item.tracked) && !read.policy.stale()
+	if wakeWorker || wakeRead {
+		if db.AdvanceBackoff(ctx, current) != nil {
+			return ipc.RetryResult{Outcome: "stale"}
+		}
+		if wakeWorker {
+			close(worker.wake)
+		} else {
+			read.due = time.Time{}
+			p.retries[c.Issue] = read
 			select {
 			case p.wake <- struct{}{}:
 			default:
 			}
-			return ipc.RetryResult{Step: "check", Outcome: "accepted"}
 		}
+		return ipc.RetryResult{Step: "check", Outcome: "accepted"}
 	}
-	if q := s.projects[c.Project]; q != nil {
-		if j := q.backoff[c.Issue]; j != nil && j.tracked != nil && j.tracked.Version == t.Version && j.tracked.ID == t.ID {
-			if j.advanced {
-				return ipc.RetryResult{Step: "check", Outcome: "already queued"}
-			}
-			close(j.wake)
-			j.advanced = true
-			return ipc.RetryResult{Step: "check", Outcome: "accepted"}
-		}
+	if current.RetryStep != "" {
+		return ipc.RetryResult{Step: current.RetryStep, Outcome: "already queued"}
+	}
+	if q != nil {
 		if _, held := q.seen[c.Issue]; held || q.quarantined >= q.limit {
 			return ipc.RetryResult{Outcome: "busy"}
 		}

@@ -39,12 +39,11 @@ type projectQueue struct {
 }
 
 type candidate struct {
-	advanced bool // at most one early check across a sequence of read retries
-	retry    bool
-	order    uint64 // retained across live follow-up refreshes
-	issue    platform.Issue
-	tracked  *store.Task
-	resume   Resume
+	retry   bool
+	order   uint64 // retained across live follow-up refreshes
+	issue   platform.Issue
+	tracked *store.Task
+	resume  Resume
 }
 
 type job struct {
@@ -118,6 +117,17 @@ func (s *scheduler) submitLocked(ctx context.Context, d dispatcher, items []cand
 		}
 		j.ctx, q.stops[item.issue.Number] = context.WithCancel(ctx)
 		q.seen[item.issue.Number] = false
+		if t := item.tracked; t != nil && t.Backoff.Attempt > 0 {
+			j.attempt = t.Backoff.Attempt
+			// The live poll owns ordinary read timers. Only a durable retry
+			// goes directly to a worker when the daemon restarts.
+			if delay := time.UnixMilli(t.Backoff.DueMillis).Sub(s.now()); item.retry && delay > 0 {
+				j.wake = make(chan struct{})
+				q.backoff[item.issue.Number] = j
+				go s.retry(q, j, delay)
+				continue
+			}
+		}
 		s.enqueue(q, j)
 	}
 	s.fill()
@@ -183,6 +193,11 @@ func (s *scheduler) execute(q *projectQueue, j *job) {
 	defer s.complete(q, j)
 	if j.err = j.ctx.Err(); j.err == nil {
 		j.result, j.err = j.d.process(j.ctx, &j.candidate, j.attempt)
+		if errors.Is(j.err, errRetryObservation) && j.tracked != nil {
+			if _, err := s.saveBackoff(j.ctx, j.d, *j.tracked, j.attempt); err != nil {
+				j.err = err
+			}
+		}
 	}
 }
 
@@ -214,16 +229,28 @@ func (s *scheduler) complete(q *projectQueue, j *job) {
 	// Keep the task key, but let another project run throughout backoff.
 	// Re-enter through normal admission and reload the original snapshot
 	// before repeating any platform reads.
+	delay := retryDelay(j.d.cfg.Execution.RetryInterval, j.attempt)
+	j.attempt++
 	j.wake = make(chan struct{})
 	q.backoff[j.issue.Number] = j
 	s.fill()
 	s.mu.Unlock()
-	s.retry(q, j)
+	s.retry(q, j, delay)
 }
 
-func (s *scheduler) retry(q *projectQueue, j *job) {
-	delay := retryDelay(j.d.cfg.Execution.RetryInterval, j.attempt)
-	j.attempt++
+func (s *scheduler) saveBackoff(ctx context.Context, d dispatcher, t store.Task, attempt int) (time.Time, error) {
+	limit := d.cfg.Execution.MaxRetries
+	if t.Backoff.Attempt > 0 {
+		limit = min(limit, t.Backoff.MaxRetries)
+	}
+	due := s.now().Add(retryDelay(d.cfg.Execution.RetryInterval, attempt))
+	// Shutdown must not erase a completed transient read.
+	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return due, d.db.SaveBackoff(finish, t, attempt+1, limit, due)
+}
+
+func (s *scheduler) retry(q *projectQueue, j *job, delay time.Duration) {
 	select {
 	case <-j.ctx.Done():
 	case <-j.d.observations.done():

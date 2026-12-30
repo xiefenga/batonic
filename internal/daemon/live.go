@@ -60,7 +60,11 @@ func (r *liveRead) run(ctx context.Context, d dispatcher) {
 		r.err = errors.Join(ctx.Err(), store.ErrStale)
 		return
 	}
-	d.queueRun = func(t store.Task) { r.next = &t }
+	d.queueRun = func(t store.Task) {
+		// The admitted worker starts its own checks after screening.
+		t.Backoff = store.Backoff{}
+		r.next = &t
+	}
 	r.result, r.err = d.process(ctx, &r.item, r.attempt)
 }
 
@@ -82,13 +86,19 @@ func (p *liveProjectPoll) observe(ctx context.Context, s *scheduler, d dispatche
 		}
 		number := item.issue.Number
 		attempt := 0
+		if t := item.tracked; t != nil && !item.retry && t.Backoff.Attempt > 0 {
+			attempt = t.Backoff.Attempt
+			if _, ok := p.retries[number]; !ok && !s.reserved(d.p.ID, number) {
+				p.retries[number] = readRetry{item: item, policy: d.observations, attempt: t.Backoff.Attempt, due: time.UnixMilli(t.Backoff.DueMillis)}
+			}
+		}
 		if retry, ok := p.retries[number]; ok {
 			if retry.policy == d.observations && item.tracked != nil && retry.item.tracked.ID == item.tracked.ID &&
 				retry.item.tracked.Version == item.tracked.Version && retry.item.tracked.HeadSHA == item.tracked.HeadSHA {
 				if s.now().Before(retry.due) {
 					continue
 				}
-				attempt, item.order, item.advanced = retry.attempt, retry.item.order, retry.item.advanced
+				attempt, item.order = retry.attempt, retry.item.order
 			}
 			delete(p.retries, number)
 		}
@@ -179,9 +189,13 @@ func (p *liveProjectPoll) finishRead(ctx context.Context, s *scheduler, d dispat
 	if !errors.Is(read.err, errRetryObservation) {
 		return read.result, read.err
 	}
+	due, err := s.saveBackoff(ctx, d, *item.tracked, read.attempt)
+	if err != nil {
+		return Result{}, err
+	}
 	p.retries[number] = readRetry{
 		item: item, policy: d.observations, attempt: read.attempt + 1,
-		due: s.now().Add(retryDelay(d.cfg.Execution.RetryInterval, read.attempt)),
+		due: due,
 	}
 	return result(*item.tracked), nil
 }

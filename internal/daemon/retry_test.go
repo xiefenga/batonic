@@ -231,52 +231,94 @@ func TestLiveRetryBackoff(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); live.wait(ctx, s, d, nil, 10*time.Minute) }()
 	key := controlKey(t, d, 42, "retry")
-	for i, want := range []string{"accepted", "already queued"} {
-		if delay := receive(t, waits); delay < time.Duration(i+1)*time.Minute-time.Second {
-			t.Fatal(delay)
-		}
-		if got := s.requestRetry(ctx, ctx, d.db, key, load); got.Step != "check" || got.Outcome != want {
-			t.Fatal(got)
-		}
+	if delay := receive(t, waits); delay < time.Minute-time.Second {
+		t.Fatal(delay)
+	}
+	if got := s.requestRetry(ctx, ctx, d.db, key, load); got != (ipc.RetryResult{Step: "check", Outcome: "accepted"}) {
+		t.Fatal(got)
+	}
+	if delay := receive(t, waits); delay < 2*time.Minute-time.Second {
+		t.Fatal(delay)
 	}
 	cancel()
 	receive(t, done)
 	if f.calls != 2 || live.retries[42].attempt != 2 {
 		t.Fatal(f.calls, live.retries)
 	}
+
+	d = reopenPoll(t, d)
+	d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
+	d.cfg.Execution.MaxRetries = 4
+	f.failures = []error{platform.ErrTransient}
+	s = newScheduler(1)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	restarted := t.Context()
+	if _, err := s.pass(restarted, d, 42, Resume{}); err != nil {
+		t.Fatal(err)
+	}
+	if f.calls != 2 || d.live.retries[42].attempt != 2 {
+		t.Fatal("restart skipped backoff", f.calls, d.live.retries)
+	}
+	load = retryLoader(t, d)
+	s.after = func(delay time.Duration) <-chan time.Time {
+		if len(d.live.retries) != 0 {
+			if delay < time.Minute || delay > 2*time.Minute {
+				t.Fatal(delay)
+			}
+			if got := s.requestRetry(restarted, restarted, d.db, key, load); got != (ipc.RetryResult{Step: "check", Outcome: "already queued"}) {
+				t.Fatal(got)
+			}
+		}
+		now = now.Add(delay)
+		tick := make(chan time.Time)
+		close(tick)
+		return tick
+	}
+	d.live.wait(restarted, s, d, nil, 10*time.Minute)
+	if f.calls != 3 || recoveryTask(t, d).Reason != "retry_exhausted" {
+		t.Fatal(f.calls, recoveryTask(t, d))
+	}
+}
+
+type transientBlockers struct {
+	*offlineSource
+	calls int
+}
+
+func (s *transientBlockers) Blockers(context.Context, string, int64) ([]platform.Dependency, error) {
+	s.calls++
+	return nil, platform.ErrTransient
 }
 
 func TestRestartRetryUsesCapacityAndDependencyBudget(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	d := offlineProject(t)
-	src := &dependencySource{offlineSource: &offlineSource{target: "main", baseline: strings.Repeat("a", 40), issue: queuedIssue(42).issue}}
+	src := &offlineSource{target: "main", baseline: strings.Repeat("a", 40), issue: queuedIssue(42).issue}
 	d.source = src
-	d.cfg.Execution.MaxRetries = 1
+	d.cfg.Execution.MaxRetries = 2
+	d.cfg.Execution.RetryInterval = time.Minute
 	starts := 0
 	d.start = func(context.Context, store.Task) (coder, error) { starts++; return nil, errors.New("launch failed") }
 	if _, err := newScheduler(1).schedule(ctx, d, []candidate{queuedIssue(42)}); err != nil {
 		t.Fatal(err)
 	}
+	original := controlKey(t, d, 42, "retry")
 	retryLoader(t, d)
 	queued, err := d.db.QueueRetry(ctx, recoveryTask(t, d), "retry-coding")
 	if err != nil {
 		t.Fatal(err)
 	}
-	src.failure = platform.ErrTransient
+	provider := &transientBlockers{offlineSource: src}
+	d.source = provider
+	current := controlKey(t, d, 42, "retry")
 	d.policy = func(context.Context, map[string][32]byte) bool { return true }
 	d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
 	s := newScheduler(1)
 	s.active = 1
-	waits := 0
-	s.after = func(time.Duration) <-chan time.Time {
-		waits++
-		tick := make(chan time.Time)
-		if waits == 1 {
-			close(tick)
-		}
-		return tick
-	}
+	waits := make(chan time.Duration, 4)
+	s.after = func(delay time.Duration) <-chan time.Time { waits <- delay; return nil }
 	for range 2 {
 		if _, err := s.pass(ctx, d, 42, Resume{}); err != nil {
 			t.Fatal(err)
@@ -290,9 +332,48 @@ func TestRestartRetryUsesCapacityAndDependencyBudget(t *testing.T) {
 	s.active = 0
 	s.fill()
 	s.mu.Unlock()
+	if delay := receive(t, waits); delay != time.Minute {
+		t.Fatal(delay)
+	}
+	load := retryLoader(t, d)
+	if got := s.requestRetry(ctx, ctx, d.db, original, load); got != (ipc.RetryResult{Step: "retry-coding", Outcome: "already queued"}) {
+		t.Fatal(got)
+	}
+	if recoveryTask(t, d).Backoff.Advanced {
+		t.Fatal("admission replay spent the advance")
+	}
+	if got := s.requestRetry(ctx, ctx, d.db, current, load); got != (ipc.RetryResult{Step: "check", Outcome: "accepted"}) {
+		t.Fatal(got)
+	}
+	if delay := receive(t, waits); delay != 2*time.Minute {
+		t.Fatal(delay)
+	}
+	cancel()
+	receive(t, j.done)
+
+	// Lose the wake reply and restart with a larger configured budget.
+	d = reopenPoll(t, d)
+	d.cfg.Execution.MaxRetries = 4
+	d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
+	s = newScheduler(1)
+	tick := make(chan time.Time)
+	s.after = func(delay time.Duration) <-chan time.Time { waits <- delay; return tick }
+	restarted, stop := context.WithCancel(t.Context())
+	defer stop()
+	if _, err := s.pass(restarted, d, 42, Resume{}); err != nil {
+		t.Fatal(err)
+	}
+	if delay := receive(t, waits); delay < time.Minute || delay > 2*time.Minute {
+		t.Fatal(delay)
+	}
+	if got := s.requestRetry(restarted, restarted, d.db, current, retryLoader(t, d)); got != (ipc.RetryResult{Step: "check", Outcome: "already queued"}) {
+		t.Fatal(got)
+	}
+	close(tick)
+	j = d.live.jobs[42]
 	receive(t, j.done)
 	saved := recoveryTask(t, d)
-	if j.err != nil || j.result.Phase != "Waiting" || waits != 1 || starts != 1 || saved.RetryStep != "" || saved.RunID != queued.RunID {
-		t.Fatal(j.err, j.result, waits, starts, saved)
+	if j.err != nil || j.result.Phase != "Waiting" || len(waits) != 0 || provider.calls != 3 || starts != 1 || saved.RetryStep != "" || saved.RunID != queued.RunID {
+		t.Fatal(j.err, j.result, provider.calls, starts, saved)
 	}
 }
