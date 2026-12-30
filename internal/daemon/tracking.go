@@ -251,7 +251,9 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 			return d.blockAuthorization(ctx, t, r.IssueState)
 		}
 	}
-	if retryCI && err == nil {
+	// A trigger denial stops dispatch. If both reads are retryable, the
+	// next observation repeats both and must respect the later deadline.
+	if retryCI && (err == nil || platform.Retryable(err) && platform.RetryAt(read.cause).After(platform.RetryAt(err))) {
 		return Result{}, read
 	}
 	if t.Phase != "Blocked" && platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {

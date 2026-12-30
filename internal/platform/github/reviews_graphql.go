@@ -57,11 +57,12 @@ func (s *TokenSource) readReviewPage(ctx context.Context, variables map[string]a
 		Data   struct{ Repository reviewPage }
 		Errors []json.RawMessage
 	}
-	if err := s.read(ctx, http.MethodPost, "/graphql", request, &response, nil); err != nil {
+	var headers http.Header
+	if err := s.read(ctx, http.MethodPost, "/graphql", request, &response, &headers); err != nil {
 		return reviewPage{}, fmt.Errorf("read GitHub review evidence: %w", err)
 	}
 	if len(response.Errors) != 0 {
-		return reviewPage{}, graphFailure(response.Errors, ErrReviewUncertain)
+		return reviewPage{}, graphFailure(response.Errors, ErrReviewUncertain, headers)
 	}
 	return response.Data.Repository, nil
 }

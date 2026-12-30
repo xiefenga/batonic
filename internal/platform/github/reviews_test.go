@@ -329,3 +329,24 @@ func TestApprovalWithNullDecision(t *testing.T) {
 		t.Fatalf("result %+v, error %v", got, err)
 	}
 }
+
+func TestGraphQLRateLimitReset(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	reset := now.Add(10 * time.Minute)
+	s := &TokenSource{binding: testBinding(Coder), gate: make(chan struct{}, 1), now: time.Now, poller: credential{token: "polling-only", expires: now.Add(time.Hour)}}
+	s.api = mockAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/graphql" || r.Method != http.MethodPost {
+			t.Fatal("unexpected request")
+		}
+		w.Header().Set("X-RateLimit-Reset", fmt.Sprint(reset.Unix()))
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, `{"errors":[{"type":"RATE_LIMITED","message":"private"}]}`)
+	})
+	_, reviewErr := s.readReviewPage(t.Context(), map[string]any{})
+	_, pullErr := s.pullQuery(t.Context(), listMerged, map[string]any{}, "org/repo")
+	for _, err := range []error{reviewErr, pullErr} {
+		if !errors.Is(err, platform.ErrRateLimit) || !platform.RetryAt(err).Equal(reset) || strings.Contains(err.Error(), "private") {
+			t.Errorf("got %v, reset %v", err, platform.RetryAt(err))
+		}
+	}
+}

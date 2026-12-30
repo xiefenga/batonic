@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"slices"
 	"testing"
@@ -207,5 +208,148 @@ func TestDependencyRetryRestart(t *testing.T) {
 	results, err := s.pass(t.Context(), d, 42, Resume{})
 	if err != nil || waits != 1 || len(results) != 1 || results[0].Reason != "authorization" || recoveryTask(t, d).RunID != 0 {
 		t.Fatal(results, waits, err)
+	}
+}
+
+type failedBlockers struct {
+	*offlineSource
+	failure error
+	calls   int
+}
+
+func (s *failedBlockers) Blockers(context.Context, string, int64) ([]platform.Dependency, error) {
+	s.calls++
+	return nil, s.failure
+}
+
+func TestDependencyFailurePersists(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		failure error
+		limit   int
+		reason  string
+	}{
+		{"outage", platform.HTTPFailure(503, nil), 2, "retry_exhausted"},
+		{"zero", platform.HTTPFailure(502, nil), 0, "retry_exhausted"},
+		{"limit", platform.ErrRateLimit, 1, "rate_limit"},
+		{"permission", platform.ErrPermission, 3, "permission"},
+		{"credential", platform.ErrCredential, 3, "authentication"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := offlineProject(t)
+			d.cfg.Execution.MaxRetries = tc.limit
+			src := &failedBlockers{offlineSource: &offlineSource{issue: platform.Issue{Number: 42, ID: 100, Eligible: true}}, failure: tc.failure}
+			d.source = src
+			now := time.Unix(1700000000, 0)
+			waits := 0
+			for pass := range 2 {
+				if pass == 1 {
+					d.db = openOfflineStore(t, d.home)
+				}
+				s := newScheduler(1)
+				s.now = func() time.Time { return now }
+				s.after = func(delay time.Duration) <-chan time.Time {
+					if delay != retryDelay(d.cfg.Execution.RetryInterval, waits) {
+						t.Error(delay)
+					}
+					waits++
+					now = now.Add(delay)
+					return time.After(0)
+				}
+				results, err := s.pass(t.Context(), d, 42, Resume{})
+				task := recoveryTask(t, d)
+				if err != nil || len(results) != 1 || results[0].Phase != "Blocked" || task.Reason != tc.reason || task.Pending || task.RunID != 0 || task.RepairRounds != 0 {
+					t.Fatal(pass, results, task, err)
+				}
+			}
+			want := 0
+			if platform.Retryable(tc.failure) {
+				want = tc.limit
+			}
+			if waits != want || src.calls != want+1 {
+				t.Fatal(waits, src.calls)
+			}
+		})
+	}
+}
+
+type failedCI struct {
+	*gates
+	failure error
+}
+
+func (g failedCI) ObserveCI(context.Context, string, string) (platform.CI, error) {
+	return platform.CI{}, g.failure
+}
+
+type failedAuthority struct {
+	source
+	failure error
+}
+
+func (s failedAuthority) RecheckIssue(context.Context, string, int64, []string) (platform.Issue, error) {
+	return platform.Issue{}, s.failure
+}
+
+func TestCIAndTriggerRetryDeadline(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	limited := platform.WithRetryHint(platform.ErrRateLimit, http.Header{"Retry-After": {"600"}}, now)
+	for _, tc := range []struct {
+		name        string
+		ci, trigger error
+		stage       string
+	}{
+		{"ci later", limited, platform.HTTPFailure(503, nil), "ci"},
+		{"trigger later", platform.ErrTransient, limited, "trigger"},
+		{"denied", limited, platform.ErrPermission, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, g, task := pollingTask(t)
+			d.remote = failedCI{g, tc.ci}
+			d.source = failedAuthority{d.source, tc.trigger}
+			d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
+			s := newScheduler(1)
+			s.now = func() time.Time { return now }
+			results, err := s.pass(t.Context(), d, 42, Resume{})
+			if err != nil || len(results) != 1 {
+				t.Fatal(results, err)
+			}
+			saved, err := d.db.ReadRetry(t.Context(), taskRetry(task))
+			if err != nil || saved.Stage != tc.stage {
+				t.Fatal(saved, err)
+			}
+			if tc.stage == "" {
+				if results[0].Reason != "permission" || saved.Attempt != 0 {
+					t.Fatal(results, saved)
+				}
+			} else if saved.Attempt != 1 || saved.Reason != "rate_limit" || !saved.Due.Equal(now.Add(10*time.Minute)) {
+				t.Fatal(saved)
+			}
+		})
+	}
+}
+
+func TestLiveDependencyExhaustion(t *testing.T) {
+	d := offlineProject(t)
+	d.cfg.Execution.MaxRetries = 1
+	src := &failedBlockers{offlineSource: &offlineSource{issue: platform.Issue{Number: 42, ID: 100, Eligible: true}}, failure: platform.HTTPFailure(503, nil)}
+	d.source = src
+	now := time.Unix(1700000000, 0)
+	s := newScheduler(1)
+	s.now = func() time.Time { return now }
+	d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
+	if _, err := s.pass(t.Context(), d, 0, Resume{}); err != nil || len(d.live.retries) != 1 {
+		t.Fatal(err, d.live.retries)
+	}
+	now = now.Add(d.cfg.Execution.RetryInterval)
+	for pass := range 2 {
+		if pass == 1 {
+			d.db = openOfflineStore(t, d.home)
+			d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
+		}
+		results, err := s.pass(t.Context(), d, 0, Resume{})
+		if err != nil || len(results) != 1 || results[0].Phase != "Blocked" || results[0].Reason != "retry_exhausted" || len(d.live.retries) != 0 || len(d.live.jobs) != 0 || src.calls != 2 {
+			t.Fatal(pass, results, err, src.calls)
+		}
 	}
 }

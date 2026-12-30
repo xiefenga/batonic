@@ -49,6 +49,9 @@ func (d dispatcher) pending(ctx context.Context, i platform.Issue, t store.Task,
 		if platform.Retryable(lookupErr) && attempt < d.cfg.Execution.MaxRetries {
 			return Result{}, retryRead{"dependencies", lookupErr}
 		}
+		if lookupErr != nil {
+			return d.pendingFailure(ctx, t, lookupErr, attempt)
+		}
 		if reason != "" {
 			return d.waitFor(ctx, t, reason)
 		}

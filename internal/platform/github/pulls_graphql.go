@@ -128,12 +128,13 @@ func (s *TokenSource) pullQuery(ctx context.Context, query string, variables map
 		Data   struct{ Repository pullRepository }
 		Errors []json.RawMessage
 	}
-	if err := s.read(ctx, http.MethodPost, "/graphql", request, &response, nil); err != nil {
+	var headers http.Header
+	if err := s.read(ctx, http.MethodPost, "/graphql", request, &response, &headers); err != nil {
 		return pullRepository{}, fmt.Errorf("read GitHub pull requests: %w", err)
 	}
 	r := response.Data.Repository
 	if len(response.Errors) > 0 {
-		return pullRepository{}, graphFailure(response.Errors, ErrPullRequestUncertain)
+		return pullRepository{}, graphFailure(response.Errors, ErrPullRequestUncertain, headers)
 	}
 	if r.DatabaseID != s.binding.RepositoryID || !strings.EqualFold(r.NameWithOwner, repo) || r.DefaultBranchRef.Name == "" {
 		return pullRepository{}, ErrPullRequestUncertain

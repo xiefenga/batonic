@@ -451,12 +451,12 @@ func TestLiveDependencyLookupRecovers(t *testing.T) {
 		t.Fatal(err, d.live.retries)
 	}
 	now = now.Add(d.cfg.Execution.RetryInterval)
+	d.source = src
 	results, err := s.pass(ctx, d, 42, Resume{})
-	if err != nil || len(results) != 1 || results[0].Phase != "Waiting" || results[0].Reason != "evidence unavailable #42" || len(d.live.jobs) != 0 {
+	if err != nil || len(results) != 1 || results[0].Phase != "Waiting" || results[0].Reason != "awaiting merge #41" || len(d.live.jobs) != 0 {
 		t.Fatal(results, err)
 	}
 	waiting := recoveryTask(t, d)
-	d.source = src
 	src.links = nil
 	if _, err := s.pass(ctx, d, 0, Resume{}); err != nil || d.live.jobs[42] == nil || d.live.jobs[42].tracked.ID != waiting.ID {
 		t.Fatal("claim failed to recover", err)

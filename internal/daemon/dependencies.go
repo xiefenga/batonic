@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -119,15 +120,26 @@ func (d dispatcher) screen(ctx context.Context, item candidate, attempt int) (Re
 	if !i.Eligible {
 		return Result{}, nil
 	}
+	// Discovery can list a blocked issue again after its pending action
+	// has been consumed. Do not start another dependency lookup for it.
+	if t == nil {
+		existing, err := d.db.Task(ctx, d.p.ID, i.Number)
+		if err == nil && existing.Phase == "Blocked" && existing.RunID == 0 {
+			return result(existing), nil
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return Result{}, err
+		}
+	}
 	return d.screenIssue(ctx, i, t, attempt)
 }
 
 func (d dispatcher) screenIssue(ctx context.Context, i platform.Issue, t *store.Task, attempt int) (Result, error) {
 	lookup, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
 	defer cancel()
-	reason, err := d.dependencyWait(lookup, i, "")
-	if platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
-		return Result{}, retryRead{"dependencies", err}
+	reason, lookupErr := d.dependencyWait(lookup, i, "")
+	if platform.Retryable(lookupErr) && attempt < d.cfg.Execution.MaxRetries {
+		return Result{}, retryRead{"dependencies", lookupErr}
 	}
 	if reason == "" {
 		return Result{}, nil
@@ -142,6 +154,9 @@ func (d dispatcher) screenIssue(ctx context.Context, i platform.Issue, t *store.
 		}
 		t = &claimed
 		_ = d.db.SaveTitle(ctx, d.p.ID, i.Number, i.Title)
+	}
+	if lookupErr != nil {
+		return d.pendingFailure(ctx, *t, lookupErr, attempt)
 	}
 	return d.waitFor(ctx, *t, reason)
 }
