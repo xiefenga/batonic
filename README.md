@@ -8,6 +8,12 @@ Run `batonic status` from any directory to [inspect local progress](docs/polling
 
 **M8 remains open.** See the [release checklist and acceptance matrix](docs/readiness.md) for tested versions, setup, recovery and outstanding native and live checks. Live GitLab CI is on hold.
 
+## First beta
+
+The owner has authorized a preview only. After independent review, passing CI and merge, a separate operator may publish `v0.1.0-beta.1` on [GitHub Releases](https://github.com/xiefenga/batonic/releases). Stable release remains on hold.
+
+Once available, choose the unsigned ZIP for `darwin`, `linux` or `windows` on `amd64` or `arm64`. [Verify its SHA-256 digest](docs/distribution.md#check-before-installing) against a trusted `checksums.txt` before extracting it. Run `./batonic version` and `./batonic --help` (Windows PowerShell `.\batonic.exe version` and `.\batonic.exe --help`). Start with a disposable project. Execution coverage varies by target, and [offline checks](docs/readiness.md) do not certify live provider workflows.
+
 ## Build and test
 
 Use Go 1.25 or later. Builds, tests, help and version need no credentials.

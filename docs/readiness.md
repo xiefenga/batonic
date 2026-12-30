@@ -2,7 +2,9 @@
 
 [简体中文](zh/readiness.md) · [Roadmap](roadmap.md) · [Acceptance criteria](requirements.md)
 
-**No-go.** [#140](https://github.com/xiefenga/batonic/issues/140) tracks the remaining native and live evidence. Keep M8 open. **Live GitLab CI is on hold.** Do not enable pipelines or provision runners for this checklist.
+**Preview only.** The owner permits a separate operator to publish `v0.1.0-beta.1` after independent review, passing CI and merge of the documentation PR. The planned [release](https://github.com/xiefenga/batonic/releases) includes unsigned ZIPs for `darwin`, `linux` and `windows` on `amd64` and `arm64`, plus `checksums.txt`. The [local snapshot instructions](distribution.md) do not publish these artifacts.
+
+**Stable release remains on hold.** M8, [#140](https://github.com/xiefenga/batonic/issues/140), [#23](https://github.com/xiefenga/batonic/issues/23) and [#72](https://github.com/xiefenga/batonic/issues/72) remain open. Live GitLab CI stays deferred. Do not enable pipelines or provision runners for this checklist.
 
 ## Reproduce offline
 
@@ -64,6 +66,26 @@ The host ran macOS 27.3 (26C62) arm64 with Go 1.27.5, Git 2.54.0, gh 2.108.0, gl
 
 The actual token expiry check in #23 ran earlier on `a6d56fb`. No new GitLab run was made for [#72](https://github.com/xiefenga/batonic/issues/72). Live pipelines remain deferred.
 
+### Windows and WSL 2 on 2026-12-30
+
+The [Windows report](https://github.com/xiefenga/batonic/issues/140#issuecomment-8206745534) and [WSL 2 report](https://github.com/xiefenga/batonic/issues/140#issuecomment-8206986298) list full tool versions, skips and results for all 18 rows at `d04704c57ddf`. The cited tests passed offline with simulated providers and scripted agents. Neither run certified live GitHub or GitLab workflows.
+
+Both hosts checked all six unsigned archives per revision for SHA-256, layout and build metadata. Each executed only its own amd64 binary. Both upgraded from `3e5b5066aaa7` to `8c0997590a29`, restored the first binary and installed `d04704c57ddf`. Help, version, daemon queries, reload and graceful stop passed. Synthetic state survived binary rollback and removal with schema 13 and clean integrity and foreign key checks. Both hosts enforced one daemon across four concurrent launches and passed process-tree cancellation tests. Neither tested denial with a second real account.
+
+#### Windows 11 Pro 10.0.26300.10251 (amd64)
+
+- Lint passed only in the LF checkout. The default CRLF checkout produced gofmt failures. Both cache-enabled race drivers were interrupted after test processes exited. Only the uncached `go test -race -count=1 ./...` completed successfully.
+- The limited interactive logon task started each installed version. Named-pipe IPC accepted the current account and rejected substituted SIDs at both ends. Manual scheduled restart recovered after forced termination. Credential Manager kept synthetic roles separate across interactive and scheduled reads and replacements. Deletion passed. A locked vault remains untested.
+- The system restarted unexpectedly during a sleep attempt. After reboot, interactive logon automatically started one instance and polling resumed with expected missing-checkout failures. Normal sleep/wake and separate sign-out/sign-in remain unverified. Cleanup confirmed removal of the task, process and binary, then cleared synthetic state, credentials and temporary files.
+
+#### WSL 2.7.14.0 · Ubuntu 26.04.1 LTS (linux/amd64)
+
+- On ext4 with systemd 259.5, the user service survived shell changes. The Unix socket and lock belonged to the user with mode `0600`. Explicit restart recovered after SIGTERM and after SIGKILL left a stale socket. A separate database copy migrated from schema 11 to 13.
+- The default user bus lacked Secret Service and the credential test failed safely. On an isolated bus, GNOME Keyring 50.0 passed role rotation, service access and deletion. Locking produced a sanitized error. In-place unlock failed, but restarting the private keyring restored access.
+- After a distro restart the user manager failed to start unattended (`Result=resources`). There was no user bus or daemon. Once the operator started the manager, the enabled unit started automatically. IPC worked and the pending task and action survived. Cleanup removed the unit, link, process, socket, binary, test data and private keyring. Linger stayed off.
+
+Neither incident has an established cause or a confirmed link to Batonic. WSL 2 leaves desktop Linux login/logout, suspend/resume and automatic keyring unlock unverified.
+
 ## Operator guide
 
 1. Follow [distribution](distribution.md) for unsigned snapshots with GoReleaser 2.20.7. Verify trusted digests, help and version. Use a private home and the same ordinary login throughout. Install Git and gh or glab on the service PATH. [Probes](decisions.md) used gh 2.108.0 and glab 1.141.0. These observations establish no minimum CLI or OS version.
@@ -78,10 +100,10 @@ The actual token expiry check in #23 ran earlier on `a6d56fb`. No new GitLab run
 
 ## Release checklist
 
-Future checks require separate authorization and disposable accounts. Offline reproduction requires none of them.
+The following checks gate stable release and require separate authorization and disposable accounts. Offline reproduction requires none of them.
 
 - [ ] In [#140](https://github.com/xiefenga/batonic/issues/140) record each row, host, OS build, architecture, revision, tool versions, date, expected and observed results, redacted evidence and skips. Include amd64 and arm64. Verify install, paths with spaces, upgrade, migration, rollback and removal.
 - [ ] Pair LaunchAgent with Keychain, Task Scheduler with Credential Manager and systemd user service with Secret Service. Follow [service checks](services.md) and the [native credential test](decisions.md) under a dedicated login. Verify synthetic write/read/delete, locked-store failure, login, sleep/wake, same-user IPC, cross-user denial, single writer, child cleanup and restart recovery.
 - [ ] For [#23](https://github.com/xiefenga/batonic/issues/23) check organization approval, installation reuse and expiry. Repeat the two-line repair. Compare `git log --format=fuller`, default `git blame`, linked accounts, push events, PR/MR author, reply and independent Reviewer ID at the exact head on both hosts.
 - [ ] For [#72](https://github.com/xiefenga/batonic/issues/72) rerun dedicated GitHub acceptance. Check GitLab edition-specific approvals, discussions and merge enforcement. Keep branch, MR and merged-results pipelines and combined CI repair pending until the live GitLab CI hold is explicitly lifted.
-- [ ] Require human review of all six cells, supported versions, skips, security restrictions and unresolved failures. Keep release blocked while required evidence is missing or a hold remains. Batonic never merges.
+- [ ] Require human review of all six cells, supported versions, skips, security restrictions and unresolved failures. Keep stable release blocked while required evidence is missing or a hold remains. Batonic never merges.

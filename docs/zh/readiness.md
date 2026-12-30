@@ -2,7 +2,9 @@
 
 [English](../readiness.md) · [路线图](roadmap.md) · [验收标准](requirements.md)
 
-**暂不发布。** [#140](https://github.com/xiefenga/batonic/issues/140) 跟踪待补的原生与真实环境证据。M8 保持开放。**继续暂停真实 GitLab CI 验证。** 不得为本清单启用流水线或配置运行器。
+**仅授权预览版。** 仓库所有者允许在文档 PR 通过独立审核和 CI 并合并后，由另一位操作员发布 `v0.1.0-beta.1`。[发布页](https://github.com/xiefenga/batonic/releases)计划提供 `darwin`、`linux` 和 `windows` 各自的 `amd64` 和 `arm64` 未签名 ZIP 包及 `checksums.txt`。[本地快照步骤](distribution.md)不会发布这些文件。
+
+**稳定版仍暂缓发布。** M8、[#140](https://github.com/xiefenga/batonic/issues/140)、[#23](https://github.com/xiefenga/batonic/issues/23) 和 [#72](https://github.com/xiefenga/batonic/issues/72) 保持开放。继续暂停真实 GitLab CI 验证。不得为本清单启用流水线或配置运行器。
 
 ## 离线复现
 
@@ -64,6 +66,26 @@ GitHub [PR #4](decisions.md#私有沙箱实验) 是独立实验。Batonic 验证
 
 #23 的真实令牌过期检查早前已在 `a6d56fb` 上执行。本次未针对 [#72](https://github.com/xiefenga/batonic/issues/72) 重新运行 GitLab 验证。继续暂缓真实流水线验证。
 
+### 2026-12-30 Windows 与 WSL 2
+
+[Windows 报告](https://github.com/xiefenga/batonic/issues/140#issuecomment-8206745534)和 [WSL 2 报告](https://github.com/xiefenga/batonic/issues/140#issuecomment-8206986298)列出了 `d04704c57ddf` 的完整工具版本、跳过项及全部 18 项结果。所列测试使用模拟平台和脚本智能体，均在离线环境通过。两次运行均未完成真实 GitHub 或 GitLab 工作流验收。
+
+两台主机均核对了每个版本全部六个未签名归档的 SHA-256、文件布局和构建元数据，各自仅执行本系统的 amd64 程序。两者均从 `3e5b5066aaa7` 升级到 `8c0997590a29`，恢复首版程序后安装 `d04704c57ddf`。帮助、版本、守护进程查询、重载和正常停止均通过。程序回滚和卸载后仍保留模拟状态，数据库结构版本为 13，完整性和外键检查通过。两台主机并发启动四次均只运行一个实例，进程树取消测试通过。均未用第二个真实账号验证跨用户拒绝访问。
+
+#### Windows 11 Pro 10.0.26300.10251 (amd64)
+
+- 仅 LF 工作副本通过 lint，默认 CRLF 工作副本出现 gofmt 错误。两次启用缓存的竞态检测均在测试进程退出后手动中断了 Go 驱动程序。仅禁用测试缓存的 `go test -race -count=1 ./...` 成功完成。
+- 受限权限的交互式登录计划任务成功启动各版程序。命名管道 IPC 接受当前账号，两端均拒绝替换后的 SID。强制终止后手动启动计划任务可恢复。凭据管理器在交互会话和计划任务读取、替换模拟凭据时保持角色隔离。删除验证通过，未测试凭据库锁定。
+- 尝试睡眠时系统意外重启。重启后交互式登录自动启动了单个实例，轮询恢复并按预期因工作副本缺失而失败。尚未验证正常睡眠唤醒和单独注销再登录。清理时确认任务、进程和程序均已移除，再清除模拟状态、凭据和临时文件。
+
+#### WSL 2.7.14.0 · Ubuntu 26.04.1 LTS (linux/amd64)
+
+- 在 ext4 和 systemd 259.5 环境中，切换 shell 后用户服务持续运行。Unix 套接字和锁归当前用户所有，权限为 `0600`。SIGTERM 后及 SIGKILL 遗留套接字后均可通过显式重启恢复。独立数据库副本从结构版本 11 迁移到 13。
+- 默认用户总线缺少 Secret Service，凭据测试安全失败。隔离总线上的 GNOME Keyring 50.0 通过角色凭据轮换、服务访问和删除检查。锁定后返回脱敏错误。原地解锁失败，重启私有密钥环后恢复访问。
+- 发行版重启后，用户管理器无人值守启动失败（`Result=resources`），用户总线和守护进程均未运行。操作员启动管理器后，已启用的单元自动启动，IPC 正常，待处理任务和操作均保留。清理时移除了单元、链接、进程、套接字、程序、测试数据和私有密钥环。linger 始终关闭。
+
+两起异常的原因均未查明，也未证实与 Batonic 有关。WSL 2 的结果无法验证桌面 Linux 登录注销、挂起恢复或密钥环自动解锁。
+
 ## 操作指南
 
 1. 按[分发指南](distribution.md)使用 GoReleaser 2.20.7 构建未签名快照。核对可信摘要、帮助和版本。使用私有目录，全程使用同一普通账号。在服务 PATH 中提供 Git 和 gh 或 glab。[实验](decisions.md)使用了 gh 2.108.0 与 glab 1.141.0，尚无法确定最低 CLI 或操作系统版本。
@@ -78,10 +100,10 @@ GitHub [PR #4](decisions.md#私有沙箱实验) 是独立实验。Batonic 验证
 
 ## 发布清单
 
-后续验证须另行授权并使用专用临时账号。离线复现无需执行以下操作。
+稳定版发布前须完成以下验证，须另行授权并使用专用临时账号。离线复现无需执行以下操作。
 
 - [ ] 在 [#140](https://github.com/xiefenga/batonic/issues/140) 逐项记录平台、系统版本、架构、提交、工具版本、日期、预期与实测结果、脱敏证据及跳过项。覆盖 amd64 和 arm64。验证安装、空格路径、升级、迁移、回滚和卸载。
 - [ ] 分别验证 LaunchAgent 与钥匙串、任务计划程序与凭据管理器、systemd 用户服务与 Secret Service。用专用账号执行[服务检查](services.md)及[原生凭据测试](decisions.md)。验证模拟凭据写入、读取、删除，凭据库锁定时安全失败，登录、睡眠唤醒、同用户 IPC、拒绝跨用户访问、单写入者、子进程回收与重启恢复。
 - [ ] 按 [#23](https://github.com/xiefenga/batonic/issues/23) 检查组织审批、安装复用与令牌过期。重现两行文件返修。在两个平台核对 `git log --format=fuller`、默认 `git blame`、关联账号、推送事件、PR/MR 作者、回复及对应提交的独立 Reviewer ID。
 - [ ] 按 [#72](https://github.com/xiefenga/batonic/issues/72) 重跑 GitHub 专用验收。检查 GitLab 各版本的审批、讨论及合并限制。在明确解除真实 GitLab CI 暂停要求前，分支、MR、合并结果流水线及 CI 联合返修均保持待验证。
-- [ ] 人工复核六个组合、支持版本、跳过项、安全限制与未解决的失败。缺少必需证据或仍有暂停要求时不得发布。Batonic 从不合并。
+- [ ] 人工复核六个组合、支持版本、跳过项、安全限制与未解决的失败。缺少必需证据或仍有暂停要求时不得发布稳定版。Batonic 从不合并。
