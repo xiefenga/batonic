@@ -5,11 +5,13 @@ import (
 	"errors"
 	"log/slog"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/xiefenga/batonic/internal/platform"
+	"github.com/xiefenga/batonic/internal/platform/github"
 	"github.com/xiefenga/batonic/internal/platform/gitlab"
 	"github.com/xiefenga/batonic/internal/store"
 )
@@ -206,5 +208,80 @@ func TestLivePollingAtCapacity(t *testing.T) {
 				t.Fatal("unexpected run after restart", n)
 			}
 		})
+	}
+}
+
+func TestLiveRetryDoesNotDelayDiscovery(t *testing.T) {
+	d, g, task := pollingTask(t)
+	d.cfg.Execution.RetryInterval = 10 * time.Second
+	d.cfg.Execution.MaxRetries = 2
+	d.cfg.CI.Mode = "disabled"
+	f := &flakyRevision{gates: g, failures: []error{github.ErrMergeabilityPending, github.ErrMergeabilityPending}}
+	d.remote = f
+	s := newScheduler(1)
+	s.active = 1 // hold capacity while the live loop observes
+	now := time.Unix(0, 0)
+	s.now = func() time.Time { return now }
+	live := newLiveProjectPoll(slog.New(slog.DiscardHandler))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer func() { cancel(); s.cancelPending(d.p.ID) }()
+	items := []candidate{{issue: platform.Issue{Number: 42}, tracked: &task}, queuedIssue(43)}
+	s.after = func(time.Duration) <-chan time.Time { t.Fatal("inline retry"); return nil }
+	pass := func() {
+		t.Helper()
+		if _, err := live.observe(ctx, s, d, items); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pass()
+	now = now.Add(5 * time.Second)
+	pass()
+	claim, err := d.db.Task(ctx, d.p.ID, 43)
+	if err != nil || !claim.Pending || f.calls != 1 || len(live.jobs) != 1 {
+		t.Fatal(claim, err, f.calls)
+	}
+	// Advance only the retry timer, never a regular project tick.
+	var delays []time.Duration
+	s.after = func(delay time.Duration) <-chan time.Time {
+		delays = append(delays, delay)
+		now = now.Add(delay)
+		tick := make(chan time.Time)
+		close(tick)
+		return tick
+	}
+	live.wait(ctx, s, d, nil, time.Minute)
+	if !slices.Equal(delays, []time.Duration{5 * time.Second, 20 * time.Second, 35 * time.Second}) || f.calls != 3 || len(live.retries) != 0 || recoveryTask(t, d).Phase != "AwaitingMerge" {
+		t.Fatal(delays, f.calls, live.retries)
+	}
+}
+
+func TestLiveRefreshPreservesQueueOrder(t *testing.T) {
+	d, g, _ := pollingTask(t)
+	g.r.Verdict = ""
+	g.ci.State = "pending"
+	s := newScheduler(1)
+	s.active = 1
+	live := newLiveProjectPoll(slog.New(slog.DiscardHandler))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer func() { cancel(); s.cancelPending(d.p.ID) }()
+	for n := int64(43); n < 48; n++ {
+		task := recoveryTask(t, d)
+		items := []candidate{{issue: platform.Issue{Number: 42}, tracked: &task}, queuedIssue(n)}
+		if _, err := live.observe(ctx, s, d, items); err != nil {
+			t.Fatal(err)
+		}
+		q := s.projects[d.p.ID]
+		if len(q.pending) != int(n-41) || q.pending[0].issue.Number != 42 || q.pending[0].tracked.Version != recoveryTask(t, d).Version {
+			t.Fatal("review lost position or retained stale task")
+		}
+	}
+	g.r.Verdict = "APPROVED"
+	g.ci.State = "passed"
+	task := recoveryTask(t, d)
+	if _, err := live.observe(ctx, s, d, []candidate{{issue: platform.Issue{Number: 42}, tracked: &task}}); err != nil {
+		t.Fatal(err)
+	}
+	if live.jobs[42] != nil || s.projects[d.p.ID].pending[0].issue.Number != 43 {
+		t.Fatal("superseded review still queued")
 	}
 }

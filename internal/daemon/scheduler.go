@@ -20,6 +20,8 @@ type scheduler struct {
 	settings                   map[int64]projectSettings
 	changed                    chan struct{}
 	mu                         sync.Mutex
+	nextOrder                  uint64
+	now                        func() time.Time
 	after                      func(time.Duration) <-chan time.Time
 	limit, active, quarantined int
 	projects                   map[int64]*projectQueue
@@ -34,6 +36,7 @@ type projectQueue struct {
 }
 
 type candidate struct {
+	order   uint64 // retained across live follow-up refreshes
 	issue   platform.Issue
 	tracked *store.Task
 	resume  Resume
@@ -50,7 +53,7 @@ type job struct {
 }
 
 func newScheduler(global int) *scheduler {
-	return &scheduler{changed: make(chan struct{}), after: time.After, limit: global, projects: make(map[int64]*projectQueue)}
+	return &scheduler{changed: make(chan struct{}), now: time.Now, after: time.After, limit: global, projects: make(map[int64]*projectQueue)}
 }
 
 // submit admits a batch atomically so repeated pages and overlapping polls
@@ -119,7 +122,17 @@ func (s *scheduler) enqueue(q *projectQueue, j *job) {
 	if len(q.pending) == 0 && q.active < q.limit {
 		s.ready = append(s.ready, q)
 	}
-	q.pending = append(q.pending, j)
+	if j.order == 0 {
+		s.nextOrder++
+		j.order = s.nextOrder
+	}
+	// A refresh may span other admissions. Restore the original position
+	// relative to surviving jobs, not a potentially stale slice index.
+	i := len(q.pending)
+	for i > 0 && q.pending[i-1].order > j.order {
+		i--
+	}
+	q.pending = slices.Insert(q.pending, i, j)
 }
 
 // Rotate runnable projects after each admission. Saturated projects
@@ -200,6 +213,7 @@ func (s *scheduler) retry(q *projectQueue, j *job) {
 		s.finish(q, j)
 		return
 	}
+	j.order = 0 // a worker retry rejoins at the back of the queue
 	s.enqueue(q, j)
 	s.fill()
 }

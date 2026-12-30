@@ -114,7 +114,7 @@ func (s *scheduler) runProjects(ctx context.Context, paths map[int64]string, int
 
 // A project has one observation loop. Skip missed intervals on slow reads.
 func (s *scheduler) pollProject(ctx context.Context, id int64, path string, interval time.Duration, log *slog.Logger, load projectLoader) {
-	live := &liveProjectPoll{jobs: make(map[int64]*job), log: log}
+	live := newLiveProjectPoll(log)
 	defer func() {
 		s.cancelPending(id)
 		for _, j := range live.jobs {
@@ -124,7 +124,7 @@ func (s *scheduler) pollProject(ctx context.Context, id int64, path string, inte
 	delay := interval
 	failures := 0
 	for ctx.Err() == nil {
-		started := time.Now()
+		started := s.now()
 		accepted, changed := s.snapshot(id)
 		if accepted.cfg.Scheduler.Poll > 0 {
 			delay = accepted.cfg.Scheduler.Poll
@@ -162,9 +162,14 @@ func (s *scheduler) pollProject(ctx context.Context, id int64, path string, inte
 			}
 		} else {
 			failures = 0
-			if elapsed := time.Since(started); elapsed < delay {
+			if elapsed := s.now().Sub(started); elapsed < delay {
 				wait -= elapsed
 			}
+		}
+		if err == nil && len(live.retries) > 0 {
+			d.live = nil
+			live.wait(ctx, s, d, changed, wait)
+			continue
 		}
 		select {
 		case <-ctx.Done():
