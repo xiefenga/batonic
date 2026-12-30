@@ -99,6 +99,10 @@ func githubProject(p store.Project) project {
 }
 
 type dispatcher struct {
+	live *liveProjectPoll
+	// Live observations stop at the execution boundary and return the
+	// persisted snapshot for fresh validation when a slot opens.
+	queueRun     func(store.Task)
 	observations *observationPolicy
 	policy       func(context.Context, map[string][32]byte) bool
 	credentials  func() bool

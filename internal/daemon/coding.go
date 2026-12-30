@@ -31,6 +31,15 @@ func blocked(reason string) store.Outcome { return store.Outcome{Reason: reason}
 // Retry only before Begin. The scheduler reloads the same pending claim
 // and rechecks the trigger before another attempt.
 func (d dispatcher) pending(ctx context.Context, i platform.Issue, t store.Task, attempt int) (Result, error) {
+	// Live screening uses the same recoverable dependency waits as manual
+	// polling. Only an admitted worker needs the coding baseline.
+	if d.queueRun != nil {
+		if r, err := d.screenIssue(ctx, i, &t, attempt); err != nil || r.Phase != "" {
+			return r, err
+		}
+		d.queueRun(t)
+		return result(t), nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
 	defer cancel()
 	target, err := d.codingTarget(ctx, i)
