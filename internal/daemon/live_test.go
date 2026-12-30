@@ -285,3 +285,97 @@ func TestLiveRefreshPreservesQueueOrder(t *testing.T) {
 		t.Fatal("superseded review still queued")
 	}
 }
+
+func TestLiveRefreshPreservesProjectTurn(t *testing.T) {
+	a, g, _ := pollingTask(t)
+	g.r.Verdict = ""
+	g.ci.State = "pending"
+	a.cfg.Scheduler.Project = 2
+	b := anotherProject(t, a)
+	b.source = queueSource{&offlineSource{target: "main", baseline: g.r.BaseSHA}}
+	starts := make(chan int64, 3)
+	release := make(chan struct{})
+	b.start = func(ctx context.Context, task store.Task) (coder, error) {
+		starts <- task.Issue
+		select {
+		case <-ctx.Done():
+		case <-release:
+		}
+		return nil, errors.New("offline")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	s := newScheduler(1)
+	live := newLiveProjectPoll(slog.New(slog.DiscardHandler))
+	jobs := s.submit(ctx, b, []candidate{queuedIssue(1)})
+	defer func() {
+		cancel()
+		s.cancelPending(a.p.ID)
+		s.cancelPending(b.p.ID)
+		for _, j := range jobs {
+			receive(t, j.done)
+		}
+		for _, j := range live.jobs {
+			receive(t, j.done)
+		}
+	}()
+	receive(t, starts)
+	refresh := func() {
+		t.Helper()
+		task, err := a.db.Task(ctx, a.p.ID, 42)
+		if err != nil {
+			t.Fatal(err)
+		}
+		items := []candidate{{issue: platform.Issue{Number: 42}, tracked: &task}}
+		if _, err := live.observe(ctx, s, a, items); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refresh()
+	jobs = append(jobs, s.submit(ctx, b, []candidate{queuedIssue(2), queuedIssue(3)})...)
+	for range 3 {
+		refresh()
+		s.mu.Lock()
+		first := len(s.ready) == 2 && s.ready[0] == s.projects[a.p.ID] && s.ready[1] == s.projects[b.p.ID]
+		s.mu.Unlock()
+		if !first {
+			t.Fatal("refresh moved A behind B's backlog")
+		}
+	}
+
+	// B can use a slot that opens during a slow refresh. A still gets
+	// the next turn once its snapshot is current.
+	held := heldRevision{gates: g, entered: make(chan struct{}), release: make(chan struct{})}
+	a.remote = held
+	task := recoveryTask(t, a)
+	finished := make(chan error, 1)
+	go func() {
+		_, err := live.observe(ctx, s, a, []candidate{{issue: platform.Issue{Number: 42}, tracked: &task}})
+		finished <- err
+	}()
+	released := false
+	defer func() {
+		if !released {
+			cancel()
+			_ = receive(t, finished)
+		}
+	}()
+	receive(t, held.entered)
+	release <- struct{}{}
+	if n := receive(t, starts); n != 2 {
+		t.Fatal(n)
+	}
+	close(held.release)
+	err := receive(t, finished)
+	released = true
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.remote = g
+	refresh()
+	g.r.Verdict = "APPROVED"
+	g.ci.State = "passed"
+	release <- struct{}{}
+	if n := receive(t, starts); n != 3 || recoveryTask(t, a).Phase != "AwaitingMerge" {
+		t.Fatal("A did not revalidate before B's next run", n)
+	}
+}

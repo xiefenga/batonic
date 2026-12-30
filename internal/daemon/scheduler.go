@@ -44,12 +44,13 @@ type candidate struct {
 
 type job struct {
 	candidate
-	attempt int
-	ctx     context.Context
-	d       dispatcher
-	done    chan struct{}
-	result  Result
-	err     error
+	refreshing bool // pending snapshot is being revalidated by the live poll
+	attempt    int
+	ctx        context.Context
+	d          dispatcher
+	done       chan struct{}
+	result     Result
+	err        error
 }
 
 func newScheduler(global int) *scheduler {
@@ -139,10 +140,24 @@ func (s *scheduler) enqueue(q *projectQueue, j *job) {
 // rejoin at the back when one of their workers returns.
 func (s *scheduler) fill() {
 	for s.active < s.limit && len(s.ready) > 0 {
-		q := s.ready[0]
+		// A live refresh keeps both queue positions. Skip the snapshot
+		// until it is current, without preventing other work from starting.
+		project, index := 0, -1
+		for ; project < len(s.ready); project++ {
+			index = slices.IndexFunc(s.ready[project].pending, func(j *job) bool { return !j.refreshing })
+			if index >= 0 {
+				break
+			}
+		}
+		if index < 0 {
+			return
+		}
+		q := s.ready[project]
+		copy(s.ready[1:project+1], s.ready[:project])
 		s.ready[0] = nil
 		s.ready = s.ready[1:]
-		j := q.pending[0]
+		j := q.pending[index]
+		copy(q.pending[1:index+1], q.pending[:index])
 		q.pending[0] = nil
 		q.pending = q.pending[1:]
 		s.active++

@@ -53,15 +53,6 @@ func (p *liveProjectPoll) observe(ctx context.Context, s *scheduler, d dispatche
 			return results, errors.Join(ctx.Err(), store.ErrStale)
 		}
 		number := item.issue.Number
-		if j := p.jobs[number]; j != nil {
-			// Never reconcile a live process. A queued follow-up, however,
-			// may have been superseded by a new verdict or human merge.
-			if item.tracked == nil || item.tracked.Pending || !s.withdraw(j) {
-				continue
-			}
-			item.order = j.order
-			delete(p.jobs, number)
-		}
 		attempt := 0
 		if retry, ok := p.retries[number]; ok {
 			if retry.policy == d.observations && item.tracked != nil && retry.item.tracked.ID == item.tracked.ID &&
@@ -84,14 +75,30 @@ func (p *liveProjectPoll) observe(ctx context.Context, s *scheduler, d dispatche
 }
 
 func (p *liveProjectPoll) observeTask(ctx context.Context, s *scheduler, d dispatcher, item *candidate, attempt int) (Result, error) {
+	number := item.issue.Number
+	queued := p.jobs[number]
+	if queued != nil {
+		// Never reconcile a live process. Only pending follow-ups need
+		// refreshed evidence before their next admission.
+		if item.tracked == nil || item.tracked.Pending || !s.beginRefresh(queued) {
+			return Result{}, nil
+		}
+		item.order = queued.order
+	}
+	var next *store.Task
 	reader := d
-	reader.queueRun = func(t store.Task) {
-		next := candidate{order: item.order, issue: item.issue, tracked: &t}
-		for _, j := range s.submit(ctx, d, []candidate{next}) {
-			p.jobs[t.Issue] = j
+	reader.queueRun = func(t store.Task) { next = &t }
+	r, err := reader.process(ctx, item, attempt)
+	if queued != nil {
+		if !s.finishRefresh(queued, d, next) {
+			delete(p.jobs, number)
+		}
+	} else if next != nil {
+		work := candidate{order: item.order, issue: item.issue, tracked: next}
+		for _, j := range s.submit(ctx, d, []candidate{work}) {
+			p.jobs[number] = j
 		}
 	}
-	r, err := reader.process(ctx, item, attempt)
 	if !errors.Is(err, errRetryObservation) {
 		return r, err
 	}
@@ -145,12 +152,23 @@ func (p *liveProjectPoll) wait(ctx context.Context, s *scheduler, d dispatcher, 
 	}
 }
 
-// Withdraw only jobs still waiting for admission. Once fill has handed a
-// job to a worker, that worker owns its reservation through retries and reap.
-func (s *scheduler) withdraw(j *job) bool {
+func (s *scheduler) beginRefresh(j *job) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	q := s.projects[j.d.p.ID]
+	if q == nil || !slices.Contains(q.pending, j) {
+		return false
+	}
+	j.refreshing = true
+	return true
+}
+
+// A control, quarantine or policy reload can remove the job during a read.
+// Never recreate a lost reservation or dispatch a superseded snapshot.
+func (s *scheduler) finishRefresh(j *job, d dispatcher, next *store.Task) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q := s.projects[d.p.ID]
 	if q == nil {
 		return false
 	}
@@ -158,11 +176,16 @@ func (s *scheduler) withdraw(j *job) bool {
 	if i < 0 {
 		return false
 	}
+	defer s.fill()
+	if next != nil && j.ctx.Err() == nil && !d.observations.stale() {
+		j.tracked, j.d, j.refreshing = next, d, false
+		return true
+	}
 	q.pending = slices.Delete(q.pending, i, i+1)
 	if len(q.pending) == 0 {
 		s.ready = slices.DeleteFunc(s.ready, func(p *projectQueue) bool { return p == q })
 	}
 	j.err = store.ErrStale
 	s.finish(q, j)
-	return true
+	return false
 }
