@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/xiefenga/batonic/internal/store"
@@ -44,10 +45,36 @@ func (p *liveProjectPoll) collect() {
 	}
 }
 
+type liveRead struct {
+	item           candidate
+	index, attempt int
+	queued         *job
+	next           *store.Task
+	result         Result
+	err            error
+}
+
+func (r *liveRead) run(ctx context.Context, d dispatcher) {
+	if ctx.Err() != nil || d.observations.stale() {
+		r.err = errors.Join(ctx.Err(), store.ErrStale)
+		return
+	}
+	d.queueRun = func(t store.Task) { r.next = &t }
+	r.result, r.err = d.process(ctx, &r.item, r.attempt)
+}
+
 func (p *liveProjectPoll) observe(ctx context.Context, s *scheduler, d dispatcher, items []candidate) ([]Result, error) {
 	d.live = nil
 	var results []Result
 	var errs []error
+	var pending []*liveRead
+	finish := func(read *liveRead) {
+		r, err := p.finishRead(ctx, s, d, read)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		results[read.index] = r
+	}
 	for _, item := range items {
 		if ctx.Err() != nil || d.observations.stale() {
 			return results, errors.Join(ctx.Err(), store.ErrStale)
@@ -64,47 +91,72 @@ func (p *liveProjectPoll) observe(ctx context.Context, s *scheduler, d dispatche
 			}
 			delete(p.retries, number)
 		}
-		r, err := p.observeTask(ctx, s, d, &item, attempt)
-		if err != nil {
-			errs = append(errs, err)
-		} else {
-			results = append(results, r)
+		queued := p.jobs[number]
+		if queued != nil {
+			if item.tracked == nil || item.tracked.Pending || !s.beginRefresh(queued) {
+				continue
+			}
+			item.order = queued.order
 		}
+		read := &liveRead{item: item, index: len(results), attempt: attempt, queued: queued}
+		results = append(results, Result{})
+		if item.tracked == nil || item.tracked.Pending {
+			pending = append(pending, read)
+			continue
+		}
+		read.run(ctx, d)
+		finish(read)
 	}
+	// Screen dependency graphs in parallel. Only this goroutine updates
+	// reservations and retry deadlines, in completion order.
+	screenLive(ctx, d, pending, finish)
 	return results, errors.Join(errs...)
 }
 
-func (p *liveProjectPoll) observeTask(ctx context.Context, s *scheduler, d dispatcher, item *candidate, attempt int) (Result, error) {
-	number := item.issue.Number
-	queued := p.jobs[number]
-	if queued != nil {
-		// Never reconcile a live process. Only pending follow-ups need
-		// refreshed evidence before their next admission.
-		if item.tracked == nil || item.tracked.Pending || !s.beginRefresh(queued) {
-			return Result{}, nil
-		}
-		item.order = queued.order
+func screenLive(ctx context.Context, d dispatcher, pending []*liveRead, finish func(*liveRead)) {
+	if len(pending) == 0 {
+		return
 	}
-	var next *store.Task
-	reader := d
-	reader.queueRun = func(t store.Task) { next = &t }
-	r, err := reader.process(ctx, item, attempt)
-	if queued != nil {
-		if !s.finishRefresh(queued, d, next) {
+	work := make(chan *liveRead, len(pending))
+	for _, read := range pending {
+		work <- read
+	}
+	close(work)
+	done := make(chan *liveRead)
+	var workers sync.WaitGroup
+	for range min(dependencyReaders, len(pending)) {
+		workers.Go(func() {
+			for read := range work {
+				read.run(ctx, d)
+				done <- read
+			}
+		})
+	}
+	for range pending {
+		finish(<-done)
+	}
+	workers.Wait()
+}
+
+func (p *liveProjectPoll) finishRead(ctx context.Context, s *scheduler, d dispatcher, read *liveRead) (Result, error) {
+	item := read.item
+	number := item.issue.Number
+	if read.queued != nil {
+		if !s.finishRefresh(read.queued, d, read.next) {
 			delete(p.jobs, number)
 		}
-	} else if next != nil {
-		work := candidate{order: item.order, issue: item.issue, tracked: next}
-		for _, j := range s.submit(ctx, d, []candidate{work}) {
+	} else if read.next != nil {
+		item.tracked = read.next
+		for _, j := range s.submit(ctx, d, []candidate{item}) {
 			p.jobs[number] = j
 		}
 	}
-	if !errors.Is(err, errRetryObservation) {
-		return r, err
+	if !errors.Is(read.err, errRetryObservation) {
+		return read.result, read.err
 	}
-	p.retries[item.issue.Number] = readRetry{
-		item: *item, policy: d.observations, attempt: attempt + 1,
-		due: s.now().Add(retryDelay(d.cfg.Execution.RetryInterval, attempt)),
+	p.retries[number] = readRetry{
+		item: item, policy: d.observations, attempt: read.attempt + 1,
+		due: s.now().Add(retryDelay(d.cfg.Execution.RetryInterval, read.attempt)),
 	}
 	return result(*item.tracked), nil
 }
@@ -132,20 +184,23 @@ func (p *liveProjectPoll) wait(ctx context.Context, s *scheduler, d dispatcher, 
 		if next.Equal(poll) {
 			return
 		}
-		for number, retry := range p.retries {
-			now := s.now()
-			if ctx.Err() != nil || !now.Before(poll) {
-				return
+		now := s.now()
+		if !now.Before(poll) {
+			return
+		}
+		var due []candidate
+		for _, retry := range p.retries {
+			if !retry.due.After(now) {
+				d.observations = retry.policy
+				due = append(due, retry.item)
 			}
-			if retry.due.After(now) {
-				continue
-			}
-			delete(p.retries, number)
-			d.observations = retry.policy
-			r, err := p.observeTask(ctx, s, d, &retry.item, retry.attempt)
-			if err != nil {
-				p.log.Error("daemon.poll_failed", "project_id", uint64(d.p.ID))
-			} else if r.Phase == "Blocked" {
+		}
+		results, err := p.observe(ctx, s, d, due)
+		if err != nil {
+			p.log.Error("daemon.poll_failed", "project_id", uint64(d.p.ID))
+		}
+		for _, r := range results {
+			if r.Phase == "Blocked" {
 				p.log.Warn("daemon.task_blocked", "project_id", uint64(d.p.ID))
 			}
 		}

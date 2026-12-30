@@ -162,7 +162,7 @@ func TestLivePollingAtCapacity(t *testing.T) {
 			if v := task(42); v.CIState != "pending" || v.Phase != "Reviewing" {
 				t.Fatal(v)
 			}
-			src.n = 4
+			src.n = 3
 			if provider == "github" {
 				seed(43)
 				g.r.Verdict = "APPROVED"
@@ -173,7 +173,13 @@ func TestLivePollingAtCapacity(t *testing.T) {
 				f.mu.Unlock()
 			}
 			advance()
+			// Distinct ticks establish admission order independently of
+			// parallel dependency read completion.
+			src.n = 4
 			advance()
+			if v := task(4); !v.Pending || v.RunID != 0 {
+				t.Fatal(v)
+			}
 			if provider == "github" {
 				view, err := store.ReadDashboard(ctx, d.home, 42)
 				if err != nil || len(view.Tasks) != 1 || view.Tasks[0].Review != "approved" || task(42).CIState != "passed" || task(42).Phase != "AwaitingMerge" || task(43).Phase != "Done" {
@@ -419,5 +425,39 @@ func TestLiveDependenciesBeforeAndAfterQueueing(t *testing.T) {
 	receive(t, j.done)
 	if j.err != nil || j.result.Phase != "Waiting" || j.result.Reason != "awaiting merge #40" {
 		t.Fatal(j.result, j.err)
+	}
+}
+
+type transientBranchSource struct{ *dependencySource }
+
+func (transientBranchSource) DefaultBranch(context.Context, string) (string, error) {
+	return "", platform.ErrTransient
+}
+
+func TestLiveDependencyLookupRecovers(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	d := offlineProject(t)
+	src := &dependencySource{offlineSource: &offlineSource{issue: platform.Issue{Number: 42, ID: 100, Eligible: true}}, links: map[int64][]int64{42: {41}}}
+	d.source = transientBranchSource{src}
+	d.cfg.Execution.MaxRetries = 1
+	s := newScheduler(1)
+	s.active = 1
+	now := time.Unix(0, 0)
+	s.now = func() time.Time { return now }
+	d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
+	defer func() { cancel(); s.cancelPending(d.p.ID) }()
+	if _, err := s.pass(ctx, d, 42, Resume{}); err != nil || len(d.live.retries) != 1 {
+		t.Fatal(err, d.live.retries)
+	}
+	now = now.Add(d.cfg.Execution.RetryInterval)
+	results, err := s.pass(ctx, d, 42, Resume{})
+	if err != nil || len(results) != 1 || results[0].Phase != "Waiting" || results[0].Reason != "evidence unavailable #42" || len(d.live.jobs) != 0 {
+		t.Fatal(results, err)
+	}
+	waiting := recoveryTask(t, d)
+	d.source = src
+	src.links = nil
+	if _, err := s.pass(ctx, d, 0, Resume{}); err != nil || d.live.jobs[42] == nil || d.live.jobs[42].tracked.ID != waiting.ID {
+		t.Fatal("claim failed to recover", err)
 	}
 }
