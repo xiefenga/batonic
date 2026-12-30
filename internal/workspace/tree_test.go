@@ -42,7 +42,7 @@ func fixture(t *testing.T) (Tree, Revision) {
 	command(t, repo, "config", "user.email", "owner@example.org")
 	command(t, repo, "config", "commit.gpgSign", "false")
 	command(t, repo, "config", "core.autocrlf", "false")
-	write(t, repo, ".gitignore", "ignored\n")
+	write(t, repo, ".gitignore", "ignored/\nodd-name.scratch\n")
 	write(t, repo, "tracked", "original\n")
 	command(t, repo, "add", ".")
 	command(t, repo, "commit", "-m", "initial")
@@ -147,18 +147,85 @@ func reject(t *testing.T, tree Tree, rev Revision) {
 }
 
 func TestPreserveWork(t *testing.T) {
-	for _, name := range []string{"tracked", "untracked", "ignored"} {
+	for _, name := range []string{"tracked", "untracked", "staged"} {
 		t.Run(name, func(t *testing.T) {
 			tree, rev := fixture(t)
 			tree.Role = Review
 			path := prepare(t, tree, rev)
 			write(t, path, name, "local work")
+			if name == "staged" {
+				command(t, path, "add", name)
+			}
 			reject(t, tree, rev)
 			if err := tree.AdvanceReview(t.Context(), rev.SHA, rev.SHA); err == nil {
 				t.Fatal("dirty review tree accepted")
 			}
 			checkFile(t, path, name, "local work")
 		})
+	}
+}
+
+func TestIgnoredOutputsSurviveReuse(t *testing.T) {
+	code, base := fixture(t)
+	review := code
+	review.Role = Review
+	codingPath := prepare(t, code, base)
+	reviewPath := prepare(t, review, base)
+	nested := filepath.Join("ignored", "deps", "package", "output")
+	for _, path := range []string{codingPath, reviewPath} {
+		if err := os.MkdirAll(filepath.Join(path, filepath.Dir(nested)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		write(t, path, nested, "build")
+		write(t, path, "odd-name.scratch", "local")
+	}
+
+	command(t, codingPath, "checkout", "-b", "feature/task")
+	write(t, codingPath, "tracked", "changed")
+	command(t, codingPath, "commit", "-am", "change")
+	head := Revision{SHA: command(t, codingPath, "rev-parse", "HEAD"), Branch: "feature/task"}
+	if got, err := code.Inspect(t.Context(), base.SHA); err != nil || got != head {
+		t.Fatalf("inspect = %v, %v; want %v", got, err, head)
+	}
+	prepare(t, code, head)
+	if err := code.Verify(t.Context(), codingPath, head); err != nil {
+		t.Fatal(err)
+	}
+	if err := review.AdvanceReview(t.Context(), base.SHA, head.SHA); err != nil {
+		t.Fatal(err)
+	}
+	current := Revision{SHA: head.SHA}
+	prepare(t, review, current)
+	checkFile(t, reviewPath, "tracked", "changed")
+	if err := code.Remove(t.Context(), head); err == nil {
+		t.Fatal("removed coding tree with ignored files")
+	}
+	if err := review.Remove(t.Context(), current); err == nil {
+		t.Fatal("removed review tree with ignored files")
+	}
+	for _, path := range []string{codingPath, reviewPath} {
+		checkFile(t, path, nested, "build")
+		checkFile(t, path, "odd-name.scratch", "local")
+	}
+}
+
+func TestReviewPreservesIgnoredConflict(t *testing.T) {
+	review, base := fixture(t)
+	review.Role = Review
+	path := prepare(t, review, base)
+	write(t, path, "odd-name.scratch", "local")
+	prepare(t, review, base)
+
+	write(t, review.Repository, "odd-name.scratch", "incoming")
+	command(t, review.Repository, "add", "-f", "odd-name.scratch")
+	command(t, review.Repository, "commit", "-m", "track ignored path")
+	next := command(t, review.Repository, "rev-parse", "HEAD")
+	if err := review.AdvanceReview(t.Context(), base.SHA, next); err == nil {
+		t.Fatal("advanced over ignored file")
+	}
+	checkFile(t, path, "odd-name.scratch", "local")
+	if err := review.Verify(t.Context(), path, base); err != nil {
+		t.Fatal(err)
 	}
 }
 

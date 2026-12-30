@@ -351,3 +351,42 @@ func TestStalledReviewRequiresExit(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestUpgradeMissingReview(t *testing.T) {
+	ctx, ok := t.Context(), mustTask(t)
+	home := t.TempDir()
+	s := openStore(t, home)
+	active := ok(s.BeginRun(ctx, trackedPR(t, s), "review", "codex", t.TempDir()))
+	active = ok(s.SaveSession(ctx, active, "review-A", nil))
+	active = ok(s.StartTurn(ctx, active))
+	if err := s.ConfirmExit(ctx, active); err != nil {
+		t.Fatal(err)
+	}
+	old := ok(s.EndRun(ctx, active, "", MissingReview))
+	if _, err := s.db.ExecContext(ctx, "DROP TABLE review_inputs; PRAGMA user_version=13"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = openStore(t, home)
+	if _, err := s.ResumeStalledReview(ctx, old); !errors.Is(err, ErrStale) {
+		t.Fatal(err)
+	}
+	if _, first, err := s.StalledInputs(ctx, old, "existing"); err != nil || !first {
+		t.Fatal(first, err)
+	}
+	if prior, first, err := s.StalledInputs(ctx, old, "new"); err != nil || first || prior != "existing" {
+		t.Fatal(prior, first, err)
+	}
+	next := ok(s.ResumeStalledReview(ctx, old))
+	next = ok(s.SaveSession(ctx, next, "review-A", nil))
+	next = ok(s.StartTurn(ctx, next))
+	if err := s.ConfirmExit(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	ok(s.EndRun(ctx, next, head, ""))
+	if _, err := s.ResumeStalledReview(ctx, old); !errors.Is(err, ErrStale) {
+		t.Fatal(err)
+	}
+}

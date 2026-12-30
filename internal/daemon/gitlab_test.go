@@ -119,6 +119,8 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(`{"name":"topic","commit":{"id":"` + f.head + `"}}`)
 	case "issues":
 		send("[" + issue + "]")
+	case "issues/42/links":
+		send("[]")
 	case "issues/42":
 		send(issue)
 	case "issues/42/notes":

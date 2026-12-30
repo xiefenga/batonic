@@ -73,24 +73,9 @@ func (d dispatcher) pollTask(ctx context.Context, t store.Task, attempt int) (Re
 		return result(t), nil
 	}
 	if t.Pending {
-		if t.RunID != 0 || t.Phase != "Pending" || !d.registered(ctx) {
-			return Result{}, store.ErrStale
-		}
-		i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
+		i, err := d.pendingIssue(ctx, t)
 		if err != nil {
-			if platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
-				return Result{}, errRetryObservation
-			}
-			if ctx.Err() != nil {
-				return Result{}, ctx.Err()
-			}
-			return d.finishCoding(ctx, t, blocked(failureReason(err)))
-		}
-		if i.Number == t.Issue {
-			_ = d.db.SaveTitle(ctx, t.ProjectID, t.Issue, i.Title)
-		}
-		if !i.Eligible || i.Number != t.Issue || t.CoderID != d.p.CoderID {
-			return d.finishCoding(ctx, t, blocked("authorization"))
+			return d.pendingFailure(ctx, t, err, attempt)
 		}
 		return d.pending(ctx, i, t, attempt)
 	}
@@ -262,7 +247,7 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 	}
 	// With no verified effect, keep the exact interrupted session eligible
 	// for explicit resume. Resume rechecks authorization, trees and platform.
-	if (t.Reason == "interrupted" || t.Reason == store.ReviewStalled) && (o.Reason == "uncertain" || o.Reason == "workspace") && o.HeadSHA == "" && !o.Merged {
+	if (t.Reason == "interrupted" || t.Reason == store.ReviewStalled || t.Reason == store.MissingReview) && (o.Reason == "uncertain" || o.Reason == "workspace") && o.HeadSHA == "" && !o.Merged {
 		o.Reason = t.Reason
 	}
 	policy := d.observations
@@ -313,4 +298,39 @@ func (d dispatcher) recoverFirstReview(ctx context.Context, t store.Task, tip st
 		return result(t), nil
 	}
 	return result(next), err
+}
+
+// Refresh the same authorization at admission and after queueing.
+func (d dispatcher) pendingIssue(ctx context.Context, t store.Task) (platform.Issue, error) {
+	if t.RunID != 0 || t.Phase != "Pending" || !d.registered(ctx) {
+		return platform.Issue{}, store.ErrStale
+	}
+	i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
+	if err != nil {
+		return platform.Issue{}, err
+	}
+	if i.Number == t.Issue {
+		_ = d.db.SaveTitle(ctx, t.ProjectID, t.Issue, i.Title)
+	}
+	if !i.Eligible || i.Number != t.Issue || t.CoderID != d.p.CoderID {
+		return platform.Issue{}, platform.ErrTriggerRevoked
+	}
+	return i, nil
+}
+
+func (d dispatcher) pendingFailure(ctx context.Context, t store.Task, err error, attempt int) (Result, error) {
+	if errors.Is(err, store.ErrStale) {
+		return Result{}, err
+	}
+	if platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
+		return Result{}, errRetryObservation
+	}
+	if ctx.Err() != nil {
+		return Result{}, ctx.Err()
+	}
+	reason := failureReason(err)
+	if errors.Is(err, platform.ErrTriggerRevoked) {
+		reason = "authorization"
+	}
+	return d.finishCoding(ctx, t, blocked(reason))
 }

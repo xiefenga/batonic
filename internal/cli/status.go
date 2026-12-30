@@ -52,9 +52,10 @@ func statusCommand() *cobra.Command {
 			}
 			if term, ok := statusTerminal(cmd.InOrStdin(), cmd.OutOrStdout(), once); ok {
 				return runDashboard(cmd.Context(), term, dashboard{theme: terminalTheme(), all: all || issue > 0, issue: issue}, func(ctx context.Context) update {
+					at := time.Now()
 					data, err := store.ReadDashboard(ctx, home, issue)
 					reply, ipcErr := controlEndpoint.Call(ctx, "status")
-					return update{data: data, online: ipcErr == nil, active: reply.Active, failed: err != nil, at: time.Now()}
+					return update{data: data, online: ipcErr == nil, Activity: reply.Activity, failed: err != nil, at: at}
 				})
 			}
 			tasks, err := store.ReadStatus(cmd.Context(), home, all, issue)
@@ -142,6 +143,7 @@ func writeTask(out *strings.Builder, t store.TaskStatus, details bool) {
 		fmt.Fprintf(out, "  %s\n", nextStep(t.Reason, t.Paused, t.Cancelled, t.GitLab))
 	}
 	if details {
+		legacyReview := t.Reason == store.MissingReview && t.Role == "Reviewer" && t.Status == "blocked"
 		retry := store.StartupFailure(t.Reason)
 		if t.Role == "Coder" && t.PullRequest > 0 {
 			retry = t.RetryRepair
@@ -152,14 +154,16 @@ func writeTask(out *strings.Builder, t store.TaskStatus, details bool) {
 			switch {
 			case !t.Paused:
 				fmt.Fprintf(out, "  batonic task pause %s\n", key)
-			case t.Reason == "termination_unconfirmed" || (t.Phase == "Blocked" && !retry && t.Reason != "interrupted" && t.Reason != store.ReviewStalled):
+			case t.Reason == "termination_unconfirmed" || (t.Phase == "Blocked" && !retry && t.Reason != "interrupted" && t.Reason != store.ReviewStalled && !legacyReview):
 				out.WriteString("  Manual recovery required before resume.\n")
 			default:
 				fmt.Fprintf(out, "  batonic task resume %s\n", key)
 			}
 			fmt.Fprintf(out, "  batonic task cancel %s\n", key)
 		}
-		if t.Reason == store.ReviewStalled && t.Status == "blocked" && !t.Paused && !t.Cancelled {
+		if legacyReview && !t.Paused && !t.Cancelled {
+			fmt.Fprintf(out, "  With review.session=resume, record a baseline first, then repeat after new owner evidence: --issue %d --resume-review %d@%s\n", t.Issue, t.RunID, statusValue(t.HeadSHA))
+		} else if t.Reason == store.ReviewStalled && t.Status == "blocked" && !t.Paused && !t.Cancelled {
 			fmt.Fprintf(out, "  After new owner evidence with review.session=resume: --issue %d --resume-review %d@%s\n", t.Issue, t.RunID, statusValue(t.HeadSHA))
 		} else if t.ResumeSession && t.Status == "blocked" && !t.Paused && !t.Cancelled {
 			fmt.Fprintf(out, "  First prompt: --issue %d --resume-session %d.%d@%s\n", t.Issue, t.RunID, t.Version, statusValue(t.Revision))

@@ -228,6 +228,7 @@ func consume(ctx context.Context, tx *sql.Tx, t *Task) error {
 	}
 	_, err := tx.ExecContext(ctx, `DELETE FROM pending_actions WHERE task_id=? AND kind='implement'`, t.ID)
 	t.Pending = false
+	t.Reason = ""
 	return err
 }
 

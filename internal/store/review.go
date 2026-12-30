@@ -174,18 +174,44 @@ func (s *Store) BeginRun(ctx context.Context, t Task, purpose, agent, workspace 
 // ReviewStalled identifies completed turns without a verdict or further progress.
 const ReviewStalled = "review_stalled"
 
-// StalledInputs returns the evidence already consumed by a stopped Reviewer.
-func (s *Store) StalledInputs(ctx context.Context, t Task) (string, error) {
+// MissingReview identifies a review without a current verdict. Only a completed
+// Reviewer run with this reason is eligible for legacy recovery.
+const MissingReview = "review_missing"
+
+// StalledInputs returns consumed fingerprints. For pre-v14 reviews the first
+// guarded observation establishes a baseline without authorizing a prompt.
+func (s *Store) StalledInputs(ctx context.Context, t Task, observed string) (string, bool, error) {
+	if t.Reason == MissingReview {
+		res, err := s.db.ExecContext(ctx, `INSERT INTO review_inputs(run_id,fingerprints)
+ SELECT r.id,? FROM runs r JOIN tasks t ON t.id=r.task_id
+ JOIN run_recovery x ON x.run_id=r.id AND x.writer=r.writer
+ WHERE r.id=? AND t.id=? AND t.version=? AND t.phase='Blocked' AND t.reason=r.reason
+ AND t.paused=0 AND t.cancelled=0 AND t.review_sha=t.head_sha AND t.head_sha=?
+ AND r.role='Reviewer' AND r.status='blocked' AND r.reason='review_missing'
+ AND r.ended_at IS NOT NULL AND r.turns>0 AND x.exited=1 AND r.session_id<>'' AND r.session_id=?
+ AND r.baseline_sha=t.head_sha AND r.head_sha=t.head_sha AND r.pull_request=t.pull_request
+ ON CONFLICT DO NOTHING`, observed, t.RunID, t.ID, t.Version, t.HeadSHA, t.SessionID)
+		if err != nil {
+			return "", false, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil || n == 1 {
+			return observed, true, err
+		}
+	}
 	var inputs string
 	err := s.db.QueryRowContext(ctx, `SELECT i.fingerprints FROM review_inputs i
  JOIN runs r ON r.id=i.run_id JOIN run_recovery x ON x.run_id=r.id AND x.writer=r.writer
- WHERE r.id=? AND r.task_id=? AND r.baseline_sha=? AND r.reason=? AND x.exited=1`, t.RunID, t.ID, t.HeadSHA, ReviewStalled).Scan(&inputs)
-	return inputs, err
+ WHERE r.id=? AND r.task_id=? AND r.baseline_sha=? AND r.reason=? AND x.exited=1`, t.RunID, t.ID, t.HeadSHA, t.Reason).Scan(&inputs)
+	return inputs, false, err
 }
 
 // ResumeStalledReview reserves a continuation after the dispatcher verifies new evidence.
 func (s *Store) ResumeStalledReview(ctx context.Context, t Task) (Task, error) {
-	return s.beginRun(ctx, t, "review", t.Agent, t.RunWorkspace, ReviewStalled)
+	if t.Reason != ReviewStalled && t.Reason != MissingReview {
+		return Task{}, ErrStale
+	}
+	return s.beginRun(ctx, t, "review", t.Agent, t.RunWorkspace, t.Reason)
 }
 
 // ResumeReview reserves a new run for the last interrupted Reviewer session.
@@ -227,7 +253,7 @@ func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace 
 			var ok bool
 			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND task_id=? AND purpose IN ('review','retry_review','retry_fresh_review','resume_review','fresh_review')
  AND role='Reviewer' AND status='blocked' AND reason=? AND ended_at IS NOT NULL AND baseline_sha=? AND pull_request=? AND turns>0
- AND (reason='interrupted' OR (reason='review_stalled' AND head_sha=baseline_sha AND EXISTS(
+ AND (reason='interrupted' OR (reason IN ('review_stalled','review_missing') AND head_sha=baseline_sha AND EXISTS(
  SELECT 1 FROM run_recovery x JOIN review_inputs i ON i.run_id=x.run_id
  WHERE x.run_id=runs.id AND x.writer=runs.writer AND x.exited=1))
  OR (reason='uncertain' AND head_sha=baseline_sha AND EXISTS(SELECT 1 FROM gitlab_bots WHERE project_id=?))))`, current.RunID, current.ID, recovery, current.HeadSHA, current.PullRequest, current.ProjectID).Scan(&ok); err != nil {
@@ -245,6 +271,9 @@ func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace 
 		prior, err := session(ctx, tx, *current, role)
 		if err != nil {
 			return err
+		}
+		if (recovery == MissingReview || recovery == ReviewStalled) && (prior.ID != current.SessionID || prior.Agent != current.Agent || !maps.Equal(prior.Options, current.Options)) {
+			return ErrStale
 		}
 		if prior.ID != "" && prior.Workspace != workspace {
 			return ErrStale
@@ -278,6 +307,41 @@ func safeReason(reason string) bool {
 		return true
 	}
 	return false
+}
+
+// ObserveLateReview closes only an unused continuation after a native verdict
+// on the original head. Keep the previous run and its session intact.
+func (s *Store) ObserveLateReview(ctx context.Context, t Task, previous int64, beforeLaunch bool) (Task, error) {
+	return s.change(ctx, t, func(tx *sql.Tx, c *Task) error {
+		if !s.owns(c) || c.Revoked || c.Phase != "RunningReview" || !c.Reviewed || c.Turns != 0 {
+			return ErrStale
+		}
+		if !beforeLaunch {
+			proof, err := readRecovery(ctx, tx, *c)
+			if err != nil {
+				return err
+			}
+			if !proof.Exited {
+				return ErrStale
+			}
+		}
+		var id int64
+		err := tx.QueryRowContext(ctx, `UPDATE runs SET ended_at=unixepoch(),status='verified',head_sha=baseline_sha
+ WHERE id=? AND purpose='resume_review' AND status='running' AND turns=0 AND baseline_sha=?
+ AND EXISTS (SELECT 1 FROM runs old JOIN run_recovery x ON x.run_id=old.id AND x.writer=old.writer
+ WHERE old.id=? AND old.task_id=runs.task_id AND old.role='Reviewer' AND old.turns>0 AND x.exited=1
+ AND old.status='blocked' AND old.baseline_sha=runs.baseline_sha AND old.pull_request=runs.pull_request
+ AND old.agent=runs.agent AND old.workspace=runs.workspace AND old.session_id<>''
+ AND (runs.session_id='' OR runs.session_id=old.session_id)) RETURNING id`, c.RunID, c.HeadSHA, previous).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrStale
+		}
+		if err != nil {
+			return err
+		}
+		c.Phase = "Reviewing"
+		return nil
+	})
 }
 
 // EndRun records the verified result or a fixed blocking reason. A repair

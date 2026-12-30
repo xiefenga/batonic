@@ -255,7 +255,7 @@ ci:
 - **Git 署名。** 首次实现和返修时，从 Owner 生效的 Git 配置读取 `GIT_AUTHOR_NAME` 和 `GIT_AUTHOR_EMAIL` 对应的姓名与邮箱，按已登记的 Coder Bot 的 Git 身份设置 `GIT_COMMITTER_NAME` 和 `GIT_COMMITTER_EMAIL`。这四个环境变量仅对受管 Coder 进程及其子进程生效，不改全局或共享仓库配置。
 - **平台操作。** Git 推送、创建 PR/MR 和回复使用 Coder Bot 凭据，审查使用 Reviewer Bot 凭据。不从 Git 署名推断实际操作者，也不提供个人账号切换选项。[GitHub 沙箱 PR #4](decisions.md#私有沙箱实验) 通过仓库活动记录独立核对了推送者。
 - **GitLab。** 每个 Owner 在每个项目使用两个 Project Access Token Bot。轮换后核对用户 ID。按角色隔离 `glab` 与 Git 凭据。两个平台都禁止回退到其他登录身份或个人 SSH 密钥。
-- Batonic 不保管模型账号。默认继承 Agent 原生权限。仅允许用户在本机全局 `agents.<name>.config_options` 显式选择 Agent 公布的选项，包括其允许的 Full Access 模式。创建和恢复后都核验生效值。不同 Agent 的 `mode` 含义不同，不能统一当作权限等级。
+- Batonic 不保管模型账号。[直接启动 Codex](polling.md#codex-acp) 时，实现和返修默认使用 `agent-full-access`。Reviewer 使用独立的持久化 Codex 目录和 `permission-profile:batonic-review`，文件系统只读，可联网。其他启动器默认继承原生权限。仅全局 `agents.<name>.config_options` 可指定 Agent 公布的选项。不同 Agent 的 `mode` 含义不同。创建和恢复会话后都要核验生效值。
 - 恢复的会话可能保留旧权限。遇到明确策略冲突、选项不支持或无法确认所要求的限制，暂停并提示。收到额外权限请求时不自动批准，结束未决请求并阻塞任务。需要人工输入时同样暂停。
 - 协作成员能触发本地代码执行。仅注册可信项目。worktree、不同进程和 Bot 身份均不能替代系统沙箱。令牌不进入 Prompt、远端 URL 或日志，禁用不必要的凭据继承。用平台分支保护限制直接推送和合并。无法确认仅人类可合并时明确警告。
 

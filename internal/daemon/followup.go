@@ -23,6 +23,7 @@ type followup struct {
 	messages            prompt.Coding
 	prepared            bool
 	progress            *reviewProgress
+	previousReview      int64
 }
 
 // Count prompts against the inputs available at dispatch. A completed prompt
@@ -128,7 +129,7 @@ func (d dispatcher) resumeReview(ctx context.Context, number, run int64, head st
 		return Result{}, store.ErrStale
 	}
 	fresh := d.lab != nil && t.Reason == "uncertain" && d.cfg.Review.Session == "fresh"
-	stalled := t.Reason == store.ReviewStalled
+	stalled := t.Reason == store.ReviewStalled || t.Reason == store.MissingReview
 	canResume := (stalled || t.Reason == "interrupted") && d.cfg.Review.Session == "resume"
 	if !fresh && !canResume {
 		return Result{}, store.ErrStale
@@ -156,7 +157,8 @@ func (d dispatcher) resumeReview(ctx context.Context, number, run int64, head st
 		next, err := d.finishFollowup(ctx, active, f)
 		return result(next), err
 	}
-	if f.prior == nil || f.prior.ID != t.SessionID {
+	proof, err := d.db.Recovery(ctx, t)
+	if err != nil || !proof.Exited || proof.Role != "Reviewer" || !d.exactRun(ctx, t, proof) || f.prior == nil || f.prior.ID != t.SessionID {
 		return Result{}, store.ErrStale
 	}
 	r, err := d.revision(ctx, t)
@@ -169,9 +171,15 @@ func (d dispatcher) resumeReview(ctx context.Context, number, run int64, head st
 	var active store.Task
 	if stalled {
 		var prior string
-		prior, err = d.db.StalledInputs(ctx, t)
+		var initialized bool
+		prior, initialized, err = d.db.StalledInputs(ctx, t, string(r.ReviewInputs))
 		if err != nil {
 			return Result{}, err
+		}
+		if initialized {
+			out := result(t)
+			out.Reason = "review_baseline_recorded"
+			return out, nil
 		}
 		seen := platform.ReviewInputs(prior)
 		f.progress = &reviewProgress{seen: seen, resumed: true}
@@ -188,6 +196,7 @@ func (d dispatcher) resumeReview(ctx context.Context, number, run int64, head st
 	if err != nil {
 		return Result{}, err
 	}
+	f.previousReview = t.RunID
 	d.cfg.Execution.MaxTurns = 1
 	f.messages.Initial = f.messages.Continue
 	next, err := d.finishFollowup(ctx, active, f)
@@ -195,15 +204,28 @@ func (d dispatcher) resumeReview(ctx context.Context, number, run int64, head st
 }
 
 func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f followup) (store.Task, error) {
-	reason := d.prepareFollowup(ctx, active, f)
+	received, reason := d.prepareFollowup(ctx, active, f)
 	if f.purpose == "review" && f.progress == nil {
 		f.progress = &reviewProgress{}
 	}
-	beforeLaunch := reason != ""
+	beforeLaunch := received || reason != ""
 	var head string
+	if received {
+		head = active.HeadSHA
+	}
 	if !beforeLaunch {
 		server, err := d.follow(ctx, active, f.purpose, f.path)
-		if err != nil {
+		if errors.Is(err, errLateVerdict) && f.previousReview > 0 {
+			// GitLab checks the MR again before it can prepare an approval.
+			// No process or write started. Revalidate the verdict and authority.
+			beforeLaunch = true
+			received, reason = d.beforeTurn(ctx, active, f)
+			if received && d.compatible(ctx, active) {
+				head = active.HeadSHA
+			} else if reason == "" {
+				reason = "uncertain"
+			}
+		} else if err != nil {
 			failure := d.launchFailure(ctx, active, err, f.prior != nil)
 			reason, beforeLaunch = failure.Reason, failure.BeforeLaunch
 		} else {
@@ -218,7 +240,9 @@ func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f fol
 	}
 	var final store.Task
 	var err error
-	if reason == store.ReviewStalled {
+	if reason == "" && active.Turns == 0 && head == active.HeadSHA && f.previousReview > 0 {
+		final, err = d.db.ObserveLateReview(finish, active, f.previousReview, beforeLaunch)
+	} else if reason == store.ReviewStalled {
 		final, err = d.db.StallReview(finish, active, string(f.progress.seen))
 	} else {
 		final, err = d.db.EndRun(finish, active, head, reason)
@@ -266,29 +290,32 @@ func stopReason(err error) string {
 	}
 }
 
-func (d dispatcher) prepareFollowup(ctx context.Context, t store.Task, f followup) string {
+func (d dispatcher) prepareFollowup(ctx context.Context, t store.Task, f followup) (bool, string) {
+	var received bool
 	if !d.compatible(ctx, t) {
-		return "configuration"
+		return false, "configuration"
 	}
 	if !f.prepared && !f.prepare(ctx, t) {
-		return "workspace"
+		return false, "workspace"
 	}
 	// Only a pre-prompt observation consumes inputs.
 	f.progress = nil
 	// A fresh GitLab review checks retained approval and the exact MR
 	// in gitLabEnv before authorizing withdrawal.
 	if d.lab == nil || d.lab.freshRun != t.RunID {
-		if _, why := d.beforeTurn(ctx, t, f); why != "" {
-			return why
+		var why string
+		received, why = d.beforeTurn(ctx, t, f)
+		if why != "" {
+			return false, why
 		}
 	}
 	if !d.compatible(ctx, t) {
-		return "configuration"
+		return false, "configuration"
 	}
 	if !d.active(ctx, t) {
-		return "interrupted"
+		return false, "interrupted"
 	}
-	return ""
+	return received, ""
 }
 
 func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, server coder) (head, reason string) {
@@ -336,7 +363,9 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 			return "", "session"
 		}
 	}
+	defer d.clearActivity(t.ActivityID())
 	for t.Turns < d.cfg.Execution.MaxTurns {
+		d.waitForTurn(ctx, *t)
 		if received, why := d.beforeTurn(ctx, *t, f); received {
 			return t.HeadSHA, ""
 		} else if why != "" {
@@ -431,7 +460,7 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f followup) (b
 		return false, "base_changed"
 	}
 	if f.purpose == "review" {
-		if t.Turns > 0 && (r.Verdict == "APPROVED" || r.Verdict == "CHANGES_REQUESTED") && f.clean(ctx, t) {
+		if (t.Turns > 0 || f.previousReview > 0) && (r.Verdict == "APPROVED" || r.Verdict == "CHANGES_REQUESTED") && f.clean(ctx, t) {
 			return true, ""
 		}
 		if r.Verdict != "" {

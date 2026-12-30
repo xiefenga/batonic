@@ -149,3 +149,15 @@ func TestHistoryRedactsPrivateDetails(t *testing.T) {
 		t.Fatal("missing history or leaked private details")
 	}
 }
+
+func TestDependencyStatus(t *testing.T) {
+	for reason, hint := range map[string]string{"awaiting merge #41": "linked change", "cycle #42 → #41 → #42": "cycle", "evidence unavailable #41": "visibility"} {
+		task := store.TaskStatus{Issue: 42, Phase: "Waiting", Reason: reason}
+		once := formatStatus([]store.TaskStatus{task}, false, 42)
+		d := dashboard{}
+		state := d.phase(task)
+		if !strings.Contains(once, reason) || !strings.Contains(once, hint) || state.next != reason || state.label != "Waiting" || state.group != "waiting" {
+			t.Fatal(once, state)
+		}
+	}
+}

@@ -15,7 +15,7 @@ func TestCleanup(t *testing.T) {
 	t.Parallel()
 	seed := mainSeed(t)
 	base, head := seed.base, seed.head
-	for _, scenario := range []string{"clean", "coding only", "after repair", "never", "dirty coding", "dirty review", "unmanaged review", "unmerged", "stale head", "wrong branch", "wrong coding path", "wrong review path", "cancelled"} {
+	for _, scenario := range []string{"clean", "coding only", "after repair", "never", "dirty coding", "ignored coding", "dirty review", "unmanaged review", "unmerged", "stale head", "wrong branch", "wrong coding path", "wrong review path", "cancelled"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
@@ -80,6 +80,16 @@ func TestCleanup(t *testing.T) {
 				d.cfg.Workspace.Cleanup = "never"
 			case "dirty coding":
 				dirty(coding)
+			case "ignored coding":
+				info := filepath.Join(tree.Repository, "info")
+				if err := os.MkdirAll(info, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(info, "exclude"), []byte("/personal\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				dirty(coding)
+				acceptanceGit(t, coding, "check-ignore", "personal")
 			case "dirty review":
 				dirty(task.RunWorkspace)
 			case "unmerged":
@@ -108,7 +118,7 @@ func TestCleanup(t *testing.T) {
 			if acceptanceGit(t, repo, "worktree", "list", "--porcelain") != originalTrees {
 				t.Fatal("developer worktree list changed")
 			}
-			if scenario == "dirty coding" {
+			if scenario == "dirty coding" || scenario == "ignored coding" {
 				checkDirty(coding)
 			}
 			if scenario == "dirty review" {

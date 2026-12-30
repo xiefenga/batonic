@@ -138,6 +138,9 @@ func taskDetail(r daemon.Result, gitLab bool) string {
 	}
 	if r.Reason != "" {
 		parts = append(parts, r.Reason)
+		if r.Reason == "review_baseline_recorded" {
+			parts = append(parts, "Have the owner post batonic-evidence FULL_SHA RESULT, then repeat this command.")
+		}
 	}
 	if r.Verdict != "" {
 		parts = append(parts, "review="+r.Verdict)

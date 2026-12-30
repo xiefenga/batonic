@@ -6,6 +6,7 @@ import "time"
 // Issue contains observed platform facts.
 type Issue struct {
 	ID, Number  int64
+	BlockedBy   int // Provider-reported lower bound when available.
 	UpdatedAt   time.Time
 	Eligible    bool
 	SkipReason  string

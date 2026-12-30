@@ -91,8 +91,9 @@ func (d dispatcher) canResume(ctx context.Context, t store.Task) bool {
 		return false
 	}
 	if t.Phase == "Blocked" {
+		reviewBlock := t.Reason == store.ReviewStalled || t.Reason == store.MissingReview && t.RunWorkspace != t.Workspace
 		legacyRepair := t.Reason == "session" && t.PullRequest > 0 && t.RunWorkspace == t.Workspace && t.Turns == 0
-		if t.Reason != "interrupted" && t.Reason != store.ReviewStalled && !store.StartupFailure(t.Reason) && !legacyRepair {
+		if t.Reason != "interrupted" && !reviewBlock && !store.StartupFailure(t.Reason) && !legacyRepair {
 			return false
 		}
 		if t.RunWorkspace == t.Workspace && t.PullRequest > 0 && t.Reason != "interrupted" {
@@ -101,7 +102,7 @@ func (d dispatcher) canResume(ctx context.Context, t store.Task) bool {
 				return false
 			}
 		}
-		if t.Reason == "interrupted" || t.Reason == store.ReviewStalled {
+		if t.Reason == "interrupted" || reviewBlock {
 			r, err := d.db.Recovery(ctx, t)
 			if err != nil || !r.Exited || !d.unprompted(t, r) && !d.exactRun(ctx, t, r) {
 				return false

@@ -59,6 +59,12 @@ func nextStep(reason string, paused, cancelled, lab bool) string {
 		return "Verify the original process tree has stopped. Preserve the workspace and do not start another writer."
 	case cancelled:
 		return "Cancellation is permanent. Preserve local work and inspect any remote changes."
+	case strings.HasPrefix(reason, "cycle "):
+		return "Remove an incorrect native blocking link in the cycle, then poll again."
+	case strings.HasPrefix(reason, "evidence unavailable "):
+		return "Check native dependency support, visibility and service availability, then poll again."
+	case strings.HasPrefix(reason, "awaiting merge ") || strings.HasPrefix(reason, "wrong target ") || strings.HasPrefix(reason, "ambiguous changes ") || strings.HasPrefix(reason, "external dependency "):
+		return "Verify one linked change merged into the selected target. Correct the closing links or remove the native blocker after manual verification."
 	case reason == "uncertain" || reason == "ambiguous" || reason == "repair_unverified":
 		return "Write outcome unknown. Compare the branch, linked change and exact head on the platform. Do not repeat the write."
 	case reason == "authorization" || reason == "permission" || reason == "authentication":
