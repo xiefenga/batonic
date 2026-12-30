@@ -218,7 +218,7 @@ func (d *dashboard) table() string {
 	counts := map[string]int{}
 	for i := range d.data.Tasks {
 		t := &d.data.Tasks[i]
-		if !d.all && (t.Cancelled || t.Phase == "Done") {
+		if !d.all && t.Reason != "termination_unconfirmed" && (t.Cancelled || t.Phase == "Done") {
 			continue
 		}
 		p := d.phase(*t)

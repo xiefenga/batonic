@@ -94,9 +94,12 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 	if version >= 13 {
 		join = ` LEFT JOIN task_display d ON d.task_id=t.id
  LEFT JOIN project_apps v ON v.project_id=t.project_id AND v.role='Reviewer'`
+		// Display observations can precede ObserveCI. Disappearing checks
+		// remain inconclusive until the workflow confirms absence.
 		fields = `coalesce(d.title,''),CASE WHEN d.head=t.head_sha AND d.reviewer=coalesce(b.reviewer_id,v.bot_id) THEN d.review ELSE '' END,
  coalesce(d.passed,0),coalesce(d.total,0),coalesce(d.failure,0),
- CASE WHEN d.head=t.head_sha THEN d.ci ELSE t.ci_state END,
+ CASE WHEN d.head=t.head_sha AND d.ci='absent' AND t.ci_state!='absent' THEN 'empty'
+      WHEN d.head=t.head_sha THEN d.ci ELSE t.ci_state END,
  CASE WHEN ?3 THEN (SELECT json_group_array(json_object('At',at,'Fact',fact) ORDER BY at,id) FROM task_events WHERE task_id=t.id) ELSE '[]' END`
 	}
 	rows, err := db.QueryContext(ctx, `
@@ -112,7 +115,7 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
  FROM tasks t JOIN projects p ON p.id=t.project_id
  LEFT JOIN gitlab_bots b ON b.project_id=p.id `+join+`
  LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE task_id=t.id)
- WHERE (?1=0 OR t.issue=?1) AND (?2 OR t.phase!='Done' AND t.cancelled=0)
+ WHERE (?1=0 OR t.issue=?1) AND (?2 OR t.reason='termination_unconfirmed' OR (t.phase!='Done' AND t.cancelled=0))
  ORDER BY CASE WHEN r.status='running' THEN 0 ELSE 1 END,p.host,p.repository,t.issue`, issue, all || issue > 0, details)
 	if err != nil {
 		return nil, err
