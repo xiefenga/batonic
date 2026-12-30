@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"math/rand/v2"
 	"strings"
 	"testing"
@@ -207,5 +208,91 @@ func TestRetryMissingVerdict(t *testing.T) {
 	got := s.requestRetry(ctx, ctx, d.db, controlKey(t, d, 42, "retry"), retryLoader(t, d))
 	if got.Outcome != "review missing" || got.Step != "" || recoveryTask(t, d).RetryStep != "" {
 		t.Fatal(got)
+	}
+}
+
+func TestLiveRetryBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d, g, task := pollingTask(t)
+	d.cfg.Execution.MaxRetries = 2
+	d.cfg.Execution.RetryInterval = time.Minute
+	d.cfg.CI.Mode = "disabled"
+	f := &flakyRevision{gates: g, failures: []error{platform.ErrTransient, platform.ErrTransient}}
+	d.remote = f
+	load := retryLoader(t, d)
+	s := newScheduler(1)
+	live := newLiveProjectPoll(slog.New(slog.DiscardHandler))
+	if _, err := live.observe(ctx, s, d, []candidate{{issue: queuedIssue(42).issue, tracked: &task}}); err != nil {
+		t.Fatal(err)
+	}
+	waits := make(chan time.Duration, 3)
+	s.after = func(delay time.Duration) <-chan time.Time { waits <- delay; return nil }
+	done := make(chan struct{})
+	go func() { defer close(done); live.wait(ctx, s, d, nil, 10*time.Minute) }()
+	key := controlKey(t, d, 42, "retry")
+	for i, want := range []string{"accepted", "already queued"} {
+		if delay := receive(t, waits); delay < time.Duration(i+1)*time.Minute-time.Second {
+			t.Fatal(delay)
+		}
+		if got := s.requestRetry(ctx, ctx, d.db, key, load); got.Step != "check" || got.Outcome != want {
+			t.Fatal(got)
+		}
+	}
+	cancel()
+	receive(t, done)
+	if f.calls != 2 || live.retries[42].attempt != 2 {
+		t.Fatal(f.calls, live.retries)
+	}
+}
+
+func TestRestartRetryUsesCapacityAndDependencyBudget(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d := offlineProject(t)
+	src := &dependencySource{offlineSource: &offlineSource{target: "main", baseline: strings.Repeat("a", 40), issue: queuedIssue(42).issue}}
+	d.source = src
+	d.cfg.Execution.MaxRetries = 1
+	starts := 0
+	d.start = func(context.Context, store.Task) (coder, error) { starts++; return nil, errors.New("launch failed") }
+	if _, err := newScheduler(1).schedule(ctx, d, []candidate{queuedIssue(42)}); err != nil {
+		t.Fatal(err)
+	}
+	retryLoader(t, d)
+	queued, err := d.db.QueueRetry(ctx, recoveryTask(t, d), "retry-coding")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src.failure = platform.ErrTransient
+	d.policy = func(context.Context, map[string][32]byte) bool { return true }
+	d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
+	s := newScheduler(1)
+	s.active = 1
+	waits := 0
+	s.after = func(time.Duration) <-chan time.Time {
+		waits++
+		tick := make(chan time.Time)
+		if waits == 1 {
+			close(tick)
+		}
+		return tick
+	}
+	for range 2 {
+		if _, err := s.pass(ctx, d, 42, Resume{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	j := d.live.jobs[42]
+	if j == nil || len(s.projects[d.p.ID].pending) != 1 || recoveryTask(t, d).Version != queued.Version {
+		t.Fatal("recovered retry bypassed capacity")
+	}
+	s.mu.Lock()
+	s.active = 0
+	s.fill()
+	s.mu.Unlock()
+	receive(t, j.done)
+	saved := recoveryTask(t, d)
+	if j.err != nil || j.result.Phase != "Waiting" || waits != 1 || starts != 1 || saved.RetryStep != "" || saved.RunID != queued.RunID {
+		t.Fatal(j.err, j.result, waits, starts, saved)
 	}
 }

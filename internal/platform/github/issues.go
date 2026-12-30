@@ -19,7 +19,12 @@ import (
 // prompt inputs and are omitted for skipped issues. SkipReason is safe to show.
 type Issue = platform.Issue
 
+type dependencySummary struct {
+	BlockedBy int `json:"blocked_by"`
+}
+
 type issueSnapshot struct {
+	Dependencies       dependencySummary `json:"issue_dependencies_summary"`
 	ID, Number         int64
 	UpdatedAt          time.Time `json:"updated_at"`
 	Title, Body, State string
@@ -98,7 +103,7 @@ func (s *TokenSource) RecheckIssue(ctx context.Context, repo string, number int6
 }
 
 func (s *TokenSource) checkIssue(ctx context.Context, repo string, labels []string, row issueSnapshot) (Issue, error) {
-	out := Issue{Number: row.Number, ID: row.ID, UpdatedAt: row.UpdatedAt}
+	out := Issue{BlockedBy: row.Dependencies.BlockedBy, Number: row.Number, ID: row.ID, UpdatedAt: row.UpdatedAt}
 	skip := func(reason string) (Issue, error) { out.SkipReason = reason; return out, nil }
 	if row.PullRequest != nil || row.State != "open" {
 		return skip("Not an open issue.")

@@ -8,7 +8,7 @@ New GitHub and GitLab registrations are disabled for [daemon polling](polling.md
 
 ## Before you start
 
-- Install Git, `gh` and the configured ACP commands on your PATH. Both roles default to `codex-acp`. The CLI checks that executables exist without starting them.
+- Install Git, `gh` and the configured ACP commands on your PATH. Both roles default to `codex-acp`. Before polling, [check Coder full access and sign in the Reviewer](polling.md#codex-acp). The CLI checks that executables exist without starting them.
 - Use a working tree with exactly one GitHub.com remote. HTTPS and Git SSH addresses are accepted for detection. Fetch and push must identify the same repository. Remove embedded credentials and check the effective Git author name and email.
 - Unlock your [system credential store](decisions.md). Use your personal GitHub login as owner, including for organization repositories. The owner must own both Apps.
 

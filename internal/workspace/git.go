@@ -174,6 +174,10 @@ func sameDir(a, b string) bool {
 }
 
 func (t Tree) verify(ctx context.Context, path string, rev Revision) error {
+	return t.verifyWorktree(ctx, path, rev, false)
+}
+
+func (t Tree) verifyWorktree(ctx context.Context, path string, rev Revision, forRemoval bool) error {
 	admin, err := t.adminDir(ctx, path)
 	if err != nil {
 		return err
@@ -209,7 +213,13 @@ func (t Tree) verify(ctx context.Context, path string, rev Revision) error {
 			return errors.New("worktree has hidden or unmerged index entries")
 		}
 	}
-	status, err := git(ctx, path, "status", "--porcelain=v1", "-z", "--ignored", "--untracked-files=all", "--ignore-submodules=none")
+	args := []string{"status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"}
+	// Git worktree remove can discard ignored files. Only enumerate them
+	// before removal so ordinary verification can skip ignored directories.
+	if forRemoval {
+		args = append(args, "--ignored")
+	}
+	status, err := git(ctx, path, args...)
 	if err != nil {
 		return err
 	}

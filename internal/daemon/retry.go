@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/xiefenga/batonic/internal/ipc"
 	"github.com/xiefenga/batonic/internal/platform"
@@ -51,6 +52,21 @@ func (s *scheduler) requestRetry(ctx, lifetime context.Context, db *store.Store,
 	}
 	if current.Version != t.Version || lifetime.Err() != nil {
 		return ipc.RetryResult{Outcome: "stale"}
+	}
+	if p := s.sleeping[c.Project]; p != nil {
+		if r, ok := p.retries[c.Issue]; ok && !r.policy.stale() && r.item.tracked != nil && r.item.tracked.ID == t.ID && r.item.tracked.Version == t.Version {
+			if r.item.advanced {
+				return ipc.RetryResult{Step: "check", Outcome: "already queued"}
+			}
+			r.item.advanced = true
+			r.due = time.Time{}
+			p.retries[c.Issue] = r
+			select {
+			case p.wake <- struct{}{}:
+			default:
+			}
+			return ipc.RetryResult{Step: "check", Outcome: "accepted"}
+		}
 	}
 	if q := s.projects[c.Project]; q != nil {
 		if j := q.backoff[c.Issue]; j != nil && j.tracked != nil && j.tracked.Version == t.Version && j.tracked.ID == t.ID {
@@ -123,11 +139,11 @@ func (d dispatcher) retryStep(ctx context.Context, t store.Task) string {
 	return ""
 }
 
-func (d dispatcher) dispatchRetry(ctx context.Context, t store.Task) (out Result, err error) {
+func (d dispatcher) dispatchRetry(ctx context.Context, t store.Task, attempt int) (out Result, err error) {
 	// A shutdown before reservation leaves the intent for the next daemon.
 	// After reservation the version has changed, so this cleanup is a no-op.
 	defer func() {
-		if ctx.Err() == nil && err != nil {
+		if ctx.Err() == nil && (out.Phase == "Waiting" || err != nil && !errors.Is(err, errRetryObservation)) {
 			_, e := d.db.FinishRetry(ctx, t, false)
 			if e != nil && !errors.Is(e, store.ErrStale) {
 				err = errors.Join(err, e)
@@ -150,7 +166,7 @@ func (d dispatcher) dispatchRetry(ctx context.Context, t store.Task) (out Result
 		if t.PullRequest == 0 {
 			r.SHA = t.BaselineSHA
 		}
-		return d.retryStartup(ctx, t.Issue, r)
+		return d.retryStartup(ctx, t.Issue, r, attempt)
 	}
 }
 

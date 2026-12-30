@@ -52,9 +52,10 @@ func statusCommand() *cobra.Command {
 			}
 			if term, ok := statusTerminal(cmd.InOrStdin(), cmd.OutOrStdout(), once); ok {
 				return runDashboard(cmd.Context(), term, dashboard{theme: terminalTheme(), all: all || issue > 0, issue: issue}, func(ctx context.Context) update {
+					at := time.Now()
 					data, err := store.ReadDashboard(ctx, home, issue)
 					reply, ipcErr := controlEndpoint.Call(ctx, "status")
-					return update{data: data, online: ipcErr == nil, active: reply.Active, failed: err != nil, at: time.Now()}
+					return update{data: data, online: ipcErr == nil, Activity: reply.Activity, failed: err != nil, at: at}
 				})
 			}
 			tasks, err := store.ReadStatus(cmd.Context(), home, all, issue)

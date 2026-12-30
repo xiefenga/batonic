@@ -27,6 +27,13 @@ type offlineSource struct {
 	pr                 *github.PullRequest
 }
 
+func (*offlineSource) Blockers(context.Context, string, int64) ([]platform.Dependency, error) {
+	return nil, nil
+}
+func (*offlineSource) ClosingChanges(context.Context, string, platform.Dependency) ([]platform.ClosingChange, error) {
+	return nil, nil
+}
+
 func (s *offlineSource) DefaultBranch(context.Context, string) (string, error) { return "main", nil }
 
 func (s *offlineSource) BranchSHA(_ context.Context, _, target string) (string, error) {
@@ -501,7 +508,11 @@ func (d dispatcher) poll(ctx context.Context, number int64) ([]Result, error) {
 
 // Exercise the crash window before Finish commits the observed outcome.
 func (d dispatcher) implement(ctx context.Context, i platform.Issue, t *store.Task) store.Outcome {
-	target, baseline, err := d.baseline(ctx, i)
+	target, err := d.codingTarget(ctx, i)
+	var baseline string
+	if err == nil {
+		baseline, err = d.source.BranchSHA(ctx, d.p.Repository, target)
+	}
 	if err != nil {
 		return blocked("uncertain")
 	}

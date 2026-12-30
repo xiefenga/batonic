@@ -293,7 +293,9 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 			return "", "session"
 		}
 	}
+	defer d.clearActivity(t.ActivityID())
 	for t.Turns < d.cfg.Execution.MaxTurns {
+		d.waitForTurn(ctx, *t)
 		if received, why := d.beforeTurn(ctx, *t, f); received {
 			return t.HeadSHA, ""
 		} else if why != "" {

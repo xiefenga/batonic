@@ -84,7 +84,7 @@ Native interfaces can expose specialized features earlier, such as structured ou
 
 - For [session restoration](https://agentclientprotocol.com/protocol/v1/session-setup), prefer `session/resume` without history replay and support `session/load` as a fallback. The coder and the default reviewer must support at least one way to restore a specific session. A reviewer that always uses `fresh` can work without restoration.
 - The [end of a turn](https://agentclientprotocol.com/protocol/v1/prompt-turn) only means the agent has stopped processing the current prompt. External facts determine whether to finish, wait, continue or block. No fixed output format is required.
-- Agents expose their own [session configuration options](https://agentclientprotocol.com/protocol/v1/session-config-options). Batonic inherits effective settings by default and allows explicit user-wide overrides. It never grants blanket approval for [permission requests](https://agentclientprotocol.com/protocol/v1/tool-calls).
+- Agents expose their own [session configuration options](https://agentclientprotocol.com/protocol/v1/session-config-options). Batonic applies [role defaults for direct Codex](polling.md#codex-acp). Other launchers inherit effective settings by default and support explicit user-wide overrides. It never grants blanket approval for [permission requests](https://agentclientprotocol.com/protocol/v1/tool-calls).
 - Re-reviews reuse the reviewer’s session by default to preserve context about earlier findings. Select `fresh` for an independent assessment. In both cases, the reviewer must check the current commit and must never inherit the coder’s conversation.
 
 ### Experiments and limitations

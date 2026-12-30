@@ -16,11 +16,14 @@ import (
 // Share one scheduler across concurrent project passes. Only admitted tasks
 // get goroutines. The mutex serializes admission with short control updates.
 type scheduler struct {
+	sleeping                   map[int64]*liveProjectPoll
 	retryWorkers               sync.WaitGroup
 	reloadMu                   sync.Mutex
 	settings                   map[int64]projectSettings
 	changed                    chan struct{}
 	mu                         sync.Mutex
+	nextOrder                  uint64
+	now                        func() time.Time
 	after                      func(time.Duration) <-chan time.Time
 	limit, active, quarantined int
 	projects                   map[int64]*projectQueue
@@ -36,26 +39,28 @@ type projectQueue struct {
 }
 
 type candidate struct {
-	retry   bool
-	issue   platform.Issue
-	tracked *store.Task
-	resume  Resume
+	advanced bool // at most one early check across a sequence of read retries
+	retry    bool
+	order    uint64 // retained across live follow-up refreshes
+	issue    platform.Issue
+	tracked  *store.Task
+	resume   Resume
 }
 
 type job struct {
 	candidate
-	wake     chan struct{}
-	advanced bool
-	attempt  int
-	ctx      context.Context
-	d        dispatcher
-	done     chan struct{}
-	result   Result
-	err      error
+	wake       chan struct{}
+	refreshing bool // pending snapshot is being revalidated by the live poll
+	attempt    int
+	ctx        context.Context
+	d          dispatcher
+	done       chan struct{}
+	result     Result
+	err        error
 }
 
 func newScheduler(global int) *scheduler {
-	return &scheduler{changed: make(chan struct{}), after: time.After, limit: global, projects: make(map[int64]*projectQueue)}
+	return &scheduler{sleeping: make(map[int64]*liveProjectPoll), changed: make(chan struct{}), now: time.Now, after: time.After, limit: global, projects: make(map[int64]*projectQueue)}
 }
 
 // submit admits a batch atomically so repeated pages and overlapping polls
@@ -128,17 +133,41 @@ func (s *scheduler) enqueue(q *projectQueue, j *job) {
 	if len(q.pending) == 0 && q.active < q.limit {
 		s.ready = append(s.ready, q)
 	}
-	q.pending = append(q.pending, j)
+	if j.order == 0 {
+		s.nextOrder++
+		j.order = s.nextOrder
+	}
+	// A refresh may span other admissions. Restore the original position
+	// relative to surviving jobs, not a potentially stale slice index.
+	i := len(q.pending)
+	for i > 0 && q.pending[i-1].order > j.order {
+		i--
+	}
+	q.pending = slices.Insert(q.pending, i, j)
 }
 
 // Rotate runnable projects after each admission. Saturated projects
 // rejoin at the back when one of their workers returns.
 func (s *scheduler) fill() {
 	for s.active < s.limit && len(s.ready) > 0 {
-		q := s.ready[0]
+		// A live refresh keeps both queue positions. Skip the snapshot
+		// until it is current, without preventing other work from starting.
+		project, index := 0, -1
+		for ; project < len(s.ready); project++ {
+			index = slices.IndexFunc(s.ready[project].pending, func(j *job) bool { return !j.refreshing })
+			if index >= 0 {
+				break
+			}
+		}
+		if index < 0 {
+			return
+		}
+		q := s.ready[project]
+		copy(s.ready[1:project+1], s.ready[:project])
 		s.ready[0] = nil
 		s.ready = s.ready[1:]
-		j := q.pending[0]
+		j := q.pending[index]
+		copy(q.pending[1:index+1], q.pending[:index])
 		q.pending[0] = nil
 		q.pending = q.pending[1:]
 		s.active++
@@ -213,6 +242,7 @@ func (s *scheduler) retry(q *projectQueue, j *job) {
 		s.finish(q, j)
 		return
 	}
+	j.order = 0 // a worker retry rejoins at the back of the queue
 	s.enqueue(q, j)
 	s.fill()
 }
@@ -281,7 +311,10 @@ func (s *scheduler) schedule(ctx context.Context, d dispatcher, items []candidat
 	if limit < 1 || d.cfg.Scheduler.Project < 1 {
 		return nil, errors.New("scheduler limits must be positive")
 	}
-	return s.wait(ctx, d.p.ID, s.submit(ctx, d, items))
+	if d.live != nil {
+		return d.live.observe(ctx, s, d, items)
+	}
+	return s.wait(ctx, d.p.ID, s.admit(ctx, d, items))
 }
 
 // Collect in discovery order and join every worker, including on cancellation.

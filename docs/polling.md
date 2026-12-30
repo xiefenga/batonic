@@ -10,6 +10,20 @@ batonic project poll ./checkout --issue 42
 
 Omit `--issue 42` to check tracked PRs or MRs and scan open issues once. Registration alone never enables polling. The foreground process prints task states and skip reasons in discovery order, then exits. A blocked task returns a nonzero status.
 
+## Native issue dependencies
+
+In GitHub **Relationships**, mark CLI issue #42 as **blocked by** API issue #41. On GitLab, add an **is blocked by** issue link on #42. Keep the usual owner and authorized trigger labels on each issue you want Batonic to implement. No new configuration or issue syntax is required. Batonic reads [GitHub blockers](https://docs.github.com/en/rest/issues/issue-dependencies) and [GitLab issue links](https://docs.gitlab.com/api/issue_links/) with the registered Coder's polling credentials. It never edits links. Related issues, reverse links, parent relationships, mentions and checklists do not gate dispatch.
+
+Run the poll above or enable daemon polling. Use `batonic status` or `batonic status --once --issue 42` to inspect the result. While #42 shows `Waiting` with `awaiting merge #41`, independent issue #43 can run. No agent, worktree or repair round is needed for waiting. Polling #42 never starts #41. After delivery or link removal, the next successful poll checks authorization, controls and the current target tip before starting #42. A queued task checks again before coding. Pending waits survive restarts. Pause suspends dispatch and cancellation is permanent. Adding a link does not interrupt an existing run.
+
+The daemon checks dependencies for up to four issues per project in parallel. It queues each ready issue as its checks finish. If the default branch needed to verify a prerequisite remains unavailable after retries, the issue stays in `Waiting` for a later poll.
+
+Before the first coding prompt, `--retry-coding` and `--resume-session` recheck dependencies. If the command reports `Waiting`, the saved startup state stays unchanged. Repeat the explicit command after resolving the dependency. The original target SHA must still match.
+
+- For each reachable prerequisite, Batonic requires a single native closing PR or MR merged into #42's target in the same repository. Use a closing link the provider recognizes. Approval, passing CI and closing the issue or an unmerged change are insufficient. For `ambiguous changes` or `wrong target`, check closing links and the destination branch. If no closing link is available, including on some non-default branches, verify delivery manually before removing the blocker.
+- For non-code work or an `external dependency`, confirm completion yourself and remove the blocking link. Batonic treats every link as requiring delivery and never follows it into another project. For `cycle #42 → #41 → #42`, correct a blocking link in the path and poll again.
+- For `evidence unavailable`, check service availability, API version, tier and project visibility. Missing permissions, incomplete pages, fewer visible blockers than reported on any visited issue or more than 64 distinct issues including the candidate prevent admission. Simplify oversized graphs and retry. Temporary read failures use bounded backoff. Batonic cannot detect links a provider silently hides without a count discrepancy. Verify visibility with the existing project identity before enabling polling. Do not substitute personal credentials.
+
 ## Foreground daemon
 
 New and upgraded registrations start disabled. After verifying each trusted checkout, enable the ones you want to poll. Start the daemon with at least one enabled project.
@@ -19,7 +33,7 @@ batonic project enable ./checkout
 batonic daemon
 ```
 
-Batonic snapshots enabled roots and the global limit at startup. Each project checks its registration, Git identity, remotes and settings before each pass. The first pass starts immediately. After it finishes, the project waits for `scheduler.poll_interval` (default `30s`, overridable per project). Failures double the delay up to 16 times the interval. A successful pass resets it. Other projects continue independently.
+Batonic snapshots enabled roots and the global limit at startup. Each project checks its registration, Git identity, remotes and settings before each pass. The first pass starts immediately. Each project starts a new observation pass every `scheduler.poll_interval` (default `30s`, overridable per project). Only one pass runs per project. If a pass takes longer than the interval, the daemon skips missed ticks and waits one interval before polling again. Failures double the delay up to 16 times the interval. A successful pass resets it. Other projects continue independently.
 
 Press Ctrl+C to cancel work and wait for workers to exit. On macOS and Linux you can also send SIGTERM. Stop polling before running `batonic project disable ./checkout`, enabling another project or using an explicit project poll or run recovery. The OS releases the account lock on exit. Changing `HOME`, `USERPROFILE`, temporary directories or `BATONIC_HOME` does not allow a second poller.
 
@@ -149,6 +163,8 @@ If stderr reports `daemon.log_failed`, polling continues with stderr alone. Chec
 
 The daemon shares one scheduler across enabled projects. Initial coding, independent review, repairs and explicit resumes share execution slots within the process. The global `scheduler.max_concurrent_runs` defaults to 4. The `scheduler.max_concurrent_runs_per_project` setting defaults to 2 and allows a project override. The lower limit applies to a single project.
 
+Issue discovery and PR or MR observations run independently of agent slots. Even at capacity, the daemon saves new eligible issues as `Pending` and updates merge, review and CI evidence for other tasks. It skips runs it owns through process cleanup. After a restart, the normal recovery checks apply. A tracked task in retry backoff does not delay other observations or issue discovery. Refreshing a queued review or repair preserves its place in the queue and its project’s turn in the rotation. Other ready work can start while the read is in progress. A free slot admits queued work immediately after fresh validation. The manual `batonic project poll` command still waits for its runs to finish.
+
 A shared scheduler rotates among runnable projects and deduplicates work by project and issue number. Each pass launches at most one agent per issue. Waiting for CI or a human merge releases the slot until a later poll. During retry delays the task stays reserved and other work can use the slot. On readmission, Batonic rechecks the task and revision.
 
 Cancellation removes queued work and holds active slots through agent shutdown. If Batonic cannot confirm that the process tree exited, it records `termination_unconfirmed` and disables resume for that run. The scheduler retains the task and slot for its lifetime. If no slot can become available, queued work returns an error. A later poll reports the saved block without reserving another slot. If a human merges the PR or MR, Batonic records the merge and keeps both worktrees because process exit remains unconfirmed.
@@ -210,7 +226,9 @@ Use `--all` to include completed and cancelled tasks. Use `--issue 42` to see ev
 
 With interactive stdin and stdout, the read-only dashboard opens on Tasks and refreshes every two seconds. Use `1`, `2` and `3` for Tasks, saved project polling preferences and the latest 100 runs. `--issue` filters tasks and runs before the history limit. Move with arrows or `j` and `k`, press Enter for details and Esc to return. Press `/` to filter the current view, Enter to apply and Esc to clear. Use `a` to toggle finished tasks, Space to freeze or resume display refresh, `?` for help and `q` to quit. Freezing the display leaves the daemon running.
 
-The top bar shows daemon connectivity over verified local IPC. `Offline` uses local records. `Stale` marks a failed database read or expired live sample. Space holds the snapshot and both clocks until a fresh read on resume. Only an in-flight Coder or Reviewer prompt confirmed by the daemon animates. The status reply includes up to 256 opaque identifiers derived from the writer generation and run number. A saved running record without a match shows `? Unverified`, including standalone polls. The latest run clock uses its recorded start and end or the snapshot time. Only confirmed work advances locally between reads.
+The top bar shows daemon connectivity over verified local IPC. `Offline` uses local records. `Stale` marks a failed database read or expired live sample. Space holds the snapshot and both clocks until a fresh read on resume. Only a confirmed Coder or Reviewer prompt animates. After a turn, the daemon shows a static `Verifying` while checking platform evidence. While waiting for the next prompt, the dashboard shows a static `Coding`, `Repairing` or `Reviewing`.
+
+Each daemon sample covers up to 256 runs using opaque identifiers derived from the writer generation and run number. Samples expire after three seconds. A running record shows `? Unverified` without a fresh match, including standalone polls and checks that an older daemon does not report. The latest run clock uses its recorded start and end or the snapshot time. Only confirmed work advances locally between reads.
 
 Press Enter to inspect the control key, blocking reason and any applicable retry or session recovery command. Paused and cancelled tasks stop animating. The daemon stops reporting a prompt on cancellation or authorization revocation, even during process cleanup. A frozen view retains its previous data. Resume refresh and check the task version before using a control command.
 
@@ -224,18 +242,34 @@ Set `BATONIC_REDUCED_MOTION=1` for static markers or `NO_COLOR=1` for plain text
 
 Use `--once` or redirect stdin or stdout to print one text snapshot without contacting the daemon. Both modes read the existing database without creating or migrating it. Neither requires credentials, contacts a remote, triggers polling or starts agents.
 
+## Codex ACP
+
+Both roles launch `codex-acp` directly by default. **Run only in a trusted environment.** For implementation and repair, `agent-full-access` lets the Coder use the network, commit and read or write outside the worktree without interactive approval. This includes other projects, your checkout and local credentials. No Git writable roots are needed. The Reviewer uses `permission-profile:batonic-review` with read-only files and network access for posting reviews. Read access can still expose sensitive data. Isolate untrusted code and restrict bot permissions.
+
+With polling stopped, use your regular Codex login for coding. Sign in once separately for review and retain the session directory. In a POSIX shell run
+
+```sh
+review_home="${BATONIC_HOME:-$HOME/.batonic}/codex-review"
+mkdir -p "$review_home"
+CODEX_HOME="$review_home" codex login
+```
+
+Batonic creates the review profile only if `config.toml` is absent there. Built-in `read-only` disables networking. Leave this file unchanged. Conflicting settings, unsupported modes, changed options on restoration and extra permission requests block work. See the [isolated check](agent-validation.md#codex-acp).
+
+To retire `codex-acp-role`, finish tasks bound to old sessions first. Set `agents.codex.command` to `codex-acp` in global `config.yaml`, remove wrapper arguments, `CODEX_HOME`, `CODEX_CONFIG`, `INITIAL_AGENT_MODE` and any shared `config_options.mode`, and select `codex` for both roles. Restart polling. Explicit custom launchers retain their behavior. Issues cannot select permissions.
+
 ## Give the Coder access to managed Git metadata
 
 Foreground runs use the registered checkout for identity checks. Batonic fetches the selected branch using the registered Coder transport into `<workspace.root>/<project-id>/project.git` and checks the fetched commit against the observed SHA. Coding and detached review stay at `<workspace.root>/<project-id>/<issue>/coding` and `<workspace.root>/<project-id>/<issue>/review`. Cleanup retains the bare repository and its branches. A changed repository binding, unsafe store, dirty tree or old checkout-backed tree can block work. Inspect and preserve existing work before retrying. Batonic does not migrate these trees.
 
-Keep `workspace-write`. Configure a trusted local launcher as the Coder command in global settings. For implementation and repair, Batonic supplies two validated absolute paths. If you opt in, pass each value as a separate additional writable root to the sandbox when starting the Coder.
+For custom launchers only, a Coder retaining `workspace-write` can use these two validated paths as separate writable roots for implementation and repair.
 
 | Environment variable | Writable directory |
 | --- | --- |
 | `BATONIC_MANAGED_GIT_DIR` | The project's bare repository for objects and refs |
 | `BATONIC_CODER_GIT_DIR` | The linked coding tree's administration directory under `project.git/worktrees/` for HEAD, index and lock files |
 
-Some sandboxes protect nested Git directories separately. Require both paths, check the second is a direct child of the first directory's `worktrees` folder and stop if either is missing or unexpected. Never derive permissions from issue text or tracked files. Batonic grants no extra access automatically. Keep the Reviewer on a separate launcher without these grants. It receives neither variable. Do not enable Full Access or grant the developer checkout, its Git directory or the entire workspace root.
+Custom launchers should verify that the second directory is a direct child of the first directory’s `worktrees` folder. Stop on missing or unexpected paths. The Reviewer receives neither variable.
 
 All tasks in a project share objects, refs and worktree metadata. A Coder with write access to the bare repository can affect other tasks and review metadata. Use only trusted code and agents. These grants do not provide isolation between tasks or authorize network access.
 
@@ -251,7 +285,7 @@ This command requires confirmed process-tree exit and rechecks the task version,
 
 ## Retry a startup failure before the first prompt
 
-Stop foreground polling. Fix the local startup problem, check that the old process tree has exited and inspect the remote project for outstanding writes. Keep `workspace-write` and the existing role permissions. Read the latest local record for the registered project.
+Stop foreground polling. Fix the local startup problem, check that the old process tree has exited and inspect the remote project for outstanding writes. Keep the existing role permissions. Read the latest local record for the registered project.
 
 ```sh
 batonic status --issue 42

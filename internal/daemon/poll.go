@@ -17,6 +17,8 @@ import (
 )
 
 type source interface {
+	Blockers(context.Context, string, int64) ([]platform.Dependency, error)
+	ClosingChanges(context.Context, string, platform.Dependency) ([]platform.ClosingChange, error)
 	DefaultBranch(context.Context, string) (string, error)
 	BranchSHA(context.Context, string, string) (string, error)
 	PollIssues(context.Context, string, []string) ([]platform.Issue, error)
@@ -52,12 +54,12 @@ func Poll(ctx context.Context, db *store.Store, p store.Project, home string, cf
 	return d.run(ctx, number, resume)
 }
 
-func githubDispatcher(db *store.Store, p store.Project, home string, cfg config.Settings, prompts *sync.Map, policy func(context.Context, map[string][32]byte) bool) (dispatcher, error) {
+func githubDispatcher(db *store.Store, p store.Project, home string, cfg config.Settings, activities *sync.Map, policy func(context.Context, map[string][32]byte) bool) (dispatcher, error) {
 	id, tokens, current, err := identity(p, github.Coder)
 	if err != nil {
 		return dispatcher{}, err
 	}
-	d := dispatcher{credentials: current, policy: policy, prompts: prompts, registration: &p, db: db, p: githubProject(p), cfg: cfg, source: tokens, home: home}
+	d := dispatcher{credentials: current, policy: policy, activities: activities, registration: &p, db: db, p: githubProject(p), cfg: cfg, source: tokens, home: home}
 	d.start = func(ctx context.Context, t store.Task) (coder, error) { return d.launch(ctx, t, id, tokens) }
 	d.remote = tokens
 	d.follow = func(ctx context.Context, t store.Task, purpose, path string) (coder, error) {
@@ -97,10 +99,14 @@ func githubProject(p store.Project) project {
 }
 
 type dispatcher struct {
+	live *liveProjectPoll
+	// Live observations stop at the execution boundary and return the
+	// persisted snapshot for fresh validation when a slot opens.
+	queueRun     func(store.Task)
 	observations *observationPolicy
 	policy       func(context.Context, map[string][32]byte) bool
 	credentials  func() bool
-	prompts      *sync.Map
+	activities   *sync.Map
 	registration *store.Project
 	lab          *gitLabSource
 	db           *store.Store
@@ -185,7 +191,7 @@ func (d dispatcher) process(ctx context.Context, item *candidate, attempt int) (
 			return Result{}, store.ErrStale
 		}
 		if r.Version != 0 {
-			return d.retryStartup(ctx, number, r)
+			return d.retryStartup(ctx, number, r, attempt)
 		}
 		if r.Coding {
 			return d.resumeCoding(ctx, number, r.Run, r.SHA)
@@ -201,7 +207,7 @@ func (d dispatcher) process(ctx context.Context, item *candidate, attempt int) (
 			return Result{}, store.ErrStale
 		}
 		if item.retry {
-			return d.dispatchRetry(ctx, t)
+			return d.dispatchRetry(ctx, t, attempt)
 		}
 		return d.pollTask(ctx, t, attempt)
 	}
@@ -226,7 +232,7 @@ func result(t store.Task) Result {
 	if t.Phase == "Blocked" && t.Reason == "interrupted" && (t.Reviewed && t.RunWorkspace != t.Workspace || t.PullRequest == 0 && t.SessionID != "") {
 		interrupted = t.RunID
 	}
-	return Result{InterruptedRun: interrupted, Issue: t.Issue, PullRequest: t.PullRequest, Phase: t.Phase, Reason: t.Reason, Rounds: t.RepairRounds}
+	return Result{InterruptedRun: interrupted, Issue: t.Issue, PullRequest: t.PullRequest, Phase: store.DisplayPhase(t.Phase, t.Reason), Reason: t.Reason, Rounds: t.RepairRounds}
 }
 
 func (d dispatcher) claim(ctx context.Context, item *candidate) (Result, error) {
