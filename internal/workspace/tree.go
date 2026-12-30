@@ -87,13 +87,13 @@ func (t Tree) AdvanceReview(ctx context.Context, from, to string) error {
 	return t.verify(ctx, path, Revision{SHA: to})
 }
 
-// Remove deletes only a verified, clean worktree. Local branches are retained.
+// Remove requires a clean worktree with no ignored files. Local branches are retained.
 func (t Tree) Remove(ctx context.Context, rev Revision) error {
 	path, err := t.path(ctx, rev)
 	if err != nil {
 		return err
 	}
-	if err := t.verify(ctx, path, rev); err != nil {
+	if err := t.verifyWorktree(ctx, path, rev, true); err != nil {
 		return err
 	}
 	_, err = git(ctx, t.Repository, "worktree", "remove", "--", path)
