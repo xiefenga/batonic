@@ -50,6 +50,20 @@ go test -count=1 -v ./internal/platform/github -run '^TestApprovalWithNullDecisi
 
 GitHub [PR #4](decisions.md#私有沙箱实验) 是独立实验。Batonic 验证了 [PR #5 的身份归属](github-validation.md)、[十次轮询](issue-validation.md)和 [PR #11 的审核与返修](review-validation.md)。Pi 执行预设命令，CI 失败信号由测试注入。[GitLab CE 19.7](gitlab-validation.md) 在无流水线时验证了机器人令牌轮换、身份归属、返修和人工合并。该部署的证据与操作系统验收分开记录。
 
+### 2026-12-30 本地检查
+
+主机运行 macOS 27.3 (26C62) arm64，使用 Go 1.27.5、Git 2.54.0、gh 2.108.0、glab 1.141.0 和 GoReleaser 2.20.7。本次检查未运行真实 ACP 智能体。除另有说明外，结果均适用于 `8c0997590a29`。
+
+| 范围 | 实测结果 | 限制 |
+|---|---|---|
+| 离线测试与归档包 | `8c0997590a29` 和 `e26f3b399dcf` 均通过默认测试套件，涵盖全部 18 行引用的测试。这两个版本和 `3e5b5066aaa7` 各自的六个归档包校验和均匹配。 | 未在本地运行 Windows 二进制文件。校验和无法验证安装是否成功。 |
+| macOS 图形会话 | 临时 LaunchAgent 运行 `3e5b5066aaa7`，升级到 `8c0997590a29` 后重启并回滚。空格路径、IPC 重载、拒绝第二个守护进程启动和卸载检查均通过。数据库结构版本 13 的状态得以保留。 | 登录、睡眠、唤醒和跨用户访问仍待验证。 |
+| 钥匙串与迁移 | 通过 shell 和 launchd 分别测试了不同角色的模拟凭据替换和删除。独立数据库副本从结构版本 11 迁移到 13，重新打开后通过完整性、外键和数据保留检查。 | 未测试钥匙串锁定、真实令牌轮换或数据库结构降级。 |
+| Debian 12.15 容器 | 在 arm64 和模拟的 amd64 环境中以非特权用户运行，均通过相同的二进制文件升级和回滚检查，拒绝其他 UID 访问 IPC，在 SIGKILL 后恢复，卸载后仍保留状态。进程回收测试通过。 | 未验证原生 Linux 登录、systemd 用户服务或 Secret Service。 |
+| GitHub 沙箱 | 只读检查确认了 PR #5 和 #11 各自的账号关联、blame 结果和两次推送。Reviewer 在 #5 上模拟推送返回 403。#11 的修改请求和批准分别匹配对应版本。 | 默认分支未受保护。组织审批和受保护分支限制仍待在 [#23](https://github.com/xiefenga/batonic/issues/23) 中验证。 |
+
+#23 的真实令牌过期检查早前已在 `a6d56fb` 上执行。本次未针对 [#72](https://github.com/xiefenga/batonic/issues/72) 重新运行 GitLab 验证。继续暂缓真实流水线验证。
+
 ## 操作指南
 
 1. 按[分发指南](distribution.md)使用 GoReleaser 2.20.7 构建未签名快照。核对可信摘要、帮助和版本。使用私有目录，全程使用同一普通账号。在服务 PATH 中提供 Git 和 gh 或 glab。[实验](decisions.md)使用了 gh 2.108.0 与 glab 1.141.0，尚无法确定最低 CLI 或操作系统版本。
