@@ -26,3 +26,13 @@ go test -count=1 -tags acpintegration -v -run TestAdapters ./internal/agent
 ```
 
 缺少可执行文件时会跳过对应子测试，请逐项查看结果。常规测试使用辅助进程，无需安装适配器。
+
+## Codex ACP
+
+请在允许 Codex 沙箱运行的可信 macOS 或 Linux 主机上安装 Codex ACP 2.18.0、Codex CLI 0.180.0、curl 和支持 `worktree add --orphan` 的 Git。运行[角色探针](../../internal/agent/codex_integration_test.go)时，将 `BATONIC_TOOLS` 设为包含 Git 的绝对目录，并导出本地提交所需的 `GIT_AUTHOR_NAME`、`GIT_AUTHOR_EMAIL`、`GIT_COMMITTER_NAME` 和 `GIT_COMMITTER_EMAIL`。探针使用临时主目录、模拟模型凭据、本地模型和回环评审端点，不推送。Coder 以完全访问权限执行固定命令。
+
+```sh
+go test -count=1 -tags acpintegration -v -run '^TestCodexRoles$' ./internal/agent
+```
+
+2026-12-30 在 macOS arm64 上，新建和恢复的会话均报告预期的 ACP 模式。CLI 轮次记录确认两个角色的审批策略均为 `never`，Coder 不受限，Reviewer 的根目录只读且允许联网。Coder 两次都在关联工作树中完成提交并发出 POST。Reviewer 测试失败，外层沙箱在 shell 启动前拒绝了嵌套的 `sandbox-exec`。探针要求文件写入失败后成功发出 POST，评审的这两项操作均未验证。原有继承模式下的编辑和终端用例在此环境也失败。该探针未验证真实 GitHub 和 GitLab 评审提交、其他操作系统或真实模型。

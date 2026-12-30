@@ -33,7 +33,7 @@ type Command struct {
 	Args     []string
 	Dir      string
 	Env      []string
-	Options  map[string]string // Explicit user-wide overrides only.
+	Options  map[string]string // Required effective session settings.
 	MaxTurns int               // Zero selects the default limit of ten prompts.
 }
 

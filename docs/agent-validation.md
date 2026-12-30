@@ -26,3 +26,13 @@ go test -count=1 -tags acpintegration -v -run TestAdapters ./internal/agent
 ```
 
 Missing executables produce skipped subtests. Check the individual results. Ordinary tests use helper processes and require no adapters.
+
+## Codex ACP
+
+On a trusted macOS or Linux host that permits Codex sandboxing, install Codex ACP 2.18.0, Codex CLI 0.180.0, curl and Git with `worktree add --orphan`. Run the [role probe](../internal/agent/codex_integration_test.go) with an absolute `BATONIC_TOOLS` directory containing Git and exported `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL` for local commits. The probe uses temporary homes, synthetic model authentication, a local model and a loopback review endpoint. It does not push. The Coder executes fixed commands with full access.
+
+```sh
+go test -count=1 -tags acpintegration -v -run '^TestCodexRoles$' ./internal/agent
+```
+
+On 2026-12-30 on macOS arm64, fresh and resumed sessions reported the expected ACP modes. The CLI turn records confirmed `never` approval for both roles, unrestricted Coder access and a read-only root with networking enabled for review. Both Coder turns committed in a linked worktree and sent a POST. The Reviewer test failed because the enclosing sandbox rejected nested `sandbox-exec` before the shell started. The probe requires a failed file write followed by a successful POST. Neither operation was verified for review. The older inherited-mode edit and terminal cases also failed here. Live GitHub and GitLab submissions, other OSes and real models remain untested by this probe.
