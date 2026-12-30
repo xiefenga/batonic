@@ -32,6 +32,7 @@ func Isolated(id uint64) Endpoint { return Endpoint{suffix: fmt.Sprintf("-test-%
 // Response is the complete allowlist of live daemon metadata.
 type Response struct {
 	Command  string
+	Refused  bool `json:",omitempty"`
 	Reloaded bool `json:",omitempty"`
 	Enabled  int
 	Projects []store.ProjectSummary
@@ -46,10 +47,13 @@ func validCommand(cmd string) bool {
 		return true
 	}
 	_, ok := parseCommand(cmd)
-	return ok || isReload(cmd)
+	return ok || isReload(cmd) || hasDigest(cmd, "controls ")
 }
 
 func (r Response) valid(cmd string) bool {
+	if _, ok := parseCommand(cmd); r.Refused && !ok {
+		return false
+	}
 	if r.Reloaded && !isReload(cmd) || !validCommand(cmd) || r.Command != cmd || r.Enabled < 0 || cmd != "status" && r.Enabled != 0 ||
 		cmd != "projects" && r.Projects != nil || cmd != "tasks" && r.Tasks != nil ||
 		len(r.Projects)+len(r.Tasks) > maxRows || r.More && len(r.Projects)+len(r.Tasks) != maxRows {
@@ -127,10 +131,11 @@ func (e Endpoint) Call(ctx context.Context, cmd string) (Response, error) {
 
 // Server owns the listener and all accepted connections.
 type Server struct {
-	reloadCommand string
-	reload        func(context.Context) bool
-	listener      *listener
-	control       func(context.Context, string) bool
+	controlsCommand string
+	reloadCommand   string
+	reload          func(context.Context) bool
+	listener        *listener
+	control         func(context.Context, string) error
 	// Active returns opaque in-flight prompt IDs. Set before Serve.
 	Active func() []string
 }
@@ -207,14 +212,23 @@ func (s *Server) handle(ctx context.Context, c io.ReadWriter, stop context.Cance
 		}
 	case "stop":
 		defer stop()
+	case s.controlsCommand:
+		if s.control == nil {
+			return
+		}
 	case s.reloadCommand:
 		if s.reload == nil {
 			return
 		}
 		r.Reloaded = s.reload(ctx)
 	default:
-		if s.control == nil || !s.control(ctx, cmd) {
+		if _, ok := parseCommand(cmd); !ok || s.control == nil {
 			return
+		}
+		err = s.control(ctx, cmd)
+		if errors.Is(err, ErrRefused) {
+			r.Refused = true
+			err = nil
 		}
 	}
 	if err != nil || !r.valid(cmd) {

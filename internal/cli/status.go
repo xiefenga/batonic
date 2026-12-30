@@ -51,10 +51,11 @@ func statusCommand() *cobra.Command {
 				return registrationFailure("Use --limit with --history.")
 			}
 			if term, ok := statusTerminal(cmd.InOrStdin(), cmd.OutOrStdout(), once); ok {
-				return runDashboard(cmd.Context(), term, dashboard{theme: terminalTheme(), all: all || issue > 0, issue: issue}, func(ctx context.Context) update {
+				return runDashboard(cmd.Context(), term, dashboard{home: home, theme: terminalTheme(), all: all || issue > 0, issue: issue}, func(ctx context.Context) update {
+					at := time.Now()
 					data, err := store.ReadDashboard(ctx, home, issue)
 					reply, ipcErr := controlEndpoint.Call(ctx, "status")
-					return update{data: data, online: ipcErr == nil, active: reply.Active, failed: err != nil, at: time.Now()}
+					return update{data: data, online: ipcErr == nil, active: reply.Active, failed: err != nil, at: at, controls: ipcErr == nil && controlEndpoint.SupportsControls(ctx, home)}
 				})
 			}
 			tasks, err := store.ReadStatus(cmd.Context(), home, all, issue)
@@ -72,6 +73,7 @@ func statusCommand() *cobra.Command {
 Watch local progress every 2s on interactive terminals. Use 1/2/3 for
 Tasks/Projects/Runs, ? for help and q to quit. Redirect either stream
 or use --once for a single text snapshot.
+Select a task and press ? for available controls.
 Space freezes the display. Only confirmed daemon prompts animate.
 Single snapshots do not verify whether processes are alive.
 
@@ -142,17 +144,14 @@ func writeTask(out *strings.Builder, t store.TaskStatus, details bool) {
 		fmt.Fprintf(out, "  %s\n", nextStep(t.Reason, t.Paused, t.Cancelled, t.GitLab))
 	}
 	if details {
-		retry := store.StartupFailure(t.Reason)
-		if t.Role == "Coder" && t.PullRequest > 0 {
-			retry = t.RetryRepair
-		}
+		retry := startupRetry(t)
 		if t.Phase != "Done" && !t.Cancelled {
 			key := fmt.Sprintf("%d.%d.%d.%d", t.ProjectID, t.Issue, t.ID, t.Version)
 			fmt.Fprintf(out, "  Control key %s (add --live with daemon, cancel is permanent)\n", key)
 			switch {
 			case !t.Paused:
 				fmt.Fprintf(out, "  batonic task pause %s\n", key)
-			case t.Reason == "termination_unconfirmed" || (t.Phase == "Blocked" && !retry && t.Reason != "interrupted"):
+			case !resumeAvailable(t):
 				out.WriteString("  Manual recovery required before resume.\n")
 			default:
 				fmt.Fprintf(out, "  batonic task resume %s\n", key)
@@ -173,4 +172,15 @@ func writeTask(out *strings.Builder, t store.TaskStatus, details bool) {
 		}
 		fmt.Fprintf(out, "  Workspace: %s\n  Coder session: %s\n  Reviewer session: %s\n", statusValue(t.Workspace), statusValue(t.CoderSession), statusValue(t.ReviewerSession))
 	}
+}
+
+func startupRetry(t store.TaskStatus) bool {
+	if t.Role == "Coder" && t.PullRequest > 0 {
+		return t.RetryRepair
+	}
+	return store.StartupFailure(t.Reason)
+}
+
+func resumeAvailable(t store.TaskStatus) bool {
+	return t.Reason != "termination_unconfirmed" && (t.Phase != "Blocked" || startupRetry(t) || t.Reason == "interrupted")
 }

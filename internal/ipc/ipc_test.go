@@ -2,6 +2,7 @@ package ipc
 
 import (
 	"context"
+	"errors"
 	"io"
 	"math/rand/v2"
 	"strings"
@@ -177,7 +178,7 @@ func TestControlProtocol(t *testing.T) {
 		calls++
 		return nil
 	})
-	if s.control(t.Context(), c.command("other")) || !s.control(t.Context(), c.command("home")) || calls != 1 {
+	if s.control(t.Context(), c.command("other")) == nil || s.control(t.Context(), c.command("home")) != nil || calls != 1 {
 		t.Fatal("home binding")
 	}
 }
@@ -196,4 +197,35 @@ func TestStatusActivity(t *testing.T) {
 			t.Fatalf("command %s, %d IDs", tc.cmd, len(tc.ids))
 		}
 	}
+}
+
+func TestControlCapabilityAndRefusal(t *testing.T) {
+	e := Isolated(rand.Uint64())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s, err := e.Listen(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetControl("home", func(_ context.Context, c Control) error {
+		if c.Action == "pause" {
+			return store.ErrStale
+		}
+		return nil
+	})
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(ctx, cancel, nil, 0) }()
+	if e.SupportsControls(ctx, "other") || !e.SupportsControls(ctx, "home") {
+		t.Fatal("wrong home")
+	}
+	c, _ := ParseControl("pause", "1.2.3.4")
+	if err := e.Apply(ctx, "home", c); !errors.Is(err, ErrRefused) {
+		t.Fatal(err)
+	}
+	c.Action = "resume"
+	if err := e.Apply(ctx, "home", c); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	joined(t, done)
 }
