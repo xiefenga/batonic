@@ -98,6 +98,10 @@ func (d dispatcher) pollTask(ctx context.Context, t store.Task, attempt int) (Re
 	return d.track(ctx, t, attempt)
 }
 
+func interruptedPublication(t store.Task, run store.Recovery) bool {
+	return run.Purpose == "resume_coding" && t.Reason == "interrupted" && t.PullRequest == 0 && t.HeadSHA != ""
+}
+
 // Inspect both role bindings independently of the network. Repeat the local
 // checks after observation because an unconfirmed process may still be writing.
 func (d dispatcher) inspectRun(ctx context.Context, t store.Task, r store.Recovery) (workspace.Revision, bool) {
@@ -121,7 +125,7 @@ func (d dispatcher) inspectRun(ctx context.Context, t store.Task, r store.Recove
 	if r.IsRepair() {
 		return local, (t.HeadSHA == r.Baseline || t.HeadSHA == local.SHA) && tree.Advances(ctx, r.Baseline, local.SHA)
 	}
-	if r.Purpose == "resume_coding" && t.Reason == "interrupted" && t.HeadSHA != "" {
+	if interruptedPublication(t, r) {
 		return local, d.validContinuation(ctx, t, local) && tree.Advances(ctx, t.BaselineSHA, local.SHA)
 	}
 	return local, (t.HeadSHA == "" || t.HeadSHA == local.SHA) && tree.Advances(ctx, t.BaselineSHA, local.SHA)
@@ -257,6 +261,12 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 		o.Reason = "workspace"
 	case authErr != nil:
 		o.Reason = codingFailure(authErr)
+		// Both inspections verified the same descendant of the reserved commit.
+		// Keep that local head when a transient read replaces the interruption
+		// diagnostic. Only a subsequent observation can confirm publication.
+		if platform.Retryable(authErr) && run.Exited && interruptedPublication(t, run) && local.SHA != t.HeadSHA {
+			o.Branch, o.HeadSHA = local.Branch, local.SHA
+		}
 	case expected.PullRequest == 0:
 		o.Branch, o.HeadSHA = expected.Branch, expected.HeadSHA
 	case matched && rev.Closed:
@@ -275,7 +285,7 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 	}
 	// With no verified effect, keep the exact interrupted session eligible
 	// for explicit resume. Resume rechecks authorization, trees and platform.
-	if t.Reason == "interrupted" && (o.Reason == "uncertain" || o.Reason == "workspace") && (o.HeadSHA == "" || run.Purpose == "resume_coding" && t.HeadSHA != "" && expected.PullRequest == 0) && !o.Merged {
+	if t.Reason == "interrupted" && (o.Reason == "uncertain" || o.Reason == "workspace") && (o.HeadSHA == "" || interruptedPublication(t, run) && expected.PullRequest == 0) && !o.Merged {
 		o.Reason = "interrupted"
 	}
 	policy := d.observations

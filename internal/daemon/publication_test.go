@@ -416,3 +416,84 @@ func TestInterruptedPublicationBinding(t *testing.T) {
 		t.Fatal(out, err)
 	}
 }
+
+func TestInterruptedMergeAfterTransientRead(t *testing.T) {
+	for reason, failure := range map[string]error{"rate_limit": platform.ErrRateLimit, "retry_exhausted": platform.ErrTransient} {
+		t.Run(reason, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			d, c := acceptanceFixture(t, "main")
+			s := &publicationSource{offlineSource: c.source, err: platform.ErrBranchMissing}
+			d.source = s
+			c.after = func(c *offlineCoder) { c.publishCommit(ctx); s.pr = nil }
+			if out, err := d.claim(ctx, &candidate{issue: s.issue}); err != nil || out.Reason != "uncertain" {
+				t.Fatal(out, err)
+			}
+			task := recoveryTask(t, d)
+			git := func(args ...string) string { return fixtureGit(ctx, t, task.Workspace, args...) }
+			write := func(text string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(task.Workspace, "change.txt"), []byte(text), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			git("switch", "-c", "upstream", task.BaselineSHA)
+			write("upstream\n")
+			git("add", "change.txt")
+			git("commit", "-m", "upstream")
+			s.baseline = git("rev-parse", "HEAD")
+			git("switch", task.Branch)
+			g := &offlineTracking{offlineCoder: c}
+			d.remote = advancingTarget{tracking: g, next: map[string]string{task.BaselineSHA: s.baseline, s.baseline: s.baseline}}
+			d.start = func(_ context.Context, active store.Task) (coder, error) {
+				c.starts++
+				c.task = active
+				return resumedCoder{c}, nil
+			}
+			interrupted, cancel := context.WithCancel(ctx)
+			defer cancel()
+			c.after = func(*offlineCoder) {
+				if err := fixtureGitCommand(ctx, task.Workspace, "merge", s.baseline).Run(); err == nil {
+					t.Fatal("expected conflict")
+				}
+				write("both\n")
+				git("commit", "-am", "resolve")
+				cancel()
+			}
+			r := Resume{Coding: true, Run: task.RunID, Version: task.Version, Branch: task.Branch, SHA: task.HeadSHA}
+			if out, err := d.resumePublication(interrupted, task, r); err != nil || out.Reason != "interrupted" {
+				t.Fatal(out, err)
+			}
+			stopped := recoveryTask(t, d)
+			head := git("rev-parse", "HEAD")
+			if stopped.HeadSHA != task.HeadSHA || head == task.HeadSHA {
+				t.Fatal(stopped, head)
+			}
+			s.targetErr = failure
+			if out, err := d.run(ctx, 42, Resume{}); err != nil || len(out) != 1 || out[0].Reason != reason || out[0].PullRequest != 0 {
+				t.Fatal(out, err)
+			}
+			d = reopenPoll(t, d)
+			blocked := recoveryTask(t, d)
+			if blocked.HeadSHA != head || blocked.Branch != task.Branch || blocked.Reason != reason {
+				t.Fatal(blocked)
+			}
+			s.targetErr = nil
+			r.Run, r.Version, r.SHA = blocked.RunID, blocked.Version, head
+			if _, err := d.run(ctx, 42, r); !errors.Is(err, store.ErrStale) || c.starts != 2 {
+				t.Fatal("allowed repeat publication", err)
+			}
+			s.remote, s.err = head, nil
+			s.pr = &platform.PullRequest{Number: 7, Branch: task.Branch, Target: "main", HeadSHA: head}
+			g.revision = platform.Revision{HeadSHA: head, BaseSHA: task.BaselineSHA, TargetSHA: s.baseline, IssueState: "OPEN"}
+			g.ci = platform.CI{HeadSHA: head, State: "pending"}
+			if out, err := d.run(ctx, 42, Resume{}); err != nil || len(out) != 1 || out[0].Phase != "Reviewing" || out[0].PullRequest != 7 {
+				t.Fatal(out, err)
+			}
+			saved := recoveryTask(t, d)
+			if saved.HeadSHA != head || saved.Branch != task.Branch || saved.BaselineSHA != task.BaselineSHA || saved.RunID != stopped.RunID || saved.RepairRounds != 0 || c.starts != 2 {
+				t.Fatal(saved)
+			}
+		})
+	}
+}
