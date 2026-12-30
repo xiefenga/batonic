@@ -297,7 +297,7 @@ func (d dispatcher) tree(issue int64) workspace.Tree {
 // change Git state here, even if the previous run has no visible PR.
 func (d dispatcher) recheck(ctx context.Context, i *platform.Issue, t store.Task) (Result, error) {
 	if t.PullRequest != 0 || t.Phase != "Blocked" || t.Paused || t.Cancelled || t.CoderID != d.p.CoderID ||
-		(t.Reason != "ambiguous" && t.Reason != "uncertain") {
+		!t.CanConfirmPublication() {
 		return result(t), nil
 	}
 	run, err := d.db.Recovery(ctx, t)

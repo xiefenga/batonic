@@ -70,19 +70,23 @@ func TestInitialTargetAdvances(t *testing.T) {
 
 type publicationSource struct {
 	*offlineSource
-	remote string
-	err    error
+	remote    string
+	err       error
+	targetErr error
 }
 
 func (s *publicationSource) BranchSHA(ctx context.Context, repo, branch string) (string, error) {
 	if branch == "topic" {
 		return s.remote, s.err
 	}
+	if s.targetErr != nil {
+		return "", s.targetErr
+	}
 	return s.offlineSource.BranchSHA(ctx, repo, branch)
 }
 
 func TestResumeUnpublished(t *testing.T) {
-	for _, mode := range []string{"compatible", "conflict", "late", "during open", "delayed", "foreign push", "deleted push"} {
+	for _, mode := range []string{"compatible", "conflict", "late", "during open", "delayed", "rate_limit", "retry_exhausted", "foreign push", "deleted push"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
@@ -149,12 +153,19 @@ func TestResumeUnpublished(t *testing.T) {
 				fixtureGit(ctx, t, path, "switch", "topic")
 				d.remote = advancingTarget{next: map[string]string{task.BaselineSHA: s.baseline}}
 			}
+			lateReason := map[string]string{"delayed": "ambiguous", "rate_limit": "rate_limit", "retry_exhausted": "retry_exhausted"}[mode]
 			var guard *turnGuard
 			d.start = func(ctx context.Context, active store.Task) (coder, error) {
 				if mode == "delayed" {
 					s.remote, s.err = r.SHA, nil
 				}
-				if mode == "during open" {
+				if mode == "rate_limit" {
+					s.targetErr = platform.ErrRateLimit
+				}
+				if mode == "retry_exhausted" {
+					s.targetErr = platform.ErrTransient
+				}
+				if mode == "during open" || s.targetErr != nil {
 					s.remote, s.err = r.SHA, nil
 					s.pr = &platform.PullRequest{Number: 7, Branch: r.Branch, Target: "main", HeadSHA: r.SHA}
 				}
@@ -165,7 +176,7 @@ func TestResumeUnpublished(t *testing.T) {
 				return guard, err
 			}
 			c.after = func(c *offlineCoder) {
-				if mode == "late" || mode == "during open" || mode == "delayed" {
+				if mode == "late" || mode == "during open" || lateReason != "" {
 					t.Fatal("replayed a late write")
 				}
 				if mode == "foreign push" || mode == "deleted push" {
@@ -202,8 +213,9 @@ func TestResumeUnpublished(t *testing.T) {
 				s.pr = &platform.PullRequest{Number: 7, Branch: r.Branch, Target: "main", HeadSHA: fixtureGit(ctx, t, path, "rev-parse", "HEAD")}
 			}
 			out, err := d.run(ctx, 42, r)
-			if mode == "delayed" {
-				if err != nil || len(out) != 1 || out[0].Reason != "ambiguous" {
+			if lateReason != "" {
+				s.targetErr = nil
+				if err != nil || len(out) != 1 || out[0].Reason != lateReason {
 					t.Fatal(out, err)
 				}
 				d = reopenPoll(t, d)
@@ -240,7 +252,7 @@ func TestResumeUnpublished(t *testing.T) {
 				t.Fatal(out, err)
 			}
 			saved := recoveryTask(t, d)
-			if (mode == "during open" || mode == "delayed") && (saved.Turns != 0 || saved.RunID == task.RunID || c.starts != 2) {
+			if (mode == "during open" || lateReason != "") && (saved.Turns != 0 || saved.RunID == task.RunID || c.starts != 2) {
 				t.Fatal(saved)
 			}
 			if saved.HeadSHA != s.pr.HeadSHA || saved.BaselineSHA != task.BaselineSHA || mode != "conflict" && saved.HeadSHA != task.HeadSHA {
@@ -342,5 +354,65 @@ func TestInitialFetchVerificationFailure(t *testing.T) {
 				t.Fatal(out, err)
 			}
 		})
+	}
+}
+
+func TestInterruptedPublicationBinding(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	d, c := acceptanceFixture(t, "main")
+	s := &publicationSource{offlineSource: c.source, err: platform.ErrBranchMissing}
+	d.source = s
+	c.after = func(c *offlineCoder) { c.publishCommit(ctx); s.pr = nil }
+	if out, err := d.claim(ctx, &candidate{issue: s.issue}); err != nil || out.Reason != "uncertain" {
+		t.Fatal(out, err)
+	}
+	task := recoveryTask(t, d)
+	r := Resume{Coding: true, Run: task.RunID, Version: task.Version, Branch: task.Branch, SHA: task.HeadSHA}
+	d.start = func(_ context.Context, active store.Task) (coder, error) {
+		c.starts++
+		c.task = active
+		return resumedCoder{c}, nil
+	}
+	interrupted, cancel := context.WithCancel(ctx)
+	defer cancel()
+	c.after = func(*offlineCoder) { cancel() }
+	_, _ = d.resumePublication(interrupted, task, r)
+	d = reopenPoll(t, d)
+	stopped := recoveryTask(t, d)
+	if stopped.Reason != "interrupted" || stopped.Turns != 1 || stopped.Branch != r.Branch || stopped.HeadSHA != r.SHA {
+		t.Fatal(stopped)
+	}
+	if out, err := d.run(ctx, 42, Resume{}); err != nil || len(out) != 1 || out[0].Reason != "interrupted" {
+		t.Fatal(out, err)
+	}
+	stopped = recoveryTask(t, d)
+	r.Run, r.Version = stopped.RunID, stopped.Version
+	path := stopped.Workspace
+	git := func(args ...string) string { return fixtureGit(ctx, t, path, args...) }
+	reject := func() {
+		t.Helper()
+		bad := r
+		bad.Branch, bad.SHA = git("branch", "--show-current"), git("rev-parse", "HEAD")
+		if _, err := d.run(ctx, 42, bad); !errors.Is(err, store.ErrStale) || c.starts != 2 {
+			t.Fatal(bad, err)
+		}
+	}
+	git("switch", "-c", "other")
+	reject()
+	git("branch", "-m", "topic", "saved")
+	git("switch", "-c", "topic", stopped.BaselineSHA)
+	git("commit", "--allow-empty", "-m", "replacement")
+	reject()
+	git("branch", "-m", "replacement")
+	git("switch", "saved")
+	git("branch", "-m", "topic")
+	git("commit", "--allow-empty", "-m", "integrated")
+	r.SHA = git("rev-parse", "HEAD")
+	c.after = func(*offlineCoder) {
+		s.pr = &platform.PullRequest{Number: 7, Branch: r.Branch, Target: "main", HeadSHA: r.SHA}
+	}
+	if out, err := d.run(ctx, 42, r); err != nil || len(out) != 1 || out[0].Phase != "Reviewing" || c.starts != 3 {
+		t.Fatal(out, err)
 	}
 }

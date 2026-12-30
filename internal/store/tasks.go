@@ -401,6 +401,11 @@ func (s *Store) Finish(ctx context.Context, t Task, result Outcome) (Task, error
 				return err
 			}
 		}
+		// An interrupted continuation has no final observation. Retain its
+		// reservation so the next inspection cannot switch branches or discard work.
+		if current.HeadSHA != "" && (result.Reason == "interrupted" || result.HeadSHA == "") {
+			result.Branch, result.HeadSHA = current.Branch, current.HeadSHA
+		}
 		current.Phase, current.Reason = "Blocked", result.Reason
 		current.PullRequest, current.Branch, current.HeadSHA = result.PullRequest, result.Branch, result.HeadSHA
 		status := "blocked"
@@ -448,6 +453,17 @@ func verifyLatePublication(ctx context.Context, tx *sql.Tx, t Task, status strin
 	return nil
 }
 
+// CanConfirmPublication identifies blocks eligible for observation without a new prompt.
+func (t Task) CanConfirmPublication() bool {
+	switch t.Reason {
+	case "ambiguous", "uncertain":
+		return true
+	case "rate_limit", "retry_exhausted":
+		return t.Turns == 0
+	}
+	return false
+}
+
 // Confirm records fresh platform evidence for a stopped run without reopening
 // the writer or reserving another turn. The original end time is preserved.
 func (s *Store) Confirm(ctx context.Context, t Task, pr int64, branch, sha string) (Task, error) {
@@ -456,7 +472,7 @@ func (s *Store) Confirm(ctx context.Context, t Task, pr int64, branch, sha strin
 	}
 	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
 		if current.Phase != "Blocked" || current.PullRequest != 0 || current.Paused || current.Pending || current.SessionID == "" ||
-			(current.Reason != "ambiguous" && current.Reason != "uncertain") || current.Target == branch || current.BaselineSHA == sha ||
+			!current.CanConfirmPublication() || current.Target == branch || current.BaselineSHA == sha ||
 			current.Branch != branch || current.HeadSHA != sha {
 			return ErrStale
 		}
@@ -582,7 +598,7 @@ func (s *Store) RecordPublicationEffect(ctx context.Context, t Task) error {
 func (s *Store) RecoverPublication(ctx context.Context, t Task, branch, head, digest, tip string, pr int64) (Task, error) {
 	return s.change(ctx, t, func(tx *sql.Tx, c *Task) error {
 		if c.Phase != "Blocked" || c.Paused || c.Pending || c.PullRequest != 0 || c.Turns == 0 || c.SessionID == "" || c.SessionID != t.SessionID || c.Agent != t.Agent || c.Workspace != c.RunWorkspace || c.Workspace != t.Workspace ||
-			!branchName(branch) || branch == c.Target || !fullSHA(head) || head == c.BaselineSHA || c.Branch != "" && c.Branch != branch || c.HeadSHA != "" && c.HeadSHA != head || pr < 0 {
+			!branchName(branch) || branch == c.Target || !fullSHA(head) || head == c.BaselineSHA || c.Branch != "" && c.Branch != branch || pr < 0 {
 			return ErrStale
 		}
 		switch c.Reason {
@@ -602,6 +618,21 @@ func (s *Store) RecoverPublication(ctx context.Context, t Task, branch, head, di
 		proof, err := readRecovery(ctx, tx, *c)
 		if err != nil || !proof.Exited || proof.Role != "Coder" || proof.Baseline != c.BaselineSHA || proof.PullRequest != 0 {
 			return ErrStale
+		}
+		// The dispatcher has verified ancestry on both workspace inspections.
+		// Bind the previous run to that observed head before copying its session.
+		if c.HeadSHA != "" && c.HeadSHA != head {
+			if proof.Purpose != "resume_coding" || c.Reason != "interrupted" || c.Branch != branch {
+				return ErrStale
+			}
+			var id int64
+			err := tx.QueryRowContext(ctx, `UPDATE runs SET head_sha=? WHERE id=? AND head_sha=? RETURNING id`, head, c.RunID, c.HeadSHA).Scan(&id)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrStale
+			}
+			if err != nil {
+				return err
+			}
 		}
 		var ok bool
 		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND task_id=? AND status='blocked' AND ended_at IS NOT NULL

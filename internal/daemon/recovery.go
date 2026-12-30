@@ -88,7 +88,7 @@ func (d dispatcher) pollTask(ctx context.Context, t store.Task, attempt int) (Re
 		if err != nil {
 			return Result{}, err
 		}
-		if t.Phase == "Blocked" && t.Turns == 0 && r.Purpose == "resume_coding" && t.PullRequest == 0 && (t.Reason == "ambiguous" || t.Reason == "uncertain") {
+		if t.Phase == "Blocked" && t.Turns == 0 && r.Purpose == "resume_coding" && t.PullRequest == 0 && t.CanConfirmPublication() {
 			return d.recheck(ctx, nil, t)
 		}
 		if t.Phase != "Blocked" || r.Observed || r.Uncertain || t.Reason == terminationUnconfirmed {
@@ -120,6 +120,9 @@ func (d dispatcher) inspectRun(ctx context.Context, t store.Task, r store.Recove
 	}
 	if r.IsRepair() {
 		return local, (t.HeadSHA == r.Baseline || t.HeadSHA == local.SHA) && tree.Advances(ctx, r.Baseline, local.SHA)
+	}
+	if r.Purpose == "resume_coding" && t.Reason == "interrupted" && t.HeadSHA != "" {
+		return local, d.validContinuation(ctx, t, local) && tree.Advances(ctx, t.BaselineSHA, local.SHA)
 	}
 	return local, (t.HeadSHA == "" || t.HeadSHA == local.SHA) && tree.Advances(ctx, t.BaselineSHA, local.SHA)
 }
@@ -272,7 +275,7 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 	}
 	// With no verified effect, keep the exact interrupted session eligible
 	// for explicit resume. Resume rechecks authorization, trees and platform.
-	if t.Reason == "interrupted" && (o.Reason == "uncertain" || o.Reason == "workspace") && o.HeadSHA == "" && !o.Merged {
+	if t.Reason == "interrupted" && (o.Reason == "uncertain" || o.Reason == "workspace") && (o.HeadSHA == "" || run.Purpose == "resume_coding" && t.HeadSHA != "" && expected.PullRequest == 0) && !o.Merged {
 		o.Reason = "interrupted"
 	}
 	policy := d.observations
