@@ -187,7 +187,7 @@ func (d dispatcher) process(ctx context.Context, item *candidate, attempt int) (
 			return Result{}, store.ErrStale
 		}
 		if r.Version != 0 {
-			return d.retryStartup(ctx, number, r)
+			return d.retryStartup(ctx, number, r, attempt)
 		}
 		if r.Coding {
 			return d.resumeCoding(ctx, number, r.Run, r.SHA)

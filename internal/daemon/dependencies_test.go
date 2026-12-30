@@ -258,3 +258,46 @@ func TestDependencyScreeningDoesNotDelayReadyJobs(t *testing.T) {
 		}
 	}
 }
+
+func TestDependencyAddedBeforeStartupRetry(t *testing.T) {
+	ctx := t.Context()
+	d, c := acceptanceFixture(t, "main")
+	src := &dependencySource{offlineSource: c.source}
+	d.source = src
+	start := d.start
+	d.start = func(context.Context, store.Task) (coder, error) { return nil, errors.New("startup failed") }
+	if _, err := d.run(ctx, 42, Resume{}); err != nil {
+		t.Fatal(err)
+	}
+	retry := failedStartup(t, d.home, store.StartupLaunch)
+	d.start = start
+	c.after = (*offlineCoder).publish
+	src.links = map[int64][]int64{42: {41}}
+	s := newScheduler(1)
+	waits := 0
+	s.after = func(time.Duration) <-chan time.Time { waits++; return time.After(0) }
+	check := func(reason string) {
+		t.Helper()
+		out, err := s.pass(ctx, d, 42, retry)
+		if err != nil || len(out) != 1 || out[0].Phase != "Waiting" || out[0].Reason != reason || c.starts != 0 {
+			t.Fatal(out, err, c.starts)
+		}
+		current, err := d.db.Task(ctx, d.p.ID, 42)
+		if err != nil || current.RunID != retry.Run || current.Version != retry.Version || current.Reason != store.StartupLaunch || current.BaselineSHA != retry.SHA || current.Turns != 0 {
+			t.Fatal("retry state changed", current, err)
+		}
+	}
+	check("awaiting merge #41")
+	src.failure = platform.ErrTransient
+	check("evidence unavailable #42")
+	if waits != d.cfg.Execution.MaxRetries {
+		t.Fatal(waits)
+	}
+	src.failure = nil
+	src.links = nil
+	out, err := s.pass(ctx, d, 42, retry)
+	if err != nil || len(out) != 1 || out[0].Phase != "Reviewing" || c.starts != 1 || c.turns != 1 {
+		t.Fatal(out, err, c.starts, c.turns)
+	}
+	rejectStartup(t, d, retry)
+}
