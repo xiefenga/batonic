@@ -35,7 +35,7 @@ func (d dispatcher) cleanup(ctx context.Context, t store.Task, r platform.Revisi
 		}
 		// Check both trees before removing either. Remove repeats the coding
 		// checks in case local work changed during review cleanup.
-		if actual, err := coding.Inspect(ctx, t.HeadSHA); err != nil || actual != expected {
+		if err := coding.CheckRemoval(ctx, expected); err != nil {
 			return "worktrees retained (coding tree could not be verified)"
 		}
 		if err := review.Remove(ctx, workspace.Revision{SHA: t.ReviewSHA}); err != nil {
