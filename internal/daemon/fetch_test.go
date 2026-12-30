@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/xiefenga/batonic/internal/agent"
+	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
 )
 
@@ -17,6 +18,9 @@ import (
 // Killing the helper leaves the child able to write until the test closes stdin.
 func TestFetchHelper(t *testing.T) {
 	switch os.Args[len(os.Args)-1] {
+	case "fetch-transport":
+		_, _ = io.WriteString(os.Stderr, "fatal: unable to access 'https://bot:secret@example.invalid/': The requested URL returned error: 503\n")
+		os.Exit(128)
 	case "fetch-error":
 		os.Exit(128)
 	case "fetch-helper", "fetch-orphan":
@@ -133,5 +137,203 @@ func TestFetchExitWithLiveChild(t *testing.T) {
 	err = agent.RunFetch(cmd)
 	if !errors.Is(err, agent.ErrTerminationUnconfirmed) || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 128 {
 		t.Fatal(cmd.ProcessState, err)
+	}
+}
+
+func failFetch(ctx context.Context) error {
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFetchHelper$", "--", "fetch-transport")
+	cmd.Env = []string{}
+	return agent.RunFetch(cmd)
+}
+
+func transientStart(d dispatcher) func(context.Context, store.Task) (coder, error) {
+	return func(ctx context.Context, task store.Task) (coder, error) {
+		_, err := d.workspaceEnv(ctx, task, "implement", task.Workspace, nil, func(string, string) error { return failFetch(ctx) })
+		return nil, err
+	}
+}
+
+func (s *offlineSource) VerifyCoder(context.Context) error {
+	if s.revoked {
+		return store.ErrStale
+	}
+	return nil
+}
+
+func (s *offlineSource) VerifyAdvance(context.Context, string, string, string) error {
+	return store.ErrStale
+}
+
+type advancingSource struct {
+	*offlineSource
+	from string
+}
+
+func (s advancingSource) VerifyAdvance(_ context.Context, _, from, to string) error {
+	if s.from != from || s.baseline != to {
+		return store.ErrStale
+	}
+	return nil
+}
+
+func advanceRemote(t *testing.T, dir, base string) string {
+	t.Helper()
+	tree := acceptanceGit(t, dir, "rev-parse", base+"^{tree}")
+	tip := acceptanceGit(t, dir, "commit-tree", tree, "-p", base, "-m", "target advance")
+	acceptanceGit(t, dir, "update-ref", "refs/heads/main", tip, base)
+	return tip
+}
+
+func TestFetchAdvance(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	d, c := acceptanceFixture(t, "main")
+	start := d.start
+	d.start = transientStart(d)
+	now := time.Unix(1800000000, 0)
+	d.now = func() time.Time { return now }
+	s := newScheduler(1)
+	if _, err := s.pass(ctx, d, 42, Resume{}); err != nil {
+		t.Fatal(err)
+	}
+	retry := failedStartup(t, d.home, store.StartupFetch)
+	failed := recoveryTask(t, d)
+	if failed.FetchCategory != "transport" || failed.FetchDue != now.Add(d.cfg.Execution.RetryInterval).UnixMilli() || s.active != 0 {
+		t.Fatal(failed)
+	}
+	d.db = openOfflineStore(t, d.home)
+	d.start = start
+	c.after = (*offlineCoder).publish
+	c.source.baseline = advanceRemote(t, c.remote, retry.SHA)
+	d.source = advancingSource{c.source, ""}
+	rejectStartup(t, d, retry)
+	d.source = advancingSource{c.source, retry.SHA}
+	bad := retry
+	bad.SHA = c.source.baseline
+	rejectStartup(t, d, bad)
+	c.source.revoked = true
+	rejectStartup(t, d, retry)
+	c.source.revoked = false
+	c.source.issue.Body = "Target branch: release"
+	rejectStartup(t, d, retry)
+	c.source.issue.Body = ""
+	c.source.pr = &platform.PullRequest{Number: 7}
+	rejectStartup(t, d, retry)
+	c.source.pr = nil
+	if err := os.MkdirAll(failed.Workspace, 0700); err != nil {
+		t.Fatal(err)
+	}
+	rejectStartup(t, d, retry)
+	if err := os.Remove(failed.Workspace); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.run(ctx, 42, Resume{}); err != nil || recoveryTask(t, d).RunID != failed.RunID {
+		t.Fatal("early retry", err)
+	}
+	now = time.UnixMilli(failed.FetchDue)
+	if _, err := d.run(ctx, 0, Resume{}); err != nil {
+		t.Fatal(err)
+	}
+	got := recoveryTask(t, d)
+	if got.Phase != "Reviewing" || got.BaselineSHA != c.source.baseline || c.starts != 1 || c.turns != 1 || c.writes != 1 || got.RepairRounds != 0 {
+		t.Fatal(got)
+	}
+	rejectStartup(t, d, retry)
+}
+
+func TestFetchBudget(t *testing.T) {
+	t.Parallel()
+	for _, limit := range []int{0, 3} {
+		d, _ := acceptanceFixture(t, "main")
+		d.cfg.Execution.MaxRetries = limit
+		d.start = transientStart(d)
+		now := time.Unix(1800000000, 0)
+		d.now = func() time.Time { return now }
+		var last int64
+		for attempt := 0; attempt <= limit; attempt++ {
+			d.db = openOfflineStore(t, d.home)
+			if _, err := d.run(t.Context(), 42, Resume{}); err != nil {
+				t.Fatal(err)
+			}
+			got := recoveryTask(t, d)
+			if got.RunID == last || got.FetchAttempt != attempt || got.RepairRounds != 0 || got.Reason != store.StartupFetch {
+				t.Fatal(got)
+			}
+			last = got.RunID
+			if attempt == limit {
+				if got.FetchDue != 0 {
+					t.Fatal(got)
+				}
+			} else {
+				now = now.Add(d.cfg.Execution.RetryInterval << attempt)
+				if got.FetchDue != now.UnixMilli() {
+					t.Fatal(got)
+				}
+			}
+		}
+		now = now.Add(time.Hour)
+		if _, err := d.run(t.Context(), 42, Resume{}); err != nil || recoveryTask(t, d).RunID != last {
+			t.Fatal("budget reset", err)
+		}
+	}
+}
+
+type revokingAdvance struct {
+	advancingSource
+	checks int
+}
+
+func (s *revokingAdvance) VerifyAdvance(ctx context.Context, repo, from, to string) error {
+	s.checks++
+	if s.checks == 2 {
+		s.revoked = true
+	}
+	return s.advancingSource.VerifyAdvance(ctx, repo, from, to)
+}
+
+func TestFetchDispatchGuard(t *testing.T) {
+	t.Parallel()
+	d, c := acceptanceFixture(t, "main")
+	start := d.start
+	d.start = transientStart(d)
+	ctx := t.Context()
+	if _, err := d.run(ctx, 42, Resume{}); err != nil {
+		t.Fatal(err)
+	}
+	failed := recoveryTask(t, d)
+	c.source.baseline = advanceRemote(t, c.remote, failed.BaselineSHA)
+	d.start = start
+	d.source = advancingSource{c.source, failed.BaselineSHA}
+	paused, err := d.db.SetControls(ctx, failed, true, false)
+	if err != nil || !d.canResume(ctx, paused) {
+		t.Fatal(err)
+	}
+	resumed, err := d.db.SetControls(ctx, paused, false, false)
+	if err != nil || resumed.FetchDue != 0 || recoveryTask(t, d).FetchDue != 0 {
+		t.Fatal(resumed, err)
+	}
+	d.source = &revokingAdvance{advancingSource: advancingSource{c.source, failed.BaselineSHA}}
+	retry := failedStartup(t, d.home, store.StartupFetch)
+	out, err := d.run(ctx, 42, retry)
+	if err != nil || len(out) != 1 || out[0].Phase != "Blocked" || c.starts != 0 || c.turns != 0 {
+		t.Fatal(out, err)
+	}
+	rejectStartup(t, d, retry)
+}
+
+func TestFetchMissingRegisteredTree(t *testing.T) {
+	t.Parallel()
+	d, c := acceptanceFixture(t, "main")
+	tree := d.tree(42)
+	ctx := t.Context()
+	path, err := tree.FetchBaseline(ctx, c.source.baseline, func(dir, ref string) error { return c.fetchCommand(ctx, dir, "main", ref).Run() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+"-saved"); err != nil {
+		t.Fatal(err)
+	}
+	if tree.CodingAbsent(ctx, c.source.baseline) {
+		t.Fatal("lost registration treated as absent")
 	}
 }

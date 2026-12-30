@@ -156,3 +156,52 @@ func TestRepairRetryProof(t *testing.T) {
 		})
 	}
 }
+
+func TestFetchReservation(t *testing.T) {
+	ctx, home := t.Context(), t.TempDir()
+	a, b := openStore(t, home), openStore(t, home)
+	run, err := a.Begin(ctx, claim(t, a, register(t, a), 42), "agent", t.TempDir(), baseline, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed, err := a.Finish(ctx, run, Outcome{Reason: StartupFetch, FetchCategory: "transport", FetchDue: 9000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tip := strings.Repeat("d", 40)
+	var ended int64
+	if err := a.db.QueryRowContext(ctx, "SELECT ended_at FROM runs WHERE id=?", run.RunID).Scan(&ended); err != nil {
+		t.Fatal(err)
+	}
+	for _, exit := range []int{0, 1} {
+		if _, err := a.db.ExecContext(ctx, "UPDATE run_recovery SET exited=? WHERE run_id=?", exit, run.RunID); err != nil {
+			t.Fatal(err)
+		}
+		if exit == 0 {
+			if _, err := a.RetryFetch(ctx, failed, tip); !errors.Is(err, ErrStale) {
+				t.Fatal("missing exit proof", err)
+			}
+		}
+	}
+	results := make(chan error, 2)
+	for _, db := range []*Store{a, b} {
+		go func() { _, err := db.RetryFetch(ctx, failed, tip); results <- err }()
+	}
+	var wins int
+	for range 2 {
+		if err := <-results; err == nil {
+			wins++
+		} else if !errors.Is(err, ErrStale) {
+			t.Fatal(err)
+		}
+	}
+	current, err := openStore(t, home).Task(ctx, failed.ProjectID, 42)
+	if err != nil || wins != 1 || current.BaselineSHA != tip || current.FetchAttempt != 1 || current.FetchDue != 0 || current.Phase != "Coding" {
+		t.Fatal(current, wins, err)
+	}
+	var intact bool
+	err = a.db.QueryRowContext(ctx, `SELECT baseline_sha=? AND ended_at=? AND status='blocked' AND reason='startup_fetch' FROM runs WHERE id=?`, baseline, ended, run.RunID).Scan(&intact)
+	if err != nil || !intact {
+		t.Fatal("failed run changed", err)
+	}
+}

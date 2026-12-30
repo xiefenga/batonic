@@ -237,23 +237,43 @@ type grant struct {
 	}
 }
 
-func (s *TokenSource) issue(ctx context.Context, polling bool) (credential, error) {
+// VerifyCoder rechecks the App, bot, permissions and installation without
+// relying on a cached polling token or minting a write token.
+func (s *TokenSource) VerifyCoder(ctx context.Context) error {
+	if s.binding.Role != Coder {
+		return errors.New("expected GitHub Coder")
+	}
+	_, err := s.installationJWT(ctx)
+	return err
+}
+
+func (s *TokenSource) installationJWT(ctx context.Context) (string, error) {
 	b := s.binding
 	jwt, err := signJWT(s.key, b.AppID, s.now())
 	if err != nil {
-		return credential{}, err
+		return "", err
 	}
 	if _, err := s.api.verifyApp(ctx, jwt, b.OwnerID, b.AppID, b.BotID, b.Role); err != nil {
-		return credential{}, err
+		return "", err
 	}
 	path := fmt.Sprintf("/app/installations/%d", b.InstallationID)
 	var install installation
 	if err := s.api.request(ctx, http.MethodGet, path, jwt, nil, &install); err != nil {
-		return credential{}, fmt.Errorf("verify GitHub installation: %w", err)
+		return "", fmt.Errorf("verify GitHub installation: %w", err)
 	}
 	if install.ID != b.InstallationID || install.AppID != b.AppID || install.SuspendedAt != nil || install.Selection != "selected" {
-		return credential{}, errors.New("verify the active GitHub App installation and select only authorized repositories")
+		return "", errors.New("verify the active GitHub App installation and select only authorized repositories")
 	}
+	return jwt, nil
+}
+
+func (s *TokenSource) issue(ctx context.Context, polling bool) (credential, error) {
+	b := s.binding
+	jwt, err := s.installationJWT(ctx)
+	if err != nil {
+		return credential{}, err
+	}
+	path := fmt.Sprintf("/app/installations/%d", b.InstallationID)
 	permissions := b.Role.permissions(polling)
 	body := map[string]any{"repository_ids": []int64{b.RepositoryID}, "permissions": permissions}
 	var g grant

@@ -120,6 +120,9 @@ func (d dispatcher) retryStartup(ctx context.Context, number int64, r Resume, at
 		if t.PullRequest != 0 || r.SHA != t.BaselineSHA || t.Agent != d.cfg.Coding.Agent {
 			return Result{}, store.ErrStale
 		}
+		if t.Reason == store.StartupFetch {
+			return d.retryFetch(ctx, t)
+		}
 		return d.retryImplementation(ctx, t, r, attempt)
 	}
 	if t.PullRequest <= 0 || t.Reviewed || r.SHA != t.HeadSHA || t.Agent != d.cfg.Review.Agent {
@@ -190,7 +193,7 @@ func (d dispatcher) retryImplementation(ctx context.Context, t store.Task, r Res
 		if tree.Verify(ctx, path, workspace.Revision{SHA: t.BaselineSHA}) != nil {
 			return Result{}, store.ErrStale
 		}
-	} else if !errors.Is(err, os.ErrNotExist) || (t.Reason != store.StartupLaunch && t.Reason != store.StartupFetch) {
+	} else if !errors.Is(err, os.ErrNotExist) || t.Reason != store.StartupLaunch {
 		return Result{}, store.ErrStale
 	}
 	i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
@@ -227,4 +230,64 @@ func (d dispatcher) retryImplementation(ctx context.Context, t store.Task, r Res
 	}
 	outcome := d.code(ctx, i, &active, messages, prior)
 	return d.finishCoding(ctx, active, outcome)
+}
+
+type fetchVerifier interface {
+	VerifyCoder(context.Context) error
+	VerifyAdvance(context.Context, string, string, string) error
+}
+
+// The caller supplies only the failed revision. Pin the provider's tip and
+// require the same evidence again after the atomic writer reservation.
+func (d dispatcher) retryFetch(ctx context.Context, t store.Task) (Result, error) {
+	i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
+	if err != nil || !i.Eligible || i.Number != t.Issue {
+		return Result{}, store.ErrStale
+	}
+	target, tip, err := d.baseline(ctx, i)
+	if err != nil || target != t.Target {
+		return Result{}, store.ErrStale
+	}
+	messages, err := d.codingPrompt(t.Issue, t.Target)
+	if err != nil {
+		return Result{}, err
+	}
+	candidate := t
+	candidate.BaselineSHA = tip
+	if !d.fetchReady(ctx, candidate, i, t.BaselineSHA) {
+		return Result{}, store.ErrStale
+	}
+	active, err := d.observations.commit(func() (store.Task, error) { return d.db.RetryFetch(ctx, t, tip) })
+	if err != nil {
+		return Result{}, err
+	}
+	if !d.fetchReady(ctx, active, i, t.BaselineSHA) {
+		return d.finishCoding(ctx, active, store.Outcome{Reason: "uncertain", BeforeLaunch: true})
+	}
+	out := d.code(ctx, i, &active, messages, nil)
+	return d.finishCoding(ctx, active, out)
+}
+
+func (d dispatcher) fetchReady(ctx context.Context, t store.Task, i platform.Issue, from string) bool {
+	verifier, ok := d.source.(fetchVerifier)
+	if !ok || verifier.VerifyCoder(ctx) != nil {
+		return false
+	}
+	if t.BaselineSHA != from && verifier.VerifyAdvance(ctx, d.p.Repository, from, t.BaselineSHA) != nil {
+		return false
+	}
+	pr, err := d.source.DiscoverPullRequest(ctx, d.p.Repository, t.Issue, t.Target, "", "")
+	if err != nil || pr != nil || !d.current(ctx, i, t) || !d.compatible(ctx, t) {
+		return false
+	}
+	tree := d.tree(t.Issue)
+	path, err := tree.CodingPath(ctx, t.BaselineSHA)
+	if err != nil || path != t.Workspace || path != t.RunWorkspace {
+		return false
+	}
+	_, err = os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return from == t.BaselineSHA || tree.CodingAbsent(ctx, t.BaselineSHA)
+	}
+	return err == nil && from == t.BaselineSHA && tree.Verify(ctx, path, workspace.Revision{SHA: from}) == nil
 }

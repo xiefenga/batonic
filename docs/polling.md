@@ -278,17 +278,21 @@ This command requires confirmed process-tree exit and rechecks the task version,
 
 ## Retry a startup failure before the first prompt
 
-Stop foreground polling. Fix the local startup problem, check that the old process tree has exited and inspect the remote project for outstanding writes. Keep the existing role permissions. Read the latest local record for the registered project.
+Leave the daemon running for automatic recovery. After a confirmed, transient initial Git transport failure, the daemon saves the attempt and due time and releases capacity. It retries on the first eligible poll at or after each deadline, including after restart. The defaults are three retries after 30, 60 and 120 seconds. Set `execution.max_retries` to zero to disable them. Delays start at `execution.retry_interval` and double up to 16 times that interval. Fetch retries spend no repair rounds. Authentication, permission, missing repository or ref, local Git setup and unknown failures require inspection. Status reports fixed categories without Git output.
+
+For an explicit foreground retry, stop polling first. Fix the local startup problem, check that the old process tree has exited and inspect the remote project for outstanding writes. Keep the existing role permissions. Read the latest local record for the registered project.
 
 ```sh
-batonic status --issue 42
+batonic status --once --issue 42
 ```
 
 Look for `startup_fetch` (baseline fetch), `startup_launch` (launch or initialization) or `startup_session` (opening the session). For review, the `startup_resume_launch` and `startup_resume_session` variants require the exact prior Reviewer session and options. Use only the matching command below. Replace the example arguments after the checkout with the entire `Startup retry` value from status. It binds the issue, role, run ID, task version and full SHA.
 
 Batonic checks the fetch process group on macOS and Linux and the job object on Windows. An ordinary fetch failure allows a retry only after the group or job is empty. A timeout, cancellation, signal or unconfirmed cleanup records `termination_unconfirmed` and disables startup retry. Check for surviving Git processes and preserve the managed repository for inspection.
 
-For initial coding, the SHA identifies the original target commit. The coding tree may still be absent before setup completes. An existing tree must be clean and detached at that commit, with no matching PR or MR.
+For initial coding, keep the full SHA from the failed run, even if the branch advanced. The local command is an unverified hint. If it is stale, refresh status and check the target, access and linked changes. Never substitute a new SHA. At an unchanged tip a clean, detached coding tree at that commit is allowed.
+
+Only `startup_fetch` can follow a verified fast-forward of the same target. Batonic resolves the tip and checks GitHub comparison or GitLab merge-base evidence before reservation and dispatch. This requires confirmed fetch exit or failure to start, unchanged authorization and settings, no prior coding session or prompt, no worktree and no published or uncertain work. Missing proof, including older records without exit evidence, blocks this recovery. The new run uses the verified tip. The original run keeps its baseline and end time. Pausing invalidates a scheduled retry. After resume, use the current explicit command.
 
 ```sh
 batonic project poll ./checkout --issue 42 --retry-coding 17.3@0123456789abcdef0123456789abcdef01234567

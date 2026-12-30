@@ -156,6 +156,18 @@ func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool
 			fmt.Fprintln(out, strings.Join(events, "\n"))
 		}
 		retry := store.StartupFailure(t.Reason)
+		if t.Reason == store.StartupFetch {
+			fmt.Fprintf(out, "  %s\n", fetchAdvice(t.FetchCategory))
+			if t.FetchDue > 0 {
+				fmt.Fprintf(out, "  Automatic fetch retry %d on the first eligible poll at or after %s.\n", t.FetchAttempt+1, time.UnixMilli(t.FetchDue).UTC().Format(time.RFC3339Nano))
+			} else if t.FetchCategory == "transport" {
+				out.WriteString("  No automatic retries scheduled. Check the retry limit and current eligibility.\n")
+			}
+			retry = t.FetchCategory != ""
+			if retry && !t.Paused && !t.Cancelled {
+				out.WriteString("  Unverified local hint. Keep the recorded SHA. Batonic checks the live target and ancestry before retrying.\n")
+			}
+		}
 		if t.Role == "Coder" && t.PullRequest > 0 {
 			retry = t.RetryRepair
 		}
@@ -185,5 +197,24 @@ func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool
 			fmt.Fprintf(out, "  Startup retry: --issue %d %s %d.%d@%s\n", t.Issue, flag, t.RunID, t.Version, statusValue(t.Revision))
 		}
 		fmt.Fprintf(out, "  Workspace: %s\n  Coder session: %s\n  Reviewer session: %s\n", statusValue(t.Workspace), statusValue(t.CoderSession), statusValue(t.ReviewerSession))
+	}
+}
+
+func fetchAdvice(category string) string {
+	switch category {
+	case "transport":
+		return "Temporary fetch transport failure. Check connectivity and provider availability."
+	case "authentication":
+		return "Fetch authentication failed. Check the registered Coder credential."
+	case "permission":
+		return "Fetch access denied. Check the Coder's repository access."
+	case "missing":
+		return "Repository or target ref unavailable. Verify the branch, repository and visibility."
+	case "local":
+		return "Local Git setup failed. Check Git installation, disk space and repository permissions."
+	case "unknown":
+		return "Unknown fetch failure. Inspect local Git setup and remote availability before retrying."
+	default:
+		return "Fetch exit evidence unavailable. Preserve the workspace for manual inspection."
 	}
 }

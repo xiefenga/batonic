@@ -30,15 +30,23 @@ func StartupFailure(reason string) bool {
 // The failed run remains intact. The unique active_run index also excludes
 // writers from other store handles. A restored review must keep its binding.
 func (s *Store) RetryStartup(ctx context.Context, t Task, coding bool, prior Session) (Task, error) {
-	return s.retryStartup(ctx, t, coding, false, prior)
+	return s.retryStartup(ctx, t, coding, false, prior, "")
 }
 
 // RetryRepair reserves only the exact original Coder after failed initialization or session open.
 func (s *Store) RetryRepair(ctx context.Context, t Task, prior Session) (Task, error) {
-	return s.retryStartup(ctx, t, false, true, prior)
+	return s.retryStartup(ctx, t, false, true, prior, "")
 }
 
-func (s *Store) retryStartup(ctx context.Context, t Task, coding, repair bool, prior Session) (Task, error) {
+// RetryFetch reserves an initial Coder using the provider-verified target tip.
+func (s *Store) RetryFetch(ctx context.Context, t Task, tip string) (Task, error) {
+	if t.Reason != StartupFetch || !fullSHA(tip) {
+		return Task{}, ErrStale
+	}
+	return s.retryStartup(ctx, t, true, false, Session{}, tip)
+}
+
+func (s *Store) retryStartup(ctx context.Context, t Task, coding, repair bool, prior Session, tip string) (Task, error) {
 	return s.change(ctx, t, func(tx *sql.Tx, c *Task) error {
 		if c.Phase != "Blocked" || c.Paused || c.Pending || c.Turns != 0 || c.SessionID != "" || (!StartupFailure(c.Reason) && (!repair || c.Reason != "session")) ||
 			c.Reason != t.Reason || c.Agent != t.Agent || c.RunWorkspace != t.RunWorkspace || c.PullRequest != t.PullRequest || c.CoderID != t.CoderID || c.Target != t.Target || c.Branch != t.Branch {
@@ -92,18 +100,43 @@ func (s *Store) retryStartup(ctx context.Context, t Task, coding, repair bool, p
 				return ErrStale
 			}
 		}
+		if c.Reason == StartupFetch {
+			proof, err := readRecovery(ctx, tx, *c)
+			if err != nil || !proof.Exited || proof.Observed || proof.Uncertain || proof.Verdict != "" || c.FetchCategory == "" || c.RepairRounds != 0 || c.ReviewSHA != "" || tip == "" {
+				return ErrStale
+			}
+			var unsafe bool
+			err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE task_id=? AND
+ (role!='Coder' OR purpose NOT IN ('implementation','retry_coding') OR turns!=0 OR session_id!='' OR head_sha!='' OR pull_request!=0
+ OR status!='blocked' OR ended_at IS NULL OR reason NOT IN ('startup_fetch','startup_launch','startup_session')))`, c.ID).Scan(&unsafe)
+			if err != nil {
+				return err
+			}
+			if unsafe {
+				return ErrStale
+			}
+		} else {
+			tip = sha
+		}
 		err := tx.QueryRowContext(ctx, `INSERT INTO runs(task_id,writer,role,purpose,agent,baseline_sha,workspace,pull_request)
- SELECT task_id,?,role,?,agent,baseline_sha,workspace,pull_request FROM runs
+ SELECT task_id,?,role,?,agent,?,workspace,pull_request FROM runs
  WHERE id=? AND task_id=? AND role=? AND purpose IN (?,?)
  AND status='blocked' AND reason=? AND ended_at IS NOT NULL AND turns=0 AND session_id=''
  AND baseline_sha=? AND pull_request=? AND head_sha=?
  AND NOT EXISTS(SELECT 1 FROM runs old WHERE old.task_id=? AND old.role=? AND old.baseline_sha=? AND old.turns>0)
- ON CONFLICT DO NOTHING RETURNING id`, s.writer, purpose, c.RunID, c.ID, role, original, purpose, c.Reason, sha, c.PullRequest, c.HeadSHA, c.ID, role, sha).Scan(&c.RunID)
+ ON CONFLICT DO NOTHING RETURNING id`, s.writer, purpose, tip, c.RunID, c.ID, role, original, purpose, c.Reason, sha, c.PullRequest, c.HeadSHA, c.ID, role, sha).Scan(&c.RunID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrStale
 		}
 		if err != nil {
 			return err
+		}
+		if coding {
+			c.BaselineSHA = tip
+			if c.FetchCategory == "transport" {
+				c.FetchAttempt++
+			}
+			c.FetchCategory, c.FetchDue = "", 0
 		}
 		c.Phase, c.Reason, c.writer = phase, "", s.writer
 		return nil
@@ -141,6 +174,18 @@ func (s *Store) ResumeSession(ctx context.Context, t Task) (Task, error) {
 			return ErrStale
 		}
 		c.Phase, c.Reason, c.writer = phase, "", s.writer
+		return err
+	})
+}
+
+// StopFetchRetry disarms a stale wakeup without touching a newer reservation.
+func (s *Store) StopFetchRetry(ctx context.Context, t Task) (Task, error) {
+	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
+		if current.Phase != "Blocked" || current.Reason != StartupFetch || current.FetchDue == 0 {
+			return ErrStale
+		}
+		current.FetchDue = 0
+		_, err := tx.ExecContext(ctx, `UPDATE fetch_failures SET due=0 WHERE run_id=? AND version=?`, t.RunID, t.Version)
 		return err
 	})
 }

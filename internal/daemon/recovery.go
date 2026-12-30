@@ -49,6 +49,21 @@ func (d dispatcher) launchFailure(ctx context.Context, t store.Task, err error, 
 	if t.Phase == "Coding" && restoring || t.Phase == "RunningReview" && t.Reviewed || t.Phase == "Repairing" && !stopped {
 		reason = stopReason(err)
 	}
+	if reason == store.StartupFetch {
+		var failure agent.FetchFailure
+		category := "local"
+		if errors.As(err, &failure) {
+			category = failure.Category()
+		} else if !errors.Is(err, agent.ErrFetchNotStarted) {
+			return blocked(terminationUnconfirmed)
+		}
+		outcome := blocked(reason)
+		outcome.FetchCategory = category
+		if category == "transport" && t.FetchAttempt < d.cfg.Execution.MaxRetries && ctx.Err() == nil {
+			outcome.FetchDue = d.fetchTime().Add(retryDelay(d.cfg.Execution.RetryInterval, t.FetchAttempt)).UnixMilli()
+		}
+		return outcome
+	}
 	if stopped && d.confirmExit(ctx, t, reason) != nil {
 		return blocked(terminationUnconfirmed)
 	}
@@ -74,6 +89,22 @@ func (d dispatcher) confirmExit(ctx context.Context, t store.Task, reason string
 func (d dispatcher) pollTask(ctx context.Context, t store.Task, attempt int) (Result, error) {
 	if t.Paused || t.Cancelled {
 		return result(t), nil
+	}
+	if t.Phase == "Blocked" && t.Reason == store.StartupFetch {
+		if t.FetchDue == 0 || d.fetchTime().UnixMilli() < t.FetchDue {
+			return result(t), nil
+		}
+		if t.FetchAttempt >= d.cfg.Execution.MaxRetries {
+			stopped, err := d.db.StopFetchRetry(ctx, t)
+			return result(stopped), err
+		}
+		r := Resume{Run: t.RunID, Version: t.Version, SHA: t.BaselineSHA, Coding: true}
+		next, err := d.retryStartup(ctx, t.Issue, r, attempt)
+		if errors.Is(err, store.ErrStale) && ctx.Err() == nil {
+			stopped, err := d.db.StopFetchRetry(ctx, t)
+			return result(stopped), err
+		}
+		return next, err
 	}
 	if t.Pending {
 		i, err := d.pendingIssue(ctx, t)
@@ -371,4 +402,11 @@ func (d dispatcher) pendingFailure(ctx context.Context, t store.Task, err error,
 		reason = "authorization"
 	}
 	return d.finishCoding(ctx, t, blocked(reason))
+}
+
+func (d dispatcher) fetchTime() time.Time {
+	if d.now != nil {
+		return d.now()
+	}
+	return time.Now()
 }
