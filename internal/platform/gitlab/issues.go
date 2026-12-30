@@ -16,6 +16,7 @@ import (
 type Issue = platform.Issue
 
 type issueRow struct {
+	BlockedBy                 int `json:"blocking_issues_count"`
 	ID, IID                   int64
 	ProjectID                 int64     `json:"project_id"`
 	UpdatedAt                 time.Time `json:"updated_at"`
@@ -97,7 +98,7 @@ func (r *Reader) RecheckIssue(ctx context.Context, number int64, labels []string
 }
 
 func (r *Reader) check(ctx context.Context, row issueRow, labels []string) (Issue, error) {
-	out := Issue{Number: row.IID, ID: row.ID, UpdatedAt: row.UpdatedAt}
+	out := Issue{BlockedBy: row.BlockedBy, Number: row.IID, ID: row.ID, UpdatedAt: row.UpdatedAt}
 	skip := func(reason string) (Issue, error) { out.SkipReason = reason; return out, nil }
 	if row.State != "opened" || row.UpdatedAt.IsZero() {
 		return skip("Expected an open issue with an update time.")

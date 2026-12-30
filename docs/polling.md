@@ -10,6 +10,16 @@ batonic project poll ./checkout --issue 42
 
 Omit `--issue 42` to check tracked PRs or MRs and scan open issues once. Registration alone never enables polling. The foreground process prints task states and skip reasons in discovery order, then exits. A blocked task returns a nonzero status.
 
+## Native issue dependencies
+
+In GitHub **Relationships**, mark CLI issue #42 as **blocked by** API issue #41. On GitLab, add an **is blocked by** issue link on #42. Keep the usual owner and authorized trigger labels on each issue you want Batonic to implement. No new configuration or issue syntax is required. Batonic reads [GitHub blockers](https://docs.github.com/en/rest/issues/issue-dependencies) and [GitLab issue links](https://docs.gitlab.com/api/issue_links/) with the registered Coder's polling credentials. It never edits links. Related issues, reverse links, parent relationships, mentions and checklists do not gate dispatch.
+
+Run the poll above or enable daemon polling. Use `batonic status` or `batonic status --once --issue 42` to inspect the result. While #42 shows `Waiting` with `awaiting merge #41`, independent issue #43 can run. No agent, worktree or repair round is needed for waiting. Polling #42 never starts #41. After delivery or link removal, the next successful poll checks authorization, controls and the current target tip before starting #42. A queued task checks again before coding. Pending waits survive restarts. Pause suspends dispatch and cancellation is permanent. Adding a link does not interrupt an existing run.
+
+- For each reachable prerequisite, Batonic requires a single native closing PR or MR merged into #42's target in the same repository. Use a closing link the provider recognizes. Approval, passing CI and closing the issue or an unmerged change are insufficient. For `ambiguous changes` or `wrong target`, check closing links and the destination branch. If no closing link is available, including on some non-default branches, verify delivery manually before removing the blocker.
+- For non-code work or an `external dependency`, confirm completion yourself and remove the blocking link. Batonic treats every link as requiring delivery and never follows it into another project. For `cycle #42 → #41 → #42`, correct a blocking link in the path and poll again.
+- For `evidence unavailable`, check service availability, API version, tier and project visibility. Missing permissions, incomplete pages, fewer visible blockers than reported on the candidate or more than 64 distinct issues including the candidate prevent admission. Simplify oversized graphs and retry. Temporary read failures use bounded backoff. Batonic cannot detect links a provider silently hides without a count discrepancy. Verify visibility with the existing project identity before enabling polling. Do not substitute personal credentials.
+
 ## Foreground daemon
 
 New and upgraded registrations start disabled. After verifying each trusted checkout, enable the ones you want to poll. Start the daemon with at least one enabled project.

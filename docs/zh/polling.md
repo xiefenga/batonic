@@ -10,6 +10,16 @@ batonic project poll ./checkout --issue 42
 
 省略 `--issue 42` 可检查跟踪中的 PR 或 MR 并扫描所有打开的 Issue。注册本身不会启用轮询。前台进程按发现顺序输出任务状态和跳过原因后退出。任务受阻时返回非零退出码。
 
+## 原生 Issue 依赖
+
+在 GitHub 的 **Relationships** 中，将 CLI Issue #42 标为受 API Issue #41 阻塞（**blocked by**）。在 GitLab 中，给 #42 添加 **is blocked by** 链接。每个需要 Batonic 实现的 Issue 都必须满足原有的负责人和授权触发标签要求。无需新增配置或 Issue 语法。Batonic 使用已注册 Coder 的轮询凭据读取 [GitHub 阻塞关系](https://docs.github.com/en/rest/issues/issue-dependencies) 和 [GitLab Issue 链接](https://docs.gitlab.com/api/issue_links/)，不会修改链接。普通关联、反向阻塞、父子关系、提及和清单都不影响调度。
+
+运行上面的轮询命令或启用 Daemon 轮询。使用 `batonic status` 或 `batonic status --once --issue 42` 查看结果。#42 显示 `Waiting` 和 `awaiting merge #41` 时，独立的 #43 仍可运行。等待无需启动代理、准备工作树或消耗返修轮次。轮询 #42 不会启动 #41。交付完成或移除链接后，下一次成功轮询会检查授权、控制状态和目标分支最新提交，再启动 #42。排队中的任务会在编码前再次检查。重启后保留等待状态。暂停会停止调度，取消不可撤销。新增链接不会打断已开始的运行。
+
+- 对于沿依赖路径可达的每个前置 Issue，Batonic 要求在同一仓库中有唯一一个通过平台原生关闭关系关联的 PR 或 MR，且已合并到 #42 的目标分支。请使用平台能识别的关闭链接。批准、CI 通过、手动关闭 Issue 或关闭未合并的变更都不足以证明交付。遇到 `ambiguous changes` 或 `wrong target` 时，检查关闭链接和目标分支。如果无法建立关闭链接（例如某些非默认分支），请先人工核实交付，再移除阻塞关系。
+- 对于非代码工作或 `external dependency`，请人工确认完成后移除阻塞链接。Batonic 对所有阻塞关系都要求交付证据，不会跨项目查询。遇到 `cycle #42 → #41 → #42` 时，纠正路径中的阻塞链接，再次轮询。
+- 遇到 `evidence unavailable` 时，检查服务可用性、API 版本、订阅等级及项目可见性。权限不足、分页不完整、可见阻塞项少于候选 Issue 报告的数量，或包含候选项在内的不同 Issue 超过 64 个，均会暂停调度。请简化过大的依赖图并重试。临时读取失败采用有上限的退避。若平台静默隐藏链接且未显示数量差异，Batonic 无法检测。启用轮询前请使用现有项目身份核实可见性，不要改用个人凭据。
+
 ## 前台 Daemon
 
 新注册项目和从旧版本升级的项目默认都不启用。逐一核实可信工作目录后，启用需要轮询的项目。启动 Daemon 至少需要一个已启用项目。

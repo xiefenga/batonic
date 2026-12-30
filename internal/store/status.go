@@ -131,10 +131,13 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 		if writer != "" {
 			t.Activity = activityID(writer, t.RunID)
 		}
-		if t.Phase != "Blocked" && t.Reason != "termination_unconfirmed" {
+		t.Phase = DisplayPhase(t.Phase, t.Reason)
+		if t.Phase == "Blocked" || t.Reason == "termination_unconfirmed" {
+			if !safeReason(t.Reason) {
+				t.Reason = "unknown"
+			}
+		} else if t.Phase != "Waiting" {
 			t.Reason = ""
-		} else if !safeReason(t.Reason) {
-			t.Reason = "unknown"
 		}
 		tasks = append(tasks, t)
 	}

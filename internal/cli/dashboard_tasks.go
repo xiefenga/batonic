@@ -31,6 +31,8 @@ func (d *dashboard) phase(t store.TaskStatus) phase {
 			next = statusValue(t.Reason)
 		}
 		return phase{"Ⅱ", "Paused", "paused", next, amber}
+	case t.Phase == "Waiting":
+		return phase{"◷", "Waiting", "waiting", statusValue(t.Reason), amber}
 	case t.Phase == "Blocked":
 		return phase{"!", "Blocked", "blocked", statusValue(t.Reason), rose}
 	case t.Phase == "Done":
@@ -246,6 +248,9 @@ func (d *dashboard) taskLine(r dashboardRow, w int, selected bool) string {
 		t := *r.task
 		id = fmt.Sprintf("#%d", t.Issue)
 		title = d.issueTitle(t)
+		if t.Phase == "Waiting" {
+			title = d.ui(statusValue(t.Reason)+" · ") + title
+		}
 		client = statusValue(d.taskClient(t))
 
 		label = d.paint(r.state.color, d.ui(r.state.glyph)+" "+r.state.label)

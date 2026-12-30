@@ -54,6 +54,10 @@ func pullSource(t *testing.T, responses ...string) *TokenSource {
 			if v.After != "" && v.After != "next-pulls" {
 				t.Fatal("wrong PR cursor")
 			}
+		case dependencyChanges:
+			if v.Number != 42 || v.After != "" && v.After != "next-pulls" {
+				t.Fatal("wrong dependency request")
+			}
 		case moreLinks:
 			if v.Number != 7 || v.Cursor != "next-links" || v.After != "" {
 				t.Fatal("wrong issue link pagination")

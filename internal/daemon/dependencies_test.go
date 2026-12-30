@@ -1,0 +1,208 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/xiefenga/batonic/internal/platform"
+	"github.com/xiefenga/batonic/internal/store"
+)
+
+type dependencySource struct {
+	*offlineSource
+	links   map[int64][]int64
+	changes map[int64][]platform.ClosingChange
+	failure error
+}
+
+func (s *dependencySource) Blockers(_ context.Context, _ string, n int64) ([]platform.Dependency, error) {
+	var refs []platform.Dependency
+	for _, v := range s.links[n] {
+		refs = append(refs, platform.Dependency{Number: v, ID: 58 + v})
+	}
+	return refs, s.failure
+}
+func (s *dependencySource) ClosingChanges(_ context.Context, _ string, ref platform.Dependency) ([]platform.ClosingChange, error) {
+	return s.changes[ref.Number], nil
+}
+
+type independentSource struct{ *dependencySource }
+
+func (s independentSource) PollIssues(context.Context, string, []string) ([]platform.Issue, error) {
+	return []platform.Issue{s.issue, s.issue, queuedIssue(43).issue}, nil
+}
+func (s independentSource) RecheckIssue(ctx context.Context, repo string, n int64, labels []string) (platform.Issue, error) {
+	if n == 43 {
+		return queuedIssue(n).issue, nil
+	}
+	return s.offlineSource.RecheckIssue(ctx, repo, n, labels)
+}
+func (s independentSource) DiscoverPullRequest(ctx context.Context, repo string, n int64, target, branch, sha string) (*platform.PullRequest, error) {
+	if n == 43 {
+		return nil, nil
+	}
+	return s.offlineSource.DiscoverPullRequest(ctx, repo, n, target, branch, sha)
+}
+
+func TestDependencyRestartAndDispatch(t *testing.T) {
+	ctx := t.Context()
+	d, c := acceptanceFixture(t, "main")
+	src := &dependencySource{offlineSource: c.source, links: map[int64][]int64{42: {41, 41}}}
+	d.source = independentSource{src}
+	d.cfg.Scheduler.Global = 1
+	start := d.start
+	independent := 0
+	d.start = func(ctx context.Context, task store.Task) (coder, error) {
+		if task.Issue == 43 {
+			independent++
+			return nil, errors.New("independent launch")
+		}
+		return start(ctx, task)
+	}
+	results, err := d.run(ctx, 0, Resume{})
+	if err != nil || len(results) != 2 || results[0].Phase != "Waiting" || results[0].Reason != "awaiting merge #41" || independent != 1 || c.starts != 0 {
+		t.Fatal(results, err, independent)
+	}
+	status, err := store.ReadStatus(ctx, d.home, false, 42)
+	if err != nil || len(status) != 1 || status[0].Phase != "Waiting" || status[0].Reason != results[0].Reason || status[0].RunID != 0 || status[0].Workspace != "" || status[0].RepairRounds != 0 {
+		t.Fatal(status, err)
+	}
+	d.db = openOfflineStore(t, d.home)
+	if _, err = d.run(ctx, 42, Resume{}); err != nil {
+		t.Fatal(err)
+	}
+	task, err := d.db.Task(ctx, d.p.ID, 42)
+	if err != nil || task.Version != status[0].Version {
+		t.Fatal(task, err)
+	}
+	acceptanceGit(t, c.remote, "commit", "--allow-empty", "-m", "merged API")
+	src.baseline = acceptanceGit(t, c.remote, "rev-parse", "HEAD")
+	src.changes = map[int64][]platform.ClosingChange{41: {{Number: 8, Target: "main", Merged: true}}}
+	c.after = func(c *offlineCoder) {
+		if acceptanceGit(t, c.task.Workspace, "rev-parse", "HEAD") != src.baseline {
+			t.Error("stale target")
+		}
+		c.publish()
+	}
+	results, err = d.run(ctx, 42, Resume{})
+	if err != nil || len(results) != 1 || results[0].Phase != "Reviewing" || c.starts != 1 || c.task.BaselineSHA != src.baseline {
+		t.Fatal(results, err, c.starts)
+	}
+	if _, err = d.poll(ctx, 42); err != nil || c.starts != 1 {
+		t.Fatal(err, c.starts)
+	}
+}
+
+func TestDependencyGraphAndControls(t *testing.T) {
+	ctx := t.Context()
+	d, c := acceptanceFixture(t, "main")
+	src := &dependencySource{offlineSource: c.source, links: map[int64][]int64{42: {42}}}
+	d.source = src
+	check := func(want string) {
+		t.Helper()
+		results, err := d.run(ctx, 42, Resume{})
+		if err != nil || len(results) != 1 || results[0].Phase != "Waiting" || results[0].Reason != want || c.starts != 0 {
+			t.Fatal(results, err)
+		}
+	}
+	src.issue.BlockedBy = 2
+	check("evidence unavailable #42")
+	src.issue.BlockedBy = 0
+	check("cycle #42 → #42")
+	src.links = map[int64][]int64{42: {41, 40}, 41: {39}, 40: {39}, 39: {41}}
+	check("cycle #41 → #39 → #41")
+	delete(src.links, 39)
+	merged := platform.ClosingChange{Number: 1, Target: "main", Merged: true}
+	src.changes = map[int64][]platform.ClosingChange{41: {merged, merged}, 40: {merged}, 39: {{Number: 3, Target: "main"}}}
+	check("awaiting merge #39")
+	src.changes[39] = []platform.ClosingChange{{Number: 3, Target: "release", Merged: true}}
+	check("wrong target #39")
+	src.changes[39] = append(src.changes[39], merged)
+	check("ambiguous changes #39")
+	src.failure = platform.ErrPermission
+	check("evidence unavailable #42")
+	src.failure = platform.ErrTransient
+	s := newScheduler(1)
+	retries := 0
+	s.after = func(delay time.Duration) <-chan time.Time {
+		if delay != retryDelay(d.cfg.Execution.RetryInterval, retries) {
+			t.Error(delay)
+		}
+		retries++
+		return time.After(0)
+	}
+	results, err := s.pass(ctx, d, 42, Resume{})
+	if err != nil || len(results) != 1 || results[0].Reason != "evidence unavailable #42" || retries != d.cfg.Execution.MaxRetries {
+		t.Fatal(results, err, retries)
+	}
+	task, err := d.db.Task(ctx, d.p.ID, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paused, err := d.db.SetControls(ctx, task, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src.links = nil
+	src.failure = nil
+	if _, err = d.run(ctx, 42, Resume{}); err != nil || c.starts != 0 {
+		t.Fatal(err)
+	}
+	if _, err = d.db.SetControls(ctx, paused, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = d.run(ctx, 42, Resume{}); err != nil || c.starts != 0 {
+		t.Fatal(err)
+	}
+}
+
+func TestDependencyAddedWhileQueued(t *testing.T) {
+	d, c := acceptanceFixture(t, "main")
+	src := &dependencySource{offlineSource: c.source}
+	d.source = src
+	item := candidate{issue: src.issue}
+	if r, err := d.screen(t.Context(), item, 0); err != nil || r.Phase != "" {
+		t.Fatal(r, err)
+	}
+	src.links = map[int64][]int64{42: {41}}
+	r, err := d.process(t.Context(), &item, 0)
+	if err != nil || r.Phase != "Waiting" || !strings.Contains(r.Reason, "#41") || c.starts != 0 {
+		t.Fatal(r, err)
+	}
+	src.links = nil
+	c.after = func(c *offlineCoder) { c.publish() }
+	if _, err = d.run(t.Context(), 42, Resume{}); err != nil || c.starts != 1 {
+		t.Fatal(err, c.starts)
+	}
+}
+
+func TestDependencyWaitNeedsNoCapacity(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	d := offlineProject(t)
+	d.source = independentSource{&dependencySource{
+		offlineSource: &offlineSource{issue: platform.Issue{Number: 42, ID: 100, Eligible: true}, target: "main", baseline: strings.Repeat("a", 40)},
+		links:         map[int64][]int64{42: {41}},
+	}}
+	started := make(chan struct{})
+	d.start = func(ctx context.Context, task store.Task) (coder, error) {
+		if task.Issue != 43 {
+			t.Error("unexpected launch", task.Issue)
+		}
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	s := newScheduler(1)
+	jobs := s.submit(ctx, d, []candidate{queuedIssue(43)})
+	defer func() { cancel(); receive(t, jobs[0].done) }()
+	receive(t, started)
+	poll, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	results, err := s.pass(poll, d, 42, Resume{})
+	if err != nil || len(results) != 1 || results[0].Phase != "Waiting" {
+		t.Fatal(results, err)
+	}
+}
