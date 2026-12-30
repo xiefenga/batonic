@@ -377,3 +377,79 @@ func TestRestartRetryUsesCapacityAndDependencyBudget(t *testing.T) {
 		t.Fatal(j.err, j.result, provider.calls, starts, saved)
 	}
 }
+
+type transientBaseline struct {
+	*offlineSource
+	calls int
+}
+
+func (s *transientBaseline) BranchSHA(context.Context, string, string) (string, error) {
+	s.calls++
+	return "", platform.ErrTransient
+}
+
+func TestPendingWorkerBackoffAfterRestart(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d := offlineProject(t)
+	src := &transientBaseline{offlineSource: &offlineSource{target: "main", issue: queuedIssue(42).issue}}
+	d.source = src
+	d.cfg.Execution.MaxRetries = 1
+	d.cfg.Execution.RetryInterval = time.Minute
+	retryLoader(t, d)
+	if _, _, err := d.claimTask(ctx, 42); err != nil {
+		t.Fatal(err)
+	}
+	d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
+	s := newScheduler(1)
+	waits := make(chan time.Duration, 2)
+	s.after = func(delay time.Duration) <-chan time.Time { waits <- delay; return nil }
+	if _, err := s.pass(ctx, d, 42, Resume{}); err != nil {
+		t.Fatal(err)
+	}
+	receive(t, waits)
+	cancel()
+	receive(t, d.live.jobs[42].done)
+	if src.calls != 1 {
+		t.Fatal(src.calls)
+	}
+
+	// A new poll must not consume the baseline retry by screening again.
+	d = reopenPoll(t, d)
+	d.cfg.Execution.MaxRetries = 3
+	d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
+	s = newScheduler(1)
+	s.active = 1
+	s.after = func(delay time.Duration) <-chan time.Time { waits <- delay; return nil }
+	restarted, stop := context.WithCancel(t.Context())
+	defer stop()
+	if _, err := s.pass(restarted, d, 42, Resume{}); err != nil {
+		t.Fatal(err)
+	}
+	j := d.live.jobs[42]
+	if j == nil || len(d.live.retries) != 0 {
+		t.Fatal("worker backoff restored as a screening read")
+	}
+	if delay := receive(t, waits); delay <= 0 || delay > time.Minute {
+		t.Fatal(delay)
+	}
+	key := controlKey(t, d, 42, "retry")
+	if got := s.requestRetry(restarted, restarted, d.db, key, retryLoader(t, d)); got != (ipc.RetryResult{Step: "check", Outcome: "accepted"}) {
+		t.Fatal(got)
+	}
+	s.mu.Lock()
+	s.active = 0
+	s.fill()
+	s.mu.Unlock()
+	select {
+	case <-j.done:
+	case <-waits:
+		t.Fatal("worker was granted an extra retry")
+	case <-time.After(10 * time.Second):
+		t.Fatal("worker did not resume")
+	}
+	saved := recoveryTask(t, d)
+	if j.err != nil || src.calls != 2 || saved.Reason != "retry_exhausted" || saved.RunID != 0 {
+		t.Fatal(j.err, src.calls, saved)
+	}
+}

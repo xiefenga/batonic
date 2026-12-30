@@ -63,7 +63,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 15
+const currentSchemaVersion = 16
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
@@ -193,10 +193,19 @@ PRAGMA user_version=14;`); err != nil {
  task_id INTEGER PRIMARY KEY REFERENCES tasks(id), version INTEGER NOT NULL,
  run_id INTEGER NOT NULL, head TEXT NOT NULL,
  attempt INTEGER NOT NULL CHECK(attempt>=0), max_retries INTEGER NOT NULL CHECK(max_retries>=attempt),
- due_ms INTEGER NOT NULL, advanced INTEGER NOT NULL CHECK(advanced IN (0,1))
+ due_ms INTEGER NOT NULL, advanced INTEGER NOT NULL CHECK(advanced IN (0,1)),
+ pending_worker INTEGER NOT NULL DEFAULT 0 CHECK(pending_worker IN (0,1))
 ) STRICT;
-PRAGMA user_version=15;`); err != nil {
+PRAGMA user_version=16;`); err != nil {
 			return fmt.Errorf("migrate task backoff: %w", err)
+		}
+	case 15:
+		// Older pending checkpoints cannot distinguish screening from a
+		// worker read. Workers recheck dependencies and retain the budget.
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE task_backoff ADD COLUMN pending_worker INTEGER NOT NULL DEFAULT 0 CHECK(pending_worker IN (0,1));
+UPDATE task_backoff SET pending_worker=1 WHERE run_id=0 AND attempt>0;
+PRAGMA user_version=16;`); err != nil {
+			return fmt.Errorf("migrate pending worker backoff: %w", err)
 		}
 	case currentSchemaVersion:
 	default:

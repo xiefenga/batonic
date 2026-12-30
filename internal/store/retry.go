@@ -66,22 +66,23 @@ type Backoff struct {
 	Attempt, MaxRetries int
 	DueMillis           int64
 	Advanced            bool
+	PendingWorker       bool // retry the admitted worker after dependency screening
 }
 
 // SaveBackoff checkpoints a transient result before publishing the timer.
 // A later failure can only increment the attempt and preserve a consumed
 // advance. A new task version starts an independent budget.
-func (s *Store) SaveBackoff(ctx context.Context, t Task, attempt, limit int, due time.Time) error {
+func (s *Store) SaveBackoff(ctx context.Context, t Task, attempt, limit int, due time.Time, pendingWorker bool) error {
 	var id int64
-	err := s.db.QueryRowContext(ctx, `INSERT INTO task_backoff(task_id,version,run_id,head,attempt,max_retries,due_ms,advanced)
- SELECT id,version,?,head_sha,?,?,?,0 FROM tasks
+	err := s.db.QueryRowContext(ctx, `INSERT INTO task_backoff(task_id,version,run_id,head,attempt,max_retries,due_ms,advanced,pending_worker)
+ SELECT id,version,?,head_sha,?,?,?,0,? FROM tasks
  WHERE id=? AND version=? AND head_sha=? AND paused=0 AND cancelled=0
  AND coalesce((SELECT max(id) FROM runs WHERE task_id=tasks.id),0)=?
  ON CONFLICT(task_id) DO UPDATE SET version=excluded.version,run_id=excluded.run_id,head=excluded.head,
- attempt=excluded.attempt,max_retries=excluded.max_retries,due_ms=excluded.due_ms,
+ attempt=excluded.attempt,max_retries=excluded.max_retries,due_ms=excluded.due_ms,pending_worker=excluded.pending_worker,
  advanced=CASE WHEN version=excluded.version THEN advanced ELSE 0 END
- WHERE version<>excluded.version OR (attempt+1=excluded.attempt AND (attempt=0 OR excluded.max_retries<=max_retries))
- RETURNING task_id`, t.RunID, attempt, limit, due.UnixMilli(), t.ID, t.Version, t.HeadSHA, t.RunID).Scan(&id)
+ WHERE version<>excluded.version OR (attempt+1=excluded.attempt AND (attempt=0 OR (excluded.max_retries<=max_retries AND pending_worker=excluded.pending_worker)))
+ RETURNING task_id`, t.RunID, attempt, limit, due.UnixMilli(), pendingWorker, t.ID, t.Version, t.HeadSHA, t.RunID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrStale
 	}
@@ -108,7 +109,7 @@ func (s *Store) AdvanceBackoff(ctx context.Context, t Task) error {
 // be pending on the same task version, so keep the early-check receipt even
 // when a later regular poll gets its own read budget.
 func (s *Store) FinishBackoff(ctx context.Context, t Task) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE task_backoff SET attempt=0,max_retries=0,due_ms=0
- WHERE task_id=? AND version=? AND run_id=? AND head=? AND attempt=?`, t.ID, t.Version, t.RunID, t.HeadSHA, t.Backoff.Attempt)
+	_, err := s.db.ExecContext(ctx, `UPDATE task_backoff SET attempt=0,max_retries=0,due_ms=0,pending_worker=0
+ WHERE task_id=? AND version=? AND run_id=? AND head=? AND attempt=? AND pending_worker=?`, t.ID, t.Version, t.RunID, t.HeadSHA, t.Backoff.Attempt, t.Backoff.PendingWorker)
 	return err
 }

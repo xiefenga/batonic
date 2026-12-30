@@ -449,6 +449,9 @@ func TestLiveDependencyLookupRecovers(t *testing.T) {
 	if _, err := s.pass(ctx, d, 42, Resume{}); err != nil || len(d.live.retries) != 1 {
 		t.Fatal(err, d.live.retries)
 	}
+	// A screening retry remains a live read after restart even at capacity.
+	d = reopenPoll(t, d)
+	d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
 	now = now.Add(d.cfg.Execution.RetryInterval)
 	results, err := s.pass(ctx, d, 42, Resume{})
 	if err != nil || len(results) != 1 || results[0].Phase != "Waiting" || results[0].Reason != "evidence unavailable #42" || len(d.live.jobs) != 0 {

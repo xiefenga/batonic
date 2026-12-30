@@ -207,7 +207,7 @@ func (d dispatcher) process(ctx context.Context, item *candidate, attempt int) (
 			return Result{}, store.ErrStale
 		}
 		if t.Backoff.Attempt > 0 {
-			if attempt != t.Backoff.Attempt {
+			if attempt != t.Backoff.Attempt || t.Backoff.PendingWorker && d.queueRun != nil {
 				return Result{}, store.ErrStale
 			}
 			item.tracked = &t

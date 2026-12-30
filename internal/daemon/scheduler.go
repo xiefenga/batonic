@@ -46,6 +46,12 @@ type candidate struct {
 	resume  Resume
 }
 
+// A pending worker already passed live screening. Replaying only the
+// screen would clear its attempt before the worker reads the baseline.
+func (c candidate) workerRetry() bool {
+	return c.retry || c.tracked != nil && c.tracked.Pending && c.tracked.Backoff.PendingWorker
+}
+
 type job struct {
 	candidate
 	wake       chan struct{}
@@ -119,9 +125,7 @@ func (s *scheduler) submitLocked(ctx context.Context, d dispatcher, items []cand
 		q.seen[item.issue.Number] = false
 		if t := item.tracked; t != nil && t.Backoff.Attempt > 0 {
 			j.attempt = t.Backoff.Attempt
-			// The live poll owns ordinary read timers. Only a durable retry
-			// goes directly to a worker when the daemon restarts.
-			if delay := time.UnixMilli(t.Backoff.DueMillis).Sub(s.now()); item.retry && delay > 0 {
+			if delay := time.UnixMilli(t.Backoff.DueMillis).Sub(s.now()); item.workerRetry() && delay > 0 {
 				j.wake = make(chan struct{})
 				q.backoff[item.issue.Number] = j
 				go s.retry(q, j, delay)
@@ -194,7 +198,7 @@ func (s *scheduler) execute(q *projectQueue, j *job) {
 	if j.err = j.ctx.Err(); j.err == nil {
 		j.result, j.err = j.d.process(j.ctx, &j.candidate, j.attempt)
 		if errors.Is(j.err, errRetryObservation) && j.tracked != nil {
-			if _, err := s.saveBackoff(j.ctx, j.d, *j.tracked, j.attempt); err != nil {
+			if _, err := s.saveBackoff(j.ctx, j.d, *j.tracked, j.attempt, j.tracked.Pending); err != nil {
 				j.err = err
 			}
 		}
@@ -238,7 +242,7 @@ func (s *scheduler) complete(q *projectQueue, j *job) {
 	s.retry(q, j, delay)
 }
 
-func (s *scheduler) saveBackoff(ctx context.Context, d dispatcher, t store.Task, attempt int) (time.Time, error) {
+func (s *scheduler) saveBackoff(ctx context.Context, d dispatcher, t store.Task, attempt int, pendingWorker bool) (time.Time, error) {
 	limit := d.cfg.Execution.MaxRetries
 	if t.Backoff.Attempt > 0 {
 		limit = min(limit, t.Backoff.MaxRetries)
@@ -247,7 +251,7 @@ func (s *scheduler) saveBackoff(ctx context.Context, d dispatcher, t store.Task,
 	// Shutdown must not erase a completed transient read.
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	return due, d.db.SaveBackoff(finish, t, attempt+1, limit, due)
+	return due, d.db.SaveBackoff(finish, t, attempt+1, limit, due, pendingWorker)
 }
 
 func (s *scheduler) retry(q *projectQueue, j *job, delay time.Duration) {

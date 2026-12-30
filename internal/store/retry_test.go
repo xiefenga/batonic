@@ -19,7 +19,7 @@ func TestBackoffMigrationAndSnapshot(t *testing.T) {
 	db = openStore(t, home)
 	checkTask(t, db, task)
 	due := time.Now().Add(time.Minute)
-	if err := db.SaveBackoff(ctx, task, 1, 2, due); err != nil {
+	if err := db.SaveBackoff(ctx, task, 1, 2, due, false); err != nil {
 		t.Fatal(err)
 	}
 	task = ok(db.Task(ctx, task.ProjectID, task.Issue))
@@ -52,13 +52,13 @@ func TestBackoffMigrationAndSnapshot(t *testing.T) {
 	if err := db.AdvanceBackoff(ctx, task); !errors.Is(err, ErrStale) {
 		t.Fatal("duplicate advance", err)
 	}
-	if err := db.SaveBackoff(ctx, saved, 2, 3, due); !errors.Is(err, ErrStale) {
+	if err := db.SaveBackoff(ctx, saved, 2, 3, due, false); !errors.Is(err, ErrStale) {
 		t.Fatal("increased budget", err)
 	}
-	if err := db.SaveBackoff(ctx, saved, 2, 2, due); err != nil {
+	if err := db.SaveBackoff(ctx, saved, 2, 2, due, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SaveBackoff(ctx, saved, 1, 2, due); !errors.Is(err, ErrStale) {
+	if err := db.SaveBackoff(ctx, saved, 1, 2, due, false); !errors.Is(err, ErrStale) {
 		t.Fatal("rewound attempts", err)
 	}
 	saved = ok(db.Task(ctx, task.ProjectID, task.Issue))
@@ -69,7 +69,7 @@ func TestBackoffMigrationAndSnapshot(t *testing.T) {
 	if saved.Backoff != (Backoff{Advanced: true}) {
 		t.Fatal(saved.Backoff)
 	}
-	if err := db.SaveBackoff(ctx, saved, 1, 3, due); err != nil {
+	if err := db.SaveBackoff(ctx, saved, 1, 3, due, false); err != nil {
 		t.Fatal(err)
 	}
 	if !ok(db.Task(ctx, task.ProjectID, task.Issue)).Backoff.Advanced {
@@ -80,4 +80,36 @@ func TestBackoffMigrationAndSnapshot(t *testing.T) {
 		t.Fatal(paused.Backoff)
 	}
 	checkTask(t, db, paused)
+}
+
+func TestMigratePendingWorkerBackoff(t *testing.T) {
+	ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
+	db := openStore(t, home)
+	tracked := trackedPR(t, db)
+	pending := claim(t, db, tracked.ProjectID, 43)
+	due := time.Now().Add(time.Minute)
+	for _, task := range []Task{tracked, pending} {
+		if err := db.SaveBackoff(ctx, task, 1, 2, due, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.db.ExecContext(ctx, "ALTER TABLE task_backoff DROP COLUMN pending_worker; PRAGMA user_version=15"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = openStore(t, home)
+	for _, task := range []Task{tracked, pending} {
+		saved := ok(db.Task(ctx, task.ProjectID, task.Issue))
+		if saved.Backoff != (Backoff{Attempt: 1, MaxRetries: 2, DueMillis: due.UnixMilli(), PendingWorker: task.Pending}) {
+			t.Fatal(saved.Backoff)
+		}
+	}
+	if err := db.SaveBackoff(ctx, pending, 2, 2, due, false); !errors.Is(err, ErrStale) {
+		t.Fatal("screening replaced the worker retry", err)
+	}
+	if err := db.SaveBackoff(ctx, pending, 2, 2, due, true); err != nil {
+		t.Fatal(err)
+	}
 }

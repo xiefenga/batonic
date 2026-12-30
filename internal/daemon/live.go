@@ -85,8 +85,16 @@ func (p *liveProjectPoll) observe(ctx context.Context, s *scheduler, d dispatche
 			return results, errors.Join(ctx.Err(), store.ErrStale)
 		}
 		number := item.issue.Number
+		// Worker retries must reacquire capacity, even after a restart.
+		if item.workerRetry() {
+			delete(p.retries, number)
+			for _, j := range s.submit(ctx, d, []candidate{item}) {
+				p.jobs[number] = j
+			}
+			continue
+		}
 		attempt := 0
-		if t := item.tracked; t != nil && !item.retry && t.Backoff.Attempt > 0 {
+		if t := item.tracked; t != nil && t.Backoff.Attempt > 0 {
 			attempt = t.Backoff.Attempt
 			if _, ok := p.retries[number]; !ok && !s.reserved(d.p.ID, number) {
 				p.retries[number] = readRetry{item: item, policy: d.observations, attempt: t.Backoff.Attempt, due: time.UnixMilli(t.Backoff.DueMillis)}
@@ -101,14 +109,6 @@ func (p *liveProjectPoll) observe(ctx context.Context, s *scheduler, d dispatche
 				attempt, item.order = retry.attempt, retry.item.order
 			}
 			delete(p.retries, number)
-		}
-		// A persisted retry can launch an agent. Never execute it as an
-		// inline read or refresh it into an ordinary follow-up.
-		if item.retry {
-			for _, j := range s.submit(ctx, d, []candidate{item}) {
-				p.jobs[number] = j
-			}
-			continue
 		}
 		queued := p.jobs[number]
 		if queued == nil {
@@ -189,7 +189,7 @@ func (p *liveProjectPoll) finishRead(ctx context.Context, s *scheduler, d dispat
 	if !errors.Is(read.err, errRetryObservation) {
 		return read.result, read.err
 	}
-	due, err := s.saveBackoff(ctx, d, *item.tracked, read.attempt)
+	due, err := s.saveBackoff(ctx, d, *item.tracked, read.attempt, false)
 	if err != nil {
 		return Result{}, err
 	}
