@@ -52,12 +52,12 @@ func Poll(ctx context.Context, db *store.Store, p store.Project, home string, cf
 	return d.run(ctx, number, resume)
 }
 
-func githubDispatcher(db *store.Store, p store.Project, home string, cfg config.Settings, prompts *sync.Map, policy func(context.Context, map[string][32]byte) bool) (dispatcher, error) {
+func githubDispatcher(db *store.Store, p store.Project, home string, cfg config.Settings, activities *sync.Map, policy func(context.Context, map[string][32]byte) bool) (dispatcher, error) {
 	id, tokens, current, err := identity(p, github.Coder)
 	if err != nil {
 		return dispatcher{}, err
 	}
-	d := dispatcher{credentials: current, policy: policy, prompts: prompts, registration: &p, db: db, p: githubProject(p), cfg: cfg, source: tokens, home: home}
+	d := dispatcher{credentials: current, policy: policy, activities: activities, registration: &p, db: db, p: githubProject(p), cfg: cfg, source: tokens, home: home}
 	d.start = func(ctx context.Context, t store.Task) (coder, error) { return d.launch(ctx, t, id, tokens) }
 	d.remote = tokens
 	d.follow = func(ctx context.Context, t store.Task, purpose, path string) (coder, error) {
@@ -100,7 +100,7 @@ type dispatcher struct {
 	observations *observationPolicy
 	policy       func(context.Context, map[string][32]byte) bool
 	credentials  func() bool
-	prompts      *sync.Map
+	activities   *sync.Map
 	registration *store.Project
 	lab          *gitLabSource
 	db           *store.Store

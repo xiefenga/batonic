@@ -51,7 +51,7 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 		return ok
 	})
 	var active sync.Map
-	server.Active = func() []string { return activePrompts(&active) }
+	server.Activity = func(limit int) ipc.Activity { return sampleActivity(&active, limit) }
 	done := make(chan error, 1)
 
 	log.Info("daemon.started")
@@ -72,7 +72,7 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 			}
 			d, err := gitLabDispatcher(ctx, db, p, home, settings)
 			d.policy = s.policy(db, id, path, settings)
-			d.prompts = &active
+			d.activities = &active
 			return d, err
 		}
 		if p := target.GitHub; p.ID == id && p.Path == path {
@@ -89,15 +89,54 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 	return <-done
 }
 
-func activePrompts(prompts *sync.Map) []string {
-	var ids []string
-	prompts.Range(func(key, value any) bool {
-		if value.(func() bool)() {
-			ids = append(ids, key.(string))
+type runActivity uint8
+
+const (
+	inactive runActivity = iota
+	prompting
+	verifying
+	waiting
+)
+
+func sampleActivity(activities *sync.Map, limit int) ipc.Activity {
+	var sample ipc.Activity
+	activities.Range(func(key, value any) bool {
+		id := key.(string)
+		switch value.(func() runActivity)() {
+		case prompting:
+			sample.Active = append(sample.Active, id)
+		case verifying:
+			sample.Verifying = append(sample.Verifying, id)
+		case waiting:
+			sample.Waiting = append(sample.Waiting, id)
+		default:
+			return true
 		}
-		return true
+		limit--
+		return limit > 0
 	})
-	return ids
+	return sample
+}
+
+// The run owns the entry until its turn loop exits, before process cleanup.
+func (d dispatcher) clearActivity(id string) {
+	if d.activities != nil {
+		d.activities.Delete(id)
+	}
+}
+
+func (d dispatcher) waitForTurn(ctx context.Context, t store.Task) {
+	if d.activities == nil || t.Turns == 0 {
+		return
+	}
+	if id := t.ActivityID(); id != "" {
+		d.activities.Store(id, func() runActivity {
+			if ctx.Err() != nil {
+				return inactive
+			}
+			return waiting
+		})
+	}
 }
 
 type projectLoader func(context.Context, int64, string) (dispatcher, error)

@@ -208,6 +208,7 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 	if prior != nil && !sameSession(ref, *prior) {
 		return blocked("agent")
 	}
+	defer d.clearActivity(t.ActivityID())
 	var turnErr error
 	for {
 		rev, inspectErr := tree.Inspect(ctx, baseline)
@@ -249,6 +250,7 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 			}
 			return store.Outcome{PullRequest: pr.Number, Branch: pr.Branch, HeadSHA: pr.HeadSHA}
 		case workflow.Prompt:
+			d.waitForTurn(ctx, *t)
 			if !d.compatible(ctx, *t) {
 				return blocked("configuration")
 			}
