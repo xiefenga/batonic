@@ -21,6 +21,14 @@ func TestDependencyDirection(t *testing.T) {
 			t.Fatal(changes, err)
 		}
 	}
+	f["issues/2"] = strings.Replace(fixtureIssue, `"id":42`, `"id":42,"blocking_issues_count":1`, 1)
+	if _, err := r.ClosingChanges(t.Context(), "team/project", links[0]); err == nil {
+		t.Fatal("merged MR masked an invisible blocker")
+	}
+	links[0].VisibleBlockers = 1
+	if _, err := r.ClosingChanges(t.Context(), "team/project", links[0]); err != nil {
+		t.Fatal(err)
+	}
 	for _, body := range []string{"missing", "incomplete", "null", "[{}]"} {
 		f["issues/9/links:2"] = body
 		if partial, err := r.Blockers(t.Context(), "team/project", 9); err == nil || partial != nil {

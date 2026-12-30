@@ -10,6 +10,7 @@ import (
 )
 
 type blockerRow struct {
+	Dependencies  dependencySummary `json:"issue_dependencies_summary"`
 	ID, Number    int64
 	RepositoryURL string `json:"repository_url"`
 }
@@ -27,7 +28,7 @@ func (s *TokenSource) Blockers(ctx context.Context, repo string, number int64) (
 			if !ok || row.ID <= 0 || row.Number <= 0 {
 				return ErrPullRequestUncertain
 			}
-			out = append(out, platform.Dependency{Number: row.Number, ID: row.ID, External: !strings.EqualFold(name, repo)})
+			out = append(out, platform.Dependency{Number: row.Number, ID: row.ID, BlockedBy: row.Dependencies.BlockedBy, External: !strings.EqualFold(name, repo)})
 		}
 		return nil
 	})

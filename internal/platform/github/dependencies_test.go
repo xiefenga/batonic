@@ -17,7 +17,7 @@ func TestDependencyPages(t *testing.T) {
 		}
 		if r.URL.Query().Get("page") == "1" {
 			w.Header().Set("Link", "<https://api.github.com"+path+"?page=2>; rel=\"next\"")
-			_, _ = fmt.Fprint(w, `[{"number":42,"id":12,"repository_url":"https://api.github.com/repos/org/repo","state":"closed"}]`)
+			_, _ = fmt.Fprint(w, `[{"number":42,"id":12,"repository_url":"https://api.github.com/repos/org/repo","state":"closed","issue_dependencies_summary":{"blocked_by":2}}]`)
 		} else if denied {
 			w.WriteHeader(403)
 		} else {
@@ -25,7 +25,7 @@ func TestDependencyPages(t *testing.T) {
 		}
 	})
 	links, err := s.Blockers(t.Context(), "org/repo", 9)
-	if err != nil || len(links) != 2 || links[0].External || !links[1].External {
+	if err != nil || len(links) != 2 || links[0].BlockedBy != 2 || links[0].External || !links[1].External {
 		t.Fatal(links, err)
 	}
 	denied = true

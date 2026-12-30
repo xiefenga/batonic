@@ -19,10 +19,12 @@ import (
 // prompt inputs and are omitted for skipped issues. SkipReason is safe to show.
 type Issue = platform.Issue
 
+type dependencySummary struct {
+	BlockedBy int `json:"blocked_by"`
+}
+
 type issueSnapshot struct {
-	Dependencies struct {
-		BlockedBy int `json:"blocked_by"`
-	} `json:"issue_dependencies_summary"`
+	Dependencies       dependencySummary `json:"issue_dependencies_summary"`
 	ID, Number         int64
 	UpdatedAt          time.Time `json:"updated_at"`
 	Title, Body, State string

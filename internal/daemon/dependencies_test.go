@@ -14,6 +14,7 @@ import (
 type dependencySource struct {
 	*offlineSource
 	links   map[int64][]int64
+	counts  map[int64]int
 	changes map[int64][]platform.ClosingChange
 	failure error
 }
@@ -21,7 +22,7 @@ type dependencySource struct {
 func (s *dependencySource) Blockers(_ context.Context, _ string, n int64) ([]platform.Dependency, error) {
 	var refs []platform.Dependency
 	for _, v := range s.links[n] {
-		refs = append(refs, platform.Dependency{Number: v, ID: 58 + v})
+		refs = append(refs, platform.Dependency{Number: v, ID: 58 + v, BlockedBy: s.counts[v]})
 	}
 	return refs, s.failure
 }
@@ -117,6 +118,10 @@ func TestDependencyGraphAndControls(t *testing.T) {
 	delete(src.links, 39)
 	merged := platform.ClosingChange{Number: 1, Target: "main", Merged: true}
 	src.changes = map[int64][]platform.ClosingChange{41: {merged, merged}, 40: {merged}, 39: {{Number: 3, Target: "main"}}}
+	src.counts = map[int64]int{41: 2}
+	src.links[41] = []int64{39, 39}
+	check("evidence unavailable #41")
+	src.counts = nil
 	check("awaiting merge #39")
 	src.changes[39] = []platform.ClosingChange{{Number: 3, Target: "release", Merged: true}}
 	check("wrong target #39")
@@ -204,5 +209,52 @@ func TestDependencyWaitNeedsNoCapacity(t *testing.T) {
 	results, err := s.pass(poll, d, 42, Resume{})
 	if err != nil || len(results) != 1 || results[0].Phase != "Waiting" {
 		t.Fatal(results, err)
+	}
+}
+
+type slowDependencySource struct {
+	queueSource
+	release chan struct{}
+}
+
+func (s slowDependencySource) Blockers(ctx context.Context, _ string, n int64) ([]platform.Dependency, error) {
+	if n != 1 {
+		return nil, nil
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-s.release:
+		return nil, platform.ErrPermission
+	}
+}
+
+func TestDependencyScreeningDoesNotDelayReadyJobs(t *testing.T) {
+	for _, slowFirst := range []bool{true, false} {
+		d := offlineProject(t)
+		release := make(chan struct{})
+		d.source = slowDependencySource{queueSource{&offlineSource{target: "main", baseline: strings.Repeat("a", 40)}}, release}
+		d.start = func(_ context.Context, task store.Task) (coder, error) {
+			if task.Issue != 2 {
+				t.Error("wrong launch", task.Issue)
+			}
+			close(release)
+			return nil, errors.New("independent launch")
+		}
+		items := []candidate{queuedIssue(1), queuedIssue(2)}
+		if !slowFirst {
+			items[0], items[1] = items[1], items[0]
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		results, err := newScheduler(1).schedule(ctx, d, items)
+		cancel()
+		if err != nil || len(results) != 2 {
+			t.Fatal(results, err)
+		}
+		for k, r := range results {
+			if r.Issue != items[k].issue.Number || (r.Phase == "Waiting") != (r.Issue == 1) {
+				t.Fatal(results)
+			}
+		}
 	}
 }

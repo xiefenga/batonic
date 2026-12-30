@@ -8,9 +8,10 @@ import (
 )
 
 type linkedIssue struct {
-	ID, IID  int64
-	Project  int64  `json:"project_id"`
-	Relation string `json:"link_type"`
+	BlockedBy int `json:"blocking_issues_count"`
+	ID, IID   int64
+	Project   int64  `json:"project_id"`
+	Relation  string `json:"link_type"`
 }
 
 // Blockers normalizes links from the requested issue's perspective.
@@ -28,7 +29,7 @@ func (r *Reader) Blockers(ctx context.Context, _ string, number int64) ([]platfo
 			if link.Project <= 0 || link.ID <= 0 || link.IID <= 0 {
 				return nil, ErrPullRequestUncertain
 			}
-			out = append(out, platform.Dependency{Number: link.IID, ID: link.ID, External: link.Project != r.binding.ProjectID})
+			out = append(out, platform.Dependency{Number: link.IID, ID: link.ID, BlockedBy: link.BlockedBy, External: link.Project != r.binding.ProjectID})
 		default:
 			return nil, ErrPullRequestUncertain
 		}
@@ -45,7 +46,7 @@ func (r *Reader) ClosingChanges(ctx context.Context, _ string, ref platform.Depe
 	if err != nil {
 		return nil, err
 	}
-	if i.ID != ref.ID {
+	if i.ID != ref.ID || i.BlockedBy > ref.VisibleBlockers {
 		return nil, ErrPullRequestUncertain
 	}
 	rows, err := pages[mergeRequest](ctx, r, fmt.Sprintf("issues/%d/closed_by", ref.Number))

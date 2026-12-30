@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 
 	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
@@ -18,8 +19,8 @@ const maxDependencyIssues = 64
 func unavailable(n int64) string { return fmt.Sprintf("evidence unavailable #%d", n) }
 
 func (d dispatcher) dependencyWait(ctx context.Context, i platform.Issue, target string) (string, error) {
-	queue := []platform.Dependency{{Number: i.Number, ID: i.ID}}
-	ids := map[int64]int64{i.Number: i.ID}
+	queue := []platform.Dependency{{Number: i.Number, ID: i.ID, BlockedBy: i.BlockedBy}}
+	index := map[int64]int{i.Number: 0}
 	edges := map[int64][]int64{}
 	reason := ""
 	for pos := 0; pos < len(queue); pos++ {
@@ -28,32 +29,34 @@ func (d dispatcher) dependencyWait(ctx context.Context, i platform.Issue, target
 		if err != nil {
 			return unavailable(n), err
 		}
-		if pos == 0 && i.BlockedBy > 0 {
-			visible := map[int64]bool{}
-			for _, link := range links {
-				visible[link.ID] = true
-			}
-			if len(visible) < i.BlockedBy {
-				return unavailable(n), nil
-			}
-		}
+		visible := map[int64]bool{}
 		for _, link := range links {
+			visible[link.ID] = true
 			if link.External {
 				reason = fmt.Sprintf("external dependency #%d", link.Number)
 				continue
 			}
 			edges[n] = append(edges[n], link.Number)
-			if id, seen := ids[link.Number]; seen {
+			if k, seen := index[link.Number]; seen {
+				id := queue[k].ID
 				if id != 0 && id != link.ID {
 					return unavailable(link.Number), nil
 				}
+				queue[k].BlockedBy = max(queue[k].BlockedBy, link.BlockedBy)
 				continue
 			}
 			if len(queue) >= maxDependencyIssues {
 				return unavailable(n), nil
 			}
-			ids[link.Number] = link.ID
+			index[link.Number] = len(queue)
 			queue = append(queue, link)
+		}
+		queue[pos].VisibleBlockers = len(visible)
+	}
+	// A later fan-in edge may report more blockers for an already visited node.
+	for _, node := range queue {
+		if node.VisibleBlockers < node.BlockedBy {
+			return unavailable(node.Number), nil
 		}
 	}
 	if cycle := workflow.DependencyCycle(i.Number, edges); cycle != "" {
@@ -133,39 +136,56 @@ func (d dispatcher) screen(ctx context.Context, item candidate, attempt int) (Re
 	return d.waitFor(ctx, *t, reason)
 }
 
-// Submit ready work before sleeping on transient reads. Keep result order
-// and join admitted jobs on cancellation, including during backoff.
+// Screen independently of coding capacity. Submit each ready job as soon as
+// its reads finish, but retain discovery order for the caller. A worker only
+// writes its own result index and all workers exit before the next attempt.
 func (s *scheduler) admit(ctx context.Context, d dispatcher, items []candidate) []*job {
+	const readers = 4
 	jobs := make([]*job, len(items))
+	submit := func(index int) {
+		if started := s.submit(ctx, d, items[index:index+1]); len(started) > 0 {
+			jobs[index] = started[0]
+		}
+	}
 	var pending []int
-	for index := range items {
-		pending = append(pending, index)
+	for index, item := range items {
+		if item.tracked != nil && !item.tracked.Pending || item.resume != (Resume{}) {
+			submit(index)
+		} else {
+			pending = append(pending, index)
+		}
 	}
 	for attempt := 0; len(pending) > 0; attempt++ {
-		var ready []candidate
-		indices := map[int64]int{}
-		var retry []int
+		work := make(chan int, len(pending))
 		for _, index := range pending {
-			item := items[index]
-			r, err := d.screen(ctx, item, attempt)
-			if errors.Is(err, errRetryObservation) {
-				retry = append(retry, index)
-				continue
-			}
-			if err == nil && r.Phase == "" {
-				indices[item.issue.Number] = index
-				ready = append(ready, item)
-				continue
-			}
-			j := &job{result: r, err: err, done: make(chan struct{})}
-			close(j.done)
-			jobs[index] = j
+			work <- index
 		}
-		for _, j := range s.submit(ctx, d, ready) {
-			jobs[indices[j.issue.Number]] = j
+		close(work)
+		retry := make([]bool, len(items))
+		var workers sync.WaitGroup
+		for range min(readers, len(pending)) {
+			workers.Go(func() {
+				for index := range work {
+					if ctx.Err() != nil || d.observations.stale() {
+						return
+					}
+					r, err := d.screen(ctx, items[index], attempt)
+					switch {
+					case errors.Is(err, errRetryObservation):
+						retry[index] = true
+					case err == nil && r.Phase == "":
+						submit(index)
+					default:
+						j := &job{result: r, err: err, done: make(chan struct{})}
+						close(j.done)
+						jobs[index] = j
+					}
+				}
+			})
 		}
-		pending = retry
-		if len(retry) > 0 {
+		workers.Wait()
+		pending = slices.DeleteFunc(pending, func(index int) bool { return !retry[index] })
+		if len(pending) > 0 {
 			select {
 			case <-ctx.Done():
 				pending = nil
