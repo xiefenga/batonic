@@ -23,6 +23,10 @@ func withPollingStore(cmd *cobra.Command, run func(*store.Store, string) error) 
 		return registrationFailure("Stop the foreground daemon or poll first, and check account lock permissions.")
 	}
 	defer func() { _ = f.Close() }()
+	return withLockedStore(cmd, run)
+}
+
+func withLockedStore(cmd *cobra.Command, run func(*store.Store, string) error) error {
 	ctx := cmd.Context()
 	home, err := config.Home()
 	if err != nil {

@@ -12,7 +12,7 @@ Usage:
   batonic help                       Show this message
   batonic version                    Print the build version
   batonic status [--once] [--all] [--issue N] Watch progress or print a snapshot
-  batonic task pause|resume|cancel   Control an exact task snapshot
+  batonic task <action> ISSUE        Show, open, pause, resume, cancel or retry a task
   batonic project register <path>    Register a trusted GitHub checkout
   batonic project register-gitlab    Register a trusted GitLab checkout
   batonic daemon                     Poll enabled projects in the foreground

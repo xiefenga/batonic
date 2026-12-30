@@ -43,10 +43,47 @@ func ReadStatus(ctx context.Context, home string, all bool, issue int64) ([]Task
 	var tasks []TaskStatus
 	err := readSnapshot(ctx, home, func(tx *sql.Tx, version int) error {
 		var err error
-		tasks, err = taskStatuses(ctx, tx, version, all, issue, issue > 0)
+		tasks, err = taskStatuses(ctx, tx, version, all, issue, issue > 0, "")
 		return err
 	})
 	return tasks, err
+}
+
+// TaskTarget binds a detailed task snapshot to its registration policies.
+type TaskTarget struct {
+	TaskStatus
+	Enabled, AllowHTTP bool
+}
+
+// ReadTaskTarget resolves one issue in an exact canonical checkout in a single read transaction.
+func ReadTaskTarget(ctx context.Context, home, path string, issue int64) (TaskTarget, error) {
+	var target TaskTarget
+	if !filepath.IsAbs(path) || issue <= 0 {
+		return target, ErrNotFound
+	}
+	err := readSnapshot(ctx, home, func(tx *sql.Tx, version int) error {
+		tasks, err := taskStatuses(ctx, tx, version, true, issue, false, path)
+		if err != nil {
+			return err
+		}
+		if len(tasks) != 1 {
+			return ErrNotFound
+		}
+		target.TaskStatus = tasks[0]
+		if version >= 9 {
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM enabled_projects WHERE project_id=?)", target.ProjectID).Scan(&target.Enabled); err != nil {
+				return err
+			}
+		}
+		if target.GitLab {
+			return tx.QueryRowContext(ctx, "SELECT allow_http FROM gitlab_bots WHERE project_id=?", target.ProjectID).Scan(&target.AllowHTTP)
+		}
+		return nil
+	})
+	if err == nil && target.ID == 0 {
+		err = ErrNotFound
+	}
+	return target, err
 }
 
 func readSnapshot(ctx context.Context, home string, read func(*sql.Tx, int) error) error {
@@ -78,7 +115,7 @@ func readSnapshot(ctx context.Context, home string, read func(*sql.Tx, int) erro
 	return read(tx, version)
 }
 
-func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue int64, details bool) ([]TaskStatus, error) {
+func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue int64, details bool, path string) ([]TaskStatus, error) {
 	// Older read-only snapshots have no supervisor exit certificates.
 	recoveryFlags := "0,0"
 	if version >= 10 {
@@ -110,8 +147,8 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
  FROM tasks t JOIN projects p ON p.id=t.project_id
  LEFT JOIN gitlab_bots b ON b.project_id=p.id `+join+`
  LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE task_id=t.id)
- WHERE (?1=0 OR t.issue=?1) AND (?2 OR t.phase!='Done' AND t.cancelled=0)
- ORDER BY CASE WHEN r.status='running' THEN 0 ELSE 1 END,p.host,p.repository,t.issue`, issue, all || issue > 0, details)
+ WHERE (?4='' OR p.path=?4) AND (?1=0 OR t.issue=?1) AND (?2 OR t.phase!='Done' AND t.cancelled=0)
+ ORDER BY CASE WHEN r.status='running' THEN 0 ELSE 1 END,p.host,p.repository,t.issue`, issue, all || issue > 0, details, path)
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +214,7 @@ func ReadDashboard(ctx context.Context, home string, issue int64) (Dashboard, er
 	var d Dashboard
 	err := readSnapshot(ctx, home, func(tx *sql.Tx, version int) error {
 		var err error
-		d.Tasks, err = taskStatuses(ctx, tx, version, true, issue, true)
+		d.Tasks, err = taskStatuses(ctx, tx, version, true, issue, true, "")
 		if err != nil {
 			return err
 		}
