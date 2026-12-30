@@ -50,6 +50,20 @@ Apply every applicable row above to every cell. Each cell still needs full accep
 
 GitHub [PR #4](decisions.md#private-sandbox-experiment) was standalone. Batonic verified [PR #5 attribution](github-validation.md), [ten polls](issue-validation.md) and [PR #11 review and repair](review-validation.md). Pi ran scripted commands and the failed CI observation was injected. [GitLab CE 19.7](gitlab-validation.md) verified bot rotation, attribution, repair and human merge without pipelines. Keep this deployment evidence separate from OS certification.
 
+### Local checks on 2026-12-30
+
+The host ran macOS 27.3 (26C62) arm64 with Go 1.27.5, Git 2.54.0, gh 2.108.0, glab 1.141.0 and GoReleaser 2.20.7. No live ACP agent ran in these checks. Results apply to `8c0997590a29` unless indicated.
+
+| Scope | Observed result | Limit |
+|---|---|---|
+| Offline tests and archives | The default suite passed on `8c0997590a29` and `e26f3b399dcf`, including the tests cited in all 18 rows. All six archive checksums matched for each of those revisions and `3e5b5066aaa7`. | Windows binaries were not run locally. Checksums do not verify installation. |
+| macOS GUI session | A temporary LaunchAgent ran `3e5b5066aaa7`, upgraded to `8c0997590a29`, restarted and rolled back. Paths with spaces, IPC reload, rejection of a second daemon and removal passed. Schema 13 state survived. | Login, sleep, wake and cross-user access remain open. |
+| Keychain and migration | Shell and launchd probes replaced and deleted synthetic credentials for separate roles. A separate database copy migrated from schema 11 to 13, reopened and passed integrity, foreign key and retained data checks. | No locked Keychain, live token rotation or schema downgrade test. |
+| Debian 12.15 containers | Unprivileged arm64 and emulated amd64 runs passed the same binary upgrade and rollback, denied another UID access to IPC, recovered after SIGKILL and retained state after removal. Process cleanup tests passed. | No native Linux login, systemd user service or Secret Service. |
+| GitHub sandbox | Read-only checks confirmed linked identities, blame and both pushes on each of PRs #5 and #11. Reviewer push dry-run returned 403 on #5. The change request and approval on #11 matched their respective revisions. | The default branch was unprotected. Organization approval and protected branch restrictions remain open in [#23](https://github.com/xiefenga/batonic/issues/23). |
+
+The actual token expiry check in #23 ran earlier on `a6d56fb`. No new GitLab run was made for [#72](https://github.com/xiefenga/batonic/issues/72). Live pipelines remain deferred.
+
 ## Operator guide
 
 1. Follow [distribution](distribution.md) for unsigned snapshots with GoReleaser 2.20.7. Verify trusted digests, help and version. Use a private home and the same ordinary login throughout. Install Git and gh or glab on the service PATH. [Probes](decisions.md) used gh 2.108.0 and glab 1.141.0. These observations establish no minimum CLI or OS version.
