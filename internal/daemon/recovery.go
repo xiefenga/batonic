@@ -98,6 +98,12 @@ func (d dispatcher) pollTask(ctx context.Context, t store.Task, attempt int) (Re
 			stopped, err := d.db.UpdateFetchRetry(ctx, t, t.FetchAttempt, 0)
 			return result(stopped), err
 		}
+		if d.queueRun != nil {
+			// Live polling only queues the due snapshot. The worker reloads
+			// it and verifies eligibility after acquiring execution capacity.
+			d.queueRun(t)
+			return result(t), nil
+		}
 		r := Resume{Run: t.RunID, Version: t.Version, SHA: t.BaselineSHA, Coding: true}
 		next, err := d.retryStartup(ctx, t.Issue, r, attempt)
 		if platform.Retryable(err) && ctx.Err() == nil {
