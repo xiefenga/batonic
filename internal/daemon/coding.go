@@ -236,7 +236,12 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 		if branch == "" || inspectErr != nil {
 			branch, sha = "", ""
 		}
-		pr, lookupErr := d.source.DiscoverPullRequest(ctx, repo, i.Number, target, branch, sha)
+		resuming := t.HeadSHA != "" && t.Turns == 0
+		discover := d.source.DiscoverPullRequest
+		if resuming {
+			discover = d.source.RecoverPullRequest
+		}
+		pr, lookupErr := discover(ctx, repo, i.Number, target, branch, sha)
 		if errors.Is(lookupErr, platform.ErrTriggerRevoked) {
 			return blocked("authorization")
 		}
@@ -257,7 +262,6 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 				}
 			}
 		}
-		resuming := t.HeadSHA != "" && t.Turns == 0
 		if resuming {
 			remote, err := d.source.BranchSHA(ctx, repo, branch)
 			// A change can become visible while the saved session opens.

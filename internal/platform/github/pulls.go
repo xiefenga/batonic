@@ -25,7 +25,7 @@ func (s *TokenSource) DiscoverPullRequest(ctx context.Context, repo string, issu
 	return s.discover(ctx, repo, issue, target, branch, sha, false)
 }
 
-// RecoverPullRequest also checks for a merge before the first local PR save.
+// RecoverPullRequest also checks for merged or closed work before the first local PR save.
 func (s *TokenSource) RecoverPullRequest(ctx context.Context, repo string, issue int64, target, branch, sha string) (*PullRequest, error) {
 	pr, err := s.DiscoverPullRequest(ctx, repo, issue, target, branch, sha)
 	if err != nil || pr != nil || branch == "" {
@@ -34,7 +34,7 @@ func (s *TokenSource) RecoverPullRequest(ctx context.Context, repo string, issue
 	return s.discover(ctx, repo, issue, target, branch, sha, true)
 }
 
-func (s *TokenSource) discover(ctx context.Context, repo string, issue int64, target, branch, sha string, merged bool) (*PullRequest, error) {
+func (s *TokenSource) discover(ctx context.Context, repo string, issue int64, target, branch, sha string, history bool) (*PullRequest, error) {
 	if _, err := repoName(repo); err != nil {
 		return nil, err
 	}
@@ -55,8 +55,8 @@ func (s *TokenSource) discover(ctx context.Context, repo string, issue int64, ta
 	for {
 		query, state := listPulls, "OPEN"
 		params := map[string]any{"after": pages.cursor}
-		if merged {
-			query, state = listMerged, "MERGED"
+		if history {
+			query, state = listHistory, "MERGED"
 			params["branch"] = branch
 		}
 		result, err := s.pullQuery(ctx, query, params, repo)
@@ -68,7 +68,8 @@ func (s *TokenSource) discover(ctx context.Context, repo string, issue int64, ta
 		}
 		defaultBranch = result.DefaultBranchRef.Name
 		for _, node := range result.PullRequests.Nodes {
-			if node.Number <= 0 || node.State != state || node.Body == nil {
+			closed := history && node.State == "CLOSED"
+			if node.Number <= 0 || (!closed && node.State != state) || node.Body == nil {
 				return nil, ErrPullRequestUncertain
 			}
 			if prev, ok := seen[node.Number]; ok && prev != node.pullIdentity {
@@ -101,7 +102,7 @@ func (s *TokenSource) discover(ctx context.Context, repo string, issue int64, ta
 			if target != defaultBranch {
 				validLink = explicit
 			}
-			if !validLink || !sameBranch || !node.matches(s.binding, target, sha) || (match != nil && match.Number != node.Number) {
+			if closed || !validLink || !sameBranch || !node.matches(s.binding, target, sha) || (match != nil && match.Number != node.Number) {
 				return nil, ErrPullRequestUncertain
 			}
 			match = &PullRequest{Number: node.Number, Branch: node.HeadRefName, Target: node.BaseRefName, HeadSHA: node.HeadRefOID}

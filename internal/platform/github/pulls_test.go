@@ -38,8 +38,8 @@ func pullSource(t *testing.T, responses ...string) *TokenSource {
 		var req struct {
 			Query     string
 			Variables struct {
-				Owner, Name, Cursor, After string
-				Number                     int
+				Owner, Name, Cursor, After, Branch string
+				Number                             int
 			}
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -50,7 +50,10 @@ func pullSource(t *testing.T, responses ...string) *TokenSource {
 			t.Fatal("wrong repository")
 		}
 		switch req.Query {
-		case listPulls, listMerged:
+		case listPulls, listHistory:
+			if req.Query == listHistory && (v.Branch != "work" || !strings.Contains(req.Query, "[MERGED, CLOSED]")) {
+				t.Fatal("missing closed branch history")
+			}
 			if v.After != "" && v.After != "next-pulls" {
 				t.Fatal("wrong PR cursor")
 			}
@@ -253,6 +256,17 @@ func TestClosingDirective(t *testing.T) {
 	for _, body := range []string{"See #42", "Closes #420", "Closes #169\n\nTracked in #42", "fixes another/project#42", "Resolves https://github.com/other/project/issues/42", "prefix #42", "unresolved #42"} {
 		if re.MatchString(body) {
 			t.Errorf("unexpected directive %q", body)
+		}
+	}
+}
+
+func TestRecoverClosedPull(t *testing.T) {
+	for _, node := range []string{pullFixture, strings.Replace(pullFixture, `"headRef"`, `"deleted"`, 1)} {
+		closed := strings.Replace(node, "OPEN", "CLOSED", 1)
+		fork := strings.NewReplacer(`"number":7`, `"number":8`, `"headRepository":{"databaseId":5}`, `"headRepository":{"databaseId":9}`, "42", "99").Replace(closed)
+		s := pullSource(t, pullPage("", ""), pullPage(fork, "next-pulls"), pullPage(closed, ""))
+		if pr, err := s.RecoverPullRequest(t.Context(), "test/project", 42, "main", "work", workspaceSHA); pr != nil || !errors.Is(err, ErrPullRequestUncertain) {
+			t.Fatal(pr, err)
 		}
 	}
 }
