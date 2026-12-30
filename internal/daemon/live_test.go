@@ -379,3 +379,45 @@ func TestLiveRefreshPreservesProjectTurn(t *testing.T) {
 		t.Fatal("A did not revalidate before B's next run", n)
 	}
 }
+
+func TestLiveDependenciesBeforeAndAfterQueueing(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	d := offlineProject(t)
+	src := &dependencySource{
+		offlineSource: &offlineSource{issue: platform.Issue{Number: 42, ID: 100, Eligible: true}, target: "main", baseline: strings.Repeat("a", 40)},
+		links:         map[int64][]int64{42: {41}},
+	}
+	d.source = src
+	d.start = func(context.Context, store.Task) (coder, error) {
+		t.Error("launched with unresolved dependency")
+		return nil, errors.New("blocked")
+	}
+	s := newScheduler(1)
+	s.active = 1
+	d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
+	defer func() {
+		cancel()
+		s.cancelPending(d.p.ID)
+		for _, j := range d.live.jobs {
+			receive(t, j.done)
+		}
+	}()
+	results, err := s.pass(ctx, d, 42, Resume{})
+	if err != nil || len(results) != 1 || results[0].Phase != "Waiting" || len(d.live.jobs) != 0 {
+		t.Fatal(results, err)
+	}
+	src.links = nil
+	if _, err = s.pass(ctx, d, 42, Resume{}); err != nil || d.live.jobs[42] == nil {
+		t.Fatal("unblocked claim missing", err)
+	}
+	src.links = map[int64][]int64{42: {40}}
+	s.mu.Lock()
+	s.active = 0
+	s.fill()
+	s.mu.Unlock()
+	j := d.live.jobs[42]
+	receive(t, j.done)
+	if j.err != nil || j.result.Phase != "Waiting" || j.result.Reason != "awaiting merge #40" {
+		t.Fatal(j.result, j.err)
+	}
+}
