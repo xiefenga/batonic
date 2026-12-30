@@ -214,16 +214,19 @@ func (d *dashboard) selectRow() {
 }
 
 func (d *dashboard) banner(w int) string {
-	state := d.paint(amber, d.ui("○ Offline")) + "  Local snapshot"
+	state, detail := d.paint(amber, d.ui("○ Offline")), "  Local snapshot"
 	switch {
 	case d.frozen:
-		state = d.paint(amber, d.ui("Ⅱ Frozen")) + "  View paused"
+		state, detail = d.paint(amber, d.ui("Ⅱ Frozen")), "  View paused"
 	case d.failed:
-		state = d.paint(amber, "! Stale") + "  Retrying"
+		state, detail = d.paint(amber, "! Stale"), "  Retrying"
 	case d.resuming || d.at.IsZero():
-		state = d.ui("○ Connecting…")
+		state, detail = d.ui("○ Connecting…"), ""
 	case d.online:
-		state = d.paint(mint, d.ui("● Live")) + d.ui("  Daemon · 2s")
+		state, detail = d.paint(mint, d.ui("● Live")), d.ui("  Daemon · 2s")
+	}
+	if d.notice != "" {
+		return state + "  " + d.paint(amber, d.notice)
 	}
 	scope := "All projects"
 	if len(d.data.Projects) == 1 {
@@ -236,7 +239,7 @@ func (d *dashboard) banner(w int) string {
 	if d.all && d.tab == 0 {
 		scope = d.ui("All tasks · ") + scope
 	}
-	return align(d.paint(mint, d.ui("❯❯ "))+d.bold("batonic")+d.paint(muted, "  /  "+scope), state, w)
+	return align(d.paint(mint, d.ui("❯❯ "))+d.bold("batonic")+d.paint(muted, "  /  "+scope), state+detail, w)
 }
 
 func (d *dashboard) footer(w int) string {
@@ -378,11 +381,7 @@ func (d *dashboard) lines(width, height int) []string {
 	var lines []string
 	add := func(bg int, s string) { lines = append(lines, d.line(bg, s, w)) }
 	if h >= 4 {
-		if d.notice != "" {
-			add(bar, d.paint(amber, d.notice))
-		} else {
-			add(bar, d.banner(w))
-		}
+		add(bar, d.banner(w))
 	}
 	if h >= 5 {
 		add(canvas, align(nav, count, w))

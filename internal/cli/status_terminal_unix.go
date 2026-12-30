@@ -85,7 +85,7 @@ func (t terminal) read(timeoutMS int) (rune, error) {
 		case 'B', 'C':
 			return down, err
 		}
-		return 0, err
 	}
-	return rune(b), err
+	// An escape prefix (including Alt-Y) must never become a confirmation.
+	return 27, err
 }

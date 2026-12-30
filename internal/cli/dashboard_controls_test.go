@@ -228,3 +228,26 @@ func TestDashboardPendingControl(t *testing.T) {
 		}
 	})
 }
+
+func TestNoticePreservesSnapshotHealth(t *testing.T) {
+	d := dashboard{theme: theme{ascii: true}}
+	u := controlSnapshot()
+	d.apply(u)
+	d.notice = "Open request completed"
+	for _, step := range []struct {
+		sample update
+		health string
+	}{
+		{u, "Live"},
+		{update{failed: true}, "Stale"},
+		{update{at: u.at, data: u.data}, "Offline"},
+	} {
+		d.apply(step.sample)
+		for _, width := range []int{20, 80} {
+			banner := d.lines(width, 12)[0]
+			if !strings.Contains(banner, step.health) || !strings.Contains(banner, "Open") || len(d.rows) == 0 {
+				t.Fatalf("want %s alongside feedback, got %q", step.health, banner)
+			}
+		}
+	}
+}
