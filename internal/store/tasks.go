@@ -393,11 +393,19 @@ func (s *Store) Finish(ctx context.Context, t Task, result Outcome) (Task, error
 		if current.Revoked && result.Reason != "termination_unconfirmed" {
 			result = Outcome{Reason: "authorization"}
 		}
+		if result.Reason == "" && current.Turns == 0 {
+			if current.HeadSHA != result.HeadSHA || current.Branch != result.Branch || current.PullRequest != 0 {
+				return ErrStale
+			}
+			if err := verifyLatePublication(ctx, tx, *current); err != nil {
+				return err
+			}
+		}
 		current.Phase, current.Reason = "Blocked", result.Reason
 		current.PullRequest, current.Branch, current.HeadSHA = result.PullRequest, result.Branch, result.HeadSHA
 		status := "blocked"
 		if result.Reason == "" {
-			if current.Turns == 0 || strings.EqualFold(current.BaselineSHA, result.HeadSHA) {
+			if strings.EqualFold(current.BaselineSHA, result.HeadSHA) {
 				return ErrStale
 			}
 			current.Phase, status = "Reviewing", "verified"
@@ -413,6 +421,30 @@ func (s *Store) Finish(ctx context.Context, t Task, result Outcome) (Task, error
 		_, err := tx.ExecContext(ctx, `UPDATE runs SET status=?,reason=?,head_sha=?,pull_request=?,ended_at=unixepoch() WHERE id=?`, status, result.Reason, result.HeadSHA, result.PullRequest, current.RunID)
 		return err
 	})
+}
+
+// A zero-turn continuation can only confirm its immediately preceding
+// prompted run. Both supervisors must have certified process-tree exit.
+func verifyLatePublication(ctx context.Context, tx *sql.Tx, t Task) error {
+	var ok bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM runs r JOIN run_recovery x ON x.run_id=r.id AND x.writer=r.writer AND x.exited
+ JOIN runs p ON p.id=(SELECT max(id) FROM runs WHERE task_id=r.task_id AND id<r.id)
+ JOIN run_recovery y ON y.run_id=p.id AND y.writer=p.writer AND y.exited
+ WHERE r.id=? AND r.task_id=? AND r.role='Coder' AND r.purpose='resume_coding' AND r.status='running'
+ AND r.turns=0 AND r.session_id!='' AND r.workspace=? AND r.baseline_sha=?
+ AND p.role='Coder' AND p.status='blocked' AND p.ended_at IS NOT NULL AND p.turns>0 AND p.pull_request=0
+ AND p.purpose IN ('implementation','retry_coding','resume_coding')
+ AND p.agent=r.agent AND p.workspace=r.workspace AND p.baseline_sha=r.baseline_sha
+ AND p.session_id=r.session_id AND p.options=r.options AND (p.head_sha='' OR p.head_sha=?))`,
+		t.RunID, t.ID, t.Workspace, t.BaselineSHA, t.HeadSHA).Scan(&ok)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrStale
+	}
+	return nil
 }
 
 // Confirm records fresh platform evidence for a stopped run without reopening

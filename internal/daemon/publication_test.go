@@ -82,7 +82,7 @@ func (s *publicationSource) BranchSHA(ctx context.Context, repo, branch string) 
 }
 
 func TestResumeUnpublished(t *testing.T) {
-	for _, mode := range []string{"compatible", "conflict", "late"} {
+	for _, mode := range []string{"compatible", "conflict", "late", "during open", "foreign push", "deleted push"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
@@ -149,15 +149,43 @@ func TestResumeUnpublished(t *testing.T) {
 				fixtureGit(ctx, t, path, "switch", "topic")
 				d.remote = advancingTarget{next: map[string]string{task.BaselineSHA: s.baseline}}
 			}
+			var guard *turnGuard
 			d.start = func(ctx context.Context, active store.Task) (coder, error) {
+				if mode == "during open" {
+					s.remote, s.err = r.SHA, nil
+					s.pr = &platform.PullRequest{Number: 7, Branch: r.Branch, Target: "main", HeadSHA: r.SHA}
+				}
 				c.starts++
 				c.task = active
 				_, err := d.workspaceEnv(ctx, active, "implement", path, nil, nil)
-				return resumedCoder{c}, err
+				guard = &turnGuard{d: d, run: active, coder: resumedCoder{c}}
+				return guard, err
 			}
 			c.after = func(c *offlineCoder) {
-				if mode == "late" {
+				if mode == "late" || mode == "during open" {
 					t.Fatal("replayed a late write")
+				}
+				if mode == "foreign push" || mode == "deleted push" {
+					if !guard.allowToken(ctx) {
+						t.Fatal("initial credential denied")
+					}
+					s.remote, s.err = r.SHA, nil
+					if mode == "foreign push" {
+						s.remote = task.BaselineSHA
+					}
+					if guard.allowToken(ctx) != (mode == "deleted push") {
+						t.Fatal("incorrect live branch decision")
+					}
+					s.remote, s.err = "", platform.ErrBranchMissing
+					if guard.allowToken(ctx) {
+						t.Fatal("deleted branch allowed a second push")
+					}
+					s.remote, s.err = r.SHA, nil
+					if guard.allowToken(ctx) {
+						t.Fatal("restored branch erased a stop")
+					}
+					s.remote, s.err = "", platform.ErrBranchMissing
+					return
 				}
 				if mode == "conflict" {
 					if err := fixtureGitCommand(ctx, path, "merge", s.baseline).Run(); err == nil {
@@ -171,10 +199,25 @@ func TestResumeUnpublished(t *testing.T) {
 				s.pr = &platform.PullRequest{Number: 7, Branch: r.Branch, Target: "main", HeadSHA: fixtureGit(ctx, t, path, "rev-parse", "HEAD")}
 			}
 			out, err := d.run(ctx, 42, r)
+			if mode == "foreign push" || mode == "deleted push" {
+				if err != nil || len(out) != 1 || out[0].Phase != "Blocked" {
+					t.Fatal(out, err)
+				}
+				d = reopenPoll(t, d)
+				blocked := recoveryTask(t, d)
+				r.Run, r.Version = blocked.RunID, blocked.Version
+				if _, err = d.run(ctx, 42, r); !errors.Is(err, store.ErrStale) || c.starts != 2 {
+					t.Fatal("replayed after restart", err)
+				}
+				return
+			}
 			if err != nil || len(out) != 1 || out[0].Phase != "Reviewing" || out[0].Rounds != 0 {
 				t.Fatal(out, err)
 			}
 			saved := recoveryTask(t, d)
+			if mode == "during open" && (saved.Turns != 0 || saved.RunID == task.RunID || c.starts != 2) {
+				t.Fatal(saved)
+			}
 			if saved.HeadSHA != s.pr.HeadSHA || saved.BaselineSHA != task.BaselineSHA || mode != "conflict" && saved.HeadSHA != task.HeadSHA {
 				t.Fatal(saved)
 			}
@@ -232,5 +275,47 @@ func TestAdvanceDuringInitialFetch(t *testing.T) {
 	out, err := d.claim(ctx, &candidate{issue: c.source.issue})
 	if err != nil || out.Phase != "Reviewing" {
 		t.Fatal(out, err)
+	}
+}
+
+type rejectedAdvance struct {
+	tracking
+	err error
+}
+
+func (r rejectedAdvance) VerifyTarget(context.Context, string, string, string, string, string) error {
+	return r.err
+}
+
+func TestInitialFetchVerificationFailure(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{platform.ErrRateLimit, "rate_limit"}, {platform.ErrTargetChanged, "base_changed"}, {platform.ErrTriggerRevoked, "authorization"}, {platform.ErrTransient, "retry_exhausted"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			t.Parallel()
+			d, c := acceptanceFixture(t, "main")
+			d.remote = rejectedAdvance{err: tc.err}
+			d.start = func(ctx context.Context, task store.Task) (coder, error) {
+				fixtureGit(ctx, t, c.remote, "commit", "--allow-empty", "-m", "advance main")
+				c.source.baseline = fixtureGit(ctx, t, c.remote, "rev-parse", "HEAD")
+				if errors.Is(tc.err, platform.ErrTriggerRevoked) {
+					c.source.revoked = true
+				}
+				_, err := d.workspaceEnv(ctx, task, "implement", task.Workspace, nil, func(dir, ref string) error {
+					return c.fetchCommand(ctx, dir, task.Target, ref).Run()
+				})
+				if !errors.Is(err, tc.err) {
+					t.Fatal("lost verification error", err)
+				}
+				return nil, err
+			}
+			out, err := d.claim(t.Context(), &candidate{issue: c.source.issue})
+			if err != nil || out.Reason != tc.want || c.turns != 0 {
+				t.Fatal(out, err)
+			}
+		})
 	}
 }

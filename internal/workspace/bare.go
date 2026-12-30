@@ -212,7 +212,7 @@ func (t Tree) FetchBaseline(ctx context.Context, sha string, fetch func(dir, ref
 
 // FetchCodingBaseline accepts an advanced fetch only with both local ancestry
 // and independent provider confirmation of the exact fetched commit.
-func (t Tree) FetchCodingBaseline(ctx context.Context, sha string, fetch func(dir, ref string) error, verified func(string) bool) (string, error) {
+func (t Tree) FetchCodingBaseline(ctx context.Context, sha string, fetch func(dir, ref string) error, verified func(string) error) (string, error) {
 	path, err := t.CodingPath(ctx, sha)
 	if err != nil {
 		return "", err
@@ -243,8 +243,16 @@ func (t Tree) FetchCodingBaseline(ctx context.Context, sha string, fetch func(di
 	if err != nil {
 		return "", err
 	}
-	if got != sha && (verified == nil || !t.Advances(ctx, sha, got) || !verified(got)) {
-		return "", errors.New("fetched target differs from observed baseline")
+	if got != sha {
+		if verified == nil {
+			return "", errors.New("fetched target differs from observed baseline")
+		}
+		if err := verified(got); err != nil {
+			return "", err
+		}
+		if !t.Advances(ctx, sha, got) {
+			return "", errors.New("cannot verify local baseline ancestry")
+		}
 	}
 	return t.Prepare(ctx, Revision{SHA: sha})
 }

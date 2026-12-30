@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -18,10 +19,13 @@ var errRevoked = errors.New("run authorization revoked")
 // reserved prompt, including when an installation token is cached.
 type turnGuard struct {
 	coder
-	d       dispatcher
-	run     store.Task
-	turn    atomic.Pointer[store.Task]
-	revoked atomic.Bool
+	d             dispatcher
+	run           store.Task
+	turn          atomic.Pointer[store.Task]
+	revoked       atomic.Bool
+	publicationMu sync.Mutex
+	publishedHead string
+	stopped       bool
 }
 
 func (g *turnGuard) Prompt(ctx context.Context, text string) (agent.Turn, error) {
@@ -92,6 +96,11 @@ func (g *turnGuard) allowToken(ctx context.Context) bool {
 			return false
 		}
 		if t.HeadSHA != "" {
+			g.publicationMu.Lock()
+			defer g.publicationMu.Unlock()
+			if g.stopped {
+				return false
+			}
 			pr, err := d.source.RecoverPullRequest(ctx, d.p.Repository, t.Issue, t.Target, rev.Branch, rev.SHA)
 			if errors.Is(err, platform.ErrTriggerRevoked) {
 				return g.deny(ctx, nil)
@@ -100,6 +109,8 @@ func (g *turnGuard) allowToken(ctx context.Context) bool {
 				return g.deny(ctx, err)
 			}
 			if pr != nil {
+				g.rememberRemote(ctx, *t, pr.HeadSHA)
+				g.stopped = true
 				return false
 			}
 			remote, err := d.source.BranchSHA(ctx, d.p.Repository, rev.Branch)
@@ -107,7 +118,11 @@ func (g *turnGuard) allowToken(ctx context.Context) bool {
 				return g.deny(ctx, err)
 			}
 			// The Coder still needs to open the change after its own push.
-			if err == nil && remote != rev.SHA {
+			if err == nil {
+				g.rememberRemote(ctx, *t, remote)
+			}
+			if g.stopped || g.publishedHead != "" && (err != nil || remote != rev.SHA || g.publishedHead != remote) {
+				g.stopped = true
 				return false
 			}
 			if after, err := tree.Inspect(ctx, t.BaselineSHA); err != nil || after != rev {
@@ -145,6 +160,20 @@ func (g *turnGuard) allowToken(ctx context.Context) bool {
 		return g.deny(ctx, ctx.Err())
 	}
 	return !g.revoked.Load() && d.active(ctx, *t) && g.turn.Load() == t
+}
+
+// Called under publicationMu. Retain the first remote observation across
+// helper disconnects and fail closed even if its durable marker fails.
+func (g *turnGuard) rememberRemote(ctx context.Context, t store.Task, sha string) {
+	if g.publishedHead != "" {
+		return
+	}
+	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	g.publishedHead = sha
+	if sha == "" || g.d.db.RecordPublicationEffect(finish, t) != nil {
+		g.stopped = true
+	}
 }
 
 // Persist revocation even if the helper disconnects. The in-memory guard

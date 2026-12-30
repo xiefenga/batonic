@@ -13,6 +13,7 @@ import (
 
 	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/credential"
+	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/platform/github"
 	"github.com/xiefenga/batonic/internal/store"
 	"github.com/xiefenga/batonic/internal/workspace"
@@ -182,6 +183,7 @@ func (d dispatcher) agentCommand(name, purpose, path string, launchEnv []string)
 	return command, nil
 }
 
+var errFetchVerification = errors.New("cannot verify fetched target")
 var errBaselineFetch = errors.New("cannot fetch initial baseline")
 var errWorkspace = errors.New("cannot verify managed workspace")
 
@@ -211,11 +213,20 @@ func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, pat
 				return errors.Join(errBaselineFetch, err)
 			}
 			return nil
-		}, func(fetched string) bool {
+		}, func(fetched string) error {
 			tip, err := d.publication(ctx, t, nil)
-			return err == nil && tip == fetched && d.active(ctx, t)
+			if err != nil {
+				return errors.Join(errFetchVerification, err)
+			}
+			if tip != fetched {
+				return errors.Join(errFetchVerification, platform.ErrTargetChanged)
+			}
+			if !d.active(ctx, t) {
+				return errors.Join(errFetchVerification, store.ErrStale)
+			}
+			return nil
 		})
-		if errors.Is(err, errBaselineFetch) {
+		if errors.Is(err, errFetchVerification) || errors.Is(err, errBaselineFetch) {
 			return nil, err
 		}
 		if err != nil {

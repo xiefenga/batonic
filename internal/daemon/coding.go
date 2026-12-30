@@ -259,14 +259,30 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 		}
 		resuming := t.HeadSHA != "" && t.Turns == 0
 		if resuming {
-			if _, err := d.source.BranchSHA(ctx, repo, branch); !errors.Is(err, platform.ErrBranchMissing) {
-				return blocked("ambiguous")
+			remote, err := d.source.BranchSHA(ctx, repo, branch)
+			// A change can become visible while the saved session opens.
+			// Re-read discovery if the branch appeared after the first read.
+			if err == nil && remote == sha && pr == nil && lookupErr == nil {
+				pr, lookupErr = d.source.DiscoverPullRequest(ctx, repo, i.Number, target, branch, sha)
+			}
+			if errors.Is(lookupErr, platform.ErrTriggerRevoked) {
+				return blocked("authorization")
+			}
+			if lookupErr != nil || pr == nil && !errors.Is(err, platform.ErrBranchMissing) ||
+				pr != nil && (err != nil || remote != sha || pr.Number <= 0 || pr.HeadSHA != sha || pr.Branch != branch || pr.Target != target) {
+				return store.Outcome{Reason: "ambiguous", Branch: branch, HeadSHA: sha}
 			}
 		}
 		// The process remains alive during the network checks. Do not use
 		// the earlier observation if a tool moved HEAD in the meantime.
 		if after, err := tree.Inspect(ctx, baseline); err != nil || after != rev {
 			return blocked("workspace")
+		}
+		if resuming && pr != nil {
+			if !d.active(ctx, *t) || !d.compatible(ctx, *t) {
+				return blocked("interrupted")
+			}
+			return store.Outcome{PullRequest: pr.Number, Branch: branch, HeadSHA: sha}
 		}
 		facts := workflow.Coding{
 			Authorized: authorized, Stopped: ctx.Err() != nil || t.Paused || t.Cancelled,

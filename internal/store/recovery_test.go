@@ -149,3 +149,46 @@ func TestLegacyPublicationProof(t *testing.T) {
 		})
 	}
 }
+
+func TestLatePublicationRequiresBothExits(t *testing.T) {
+	ctx, ok := t.Context(), mustTask(t)
+	db := openStore(t, t.TempDir())
+	task := claim(t, db, register(t, db), 42)
+	task.IssueDigest = strings.Repeat("a", 64)
+	run := ok(db.Begin(ctx, task, "agent", t.TempDir(), baseline, "main"))
+	run = ok(db.SaveSession(ctx, run, "exact", nil))
+	run = ok(db.StartTurn(ctx, run))
+	if err := db.ConfirmExit(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	blocked := ok(db.Finish(ctx, run, Outcome{Reason: "uncertain", Branch: "topic", HeadSHA: head}))
+	active := ok(db.RecoverPublication(ctx, blocked, "topic", head, task.IssueDigest, baseline, 0))
+	late := Outcome{PullRequest: 7, Branch: "topic", HeadSHA: head}
+	reject := func() {
+		t.Helper()
+		if _, err := db.Finish(ctx, active, late); !errors.Is(err, ErrStale) {
+			t.Fatal("accepted unverified run", err)
+		}
+	}
+	reject()
+	if err := db.ConfirmExit(ctx, active); err != nil {
+		t.Fatal(err)
+	}
+	mutate := func(query string) {
+		t.Helper()
+		if _, err := db.db.ExecContext(ctx, query, run.RunID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mutate("UPDATE run_recovery SET exited=0 WHERE run_id=?")
+	reject()
+	mutate("UPDATE run_recovery SET exited=1 WHERE run_id=?")
+	mutate("UPDATE runs SET session_id='different' WHERE id=?")
+	reject()
+	mutate("UPDATE runs SET session_id='exact' WHERE id=?")
+	saved := ok(db.Finish(ctx, active, late))
+	if saved.Phase != "Reviewing" || saved.Turns != 0 || saved.PullRequest != 7 {
+		t.Fatal(saved)
+	}
+	reject()
+}
