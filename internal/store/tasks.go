@@ -397,7 +397,7 @@ func (s *Store) Finish(ctx context.Context, t Task, result Outcome) (Task, error
 			if current.HeadSHA != result.HeadSHA || current.Branch != result.Branch || current.PullRequest != 0 {
 				return ErrStale
 			}
-			if err := verifyLatePublication(ctx, tx, *current); err != nil {
+			if err := verifyLatePublication(ctx, tx, *current, "running"); err != nil {
 				return err
 			}
 		}
@@ -425,19 +425,20 @@ func (s *Store) Finish(ctx context.Context, t Task, result Outcome) (Task, error
 
 // A zero-turn continuation can only confirm its immediately preceding
 // prompted run. Both supervisors must have certified process-tree exit.
-func verifyLatePublication(ctx context.Context, tx *sql.Tx, t Task) error {
+func verifyLatePublication(ctx context.Context, tx *sql.Tx, t Task, status string) error {
 	var ok bool
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM runs r JOIN run_recovery x ON x.run_id=r.id AND x.writer=r.writer AND x.exited
  JOIN runs p ON p.id=(SELECT max(id) FROM runs WHERE task_id=r.task_id AND id<r.id)
  JOIN run_recovery y ON y.run_id=p.id AND y.writer=p.writer AND y.exited
- WHERE r.id=? AND r.task_id=? AND r.role='Coder' AND r.purpose='resume_coding' AND r.status='running'
+ WHERE r.id=? AND r.task_id=? AND r.role='Coder' AND r.purpose='resume_coding' AND r.status=? AND r.pull_request=0
+ AND (r.status='running' OR (r.ended_at IS NOT NULL AND r.head_sha=? AND r.reason=?))
  AND r.turns=0 AND r.session_id!='' AND r.workspace=? AND r.baseline_sha=?
  AND p.role='Coder' AND p.status='blocked' AND p.ended_at IS NOT NULL AND p.turns>0 AND p.pull_request=0
  AND p.purpose IN ('implementation','retry_coding','resume_coding')
  AND p.agent=r.agent AND p.workspace=r.workspace AND p.baseline_sha=r.baseline_sha
  AND p.session_id=r.session_id AND p.options=r.options AND (p.head_sha='' OR p.head_sha=?))`,
-		t.RunID, t.ID, t.Workspace, t.BaselineSHA, t.HeadSHA).Scan(&ok)
+		t.RunID, t.ID, status, t.HeadSHA, t.Reason, t.Workspace, t.BaselineSHA, t.HeadSHA).Scan(&ok)
 	if err != nil {
 		return err
 	}
@@ -454,10 +455,15 @@ func (s *Store) Confirm(ctx context.Context, t Task, pr int64, branch, sha strin
 		return Task{}, ErrStale
 	}
 	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
-		if current.Phase != "Blocked" || current.PullRequest != 0 || current.Paused || current.Pending || current.Turns < 1 || current.SessionID == "" ||
+		if current.Phase != "Blocked" || current.PullRequest != 0 || current.Paused || current.Pending || current.SessionID == "" ||
 			(current.Reason != "ambiguous" && current.Reason != "uncertain") || current.Target == branch || current.BaselineSHA == sha ||
 			current.Branch != branch || current.HeadSHA != sha {
 			return ErrStale
+		}
+		if current.Turns == 0 {
+			if err := verifyLatePublication(ctx, tx, *current, "blocked"); err != nil {
+				return err
+			}
 		}
 		current.PullRequest, current.Branch, current.HeadSHA = pr, branch, sha
 		current.Phase, current.Reason = "Reviewing", ""

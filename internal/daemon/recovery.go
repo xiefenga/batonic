@@ -88,6 +88,9 @@ func (d dispatcher) pollTask(ctx context.Context, t store.Task, attempt int) (Re
 		if err != nil {
 			return Result{}, err
 		}
+		if t.Phase == "Blocked" && t.Turns == 0 && r.Purpose == "resume_coding" && t.PullRequest == 0 && (t.Reason == "ambiguous" || t.Reason == "uncertain") {
+			return d.recheck(ctx, nil, t)
+		}
 		if t.Phase != "Blocked" || r.Observed || r.Uncertain || t.Reason == terminationUnconfirmed {
 			return d.reconcile(ctx, t, r)
 		}
@@ -122,8 +125,13 @@ func (d dispatcher) inspectRun(ctx context.Context, t store.Task, r store.Recove
 }
 
 func (d dispatcher) exactRun(ctx context.Context, t store.Task, r store.Recovery) bool {
+	return t.Turns > 0 && d.exactBinding(ctx, t, r)
+}
+
+// Observation may confirm a previous prompt even if the continuation never ran a turn.
+func (d dispatcher) exactBinding(ctx context.Context, t store.Task, r store.Recovery) bool {
 	saved, err := d.db.Session(ctx, t, r.Role)
-	if err != nil || t.Turns == 0 || t.SessionID == "" || saved.ID != t.SessionID || saved.Agent != t.Agent || saved.Workspace != t.RunWorkspace || !maps.Equal(saved.Options, t.Options) || r.PullRequest != t.PullRequest {
+	if err != nil || t.SessionID == "" || saved.ID != t.SessionID || saved.Agent != t.Agent || saved.Workspace != t.RunWorkspace || !maps.Equal(saved.Options, t.Options) || r.PullRequest != t.PullRequest {
 		return false
 	}
 	switch r.Purpose {

@@ -82,7 +82,7 @@ func (s *publicationSource) BranchSHA(ctx context.Context, repo, branch string) 
 }
 
 func TestResumeUnpublished(t *testing.T) {
-	for _, mode := range []string{"compatible", "conflict", "late", "during open", "foreign push", "deleted push"} {
+	for _, mode := range []string{"compatible", "conflict", "late", "during open", "delayed", "foreign push", "deleted push"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
@@ -151,6 +151,9 @@ func TestResumeUnpublished(t *testing.T) {
 			}
 			var guard *turnGuard
 			d.start = func(ctx context.Context, active store.Task) (coder, error) {
+				if mode == "delayed" {
+					s.remote, s.err = r.SHA, nil
+				}
 				if mode == "during open" {
 					s.remote, s.err = r.SHA, nil
 					s.pr = &platform.PullRequest{Number: 7, Branch: r.Branch, Target: "main", HeadSHA: r.SHA}
@@ -162,7 +165,7 @@ func TestResumeUnpublished(t *testing.T) {
 				return guard, err
 			}
 			c.after = func(c *offlineCoder) {
-				if mode == "late" || mode == "during open" {
+				if mode == "late" || mode == "during open" || mode == "delayed" {
 					t.Fatal("replayed a late write")
 				}
 				if mode == "foreign push" || mode == "deleted push" {
@@ -199,6 +202,28 @@ func TestResumeUnpublished(t *testing.T) {
 				s.pr = &platform.PullRequest{Number: 7, Branch: r.Branch, Target: "main", HeadSHA: fixtureGit(ctx, t, path, "rev-parse", "HEAD")}
 			}
 			out, err := d.run(ctx, 42, r)
+			if mode == "delayed" {
+				if err != nil || len(out) != 1 || out[0].Reason != "ambiguous" {
+					t.Fatal(out, err)
+				}
+				d = reopenPoll(t, d)
+				tracked, e := d.db.ListPoll(ctx, d.p.ID)
+				if e != nil || len(tracked) != 1 || tracked[0].Turns != 0 {
+					t.Fatal("lost blocked continuation", tracked, e)
+				}
+				again := r
+				again.Run, again.Version = tracked[0].RunID, tracked[0].Version
+				if _, e = d.run(ctx, 42, again); !errors.Is(e, store.ErrStale) {
+					t.Fatal("allowed new prompt", e)
+				}
+				s.pr = &platform.PullRequest{Number: 7, Branch: r.Branch, Target: "main", HeadSHA: r.SHA}
+				s.remote = task.BaselineSHA
+				if check, e := d.run(ctx, 42, Resume{}); e != nil || len(check) != 1 || check[0].Phase != "Blocked" {
+					t.Fatal("accepted foreign head", check, e)
+				}
+				s.remote = r.SHA
+				out, err = d.run(ctx, 42, Resume{})
+			}
 			if mode == "foreign push" || mode == "deleted push" {
 				if err != nil || len(out) != 1 || out[0].Phase != "Blocked" {
 					t.Fatal(out, err)
@@ -215,7 +240,7 @@ func TestResumeUnpublished(t *testing.T) {
 				t.Fatal(out, err)
 			}
 			saved := recoveryTask(t, d)
-			if mode == "during open" && (saved.Turns != 0 || saved.RunID == task.RunID || c.starts != 2) {
+			if (mode == "during open" || mode == "delayed") && (saved.Turns != 0 || saved.RunID == task.RunID || c.starts != 2) {
 				t.Fatal(saved)
 			}
 			if saved.HeadSHA != s.pr.HeadSHA || saved.BaselineSHA != task.BaselineSHA || mode != "conflict" && saved.HeadSHA != task.HeadSHA {

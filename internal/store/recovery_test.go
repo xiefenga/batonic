@@ -151,6 +151,11 @@ func TestLegacyPublicationProof(t *testing.T) {
 }
 
 func TestLatePublicationRequiresBothExits(t *testing.T) {
+	t.Run("running", func(t *testing.T) { checkLatePublication(t, false) })
+	t.Run("blocked", func(t *testing.T) { checkLatePublication(t, true) })
+}
+
+func checkLatePublication(t *testing.T, delayed bool) {
 	ctx, ok := t.Context(), mustTask(t)
 	db := openStore(t, t.TempDir())
 	task := claim(t, db, register(t, db), 42)
@@ -164,15 +169,34 @@ func TestLatePublicationRequiresBothExits(t *testing.T) {
 	blocked := ok(db.Finish(ctx, run, Outcome{Reason: "uncertain", Branch: "topic", HeadSHA: head}))
 	active := ok(db.RecoverPublication(ctx, blocked, "topic", head, task.IssueDigest, baseline, 0))
 	late := Outcome{PullRequest: 7, Branch: "topic", HeadSHA: head}
+	adopt := func() (Task, error) {
+		if delayed {
+			return db.Confirm(ctx, active, late.PullRequest, late.Branch, late.HeadSHA)
+		}
+		return db.Finish(ctx, active, late)
+	}
 	reject := func() {
 		t.Helper()
-		if _, err := db.Finish(ctx, active, late); !errors.Is(err, ErrStale) {
+		if _, err := adopt(); !errors.Is(err, ErrStale) {
 			t.Fatal("accepted unverified run", err)
 		}
 	}
-	reject()
+	if !delayed {
+		reject()
+	}
 	if err := db.ConfirmExit(ctx, active); err != nil {
 		t.Fatal(err)
+	}
+	if delayed {
+		active = ok(db.Finish(ctx, active, Outcome{Reason: "ambiguous", Branch: "topic", HeadSHA: head}))
+		for _, exited := range []int{0, 1} {
+			if _, err := db.db.ExecContext(ctx, "UPDATE run_recovery SET exited=? WHERE run_id=?", exited, active.RunID); err != nil {
+				t.Fatal(err)
+			}
+			if exited == 0 {
+				reject()
+			}
+		}
 	}
 	mutate := func(query string) {
 		t.Helper()
@@ -186,7 +210,7 @@ func TestLatePublicationRequiresBothExits(t *testing.T) {
 	mutate("UPDATE runs SET session_id='different' WHERE id=?")
 	reject()
 	mutate("UPDATE runs SET session_id='exact' WHERE id=?")
-	saved := ok(db.Finish(ctx, active, late))
+	saved := ok(adopt())
 	if saved.Phase != "Reviewing" || saved.Turns != 0 || saved.PullRequest != 7 {
 		t.Fatal(saved)
 	}

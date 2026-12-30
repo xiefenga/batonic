@@ -71,7 +71,8 @@ func (s *Store) ListPoll(ctx context.Context, projectID int64) ([]Task, error) {
  a.kind IS NOT NULL OR r.status='running' OR t.pull_request>0 OR
  (t.phase='Blocked' AND (t.reason='termination_unconfirmed' OR
  EXISTS(SELECT 1 FROM run_recovery x WHERE x.run_id=r.id AND x.writer=r.writer
- AND (x.observed=1 OR `+uncertainRun+`)))))`)
+ AND (x.observed=1 OR (x.exited AND r.purpose='resume_coding' AND r.turns=0 AND r.status='blocked'
+ AND r.pull_request=0 AND r.reason IN ('ambiguous','uncertain')) OR `+uncertainRun+`)))))`)
 }
 
 func (s *Store) listTasks(ctx context.Context, projectID int64, filter string) ([]Task, error) {

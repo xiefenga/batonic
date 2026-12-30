@@ -246,7 +246,7 @@ func (d dispatcher) claim(ctx context.Context, item *candidate) (Result, error) 
 	}
 	_ = d.db.SaveTitle(ctx, d.p.ID, i.Number, i.Title)
 	if workflow.Pickup(i.Eligible, !created, t.Paused || t.Cancelled).Action != workflow.Claim {
-		return d.recheck(ctx, i, t)
+		return d.recheck(ctx, &i, t)
 	}
 	item.tracked = &t
 	return d.pending(ctx, i, t, 0)
@@ -295,8 +295,8 @@ func (d dispatcher) tree(issue int64) workspace.Tree {
 
 // Replayed polls may observe late platform evidence. Never call the agent or
 // change Git state here, even if the previous run has no visible PR.
-func (d dispatcher) recheck(ctx context.Context, i platform.Issue, t store.Task) (Result, error) {
-	if t.PullRequest != 0 || t.Phase != "Blocked" || t.Paused || t.Cancelled || t.Turns == 0 || t.CoderID != d.p.CoderID ||
+func (d dispatcher) recheck(ctx context.Context, i *platform.Issue, t store.Task) (Result, error) {
+	if t.PullRequest != 0 || t.Phase != "Blocked" || t.Paused || t.Cancelled || t.CoderID != d.p.CoderID ||
 		(t.Reason != "ambiguous" && t.Reason != "uncertain") {
 		return result(t), nil
 	}
@@ -304,7 +304,7 @@ func (d dispatcher) recheck(ctx context.Context, i platform.Issue, t store.Task)
 	if err != nil {
 		return Result{}, err
 	}
-	if !run.Exited || !d.exactRun(ctx, t, run) || !d.registered(ctx) {
+	if !run.Exited || !d.exactBinding(ctx, t, run) || !d.registered(ctx) || t.Turns == 0 && (run.Purpose != "resume_coding" || !d.compatible(ctx, t)) {
 		return result(t), nil
 	}
 	pr := d.lateEvidence(ctx, i, t)
@@ -316,10 +316,13 @@ func (d dispatcher) recheck(ctx context.Context, i platform.Issue, t store.Task)
 }
 
 // Any missing or conflicting fact leaves the original block in place.
-func (d dispatcher) lateEvidence(ctx context.Context, i platform.Issue, t store.Task) *platform.PullRequest {
-	tree := d.tree(i.Number)
+func (d dispatcher) lateEvidence(ctx context.Context, i *platform.Issue, t store.Task) *platform.PullRequest {
+	tree := d.tree(t.Issue)
 	path, err := tree.CodingPath(ctx, t.BaselineSHA)
-	if err != nil || path != t.Workspace || !d.current(ctx, i, t) {
+	if err != nil || path != t.Workspace {
+		return nil
+	}
+	if _, err := d.publication(ctx, t, i); err != nil {
 		return nil
 	}
 	rev, err := tree.Inspect(ctx, t.BaselineSHA)
@@ -330,6 +333,11 @@ func (d dispatcher) lateEvidence(ctx context.Context, i platform.Issue, t store.
 	pr, err := d.source.DiscoverPullRequest(ctx, d.p.Repository, t.Issue, t.Target, rev.Branch, rev.SHA)
 	if err != nil || pr == nil || pr.HeadSHA != rev.SHA || pr.Branch != rev.Branch || pr.Target != t.Target {
 		return nil
+	}
+	if t.Turns == 0 {
+		if remote, err := d.source.BranchSHA(ctx, d.p.Repository, rev.Branch); err != nil || remote != rev.SHA {
+			return nil
+		}
 	}
 	if after, err := tree.Inspect(ctx, t.BaselineSHA); err != nil || after != rev {
 		return nil
