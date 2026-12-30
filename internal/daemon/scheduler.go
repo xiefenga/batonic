@@ -3,7 +3,6 @@ package daemon
 import (
 	"context"
 	"errors"
-	"math"
 	"slices"
 	"sync"
 	"time"
@@ -20,6 +19,7 @@ type scheduler struct {
 	settings                   map[int64]projectSettings
 	changed                    chan struct{}
 	mu                         sync.Mutex
+	now                        func() time.Time
 	after                      func(time.Duration) <-chan time.Time
 	limit, active, quarantined int
 	projects                   map[int64]*projectQueue
@@ -34,13 +34,16 @@ type projectQueue struct {
 }
 
 type candidate struct {
-	issue   platform.Issue
-	tracked *store.Task
-	resume  Resume
+	screenFailure *retryRead
+	issue         platform.Issue
+	tracked       *store.Task
+	resume        Resume
 }
 
 type job struct {
+	saved store.Retry
 	candidate
+	delay   time.Duration
 	attempt int
 	ctx     context.Context
 	d       dispatcher
@@ -50,7 +53,7 @@ type job struct {
 }
 
 func newScheduler(global int) *scheduler {
-	return &scheduler{changed: make(chan struct{}), after: time.After, limit: global, projects: make(map[int64]*projectQueue)}
+	return &scheduler{changed: make(chan struct{}), now: time.Now, after: time.After, limit: global, projects: make(map[int64]*projectQueue)}
 }
 
 // submit admits a batch atomically so repeated pages and overlapping polls
@@ -144,7 +147,7 @@ func (s *scheduler) fill() {
 func (s *scheduler) execute(q *projectQueue, j *job) {
 	defer s.complete(q, j)
 	if j.err = j.ctx.Err(); j.err == nil {
-		j.result, j.err = j.d.process(j.ctx, &j.candidate, j.attempt)
+		s.runJob(j)
 	}
 }
 
@@ -166,7 +169,7 @@ func (s *scheduler) complete(q *projectQueue, j *job) {
 	}
 	s.active--
 	q.active--
-	if !errors.Is(j.err, errRetryObservation) {
+	if j.err != nil || j.delay <= 0 {
 		s.finish(q, j)
 		s.fill()
 		s.mu.Unlock()
@@ -182,16 +185,17 @@ func (s *scheduler) complete(q *projectQueue, j *job) {
 }
 
 func (s *scheduler) retry(q *projectQueue, j *job) {
-	delay := retryDelay(j.d.cfg.Execution.RetryInterval, j.attempt)
-	j.attempt++
+	delay := j.delay
+	j.delay = 0
 	select {
 	case <-j.ctx.Done():
 	case <-j.d.observations.done():
+		j.err = errors.Join(store.ErrStale, j.d.db.ClearRetry(j.ctx, j.saved))
 	case <-s.after(delay):
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if j.err = j.ctx.Err(); j.err != nil {
+	if j.err = errors.Join(j.err, j.ctx.Err()); j.err != nil {
 		s.finish(q, j)
 		return
 	}
@@ -298,5 +302,5 @@ func (s *scheduler) wait(ctx context.Context, projectID int64, jobs []*job) ([]R
 
 func retryDelay(interval time.Duration, attempt int) time.Duration {
 	shift := min(attempt, 4)
-	return min(interval, time.Duration(math.MaxInt64)>>shift) << shift
+	return min(interval, (24*time.Hour)>>shift) << shift
 }

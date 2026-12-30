@@ -68,9 +68,9 @@ func (a api) requestWithHeaders(ctx context.Context, method, path, bearer string
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || headers != nil && resp.StatusCode != http.StatusOK {
 		if resp.StatusCode == 403 && (resp.Header.Get("X-RateLimit-Remaining") == "0" || resp.Header.Get("Retry-After") != "") {
-			return platform.ErrRateLimit
+			return platform.WithRetryHint(platform.ErrRateLimit, resp.Header, time.Now())
 		}
-		return platform.HTTPFailure(resp.StatusCode, statusError(resp.StatusCode))
+		return platform.WithRetryHint(platform.HTTPFailure(resp.StatusCode, statusError(resp.StatusCode)), resp.Header, time.Now())
 	}
 	limit := int64(1 << 20)
 	if headers != nil {

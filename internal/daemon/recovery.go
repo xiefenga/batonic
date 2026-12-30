@@ -323,7 +323,7 @@ func (d dispatcher) pendingFailure(ctx context.Context, t store.Task, err error,
 		return Result{}, err
 	}
 	if platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
-		return Result{}, errRetryObservation
+		return Result{}, retryRead{"trigger", err}
 	}
 	if ctx.Err() != nil {
 		return Result{}, ctx.Err()

@@ -104,7 +104,11 @@ func (d dispatcher) screen(ctx context.Context, item candidate, attempt int) (Re
 		if !t.Pending || t.Paused || t.Cancelled {
 			return Result{}, nil
 		}
-		var err error
+		// A scheduled read must wait for its deadline before contacting the provider.
+		saved, err := d.db.ReadRetry(ctx, taskRetry(*t))
+		if err != nil || saved.Attempt > 0 {
+			return Result{}, err
+		}
 		i, err = d.pendingIssue(ctx, *t)
 		if err != nil {
 			return d.pendingFailure(ctx, *t, err, attempt)
@@ -117,7 +121,7 @@ func (d dispatcher) screen(ctx context.Context, item candidate, attempt int) (Re
 	defer cancel()
 	reason, err := d.dependencyWait(lookup, i, "")
 	if platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
-		return Result{}, errRetryObservation
+		return Result{}, retryRead{"dependencies", err}
 	}
 	if reason == "" {
 		return Result{}, nil
@@ -138,7 +142,7 @@ func (d dispatcher) screen(ctx context.Context, item candidate, attempt int) (Re
 
 // Screen independently of coding capacity. Submit each ready job as soon as
 // its reads finish, but retain discovery order for the caller. A worker only
-// writes its own result index and all workers exit before the next attempt.
+// writes its own result index and hands retryable reads to the task scheduler.
 func (s *scheduler) admit(ctx context.Context, d dispatcher, items []candidate) []*job {
 	const readers = 4
 	jobs := make([]*job, len(items))
@@ -155,13 +159,13 @@ func (s *scheduler) admit(ctx context.Context, d dispatcher, items []candidate) 
 			pending = append(pending, index)
 		}
 	}
-	for attempt := 0; len(pending) > 0; attempt++ {
+	if len(pending) > 0 {
 		work := make(chan int, len(pending))
 		for _, index := range pending {
 			work <- index
 		}
 		close(work)
-		retry := make([]bool, len(items))
+
 		var workers sync.WaitGroup
 		for range min(readers, len(pending)) {
 			workers.Go(func() {
@@ -169,10 +173,12 @@ func (s *scheduler) admit(ctx context.Context, d dispatcher, items []candidate) 
 					if ctx.Err() != nil || d.observations.stale() {
 						return
 					}
-					r, err := d.screen(ctx, items[index], attempt)
+					r, err := d.screen(ctx, items[index], 0)
+					var read retryRead
 					switch {
-					case errors.Is(err, errRetryObservation):
-						retry[index] = true
+					case errors.As(err, &read):
+						items[index].screenFailure = &read
+						submit(index)
 					case err == nil && r.Phase == "":
 						submit(index)
 					default:
@@ -184,16 +190,6 @@ func (s *scheduler) admit(ctx context.Context, d dispatcher, items []candidate) 
 			})
 		}
 		workers.Wait()
-		pending = slices.DeleteFunc(pending, func(index int) bool { return !retry[index] })
-		if len(pending) > 0 {
-			select {
-			case <-ctx.Done():
-				pending = nil
-			case <-d.observations.done():
-				pending = nil
-			case <-s.after(retryDelay(d.cfg.Execution.RetryInterval, attempt)):
-			}
-		}
 	}
 	return slices.DeleteFunc(jobs, func(j *job) bool { return j == nil })
 }

@@ -38,7 +38,7 @@ func (d dispatcher) pending(ctx context.Context, i platform.Issue, t store.Task,
 	if err == nil {
 		reason, lookupErr := d.dependencyWait(ctx, i, target)
 		if platform.Retryable(lookupErr) && attempt < d.cfg.Execution.MaxRetries {
-			return Result{}, errRetryObservation
+			return Result{}, retryRead{"dependencies", lookupErr}
 		}
 		if reason != "" {
 			return d.waitFor(ctx, t, reason)
@@ -47,7 +47,7 @@ func (d dispatcher) pending(ctx context.Context, i platform.Issue, t store.Task,
 	}
 	if err != nil {
 		if platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
-			return Result{}, errRetryObservation
+			return Result{}, retryRead{"baseline", err}
 		}
 		reason := failureReason(err)
 		if errors.Is(err, errTarget) {

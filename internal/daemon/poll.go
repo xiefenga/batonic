@@ -142,17 +142,14 @@ func (s *scheduler) scan(ctx context.Context, d dispatcher, number int64, items 
 		return nil, store.ErrStale
 	}
 	d.observations = accepted.observations
-	issues, scanErr := d.issues(ctx, number)
-	for attempt := 0; platform.Retryable(scanErr) && attempt < d.cfg.Execution.MaxRetries; attempt++ {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-d.observations.done():
-			return nil, store.ErrStale
-		case <-s.after(retryDelay(d.cfg.Execution.RetryInterval, attempt)):
-		}
-		issues, scanErr = d.issues(ctx, number)
-	}
+	// Run known tasks during discovery backoff. Keep their issue numbers
+	// in the deduplication set even if they finish before the scan.
+	var jobs []*job
+	submitted := 0
+	issues, scanErr := s.discover(ctx, d, number, func() {
+		jobs = s.admit(ctx, d, items)
+		submitted = len(items)
+	})
 	if scanErr == nil {
 		seen := make(map[int64]bool)
 		for _, item := range items {
@@ -169,7 +166,12 @@ func (s *scheduler) scan(ctx context.Context, d dispatcher, number int64, items 
 			items = append(items, candidate{issue: i})
 		}
 	}
-	results, err := s.schedule(ctx, d, items)
+	if submitted == 0 {
+		results, err := s.schedule(ctx, d, items)
+		return results, errors.Join(err, scanErr)
+	}
+	jobs = append(jobs, s.admit(ctx, d, items[submitted:])...)
+	results, err := s.wait(ctx, d.p.ID, jobs)
 	return results, errors.Join(err, scanErr)
 }
 
@@ -201,6 +203,9 @@ func (d dispatcher) process(ctx context.Context, item *candidate, attempt int) (
 		}
 		if t.Version != expected.Version || t.ID != expected.ID || t.HeadSHA != expected.HeadSHA {
 			return Result{}, store.ErrStale
+		}
+		if item.screenFailure != nil && attempt == 0 {
+			return Result{}, *item.screenFailure
 		}
 		return d.pollTask(ctx, t, attempt)
 	}
@@ -242,6 +247,9 @@ func (d dispatcher) claim(ctx context.Context, item *candidate) (Result, error) 
 		return d.recheck(ctx, i, t)
 	}
 	item.tracked = &t
+	if item.screenFailure != nil {
+		return Result{}, *item.screenFailure
+	}
 	return d.pending(ctx, i, t, 0)
 }
 

@@ -201,7 +201,7 @@ func (d dispatcher) retryImplementation(ctx context.Context, t store.Task, r Res
 	// Report a wait without consuming the explicit, version-bound retry.
 	reason, lookupErr := d.dependencyWait(ctx, i, t.Target)
 	if platform.Retryable(lookupErr) && attempt < d.cfg.Execution.MaxRetries {
-		return Result{}, errRetryObservation
+		return Result{}, retryRead{"dependencies", lookupErr}
 	}
 	if reason != "" {
 		return Result{Issue: t.Issue, Phase: "Waiting", Reason: reason}, nil
