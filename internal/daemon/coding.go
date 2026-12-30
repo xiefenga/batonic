@@ -33,7 +33,18 @@ func blocked(reason string) store.Outcome { return store.Outcome{Reason: reason}
 func (d dispatcher) pending(ctx context.Context, i platform.Issue, t store.Task, attempt int) (Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
 	defer cancel()
-	target, baseline, err := d.baseline(ctx, i)
+	target, err := d.codingTarget(ctx, i)
+	var baseline string
+	if err == nil {
+		reason, lookupErr := d.dependencyWait(ctx, i, target)
+		if platform.Retryable(lookupErr) && attempt < d.cfg.Execution.MaxRetries {
+			return Result{}, errRetryObservation
+		}
+		if reason != "" {
+			return d.waitFor(ctx, t, reason)
+		}
+		baseline, err = d.source.BranchSHA(ctx, d.p.Repository, target)
+	}
 	if err != nil {
 		if platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
 			return Result{}, errRetryObservation
@@ -50,17 +61,16 @@ func (d dispatcher) pending(ctx context.Context, i platform.Issue, t store.Task,
 
 var errTarget = errors.New("invalid target directive")
 
-func (d dispatcher) baseline(ctx context.Context, i platform.Issue) (string, string, error) {
+func (d dispatcher) codingTarget(ctx context.Context, i platform.Issue) (string, error) {
 	def, err := d.source.DefaultBranch(ctx, d.p.Repository)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	target, err := targetBranch(i.Body, def)
 	if err != nil {
-		return "", "", errTarget
+		return "", errTarget
 	}
-	sha, err := d.source.BranchSHA(ctx, d.p.Repository, target)
-	return target, sha, err
+	return target, nil
 }
 
 func (d dispatcher) beginCoding(ctx context.Context, i platform.Issue, t *store.Task, target, baseline string) store.Outcome {

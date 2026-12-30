@@ -57,6 +57,7 @@ const moreLinks = `query ClosingIssues($owner: String!, $name: String!, $number:
 }`
 
 type pullRepository struct {
+	Issue            dependencyIssue
 	DatabaseID       int64
 	NameWithOwner    string
 	DefaultBranchRef struct{ Name string }

@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/xiefenga/batonic/internal/agent"
+	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
 	"github.com/xiefenga/batonic/internal/workflow"
 	"github.com/xiefenga/batonic/internal/workspace"
@@ -75,7 +76,7 @@ func (d dispatcher) unprompted(t store.Task, p store.Recovery) bool {
 	return p.Role == "Reviewer" && !t.Reviewed && t.Agent == d.cfg.Review.Agent && (p.Purpose == "review" || p.Purpose == "retry_review" || p.Purpose == "retry_fresh_review")
 }
 
-func (d dispatcher) retryStartup(ctx context.Context, number int64, r Resume) (Result, error) {
+func (d dispatcher) retryStartup(ctx context.Context, number int64, r Resume, attempt int) (Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
 	defer cancel()
 	t, err := d.db.Task(ctx, d.p.ID, number)
@@ -119,7 +120,7 @@ func (d dispatcher) retryStartup(ctx context.Context, number int64, r Resume) (R
 		if t.PullRequest != 0 || r.SHA != t.BaselineSHA || t.Agent != d.cfg.Coding.Agent {
 			return Result{}, store.ErrStale
 		}
-		return d.retryImplementation(ctx, t, r)
+		return d.retryImplementation(ctx, t, r, attempt)
 	}
 	if t.PullRequest <= 0 || t.Reviewed || r.SHA != t.HeadSHA || t.Agent != d.cfg.Review.Agent {
 		return Result{}, store.ErrStale
@@ -177,7 +178,7 @@ func (d dispatcher) reserveStartup(ctx context.Context, t store.Task, r Resume, 
 	return d.db.RetryStartup(ctx, t, r.Coding, prior)
 }
 
-func (d dispatcher) retryImplementation(ctx context.Context, t store.Task, r Resume) (Result, error) {
+func (d dispatcher) retryImplementation(ctx context.Context, t store.Task, r Resume, attempt int) (Result, error) {
 	tree := d.tree(t.Issue)
 	path, err := tree.CodingPath(ctx, t.BaselineSHA)
 	if err != nil || path != t.Workspace {
@@ -193,7 +194,19 @@ func (d dispatcher) retryImplementation(ctx context.Context, t store.Task, r Res
 		return Result{}, store.ErrStale
 	}
 	i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
-	if err != nil || i.Number != t.Issue || !i.Eligible || !d.current(ctx, i, t) {
+	if err != nil || i.Number != t.Issue || !i.Eligible {
+		return Result{}, store.ErrStale
+	}
+	// Neither a failed launch nor an unprompted session has started coding.
+	// Report a wait without consuming the explicit, version-bound retry.
+	reason, lookupErr := d.dependencyWait(ctx, i, t.Target)
+	if platform.Retryable(lookupErr) && attempt < d.cfg.Execution.MaxRetries {
+		return Result{}, errRetryObservation
+	}
+	if reason != "" {
+		return Result{Issue: t.Issue, Phase: "Waiting", Reason: reason}, nil
+	}
+	if !d.current(ctx, i, t) {
 		return Result{}, store.ErrStale
 	}
 	pr, err := d.source.DiscoverPullRequest(ctx, d.p.Repository, t.Issue, t.Target, "", "")

@@ -268,7 +268,7 @@ func (s *scheduler) schedule(ctx context.Context, d dispatcher, items []candidat
 	if limit < 1 || d.cfg.Scheduler.Project < 1 {
 		return nil, errors.New("scheduler limits must be positive")
 	}
-	return s.wait(ctx, d.p.ID, s.submit(ctx, d, items))
+	return s.wait(ctx, d.p.ID, s.admit(ctx, d, items))
 }
 
 // Collect in discovery order and join every worker, including on cancellation.

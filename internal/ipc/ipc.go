@@ -73,7 +73,7 @@ func (r Response) valid(cmd string) bool {
 			return false
 		}
 		switch t.Phase {
-		case "Pending", "Coding", "Reviewing", "Blocked", "RunningReview", "Repairing", "AwaitingMerge", "Done":
+		case "Pending", "Waiting", "Coding", "Reviewing", "Blocked", "RunningReview", "Repairing", "AwaitingMerge", "Done":
 		default:
 			return false
 		}
