@@ -55,7 +55,8 @@ func validCommand(cmd string) bool {
 		return true
 	}
 	_, ok := parseCommand(cmd)
-	return ok || isReload(cmd) || hasDigest(cmd, "controls ")
+	_, probe := retryProbe(cmd)
+	return ok || probe || isReload(cmd) || hasDigest(cmd, "controls ") || hasDigest(cmd, "messages ")
 }
 
 func (r Response) valid(cmd string) bool {
@@ -150,7 +151,9 @@ func (e Endpoint) Call(ctx context.Context, cmd string) (Response, error) {
 
 // Server owns the listener and all accepted connections.
 type Server struct {
+	messagesCommand string
 	message         func(context.Context, []byte) string
+	canRetry        func(context.Context, string) bool
 	retry           func(context.Context, string) (*RetryResult, error)
 	controlsCommand string
 	reloadCommand   string
@@ -236,6 +239,10 @@ func (s *Server) handle(ctx context.Context, c io.ReadWriter, stop context.Cance
 		}
 	case "stop":
 		defer stop()
+	case s.messagesCommand:
+		if s.message == nil {
+			return
+		}
 	case s.controlsCommand:
 		if s.control == nil {
 			return
@@ -246,7 +253,11 @@ func (s *Server) handle(ctx context.Context, c io.ReadWriter, stop context.Cance
 		}
 		r.Reloaded = s.reload(ctx)
 	default:
-		if ctrl, ok := parseCommand(cmd); ok && ctrl.Action == "retry" && s.retry != nil {
+		if _, probe := retryProbe(cmd); probe {
+			if s.retry == nil || s.canRetry == nil || !s.canRetry(ctx, cmd) {
+				return
+			}
+		} else if ctrl, ok := parseCommand(cmd); ok && ctrl.Action == "retry" && s.retry != nil {
 			r.Retry, err = s.retry(ctx, cmd)
 		} else if !ok || ctrl.Action == "retry" || s.control == nil {
 			return

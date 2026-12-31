@@ -36,6 +36,7 @@ func TestMigrateReadRetries(t *testing.T) {
 				}
 			}
 			if layout == "15" {
+				drop += "ALTER TABLE fetch_failures DROP COLUMN provider_until;"
 				fetch := ok(db.Begin(ctx, claim(t, db, projectID, 44), "codex", t.TempDir(), baseline, "main"))
 				ok(db.Finish(ctx, fetch, Outcome{Reason: StartupFetch, FetchCategory: "transport", FetchDue: 9000}))
 			} else {
@@ -51,9 +52,15 @@ func TestMigrateReadRetries(t *testing.T) {
 			if err != nil || len(status) != 1 {
 				t.Fatal(status, err)
 			}
+			if layout == "15" {
+				rows, err := ReadStatus(ctx, home, true, 44)
+				if err != nil || len(rows) != 1 || rows[0].FetchProviderUntil != 9000*int64(time.Millisecond) {
+					t.Fatal(rows, err)
+				}
+			}
 			db = openStore(t, home)
 			if layout == "15" {
-				if fetch := ok(db.Task(ctx, projectID, 44)); fetch.FetchDue != 9000 {
+				if fetch := ok(db.Task(ctx, projectID, 44)); fetch.FetchDue != 9000 || fetch.FetchProviderUntil != 9000*int64(time.Millisecond) {
 					t.Fatal(fetch)
 				}
 			}
