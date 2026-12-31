@@ -73,16 +73,22 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return 0, err
 	}
-	// The optional-CI preview also used 17. Read its v16-compatible fields
-	// until a writer installs revision_status, retaining the extra CI column.
-	if version == 17 {
-		var preview bool
-		if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status')
- AND EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')`).Scan(&preview); err != nil {
+	// Review and optional-CI previews shared version numbers. Read only
+	// the common layout until a writer installs the missing tables.
+	if version == 17 || version == 18 {
+		var revision, submissions, preview bool
+		if err := tx.QueryRowContext(ctx, `SELECT
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status'),
+ (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('review_submissions','pending_gitlab_discussions'))=2,
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('review_inputs','review_submissions'))
+ OR EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')`).Scan(&revision, &submissions, &preview); err != nil {
 			return 0, err
 		}
-		if preview {
+		if !revision && preview {
 			return 16, nil
+		}
+		if revision && !submissions {
+			return 17, nil
 		}
 	}
 	if version == 14 || version == 15 {

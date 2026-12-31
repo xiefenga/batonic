@@ -89,3 +89,64 @@ func TestDiscussionFence(t *testing.T) {
 		t.Fatal(sub, err)
 	}
 }
+
+func TestSubmissionPreviewUpgrade(t *testing.T) {
+	const (
+		noRevision = "DROP TRIGGER reset_revision_status; DROP TABLE revision_status;"
+		noLedger   = "DROP TABLE review_submissions;"
+		inputs     = `CREATE TABLE review_inputs (run_id INTEGER NOT NULL REFERENCES runs(id), digest TEXT NOT NULL, PRIMARY KEY(run_id,digest)) STRICT;
+ INSERT INTO review_inputs SELECT id,'saved' FROM runs WHERE purpose='review';`
+	)
+	for _, tc := range []struct {
+		name, layout  string
+		ledger, input bool
+	}{
+		{"revision", noLedger + "PRAGMA user_version=17", false, false},
+		{"submission", noRevision + "PRAGMA user_version=17", true, false},
+		{"input", noRevision + noLedger + inputs + "PRAGMA user_version=17", false, true},
+		{"revision-input", noLedger + inputs + "PRAGMA user_version=18", false, true},
+		{"combined", inputs + "PRAGMA user_version=18", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
+			db := openStore(t, home)
+			task := trackedPR(t, db)
+			task = ok(db.BeginRun(ctx, task, "review", "codex", t.TempDir()))
+			task = ok(db.SaveSession(ctx, task, "review-A", nil))
+			task = ok(db.StartTurn(ctx, task))
+			if tc.ledger {
+				if err := db.RecordSubmission(ctx, task, 23, false); err != nil {
+					t.Fatal(err)
+				}
+				task = ok(db.StartSubmissionRetry(ctx, task, 23, 2, 10))
+			}
+			if _, err := db.db.ExecContext(ctx, "DROP TABLE pending_gitlab_discussions;"+tc.layout); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				rows, err := ReadStatus(ctx, home, true, task.Issue)
+				if err != nil || len(rows) != 1 || rows[0].Version != task.Version {
+					t.Fatal(rows, err)
+				}
+				d, err := ReadDashboard(ctx, home, task.Issue)
+				if err != nil || len(d.Tasks) != 1 || d.Tasks[0].ID != task.ID {
+					t.Fatal(d, err)
+				}
+				db = openStore(t, home)
+				sub, err := db.ReviewSubmission(ctx, task, 23)
+				if err != nil || sub.Attempted != tc.ledger || tc.ledger && sub.Retries != 1 {
+					t.Fatal(sub, err)
+				}
+				if tc.input {
+					var digest string
+					if err := db.db.QueryRowContext(ctx, "SELECT digest FROM review_inputs WHERE run_id=?", task.RunID).Scan(&digest); err != nil || digest != "saved" {
+						t.Fatal(digest, err)
+					}
+				}
+			}
+		})
+	}
+}
