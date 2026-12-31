@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 func TestSyncReservation(t *testing.T) {
@@ -44,6 +46,10 @@ func TestSyncReservation(t *testing.T) {
 	if err := db.ConfirmExit(ctx, active); err != nil {
 		t.Fatal(err)
 	}
+	// The original sync preview used v18 before private messages landed.
+	if _, err := db.db.ExecContext(ctx, "DROP TRIGGER expire_run_messages; DROP TRIGGER expire_task_messages; DROP TABLE task_messages; PRAGMA user_version=18;"); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -81,5 +87,75 @@ func TestSyncRequiresExitProof(t *testing.T) {
 	}
 	if _, err := db.BeginSync(ctx, task, target, "codex", false, 1); !errors.Is(err, ErrStale) {
 		t.Fatal(err)
+	}
+}
+
+func TestSyncPreviewUpgrade(t *testing.T) {
+	for _, layout := range []string{"18-messages", "18-sync", "18-retry", "19-other"} {
+		t.Run(layout, func(t *testing.T) {
+			ctx, home := t.Context(), t.TempDir()
+			db := openStore(t, home)
+			task := trackedPR(t, db)
+			r := platform.Revision{HeadSHA: task.HeadSHA, TargetSHA: "tip", Conflict: true, Verdict: "CHANGES_REQUESTED"}
+			if err := db.ObserveStatus(ctx, task, 16, r, &platform.CI{HeadSHA: task.HeadSHA, State: "failed"}); err != nil {
+				t.Fatal(err)
+			}
+			setup := ""
+			if layout == "18-sync" {
+				setup += "INSERT INTO target_syncs SELECT id,task_id,'source','target',1 FROM runs;"
+			} else {
+				setup += "DROP TRIGGER sync_progress; DROP TABLE target_syncs;"
+			}
+			if layout == "18-sync" || layout == "18-retry" {
+				setup += "DROP TRIGGER expire_run_messages; DROP TRIGGER expire_task_messages; DROP TABLE task_messages;"
+			} else {
+				setup += "INSERT INTO task_messages SELECT 'known',id,5,'binding',x'1234','queued' FROM runs;"
+			}
+			if layout == "18-retry" {
+				// This preview predated revision_status.
+				setup += `DROP TRIGGER reset_revision_status; DROP TABLE revision_status;
+CREATE TABLE retry_requests(task_id INTEGER PRIMARY KEY REFERENCES tasks(id), version INTEGER NOT NULL, step TEXT NOT NULL,budget INTEGER NOT NULL) STRICT;
+INSERT INTO retry_requests SELECT id,version,'repair',2 FROM tasks;`
+			}
+			if _, err := db.db.ExecContext(ctx, setup+"PRAGMA user_version="+layout[:2]); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				rows, err := ReadStatus(ctx, home, false, task.Issue)
+				if err != nil || len(rows) != 1 || rows[0].Version != task.Version || rows[0].Review != "changes requested" || rows[0].CIState != "failed" || (rows[0].Mergeability == "conflict") != (layout != "18-retry") {
+					t.Fatal(rows, err)
+				}
+				db = openStore(t, home)
+				var version int
+				if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != currentSchemaVersion {
+					t.Fatal(version, err)
+				}
+				saved, err := db.Task(ctx, task.ProjectID, task.Issue)
+				if err != nil || saved.Version != task.Version || saved.SessionID != "original" || (saved.SyncTarget == "target" && saved.SyncCombined) != (layout == "18-sync") {
+					t.Fatal(saved, err)
+				}
+				query := "SELECT count(*) FROM task_messages WHERE state='queued' AND body=x'1234'"
+				switch layout {
+				case "18-sync":
+					query = "SELECT count(*) FROM target_syncs WHERE source='source' AND target='target' AND combined=1"
+				case "18-retry":
+					query = "SELECT count(*) FROM retry_requests WHERE step='repair' AND budget=2"
+				}
+				var count int
+				if err := db.db.QueryRowContext(ctx, query).Scan(&count); err != nil || count != 1 {
+					t.Fatal(count, err)
+				}
+				if err := db.db.QueryRowContext(ctx, "SELECT count(*) FROM pragma_foreign_key_check").Scan(&count); err != nil || count != 0 {
+					t.Fatal(count, err)
+				}
+				var integrity string
+				if err := db.db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {
+					t.Fatal(integrity, err)
+				}
+			}
+		})
 	}
 }

@@ -77,17 +77,23 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return 0, err
 	}
-	// The optional CI and task message previews also used 17. Read v16 fields
-	// until a writer installs revision_status, retaining the preview data.
-	if version == 17 {
-		var preview bool
-		if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status')
- AND (EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')
- OR EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages'))`).Scan(&preview); err != nil {
+	// Preview databases shared version numbers. Read only installed fields
+	// and replay idempotent migrations from the first missing table.
+	if version >= 17 && version <= currentSchemaVersion {
+		var revision, messages, syncs bool
+		if err := tx.QueryRowContext(ctx, `SELECT
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status'),
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages'),
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='target_syncs')`).Scan(&revision, &messages, &syncs); err != nil {
 			return 0, err
 		}
-		if preview {
+		switch {
+		case !revision:
 			return 16, nil
+		case version >= 18 && !messages:
+			return 17, nil
+		case version >= 19 && !syncs:
+			return 18, nil
 		}
 	}
 	if version == 14 || version == 15 {
