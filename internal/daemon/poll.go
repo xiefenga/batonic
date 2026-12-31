@@ -42,6 +42,7 @@ type Resume struct {
 	Run, Version            int64
 	SHA, Branch             string
 	Coding, Repair, Session bool
+	Reauthorize             bool
 }
 
 // Poll runs one explicit foreground pass. A nonzero number scopes the pass to
@@ -193,6 +194,9 @@ func (d dispatcher) process(ctx context.Context, item *candidate, attempt int) (
 		t, err := d.db.Task(ctx, d.p.ID, number)
 		if err != nil || !d.compatible(ctx, t) {
 			return Result{}, store.ErrStale
+		}
+		if r.Reauthorize {
+			return d.reauthorizeChange(ctx, t, r)
 		}
 		if r.Branch != "" && r.Coding && r.Version > 0 {
 			return d.resumePublication(ctx, t, r)

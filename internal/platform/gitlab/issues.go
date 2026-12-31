@@ -101,9 +101,11 @@ func (r *Reader) check(ctx context.Context, row issueRow, labels []string) (Issu
 	out := Issue{BlockedBy: row.BlockedBy, Number: row.IID, ID: row.ID, UpdatedAt: row.UpdatedAt}
 	skip := func(reason string) (Issue, error) { out.SkipReason = reason; return out, nil }
 	if row.State != "opened" || row.UpdatedAt.IsZero() {
+		out.Incomplete = row.State == "" || row.State == "opened"
 		return skip("Expected an open issue with an update time.")
 	}
 	if !r.soleOwner(row) {
+		out.Incomplete = row.Assignees == nil
 		return skip("The registered owner must be the sole assignee.")
 	}
 	if len(labels) == 0 {
@@ -112,6 +114,7 @@ func (r *Reader) check(ctx context.Context, row issueRow, labels []string) (Issu
 	required := map[string]event{}
 	for _, label := range labels {
 		if strings.TrimSpace(label) == "" || !slices.Contains(row.Labels, label) {
+			out.Incomplete = row.Labels == nil
 			return skip("Missing a required trigger label.")
 		}
 		required[label] = event{}
@@ -123,6 +126,7 @@ func (r *Reader) check(ctx context.Context, row issueRow, labels []string) (Issu
 	}
 	assignment, ok := assigned(notes, r.binding.Owner)
 	if !ok {
+		out.Incomplete = assignment.id == 0
 		return skip("Cannot verify the current assignment.")
 	}
 	events, err := pages[labelEvent](ctx, r, path+"resource_label_events")
@@ -130,6 +134,12 @@ func (r *Reader) check(ctx context.Context, row issueRow, labels []string) (Issu
 		return Issue{}, err
 	}
 	if !applied(events, row.ID, required) {
+		out.Incomplete = true
+		for _, e := range required {
+			if e.id > 0 && !e.added {
+				out.Incomplete = false
+			}
+		}
 		return skip("Cannot verify trigger label history.")
 	}
 	actors := map[int64]bool{assignment.actor: true}

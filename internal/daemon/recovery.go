@@ -389,6 +389,9 @@ func (d dispatcher) pendingIssue(ctx context.Context, t store.Task) (platform.Is
 	if err != nil {
 		return platform.Issue{}, err
 	}
+	if i.Incomplete {
+		return platform.Issue{}, platform.ErrTransient
+	}
 	if i.Number == t.Issue {
 		_ = d.db.SaveTitle(ctx, t.ProjectID, t.Issue, i.Title)
 	}

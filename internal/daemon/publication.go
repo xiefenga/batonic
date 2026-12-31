@@ -12,7 +12,14 @@ import (
 	"github.com/xiefenga/batonic/internal/workspace"
 )
 
+// The fixed-width coding_issues column used to hold a hex hash of the
+// entire issue. Tag new bindings so a legacy block cannot be mistaken for
+// a confirmed revocation under the identity-only policy.
 func issueDigest(i platform.Issue) string {
+	return fmt.Sprintf("id:%030d/%030d", i.ID, i.Number)
+}
+
+func legacyDigest(i platform.Issue) string {
 	return fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%d/%d/%q/%q", i.ID, i.Number, i.Title, i.Body)))
 }
 
@@ -40,7 +47,13 @@ func (d dispatcher) publicationAt(ctx context.Context, t store.Task, expected *p
 	if err != nil {
 		return "", err
 	}
-	if !now.Eligible || now.Number != t.Issue || t.CoderID != d.p.CoderID || expected != nil && now.ID != expected.ID {
+	if now.Incomplete || now.ID <= 0 || now.Number != t.Issue {
+		return "", platform.ErrTransient
+	}
+	if !now.Eligible || t.CoderID != d.p.CoderID {
+		return "", platform.ErrTriggerRevoked
+	}
+	if expected != nil && now.ID != expected.ID || t.IssueDigest != "" && t.IssueDigest != issueDigest(now) && t.IssueDigest != legacyDigest(now) {
 		return "", platform.ErrTriggerRevoked
 	}
 	if expected != nil && now.Title != expected.Title {
@@ -53,11 +66,14 @@ func (d dispatcher) publicationAt(ctx context.Context, t store.Task, expected *p
 	if err != nil {
 		return "", err
 	}
-	if t.IssueDigest != "" && issueDigest(now) != t.IssueDigest {
-		return "", platform.ErrTriggerRevoked
-	}
-	if expected != nil && (now.Title != expected.Title || now.Body != expected.Body || t.Turns == 0 && !now.UpdatedAt.Equal(expected.UpdatedAt)) {
-		return "", platform.ErrTriggerRevoked
+	// Prompts reference the live issue by number. Re-plan stale inputs
+	// before launch without treating issue prose as executable settings.
+	if expected != nil && t.Turns == 0 && (now.Title != expected.Title || now.Body != expected.Body || now.BlockedBy != expected.BlockedBy || !now.UpdatedAt.Equal(expected.UpdatedAt)) {
+		if reason, err := d.dependencyWait(ctx, now, target); err != nil {
+			return "", err
+		} else if reason != "" {
+			return "", store.ErrStale
+		}
 	}
 	previous, err := d.db.GitHubTarget(ctx, t)
 	if err != nil {
@@ -105,7 +121,7 @@ func (d dispatcher) validContinuation(ctx context.Context, t store.Task, rev wor
 func (d dispatcher) resumePublication(ctx context.Context, t store.Task, r Resume) (Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
 	defer cancel()
-	if t.Phase != "Blocked" || t.RunID != r.Run || t.Version != r.Version || t.PullRequest != 0 || t.Paused || t.Cancelled || !d.compatible(ctx, t) {
+	if t.Reason == "authorization" || t.Phase != "Blocked" || t.RunID != r.Run || t.Version != r.Version || t.PullRequest != 0 || t.Paused || t.Cancelled || !d.compatible(ctx, t) {
 		return Result{}, store.ErrStale
 	}
 	run, err := d.db.Recovery(ctx, t)
@@ -150,7 +166,11 @@ func (d dispatcher) resumePublication(ctx context.Context, t store.Task, r Resum
 	if after, ok := d.inspectRun(ctx, t, run); !ok || after != rev {
 		return Result{}, store.ErrStale
 	}
-	active, err := d.db.RecoverPublication(ctx, t, rev.Branch, rev.SHA, issueDigest(i), tip, number)
+	digest := t.IssueDigest
+	if digest == "" {
+		digest = issueDigest(i)
+	}
+	active, err := d.db.RecoverPublication(ctx, t, rev.Branch, rev.SHA, digest, tip, number)
 	if err != nil || number > 0 {
 		return result(active), err
 	}

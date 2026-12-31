@@ -106,17 +106,21 @@ func (s *TokenSource) checkIssue(ctx context.Context, repo string, labels []stri
 	out := Issue{BlockedBy: row.Dependencies.BlockedBy, Number: row.Number, ID: row.ID, UpdatedAt: row.UpdatedAt}
 	skip := func(reason string) (Issue, error) { out.SkipReason = reason; return out, nil }
 	if row.PullRequest != nil || row.State != "open" {
+		out.Incomplete = row.State == "" && row.PullRequest == nil
 		return skip("Not an open issue.")
 	}
 	if row.ID <= 0 || row.UpdatedAt.IsZero() {
+		out.Incomplete = true
 		return skip("Missing issue identity or update time.")
 	}
 	if len(row.Assignees) != 1 || row.Assignees[0].ID != s.binding.OwnerID {
+		out.Incomplete = row.Assignees == nil
 		return skip("The registered owner must be the sole assignee.")
 	}
 	required := make(map[string]actor, len(labels))
 	for _, label := range labels {
 		if !slices.ContainsFunc(row.Labels, func(l struct{ Name string }) bool { return strings.EqualFold(l.Name, label) }) {
+			out.Incomplete = row.Labels == nil
 			return skip("A required trigger label is missing.")
 		}
 		required[strings.ToLower(label)] = actor{}
@@ -127,13 +131,16 @@ func (s *TokenSource) checkIssue(ctx context.Context, repo string, labels []stri
 		if platform.Retryable(err) || errors.Is(err, platform.ErrCredential) || errors.Is(err, platform.ErrPermission) {
 			return Issue{}, err
 		}
+		out.Incomplete = true
 		return skip("Cannot verify the complete issue timeline.")
 	}
 	if evidence.assigner.ID <= 0 {
+		out.Incomplete = evidence.assigner.ID == 0
 		return skip("Missing current assignment evidence.")
 	}
 	for _, a := range required {
 		if a.ID <= 0 {
+			out.Incomplete = a.ID == 0
 			return skip("Missing current trigger label evidence.")
 		}
 	}
@@ -191,7 +198,7 @@ func (e *triggerEvidence) observe(events []issueEvent) error {
 				return errors.New("unknown assignment target")
 			}
 			if v.Assignee.ID == e.ownerID {
-				e.assigner = actor{}
+				e.assigner = actor{ID: -1} // Explicit removal, distinct from missing history.
 				if v.Event == "assigned" {
 					e.assigner = v.Actor
 				}
@@ -202,7 +209,7 @@ func (e *triggerEvidence) observe(events []issueEvent) error {
 				return errors.New("unknown label target")
 			}
 			if _, ok := e.labels[label]; ok {
-				e.labels[label] = actor{}
+				e.labels[label] = actor{ID: -1}
 				if v.Event == "labeled" {
 					e.labels[label] = v.Actor
 				}

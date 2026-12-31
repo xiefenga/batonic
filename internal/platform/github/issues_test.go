@@ -95,6 +95,8 @@ func TestPollAndRecheck(t *testing.T) {
 
 func TestRejectInvalidEvidence(t *testing.T) {
 	for _, tc := range []struct{ name, field, old, new, want string }{
+		{"omitted assignees", "issue", `"assignees"`, `"omitted"`, "sole"},
+		{"omitted labels", "issue", `"labels"`, `"omitted"`, "missing"},
 		{"multiple assignees", "issue", `{"id":1}`, `{"id":1},{"id":2}`, "sole"},
 		{"not owner", "issue", `{"id":1}`, `{"id":2}`, "sole"},
 		{"missing label", "issue", "Ready", "later", "missing"},
@@ -133,7 +135,8 @@ func TestRejectInvalidEvidence(t *testing.T) {
 				}
 			})
 			v, err := s.RecheckIssue(t.Context(), "org/repo", 42, []string{"batonic::implement", "ready"})
-			if err != nil || v.Eligible || !strings.Contains(v.SkipReason, tc.want) || v.Body != "" || v.Title != "" || strings.Contains(v.SkipReason, "private") {
+			incomplete := strings.HasPrefix(tc.name, "omitted") || tc.name == "no assignment" || tc.name == "wrong target" || tc.name == "actor missing" || tc.name == "late page" || tc.name == "missing label evidence"
+			if err != nil || v.Incomplete != incomplete || v.Eligible || !strings.Contains(v.SkipReason, tc.want) || v.Body != "" || v.Title != "" || strings.Contains(v.SkipReason, "private") {
 				t.Fatalf("reason %q, err %v", v.SkipReason, err)
 			}
 		})
