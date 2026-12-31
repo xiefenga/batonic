@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -52,7 +53,10 @@ func messageCommand() *cobra.Command {
 		}
 		var m store.Instruction
 		if stdin {
-			data, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), store.MessageLimit+1))
+			data, err := readMessageInput(ctx, cmd.InOrStdin())
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if err != nil {
 				return registrationFailure("Cannot read task context from stdin.")
 			}
@@ -65,6 +69,9 @@ func messageCommand() *cobra.Command {
 		m.ID = hex.EncodeToString(id[:])
 		if !m.Valid() {
 			return registrationFailure("Provide nonblank UTF-8 context without NUL, at most 4096 bytes.")
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		err = controlEndpoint.SendMessage(ctx, home, ipc.Message{Target: target, Instruction: m})
 		if errors.Is(err, ipc.ErrRefused) {
@@ -81,4 +88,31 @@ func messageCommand() *cobra.Command {
 	cmd.Flags().StringVar(&receipt, "status", "", "Look up a message ID without sending")
 	cmd.SetHelpTemplate("Usage:\n  batonic task message ISSUE TEXT\n  batonic task message ISSUE --stdin\n  batonic task message --status ID\n")
 	return cmd
+}
+
+// readMessageInput bounds the read and lets the CLI exit even when inherited
+// stdin is a blocking descriptor that Close cannot immediately interrupt.
+func readMessageInput(ctx context.Context, in io.Reader) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	type result struct {
+		data []byte
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		data, err := io.ReadAll(io.LimitReader(in, store.MessageLimit+1))
+		done <- result{data, err}
+	}()
+	select {
+	case r := <-done:
+		return r.data, r.err
+	case <-ctx.Done():
+		if c, ok := in.(io.Closer); ok {
+			// Closing a non-pollable file may itself wait for the read.
+			go func() { _ = c.Close() }()
+		}
+		return nil, ctx.Err()
+	}
 }
