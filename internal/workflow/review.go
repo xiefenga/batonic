@@ -98,7 +98,7 @@ func WriteStopped(reason string) bool {
 }
 
 // RepairContext groups findings for one revision. Only Decide can authorize
-// a repair. A conflict or infrastructure failure is diagnostic, never work
+// a repair. A conflict requires separate sync admission. Infrastructure failures are never work
 // to dispatch to a Coder.
 type RepairContext struct {
 	Conflict, ChangesRequested, Failed, Infrastructure bool

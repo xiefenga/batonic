@@ -67,6 +67,9 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		cmd.Stdin, cmd.Stdout = r.Body, w
 		if err := cmd.Run(); err != nil {
 			f.t.Error(err)
+		} else if f.revocation == "sync" && f.previous != "" && service == "receive-pack" && r.Method == "POST" {
+			f.head = fixtureGit(r.Context(), f.t, f.remote, "rev-parse", "topic")
+			f.previous = ""
 		}
 		return
 	}
@@ -98,6 +101,9 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		state = "merged"
 	}
 	mr := fmt.Sprintf(`{"id":73,"iid":7,"project_id":41,"source_project_id":41,"target_project_id":41,"source_branch":"topic","target_branch":"main","author":{"id":2},"sha":%q,"state":%q,"merge_user":{"id":1,"username":"alex"}}`, f.head, state)
+	if f.revocation == "sync" && f.previous != "" {
+		mr = strings.TrimSuffix(mr, "}") + `,"has_conflicts":true}`
+	}
 	switch strings.TrimPrefix(path, "projects/41/") {
 	case "projects/team/sub/demo", "projects/41":
 		send(`{"id":41,"path_with_namespace":"team/sub/demo","http_url_to_repo":"http://internal.invalid/team/sub/demo.git","default_branch":"main","permissions":{"project_access":{"access_level":30}}}`)
@@ -307,6 +313,16 @@ func (p *labPeer) post(ctx context.Context, path string) error {
 
 func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 	f, t := p.f, p.f.t
+	if p.task.SyncTarget != "" {
+		if !strings.Contains(text, "MR !7") || !strings.Contains(text, p.task.SyncTarget) || !strings.Contains(text, "failed checks") {
+			t.Fatal(text)
+		}
+		if p.post(ctx, "/7/discussions/thread/notes") == nil {
+			t.Fatal("sync agent had write access")
+		}
+		fixtureGit(ctx, t, p.ref.Workspace, "merge", "--no-edit", "--no-ff", p.task.SyncTarget)
+		return agent.Turn{StopReason: "end_turn"}, nil
+	}
 	if !strings.Contains(text, "glab api") || strings.Contains(text, "GitHub") || strings.Contains(text, "fixture-") {
 		t.Fatal("unsafe prompt")
 	}
@@ -409,7 +425,7 @@ func TestGitLabForeground(t *testing.T) {
 	seed := mainSeed(t)
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
+	for _, mode := range []string{"sync", "fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			f := &labFixture{t: t, approved: true, recoverReview: mode == "recover", revoke: mode == "revoke" || mode == "close-reopen" || mode == "label-503" || strings.HasPrefix(mode, "nested-"), revocation: mode}
@@ -682,6 +698,19 @@ func TestGitLabForeground(t *testing.T) {
 				return
 			}
 			pass("Reviewing")
+			if mode == "sync" {
+				f.mu.Lock()
+				old := f.head
+				f.approved, f.conflict = false, true
+				f.previous, f.base = f.base, advanceRemote(t, remote, f.base)
+				f.mu.Unlock()
+				pass("Reviewing")
+				task, err := openOfflineStore(t, home).Task(ctx, p.ID, 42)
+				if err != nil || task.HeadSHA == old || task.HeadSHA != f.head || task.RepairRounds != 1 || starts != 2 || acceptanceGit(t, remote, "rev-parse", "main") != f.base {
+					t.Fatal(task, err)
+				}
+				return
+			}
 			if control {
 				db, err := store.Open(ctx, home)
 				if err != nil {

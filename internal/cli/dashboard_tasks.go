@@ -19,7 +19,7 @@ func (d *dashboard) eligible(t store.TaskStatus) bool {
 	if !d.online || d.failed || d.resuming || t.Paused || t.Cancelled || t.Status != "running" || t.EndedAt != 0 || t.RunID <= 0 || t.Activity == "" {
 		return false
 	}
-	return t.Role == "Coder" && (t.Phase == "Coding" || t.Phase == "Repairing") || t.Role == "Reviewer" && t.Phase == "RunningReview"
+	return t.Role == "Coder" && (t.Phase == "Coding" || t.Phase == "Repairing" || t.Phase == "Syncing") || t.Role == "Reviewer" && t.Phase == "RunningReview"
 }
 
 func (d *dashboard) prompting(t store.TaskStatus) bool {
@@ -67,7 +67,7 @@ func (d *dashboard) phase(t store.TaskStatus) phase {
 			p.glyph = string([]rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")[(d.tick+d.offsets[t.ID])%10])
 		}
 		return p
-	case t.Status == "running" || t.Phase == "RunningReview" || t.Phase == "Coding" || t.Phase == "Repairing":
+	case t.Status == "running" || t.Phase == "RunningReview" || t.Phase == "Coding" || t.Phase == "Repairing" || t.Phase == "Syncing":
 		return phase{"?", "Unverified", "unverified", "Recorded " + statusValue(t.Phase) + d.ui(" · liveness unknown"), muted}
 	case t.Phase == "Pending":
 		return phase{"◷", "Queued", "waiting", "Waiting for dispatch", amber}
