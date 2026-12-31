@@ -33,17 +33,23 @@ func (d dispatcher) refreshSyncEvidence(ctx context.Context, t store.Task, r pla
 	if !d.authorized(ctx, t) {
 		return syncEvidence{}, "authorization"
 	}
-	return d.syncEvidence(ctx, t, r, ci)
+	return d.syncEvidence(ctx, t, &r, ci)
 }
 
-func (d dispatcher) syncEvidence(ctx context.Context, t store.Task, r platform.Revision, ci platform.CI) (syncEvidence, string) {
+// Keep the latest issue state for a durable authorization block even
+// when GitLab returns only a partial revision alongside the denial.
+func (d dispatcher) syncEvidence(ctx context.Context, t store.Task, r *platform.Revision, ci platform.CI) (syncEvidence, string) {
 	e := syncEvidence{target: r.TargetSHA, verdict: r.Verdict}
 	if d.lab != nil && d.cfg.CI.Mode != "disabled" {
 		latest, err := d.revision(ctx, t)
+		if triggerRevoked(latest, err) {
+			r.IssueState = latest.IssueState
+			return e, "authorization"
+		}
 		if err != nil || latest.Closed || latest.Merged || latest.TargetSHA != r.TargetSHA || latest.Verdict != r.Verdict || !r.Conflict {
 			return e, "merge_conflict"
 		}
-		r = latest
+		*r = latest
 	}
 	if r.HeadSHA != t.HeadSHA {
 		return e, "head_changed"
@@ -100,7 +106,10 @@ func (d dispatcher) syncConflict(ctx context.Context, t store.Task, r platform.R
 	if !allowed {
 		return d.blockAuthorization(ctx, t, r.IssueState)
 	}
-	e, why := d.syncEvidence(ctx, t, r, ci)
+	e, why := d.syncEvidence(ctx, t, &r, ci)
+	if why == "authorization" {
+		return d.blockAuthorization(ctx, t, r.IssueState)
+	}
 	if why != "" {
 		return block(why)
 	}
