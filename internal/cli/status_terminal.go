@@ -47,11 +47,15 @@ func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	var pending chan update
+	var result chan string
 	defer func() {
 		cancel()
 		err = errors.Join(err, t.write("\x1b[?25h\x1b[?1049l"), restore())
 		if pending != nil {
 			<-pending
+		}
+		if result != nil {
+			<-result
 		}
 	}()
 	if err = t.write("\x1b[?1049h\x1b[?25l"); err != nil {
@@ -65,6 +69,14 @@ func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.
 	dirty := true
 	for ctx.Err() == nil {
 		select {
+		case message := <-result:
+			result = nil
+			d.busy = false
+			d.notice = message
+			d.resuming = !d.frozen
+			discard = pending != nil
+			next = time.Time{}
+			dirty = true
 		case result := <-pending:
 			pending = nil
 			if !discard {
@@ -122,7 +134,7 @@ func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.
 		}
 		// Bound resize latency while idle. Wake on frame boundaries during motion.
 		wait := 200 * time.Millisecond
-		if pending != nil {
+		if pending != nil || result != nil {
 			wait = 50 * time.Millisecond
 		}
 		if !d.frozen && !d.resuming && !d.failed && d.online {
@@ -144,6 +156,14 @@ func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.
 			wasFrozen := d.frozen
 			if d.key(key) {
 				return nil
+			}
+			if d.request != nil {
+				a := *d.request
+				d.request = nil
+				d.busy = true
+				d.notice = "Queued locally: " + a.label
+				result = make(chan string, 1)
+				go func(ch chan string, home string) { ch <- a.submit(ctx, home, load, controlEndpoint.Apply) }(result, d.home)
 			}
 			if !wasFrozen && d.frozen && pending != nil {
 				discard = true

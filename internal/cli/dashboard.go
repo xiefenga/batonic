@@ -14,8 +14,8 @@ import (
 )
 
 type update struct {
-	data           store.Dashboard
-	online, failed bool
+	data                     store.Dashboard
+	online, failed, controls bool
 	ipc.Activity
 	at time.Time
 }
@@ -27,6 +27,9 @@ type cursor struct {
 }
 
 type dashboard struct {
+	home, notice       string
+	confirm, request   *taskAction
+	confirmReady, busy bool
 	update
 	theme
 	now                                time.Time
@@ -87,6 +90,16 @@ func (d *dashboard) key(k rune) bool {
 	if k == 3 {
 		return true
 	}
+	if d.confirm != nil {
+		if k == 'q' {
+			return true
+		}
+		d.confirmKey(k)
+		return false
+	}
+	if !d.busy && k != 0 && k != 'y' {
+		d.notice = ""
+	}
 	if d.editing {
 		switch k {
 		case 27:
@@ -105,6 +118,21 @@ func (d *dashboard) key(k rune) bool {
 		return false
 	}
 	switch k {
+	case 'p', 'x', 'o':
+		if !d.help {
+			for _, a := range d.actions() {
+				if k != a.key {
+					continue
+				}
+				if a.url != "" {
+					d.request = &a
+				} else {
+					d.confirm = &a
+					d.confirmReady = false
+					d.offset = 0
+				}
+			}
+		}
 	case 'q':
 		return true
 	case '?':
@@ -186,16 +214,19 @@ func (d *dashboard) selectRow() {
 }
 
 func (d *dashboard) banner(w int) string {
-	state := d.paint(amber, d.ui("○ Offline")) + "  Local snapshot"
+	state, detail := d.paint(amber, d.ui("○ Offline")), "  Local snapshot"
 	switch {
 	case d.frozen:
-		state = d.paint(amber, d.ui("Ⅱ Frozen")) + "  View paused"
+		state, detail = d.paint(amber, d.ui("Ⅱ Frozen")), "  View paused"
 	case d.failed:
-		state = d.paint(amber, "! Stale") + "  Retrying"
+		state, detail = d.paint(amber, "! Stale"), "  Retrying"
 	case d.resuming || d.at.IsZero():
-		state = d.ui("○ Connecting…")
+		state, detail = d.ui("○ Connecting…"), ""
 	case d.online:
-		state = d.paint(mint, d.ui("● Live")) + d.ui("  Daemon · 2s")
+		state, detail = d.paint(mint, d.ui("● Live")), d.ui("  Daemon · 2s")
+	}
+	if d.notice != "" {
+		return state + "  " + d.paint(amber, d.notice)
 	}
 	scope := "All projects"
 	if len(d.data.Projects) == 1 {
@@ -208,10 +239,16 @@ func (d *dashboard) banner(w int) string {
 	if d.all && d.tab == 0 {
 		scope = d.ui("All tasks · ") + scope
 	}
-	return align(d.paint(mint, d.ui("❯❯ "))+d.bold("batonic")+d.paint(muted, "  /  "+scope), state, w)
+	return align(d.paint(mint, d.ui("❯❯ "))+d.bold("batonic")+d.paint(muted, "  /  "+scope), state+detail, w)
 }
 
 func (d *dashboard) footer(w int) string {
+	if d.confirm != nil {
+		if d.confirmReady {
+			return "y Yes  Esc Back  j/k Scroll"
+		}
+		return "j Scroll  Esc Back"
+	}
 	keys := []string{"↑ Prev", "↓ Next", "↵ Details", "/ Filter"}
 	if d.tab == 0 {
 		if d.all {
@@ -232,6 +269,19 @@ func (d *dashboard) footer(w int) string {
 	if d.editing {
 		return d.paint(mint, "Filter /") + d.views[d.tab].filter + "  (Esc clears)"
 	}
+	if !d.help {
+		if actions := d.actionKeys(); len(actions) > 0 {
+			if w < 44 {
+				for i, key := range actions {
+					actions[i] = key[:1]
+				}
+			}
+			if w < 112 && !d.detail || w < 60 {
+				keys = []string{"? Help"}
+			}
+			keys = append(actions, keys...)
+		}
+	}
 	for i, key := range keys {
 		k, label, _ := strings.Cut(key, " ")
 		keys[i] = d.paint(mint, d.ui(k)) + d.paint(muted, " "+label)
@@ -241,7 +291,9 @@ func (d *dashboard) footer(w int) string {
 
 func (d *dashboard) details(width, n int) []string {
 	content := d.ui(dashboardHelp)
-	if !d.help {
+	if d.confirm != nil {
+		content = d.confirm.prompt()
+	} else if !d.help {
 		r := d.rows[d.views[d.tab].index]
 		content = r.details
 		if r.task != nil {
@@ -264,6 +316,11 @@ func (d *dashboard) details(width, n int) []string {
 			content += strings.TrimSpace(b.String())
 		}
 	}
+	if d.confirm == nil {
+		if keys := d.actionKeys(); len(keys) > 0 {
+			content = strings.Join(keys, "  ") + "\n" + content
+		}
+	}
 	var body []string
 	for _, s := range strings.Split(content, "\n") {
 		for len(s) > 0 {
@@ -279,6 +336,7 @@ func (d *dashboard) details(width, n int) []string {
 		}
 	}
 	d.offset = min(d.offset, max(0, len(body)-n))
+	d.confirmReady = d.confirm != nil && n+d.offset >= len(body) && n > 0
 	return body[d.offset:min(len(body), d.offset+n)]
 }
 
@@ -288,6 +346,11 @@ func (d *dashboard) lines(width, height int) []string {
 	d.animated = d.animated[:0]
 	count := d.table()
 	d.selectRow()
+	if d.confirm != nil && !slices.Contains(d.actions(), *d.confirm) {
+		d.confirm = nil
+		d.notice = "Stale selection: no control sent."
+		d.offset = 0
+	}
 	v := &d.views[d.tab]
 	tabs := []string{"1 Tasks", "2 Projects", "3 Runs"}
 	tabs[d.tab] = d.paint(mint, d.ui("▸")+d.bold(tabs[d.tab]))
@@ -333,11 +396,14 @@ func (d *dashboard) lines(width, height int) []string {
 		if d.help {
 			header = "Help"
 		}
+		if d.confirm != nil {
+			header = "Confirm task control"
+		}
 		add(canvas, d.paint(muted, "  "+header))
 	}
 	n := max(1, h-len(lines)-1)
 	switch {
-	case d.detail || d.help:
+	case d.detail || d.help || d.confirm != nil:
 		for _, s := range d.details(w, n) {
 			add(canvas, s)
 		}

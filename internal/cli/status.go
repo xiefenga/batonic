@@ -51,11 +51,11 @@ func statusCommand() *cobra.Command {
 				return registrationFailure("Use --limit with --history.")
 			}
 			if term, ok := statusTerminal(cmd.InOrStdin(), cmd.OutOrStdout(), once); ok {
-				return runDashboard(cmd.Context(), term, dashboard{theme: terminalTheme(), all: all || issue > 0, issue: issue}, func(ctx context.Context) update {
+				return runDashboard(cmd.Context(), term, dashboard{home: home, theme: terminalTheme(), all: all || issue > 0, issue: issue}, func(ctx context.Context) update {
 					at := time.Now()
 					data, err := store.ReadDashboard(ctx, home, issue)
 					reply, ipcErr := controlEndpoint.Call(ctx, "status")
-					return update{data: data, online: ipcErr == nil, Activity: reply.Activity, failed: err != nil, at: at}
+					return update{data: data, online: ipcErr == nil, Activity: reply.Activity, failed: err != nil, at: at, controls: ipcErr == nil && controlEndpoint.SupportsControls(ctx, home)}
 				})
 			}
 			tasks, err := store.ReadStatus(cmd.Context(), home, all, issue)
@@ -73,6 +73,7 @@ func statusCommand() *cobra.Command {
 Watch local progress every 2s on interactive terminals. Use 1/2/3 for
 Tasks/Projects/Runs, ? for help and q to quit. Redirect either stream
 or use --once for a single text snapshot.
+Select a task and press ? for available controls.
 Space freezes the display. Only confirmed daemon prompts animate.
 Single snapshots do not verify whether processes are alive.
 
@@ -156,7 +157,7 @@ func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool
 		if events := d.events(t); len(events) > 1 {
 			fmt.Fprintln(out, strings.Join(events, "\n"))
 		}
-		retry := store.StartupFailure(t.Reason)
+		retry := startupRetry(t)
 		if t.Reason == store.StartupFetch {
 			fmt.Fprintf(out, "  %s\n", fetchAdvice(t.FetchCategory))
 			if t.FetchDue > 0 {
@@ -164,13 +165,9 @@ func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool
 			} else if t.FetchCategory == "transport" {
 				out.WriteString("  No automatic retries scheduled. Check the retry limit and current eligibility.\n")
 			}
-			retry = t.FetchCategory != ""
 			if retry && !t.Paused && !t.Cancelled {
 				out.WriteString("  Unverified local hint. Keep the recorded SHA. Batonic checks the live target and ancestry before retrying.\n")
 			}
-		}
-		if t.Role == "Coder" && t.PullRequest > 0 {
-			retry = t.RetryRepair
 		}
 		if t.Phase != "Done" && !t.Cancelled {
 			key := fmt.Sprintf("%d.%d.%d.%d", t.ProjectID, t.Issue, t.ID, t.Version)
@@ -178,7 +175,7 @@ func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool
 			switch {
 			case !t.Paused:
 				fmt.Fprintf(out, "  batonic task pause %s\n", key)
-			case t.Reason == "termination_unconfirmed" || (t.Phase == "Blocked" && !retry && t.Reason != "interrupted"):
+			case !resumeAvailable(t):
 				out.WriteString("  Manual recovery required before resume.\n")
 			default:
 				fmt.Fprintf(out, "  batonic task resume %s\n", key)
@@ -199,6 +196,20 @@ func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool
 		}
 		fmt.Fprintf(out, "  Workspace: %s\n  Coder session: %s\n  Reviewer session: %s\n", statusValue(t.Workspace), statusValue(t.CoderSession), statusValue(t.ReviewerSession))
 	}
+}
+
+func startupRetry(t store.TaskStatus) bool {
+	if t.Role == "Coder" && t.PullRequest > 0 {
+		return t.RetryRepair
+	}
+	if t.Reason == store.StartupFetch {
+		return t.FetchCategory != ""
+	}
+	return store.StartupFailure(t.Reason)
+}
+
+func resumeAvailable(t store.TaskStatus) bool {
+	return t.Reason != "termination_unconfirmed" && (t.Phase != "Blocked" || startupRetry(t) || t.Reason == "interrupted")
 }
 
 func fetchAdvice(category string) string {
