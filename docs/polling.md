@@ -2,7 +2,7 @@
 
 [Registration](registration.md) · [Roadmap](roadmap.md) · [简体中文](zh/polling.md)
 
-Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. Schema version 14 adds a digest of the coding issue identity and content. Version 15 records initial fetch failures. Version 16 adds durable platform read retries and preserves schedules from retry previews of versions 14 and 15. Older builds cannot open the upgraded database. Read-only status can still inspect versions 11 through 15 without upgrading them.
+Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. Schema version 14 adds a digest of the coding issue identity and content. Version 15 records initial fetch failures. Version 16 adds durable platform read retries and preserves schedules from retry previews of versions 14 and 15. Version 25 adds optional Merger registrations and merge intents after the retry and provider deadline migrations. Older builds cannot open the upgraded database. Read-only status can still inspect versions 11 through 24 without upgrading them.
 
 ```sh
 batonic project poll ./checkout --issue 42
@@ -469,7 +469,7 @@ Paused and cancelled tasks cannot dispatch or accept late work. A timeout does n
 
 The GitHub [embedded template](../internal/prompt/templates/coding.md) can be replaced by `prompts/coding.md` under the global Batonic home. The Go template receives `.Repository`, `.Issue`, `.Target` and `.Continuation`. Both renderings must be nonempty. Agent options and explicit environment values belong in the global configuration. Keep secrets out of templates. The managed Git and gh helpers use scoped App credentials.
 
-A session is saved before the first prompt. Automatic implementation continuation is limited by `execution.max_turns` and requires a clean, unchanged detached baseline with no matching PR. Uncertain writes stop the writer. A subsequent poll can confirm a late PR for the recorded branch and SHA without starting another writer. Preserve blocked worktrees for inspection. `Reviewing` means the PR is being tracked for review and CI. Batonic never merges it.
+A session is saved before the first prompt. Automatic implementation continuation is limited by `execution.max_turns` and requires a clean, unchanged detached baseline with no matching PR. Uncertain writes stop the writer. A subsequent poll can confirm a late PR for the recorded branch and SHA without starting another writer. Preserve blocked worktrees for inspection. `Reviewing` means the PR is being tracked for review and CI. Polling never submits a merge. The isolated Merger service has no user trigger in this build. A future opt-in control must confirm the exact revision and verify platform requirements again. A queue entry or timeout requires remote reconciliation before another submission.
 
 ## Review and repair
 

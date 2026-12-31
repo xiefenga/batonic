@@ -64,7 +64,7 @@ SH
 
 ## 2. 固定流程，按外部事件推进
 
-首版只实现 Issue → 编码 → PR/MR → 审查与可选 CI → 原会话返修 → 人工合并。流程转换写在 Go 中。配置可改变 Agent、复审策略和限制，不能新增节点或选择另一条工作流。
+首版只实现 Issue → 编码 → PR/MR → 审查与可选 CI → 原会话返修 → 人工决定是否合并。流程转换写在 Go 中。配置可改变 Agent、复审策略和限制，不能新增节点或选择另一条工作流。
 
 Issue 在编码、等待 CI、返修和等待人工合并期间都可能保持开放。Batonic 因此用 Task 记录阶段，每次用当前版本的外部事实推进。用表驱动测试覆盖重复、迟到、乱序以及恢复后重新观察到的事件。不要求永久存储所有事件或引入工作流 DSL。
 
@@ -161,7 +161,7 @@ HTTP 会暴露令牌和代码，且无法验证服务端身份。仅允许用户
 
 ### 每人每项目两个 Bot
 
-使用 [Project Access Token](https://docs.gitlab.com/user/project/settings/project_access_tokens/) 创建两个身份，显示名格式为 `{username} Batonic {role}`。用实际用户 ID 区分角色。同一账号的两个个人令牌无法提供这种身份分离。首版人工合并，无需 Merge Bot。
+使用 [Project Access Token](https://docs.gitlab.com/user/project/settings/project_access_tokens/) 创建两个身份，显示名格式为 `{username} Batonic {role}`。用实际用户 ID 区分角色。同一账号的两个个人令牌无法提供这种身份分离。默认由人类合并。守护进程经显式授权提交时必须使用独立的 Merger 身份。
 
 | 身份 | 建议起始角色与 Scope | 注册时应检查 |
 |---|---|---|
@@ -170,7 +170,9 @@ HTTP 会暴露令牌和代码，且无法验证服务端身份。仅允许用户
 
 该权限组合已在一个未启用 CI 的 CE 19.7 项目中验证。GitLab.com 的项目令牌受订阅等级限制，自托管实例还可能有组织策略。注册时应明确报告缺少的能力，不能静默回落到个人账号。轮换令牌后核对 Bot 身份。
 
-[`api` Scope](https://docs.gitlab.com/security/tokens/access_token_scopes/) 授予较广的 API 权限。仅省略 Reviewer 的 Git 写 Scope 无法保证其不能通过 API 写代码。应结合[分支保护](https://docs.gitlab.com/user/project/repository/branches/protected/)、独立环境和原生 Agent 权限限制操作。目标分支不得允许 Bot 直接推送或合并。
+[`api` Scope](https://docs.gitlab.com/security/tokens/access_token_scopes/) 授予较广的 API 权限。仅省略 Reviewer 的 Git 写 Scope 无法保证其不能通过 API 写代码。应结合[分支保护](https://docs.gitlab.com/user/project/repository/branches/protected/)、独立环境和原生 Agent 权限限制操作。目标分支不得允许 Coder 和 Reviewer 直接推送或合并。
+
+显式授权的例外使用单独的 GitHub App（限定单仓库，仅读取元数据和 PR 用于核对结果，写入内容用于提交合并）或 GitLab Developer 项目机器人（仅 API 范围）。核实独立的数字 ID 和目标分支保护。拒绝直接推送权限、管理员权限和规则绕过。仅本地注册命令和守护进程可使用 Merger 凭据，不得将其放入 Agent 环境、提示、工作树或日志。禁止回退到个人账号、Coder 或 Reviewer。[GitHub 提交](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request-asynchronously)和 [GitLab 合并列车请求](https://docs.gitlab.com/api/merge_trains/)均要求 SHA 匹配。
 
 ### Agent 用 glab，Daemon 用 REST
 

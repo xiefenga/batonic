@@ -394,7 +394,7 @@ func (s *Store) Transition(ctx context.Context, t Task, phase, reason, issueStat
 	default:
 		return Task{}, ErrStale
 	}
-	return s.change(ctx, t, func(_ *sql.Tx, current *Task) error {
+	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
 		mergedWhileBlocked := current.Phase == "Blocked" && current.PullRequest > 0 && phase == "Done"
 		revoked := current.Phase == "Blocked" && current.Reason == "uncertain" && current.PullRequest > 0 && phase == "Blocked" && reason == "authorization"
 		unsafeSync := current.Phase == "Blocked" && current.Reason == "merge_conflict" && phase == "Blocked"
@@ -402,6 +402,11 @@ func (s *Store) Transition(ctx context.Context, t Task, phase, reason, issueStat
 			(phase == "Reviewing" || phase == "Blocked" && (reason == "authorization" || reason == "merge_conflict" || reason == "base_changed" || reason == "head_changed" || reason == "closed_unmerged"))
 		if current.Paused || !current.waiting() && !mergedWhileBlocked && !revoked && !unsafeSync && !ciRecheck {
 			return ErrStale
+		}
+		if phase == "Done" {
+			if _, err := tx.ExecContext(ctx, `UPDATE merge_intents SET state='merged' WHERE task_id=? AND pull_request=? AND target=? AND head=? AND branch=? AND state IN ('pending','queued')`, current.ID, current.PullRequest, current.Target, current.HeadSHA, current.Branch); err != nil {
+				return err
+			}
 		}
 		current.Phase, current.Reason = phase, reason
 		if issueState != "" {

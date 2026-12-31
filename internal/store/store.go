@@ -67,7 +67,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 24
+const currentSchemaVersion = 25
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -80,7 +80,7 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	// Preview databases shared version numbers. Read only installed fields
 	// and replay idempotent migrations from the first missing feature.
 	if version >= 17 && version <= currentSchemaVersion {
-		var revision, messages, requests, deadlines, inputs, syncs, submissions, detail bool
+		var revision, messages, requests, deadlines, inputs, syncs, submissions, detail, merger bool
 		if err := tx.QueryRowContext(ctx, `SELECT
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status'),
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages'),
@@ -90,7 +90,8 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_inputs'),
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='target_syncs'),
  (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('review_submissions','pending_gitlab_discussions'))=2,
- EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')`).Scan(&revision, &messages, &requests, &deadlines, &inputs, &syncs, &submissions, &detail); err != nil {
+ EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail'),
+ (SELECT count(*)=2 FROM sqlite_schema WHERE type='table' AND name IN ('merge_intents','merger_bindings'))`).Scan(&revision, &messages, &requests, &deadlines, &inputs, &syncs, &submissions, &detail, &merger); err != nil {
 			return 0, err
 		}
 		switch {
@@ -110,6 +111,8 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 			return 22, nil
 		case version >= 24 && !detail:
 			return 23, nil
+		case version >= 25 && !merger:
+			return 24, nil
 		}
 	}
 	if version == 14 || version == 15 {
@@ -329,6 +332,11 @@ CREATE TRIGGER IF NOT EXISTS reset_ci_detail AFTER UPDATE OF head ON task_displa
 END;
 PRAGMA user_version=24;`); err != nil {
 			return err
+		}
+		fallthrough
+	case 24:
+		if _, err := tx.ExecContext(ctx, mergeSchema); err != nil {
+			return fmt.Errorf("migrate merge intents: %w", err)
 		}
 	case currentSchemaVersion:
 	default:

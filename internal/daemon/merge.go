@@ -1,0 +1,247 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+
+	"github.com/xiefenga/batonic/internal/platform"
+	"github.com/xiefenga/batonic/internal/store"
+	"github.com/xiefenga/batonic/internal/workflow"
+)
+
+// ErrMergeUncertain means a write may have reached the platform. Reconcile
+// the durable intent before considering another submission.
+var ErrMergeUncertain = errors.New("merge outcome uncertain, reconcile with the platform before retrying")
+
+type mergeRefusal string
+
+func (r mergeRefusal) Error() string { return string(r) }
+
+// MergeRefusalReason returns only curated readiness or pre-dispatch guidance.
+// Never forward the enclosing error, which may contain private diagnostics.
+func MergeRefusalReason(err error) (string, bool) {
+	var reason mergeRefusal
+	if errors.Is(err, ErrMergeUncertain) || !errors.As(err, &reason) || reason == "" {
+		return "", false
+	}
+	return string(reason), true
+}
+
+// MergeWriter is implemented only by dedicated provider Merger clients.
+type MergeWriter interface {
+	VerifyMethod(context.Context, platform.MergeWrite) error
+	Submit(context.Context, platform.MergeWrite) (platform.MergeReceipt, error)
+}
+
+type mergeReader interface {
+	ConfirmMerge(context.Context, platform.MergeWrite) (bool, error)
+	QueueResult(context.Context, int64, string) (platform.MergeReceipt, error)
+}
+
+// MergeService has no polling trigger. The caller supplies the registration,
+// a fresh authorization and evidence reader, and an isolated write client.
+type MergeService struct {
+	Store      *store.Store
+	Identity   platform.MergeIdentity
+	Observe    func(context.Context, store.Task) (workflow.MergeEvidence, error)
+	Writer     MergeWriter
+	reader     mergeReader
+	generation string
+	current    func(context.Context, store.Task, platform.MergeWrite) bool
+}
+
+// MergeConfirmation pins the version and operation shown for confirmation.
+type MergeConfirmation struct {
+	task       store.Task
+	write      platform.MergeWrite
+	generation string
+}
+
+// MergePreview contains only safe facts for the confirmation prompt.
+type MergePreview struct {
+	Method string
+	Queue  bool
+	Checks string
+}
+
+// Preview returns a copy. A failed readiness check cannot produce a preview.
+func (c MergeConfirmation) Preview() MergePreview {
+	if !c.write.Valid() {
+		return MergePreview{}
+	}
+	return MergePreview{Method: c.write.Method, Queue: c.write.Queue, Checks: "Required checks satisfied for the confirmed head"}
+}
+
+// Readiness checks a live task against a confirmed snapshot without writing.
+func (s MergeService) Readiness(ctx context.Context, t store.Task) (MergeConfirmation, error) {
+	if s.Store == nil {
+		return MergeConfirmation{}, store.ErrStale
+	}
+	intent, err := s.Store.MergeIntent(ctx, t.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return MergeConfirmation{}, err
+	}
+	if err == nil && intent.State != "rejected" {
+		return MergeConfirmation{}, mergeRefusal("reconcile the previous merge with the platform")
+	}
+	w, err := s.check(ctx, t)
+	if err != nil {
+		return MergeConfirmation{}, err
+	}
+	return MergeConfirmation{t, w, s.generation}, nil
+}
+
+func (s MergeService) check(ctx context.Context, t store.Task) (platform.MergeWrite, error) {
+	var none platform.MergeWrite
+	if s.Observe == nil || s.Store == nil || t.Phase != "AwaitingMerge" || t.Paused || t.Revoked || t.Cancelled || t.Pending || t.CoderID != s.Identity.CoderID {
+		return none, store.ErrStale
+	}
+	e, err := s.Observe(ctx, t)
+	if err != nil {
+		if reason, ok := MergeRefusalReason(err); ok {
+			return none, mergeRefusal(reason)
+		}
+		return none, mergeRefusal("cannot verify live merge requirements")
+	}
+	expected := platform.PullRequest{Number: t.PullRequest, HeadSHA: t.HeadSHA, Branch: t.Branch, Target: t.Target}
+	w, reason := e.MergeReadiness(s.Identity, expected)
+	if reason != "" {
+		return none, mergeRefusal(reason)
+	}
+	if s.Writer == nil || s.Writer.VerifyMethod(ctx, w) != nil {
+		return none, mergeRefusal("verify the Merger permission and target merge method or queue policy")
+	}
+	if s.current != nil && !s.current(ctx, t, w) {
+		return none, mergeRefusal("merge authorization or registration changed, confirm again")
+	}
+	if err = s.Store.MergeRegistration(ctx, t.ProjectID, s.Identity); err != nil {
+		return none, err
+	}
+	current, err := s.Store.Task(ctx, t.ProjectID, t.Issue)
+	if err != nil {
+		return none, err
+	}
+	if current.ID != t.ID || current.Version != t.Version || current.HeadSHA != t.HeadSHA || current.Branch != t.Branch || current.Target != t.Target || current.PullRequest != t.PullRequest || current.CoderID != t.CoderID || current.Phase != t.Phase || current.Cancelled || current.Paused || current.Revoked || current.Pending {
+		return none, store.ErrStale
+	}
+	return w, nil
+}
+
+// Submit consumes an explicit confirmation. Persist before refreshing facts,
+// then compare the selected operation again. Never replay on transport error.
+func (s MergeService) Submit(ctx context.Context, confirmation MergeConfirmation) error {
+	t, confirmed := confirmation.task, confirmation.write
+	if confirmation.generation != s.generation || s.Store == nil || s.Writer == nil || s.Observe == nil || !confirmed.Valid() || confirmed.Identity != s.Identity || confirmed.PullRequest != (platform.PullRequest{Number: t.PullRequest, HeadSHA: t.HeadSHA, Branch: t.Branch, Target: t.Target}) {
+		return store.ErrStale
+	}
+	reserved, err := s.Store.ReserveMergeMethod(ctx, t, s.Identity, confirmed.Queue, confirmed.Method)
+	if err != nil {
+		return err
+	}
+	m, err := s.Store.MergeIntent(ctx, reserved.ID)
+	if err != nil {
+		return err
+	}
+	if m.Version != reserved.Version || m.State != "pending" || m.Method != confirmed.Method {
+		return store.ErrStale
+	}
+	w, err := s.check(ctx, reserved)
+	if err != nil || w != confirmed {
+		// This invocation owns the reservation and has not attempted a write.
+		if release := s.Store.ObserveMerge(ctx, m, platform.MergeReceipt{Rejected: true}); release != nil {
+			return release
+		}
+		if err != nil {
+			return err
+		}
+		return mergeRefusal("merge policy changed, confirm the new operation")
+	}
+	receipt, err := s.Writer.Submit(ctx, w)
+	if err != nil {
+		return ErrMergeUncertain
+	}
+	if receipt != (platform.MergeReceipt{}) {
+		if err := s.Store.ObserveMerge(ctx, m, receipt); err != nil {
+			return ErrMergeUncertain
+		}
+		if receipt.Rejected {
+			return mergeRefusal("platform rejected the merge, refresh the change and confirm again")
+		}
+	}
+	return nil
+}
+
+// InspectIntent makes read-only requests against the original change. Only
+// merged and rejected are definitive. Never infer rejection from absence.
+func (s MergeService) InspectIntent(ctx context.Context, m store.MergeIntent) (string, error) {
+	const unknown = "unresolved"
+	reader := s.reader
+	if reader == nil {
+		reader, _ = s.Writer.(mergeReader)
+	}
+	id := s.Identity
+	if reader == nil || s.Store == nil || m.Host != id.Host || m.RepositoryID != id.RepositoryID || m.Repository != id.Repository || m.CoderID != id.CoderID || m.MergerID != id.MergerID || (m.State != "pending" && m.State != "queued") {
+		return unknown, store.ErrStale
+	}
+	if err := s.Store.MergeRegistration(ctx, m.ProjectID, id); err != nil {
+		return unknown, err
+	}
+	verify := func() error {
+		current, err := s.Store.MergeIntent(ctx, m.TaskID)
+		if err != nil {
+			return err
+		}
+		if current != m {
+			return store.ErrStale
+		}
+		return nil
+	}
+	if err := verify(); err != nil {
+		return unknown, err
+	}
+	w := platform.MergeWrite{Method: m.Method, Identity: id, Queue: m.Queue, PullRequest: platform.PullRequest{Number: m.PullRequest, Branch: m.Branch, Target: m.Target, HeadSHA: m.Head}}
+	merged, err := reader.ConfirmMerge(ctx, w)
+	if err != nil {
+		return unknown, err
+	}
+	result := unknown
+	switch {
+	case merged:
+		result = "merged"
+	case m.Queue && m.RequestID != "":
+		r, err := reader.QueueResult(ctx, m.PullRequest, m.RequestID)
+		if err != nil {
+			return unknown, err
+		}
+		if r.ID == m.RequestID && r.Queued != r.Rejected {
+			if r.Queued {
+				result = "queued"
+			} else {
+				result = "rejected"
+			}
+		}
+	}
+	if err := verify(); err != nil {
+		return unknown, err
+	}
+	return result, nil
+}
+
+// ReconcileIntent persists a fresh inspection without dispatching or changing
+// task controls. Only merged and rejected release the original reservation.
+func (s MergeService) ReconcileIntent(ctx context.Context, m store.MergeIntent) (string, error) {
+	outcome, err := s.InspectIntent(ctx, m)
+	if err != nil {
+		return "unresolved", err
+	}
+	switch outcome {
+	case "merged":
+		err = s.Store.RetireMerge(ctx, m)
+	case "queued", "rejected":
+		err = s.Store.ObserveMerge(ctx, m, platform.MergeReceipt{ID: m.RequestID, Queued: outcome == "queued", Rejected: outcome == "rejected"})
+	}
+	if err != nil {
+		return "unresolved", err
+	}
+	return outcome, nil
+}

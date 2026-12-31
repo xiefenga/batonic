@@ -84,6 +84,8 @@ Follow-up reviews resume the original Reviewer session by default (`resume`). A 
 
 ### 5. Merge and finish
 
+Human merge remains the default. A future explicit user control may authorize the daemon to submit one specific PR or MR revision through an independent Merger. Approval, passing CI, a trigger label and a ready status never grant that authority. Refuse a changed revision, lost authorization, active work or any unverified requirement. Prefer a native queue with a head precondition. If a required queue cannot enforce that precondition, stop and ask the user to merge on the platform.
+
 Only a confirmed remote merge completes the task. Report the actual issue state separately, including when a merge into `release/1.5` leaves it open. Never force closure. Escalate closure without merge. Show whether target branch protections can enforce human-only merges. Warn if missing or unverifiable.
 
 ## Local operation and user control

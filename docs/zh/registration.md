@@ -95,3 +95,21 @@ batonic project register-gitlab ./corp --owner alex --host 'https://[2001:db8::1
 Batonic 将证书副本随项目保存，仅供该项目的 REST、Git 和 glab 使用。重启或轮换令牌时不会重新读取原文件。轮换时可省略 `--ca-file`，也可提供内容相同的文件，不能更改信任设置。证书必须在有效期内，且服务器证书必须匹配 DNS 名称或 IP 地址。验证失败时，请检查证书链、名称和有效期，保持 TLS 验证开启。
 
 前台轮询期间，Git 通过专用远端助手和该角色的本机回环代理访问仓库。助手要求来源和仓库路径与注册信息完全一致，可选用 `.git` 后缀和末尾斜杠。子路径下的其他仓库或将省略的端口改为显式 `:443` 均无法通过检查。使用 HTTPS 时，代理按配置使用项目或系统信任根验证 Git 智能 HTTP 请求。注册前请移除仓库中的 `insteadOf` 和 `pushInsteadOf` 规则。
+
+## 可选的 Merger 注册
+
+默认仍由人类合并。此命令为守护进程注册凭据，不会启用合并、启动轮询或增加合并触发器。请指定已注册的工作目录根路径，通过标准输入从可信的密钥管理器或工作目录外的受保护文件读取凭据。不要将凭据放入命令参数、环境变量或项目配置。
+
+GitHub 需要由已注册的所有者创建独立 App，仅选择目标仓库。授予元数据和拉取请求读取权限、内容写入权限。请将示例中的 App ID 替换为实际数字 ID。
+
+```sh
+batonic project register-merger ./checkout --app-id 12345 < "$HOME/.private/merger.pem"
+```
+
+GitLab 需要 HTTPS 和独立的 Developer 项目访问令牌，仅授予 `api` 范围。项目机器人显示名使用 `{username} Batonic Merger`。
+
+```sh
+batonic project register-merger ./checkout < "$HOME/.private/merger.token"
+```
+
+本地注册命令先核验身份，再将凭据写入系统凭据库。SQLite 只保存 ID 和凭据代次。轮换时使用同一身份重复执行命令。更换身份前先核对待确认或已入队的请求。禁止直接推送到目标分支及绕过保护规则。Coder 和 Reviewer 仍不得合并。若平台无法核实目标规则、队列或合并方式，请在平台上手动合并。

@@ -56,7 +56,7 @@ func projectCommand(s registrationServices) *cobra.Command {
 		}
 		return cmd.Help()
 	}}
-	project.SetHelpTemplate("Usage:\n  batonic project register <path> [flags]\n  batonic project register-gitlab <path> --host <origin> --owner <username>\n  batonic project enable <path>\n  batonic project disable <path>\n  batonic project poll <path> [--issue number]\n\nRegister only trusted checkouts. This does not start polling.\n\n{{.LocalFlags.FlagUsages}}")
+	project.SetHelpTemplate("Usage:\n  batonic project register <path> [flags]\n  batonic project register-gitlab <path> --host <origin> --owner <username>\n  batonic project register-merger <path> [--app-id ID]\n  batonic project enable <path>\n  batonic project disable <path>\n  batonic project poll <path> [--issue number]\n\nRegister only trusted checkouts. This does not start polling.\n\n{{.LocalFlags.FlagUsages}}")
 	register := &cobra.Command{
 		Use: "register <path>", Short: "Verify and register a trusted GitHub checkout",
 		Args: func(cmd *cobra.Command, args []string) error {
@@ -81,7 +81,7 @@ func projectCommand(s registrationServices) *cobra.Command {
 	flags.Int64Var(&options.reviewer, "reviewer-app", 0, "Reuse the Reviewer App ID and its stored key")
 	flags.StringVar(&options.suffix, "app-suffix", "", "Append up to eight letters or digits to new App names")
 	flags.BoolVar(&options.public, "public-apps", false, "Allow new Apps to be installed outside the owner's account")
-	project.AddCommand(register, gitLabCommand(), pollCommand(), enableCommand(true), enableCommand(false))
+	project.AddCommand(register, mergerCommand(), gitLabCommand(), pollCommand(), enableCommand(true), enableCommand(false))
 	return project
 }
 

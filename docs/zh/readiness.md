@@ -106,4 +106,4 @@ GitHub [PR #4](decisions.md#私有沙箱实验) 是独立实验。Batonic 验证
 - [ ] 分别验证 LaunchAgent 与钥匙串、任务计划程序与凭据管理器、systemd 用户服务与 Secret Service。用专用账号执行[服务检查](services.md)及[原生凭据测试](decisions.md)。验证模拟凭据写入、读取、删除，凭据库锁定时安全失败，登录、睡眠唤醒、同用户 IPC、拒绝跨用户访问、单写入者、子进程回收与重启恢复。
 - [ ] 按 [#23](https://github.com/xiefenga/batonic/issues/23) 检查组织审批、安装复用与令牌过期。重现两行文件返修。在两个平台核对 `git log --format=fuller`、默认 `git blame`、关联账号、推送事件、PR/MR 作者、回复及对应提交的独立 Reviewer ID。
 - [ ] 按 [#72](https://github.com/xiefenga/batonic/issues/72) 重跑 GitHub 专用验收。检查 GitLab 各版本的审批、讨论及合并限制。在明确解除真实 GitLab CI 暂停要求前，分支、MR、合并结果流水线及 CI 联合返修均保持待验证。
-- [ ] 人工复核六个组合、支持版本、跳过项、安全限制与未解决的失败。缺少必需证据或仍有暂停要求时不得发布稳定版。Batonic 从不合并。
+- [ ] 人工复核六个组合、支持版本、跳过项、安全限制与未解决的失败。缺少必需证据或仍有暂停要求时不得发布稳定版。发布验证期间仍由人类手动合并。仅注册 Merger 不授予合并权限。
