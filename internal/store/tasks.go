@@ -492,6 +492,11 @@ func verifyLatePublication(ctx context.Context, tx *sql.Tx, t Task, status strin
 
 // CanConfirmPublication identifies blocks eligible for observation without a new prompt.
 func (t Task) CanConfirmPublication() bool {
+	// A claim blocked during dependency or baseline reads has no run
+	// whose remote effects could be confirmed.
+	if t.RunID == 0 {
+		return false
+	}
 	switch t.Reason {
 	case "ambiguous", "uncertain":
 		return true

@@ -14,16 +14,16 @@ import (
 // Only the project's polling goroutine touches jobs. Completion channels
 // allow a pass to collect finished runs without waiting for slower siblings.
 type liveProjectPoll struct {
-	jobs    map[int64]*job
-	retries map[int64]readRetry
-	log     *slog.Logger
+	discoveryDue time.Time
+	jobs         map[int64]*job
+	retries      map[int64]readRetry
+	log          *slog.Logger
 }
 
 type readRetry struct {
-	item    candidate
-	policy  *observationPolicy
-	attempt int
-	due     time.Time
+	item   candidate
+	policy *observationPolicy
+	saved  store.Retry
 }
 
 func newLiveProjectPoll(log *slog.Logger) *liveProjectPoll {
@@ -46,12 +46,13 @@ func (p *liveProjectPoll) collect() {
 }
 
 type liveRead struct {
-	item           candidate
-	index, attempt int
-	queued         *job
-	next           *store.Task
-	result         Result
-	err            error
+	item   candidate
+	index  int
+	saved  store.Retry
+	queued *job
+	next   *store.Task
+	result Result
+	err    error
 }
 
 func (r *liveRead) run(ctx context.Context, d dispatcher) {
@@ -60,7 +61,7 @@ func (r *liveRead) run(ctx context.Context, d dispatcher) {
 		return
 	}
 	d.queueRun = func(t store.Task) { r.next = &t }
-	r.result, r.err = d.process(ctx, &r.item, r.attempt)
+	r.result, r.err = d.process(ctx, &r.item, r.saved.Attempt)
 }
 
 func (p *liveProjectPoll) observe(ctx context.Context, s *scheduler, d dispatcher, items []candidate) ([]Result, error) {
@@ -80,16 +81,32 @@ func (p *liveProjectPoll) observe(ctx context.Context, s *scheduler, d dispatche
 			return results, errors.Join(ctx.Err(), store.ErrStale)
 		}
 		number := item.issue.Number
-		attempt := 0
-		if retry, ok := p.retries[number]; ok {
-			if retry.policy == d.observations && item.tracked != nil && retry.item.tracked.ID == item.tracked.ID &&
-				retry.item.tracked.Version == item.tracked.Version && retry.item.tracked.HeadSHA == item.tracked.HeadSHA {
-				if s.now().Before(retry.due) {
+		// SQLite owns the budget. The live map only indexes wakeups and
+		// preserves the position of a queued follow-up across refreshes.
+		previous := p.retries[number]
+		delete(p.retries, number)
+		var saved store.Retry
+		if item.tracked != nil {
+			var err error
+			saved, err = d.db.ReadRetry(ctx, taskRetry(*item.tracked))
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if saved.Attempt > 0 {
+				if previous.policy == d.observations && previous.saved.TaskID == saved.TaskID &&
+					previous.saved.Version == saved.Version && previous.saved.Head == saved.Head {
+					item.order = previous.item.order
+				}
+				if s.now().Before(saved.Due) {
+					p.retries[number] = readRetry{item: item, policy: d.observations, saved: saved}
 					continue
 				}
-				attempt, item.order = retry.attempt, retry.item.order
+				if !d.registered(ctx) {
+					errs = append(errs, store.ErrStale)
+					continue
+				}
 			}
-			delete(p.retries, number)
 		}
 		queued := p.jobs[number]
 		if queued != nil {
@@ -98,7 +115,7 @@ func (p *liveProjectPoll) observe(ctx context.Context, s *scheduler, d dispatche
 			}
 			item.order = queued.order
 		}
-		read := &liveRead{item: item, index: len(results), attempt: attempt, queued: queued}
+		read := &liveRead{item: item, index: len(results), saved: saved, queued: queued}
 		results = append(results, Result{})
 		if item.tracked == nil || item.tracked.Pending {
 			pending = append(pending, read)
@@ -151,13 +168,18 @@ func (p *liveProjectPoll) finishRead(ctx context.Context, s *scheduler, d dispat
 			p.jobs[number] = j
 		}
 	}
-	if !errors.Is(read.err, errRetryObservation) {
+	var failure retryRead
+	if !errors.As(read.err, &failure) {
+		if read.err == nil && read.next == nil {
+			read.err = d.finishObservation(ctx, read.saved, item.tracked, read.result)
+		}
 		return read.result, read.err
 	}
-	p.retries[number] = readRetry{
-		item: item, policy: d.observations, attempt: read.attempt + 1,
-		due: s.now().Add(retryDelay(d.cfg.Execution.RetryInterval, read.attempt)),
+	saved, _, err := s.plan(ctx, d, taskRetry(*item.tracked), read.saved.Attempt, failure)
+	if err != nil {
+		return Result{}, err
 	}
+	p.retries[number] = readRetry{item: item, policy: d.observations, saved: saved}
 	return result(*item.tracked), nil
 }
 
@@ -170,8 +192,8 @@ func (p *liveProjectPoll) wait(ctx context.Context, s *scheduler, d dispatcher, 
 		for number, retry := range p.retries {
 			if retry.policy.stale() {
 				delete(p.retries, number)
-			} else if retry.due.Before(next) {
-				next = retry.due
+			} else if retry.saved.Due.Before(next) {
+				next = retry.saved.Due
 			}
 		}
 		select {
@@ -190,7 +212,7 @@ func (p *liveProjectPoll) wait(ctx context.Context, s *scheduler, d dispatcher, 
 		}
 		var due []candidate
 		for _, retry := range p.retries {
-			if !retry.due.After(now) {
+			if !retry.saved.Due.After(now) {
 				d.observations = retry.policy
 				due = append(due, retry.item)
 			}

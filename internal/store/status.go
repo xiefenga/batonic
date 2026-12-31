@@ -70,15 +70,15 @@ func readSnapshot(ctx context.Context, home string, read func(*sql.Tx, int) erro
 		return err
 	}
 	defer func() { _ = db.Close() }()
-	var version int
-	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || (version < 8 || version > currentSchemaVersion) {
-		return errors.New("cannot read current batonic.db schema")
-	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	version, err := schemaVersion(ctx, tx)
+	if err != nil || version < 8 || version > currentSchemaVersion {
+		return errors.New("cannot read current batonic.db schema")
+	}
 	return read(tx, version)
 }
 

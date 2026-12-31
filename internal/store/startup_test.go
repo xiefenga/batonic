@@ -227,7 +227,7 @@ func TestBetaRecoveryMigrations(t *testing.T) {
 			fetch := must(db.Begin(ctx, claim(t, db, project, 43), "agent", t.TempDir(), baseline, "main"))
 			fetch = must(db.Finish(ctx, fetch, Outcome{Reason: StartupFetch, FetchCategory: "transport", FetchDue: 9000}))
 			// Recreate beta.2 (13) and beta.3 (14) without fetch exit evidence.
-			setup := "DROP TABLE fetch_failures; DELETE FROM run_recovery WHERE run_id IN (SELECT id FROM runs WHERE reason='startup_fetch');"
+			setup := "DROP TRIGGER invalidate_read_retry; DROP TABLE read_retries; DROP TABLE fetch_failures; DELETE FROM run_recovery WHERE run_id IN (SELECT id FROM runs WHERE reason='startup_fetch');"
 			if version == "13" {
 				setup += "DROP TABLE coding_issues; DROP TABLE publication_effects;"
 			}
@@ -244,7 +244,7 @@ func TestBetaRecoveryMigrations(t *testing.T) {
 			for range 2 {
 				db = openStore(t, home)
 				var schema, effects int
-				if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&schema); err != nil || schema != 15 {
+				if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&schema); err != nil || schema != currentSchemaVersion {
 					t.Fatal(schema, err)
 				}
 				if err := db.db.QueryRowContext(ctx, "SELECT count(*) FROM publication_effects WHERE run_id=?", run.RunID).Scan(&effects); err != nil || effects != 1 {

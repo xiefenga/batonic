@@ -68,15 +68,17 @@ func (a api) requestWithHeaders(ctx context.Context, method, path, bearer string
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || headers != nil && resp.StatusCode != http.StatusOK {
 		if resp.StatusCode == 403 && (resp.Header.Get("X-RateLimit-Remaining") == "0" || resp.Header.Get("Retry-After") != "") {
-			return platform.ErrRateLimit
+			return platform.WithRetryHint(platform.ErrRateLimit, resp.Header, time.Now())
 		}
-		return platform.HTTPFailure(resp.StatusCode, statusError(resp.StatusCode))
+		return platform.WithRetryHint(platform.HTTPFailure(resp.StatusCode, statusError(resp.StatusCode)), resp.Header, time.Now())
 	}
 	limit := int64(1 << 20)
 	if headers != nil {
+		*headers = resp.Header
+	}
+	if headers != nil && method == http.MethodGet {
 		// A page can include the full body of every issue or comment.
 		limit = 16 << 20
-		*headers = resp.Header
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
@@ -115,12 +117,12 @@ func (s *TokenSource) read(ctx context.Context, method, path string, body, resul
 	return s.api.requestWithHeaders(ctx, method, path, next, body, result, headers)
 }
 
-func graphFailure(rows []json.RawMessage, fallback error) error {
+func graphFailure(rows []json.RawMessage, fallback error, headers http.Header) error {
 	for _, row := range rows {
 		var item struct{ Type string }
 		if json.Unmarshal(row, &item) != nil || item.Type != "RATE_LIMITED" {
 			return fallback
 		}
 	}
-	return platform.ErrRateLimit
+	return platform.WithRetryHint(platform.ErrRateLimit, headers, time.Now())
 }

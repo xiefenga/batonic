@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"strings"
@@ -408,7 +409,7 @@ func TestFetchReadBudget(t *testing.T) {
 	for attempt := 0; attempt <= 4; attempt++ {
 		switch attempt {
 		case 1:
-			src.issueError = platform.ErrTransient
+			src.issueError = platform.WithRetryHint(platform.ErrRateLimit, http.Header{"Retry-After": {"600"}}, now)
 		case 2:
 			src.issueError = nil
 			src.verifyFailure = 1
@@ -425,7 +426,11 @@ func TestFetchReadBudget(t *testing.T) {
 			t.Fatal(attempt, task)
 		}
 		prior = task.RunID
-		now = now.Add(d.cfg.Execution.RetryInterval << attempt)
+		delay := d.cfg.Execution.RetryInterval << attempt
+		if attempt == 1 {
+			delay = 10 * time.Minute
+		}
+		now = now.Add(delay)
 		if attempt < 4 && task.FetchDue != now.UnixMilli() || attempt == 4 && task.FetchDue != 0 {
 			t.Fatal(attempt, task)
 		}
@@ -495,6 +500,34 @@ func TestFetchMergedDuringBackoff(t *testing.T) {
 	}
 	if got := recoveryTask(t, d); got.RunID != reserved.RunID || got.Phase != "Blocked" || got.FetchDue != 0 || src.checks != 3 || c.starts != 0 || c.turns != 0 {
 		t.Fatal(got)
+	}
+}
+
+func TestFetchDependencyPermissionStopsRetry(t *testing.T) {
+	t.Parallel()
+	d, c := acceptanceFixture(t, "main")
+	d.start = transientStart(d)
+	now := time.Unix(1800000000, 0)
+	d.now = func() time.Time { return now }
+	if _, err := d.run(t.Context(), 42, Resume{}); err != nil {
+		t.Fatal(err)
+	}
+	failed := recoveryTask(t, d)
+	if failed.FetchDue == 0 {
+		t.Fatal(failed)
+	}
+	now = time.UnixMilli(failed.FetchDue)
+	src := &dependencySource{offlineSource: c.source, failure: platform.ErrPermission}
+	d.source = src
+	for range 2 {
+		if _, err := d.run(t.Context(), 42, Resume{}); err != nil {
+			t.Fatal(err)
+		}
+		d.db = openOfflineStore(t, d.home)
+		if got := recoveryTask(t, d); got.FetchDue != 0 || got.RunID != failed.RunID || got.Phase != "Blocked" || c.starts != 0 {
+			t.Fatal(got)
+		}
+		src.failure = nil
 	}
 }
 

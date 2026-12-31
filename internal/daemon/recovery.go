@@ -60,7 +60,7 @@ func (d dispatcher) launchFailure(ctx context.Context, t store.Task, err error, 
 		outcome := blocked(reason)
 		outcome.FetchCategory = category
 		if category == "transport" && ctx.Err() == nil {
-			outcome.FetchDue = d.fetchDeadline(t.FetchAttempt)
+			outcome.FetchDue = d.fetchDeadline(t.FetchAttempt, err)
 		}
 		return outcome
 	}
@@ -108,7 +108,7 @@ func (d dispatcher) pollTask(ctx context.Context, t store.Task, attempt int) (Re
 		next, err := d.retryStartup(ctx, t.Issue, r, attempt)
 		if platform.Retryable(err) && ctx.Err() == nil {
 			attempt := t.FetchAttempt + 1
-			saved, err := d.db.UpdateFetchRetry(ctx, t, attempt, d.fetchDeadline(attempt))
+			saved, err := d.db.UpdateFetchRetry(ctx, t, attempt, d.fetchDeadline(attempt, err))
 			return result(saved), err
 		}
 		if errors.Is(err, store.ErrStale) && ctx.Err() == nil {
@@ -403,7 +403,7 @@ func (d dispatcher) pendingFailure(ctx context.Context, t store.Task, err error,
 		return Result{}, err
 	}
 	if platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
-		return Result{}, errRetryObservation
+		return Result{}, retryRead{"trigger", err}
 	}
 	if ctx.Err() != nil {
 		return Result{}, ctx.Err()
@@ -422,9 +422,10 @@ func (d dispatcher) fetchTime() time.Time {
 	return time.Now()
 }
 
-func (d dispatcher) fetchDeadline(attempt int) int64 {
+func (d dispatcher) fetchDeadline(attempt int, cause error) int64 {
 	if attempt >= d.cfg.Execution.MaxRetries {
 		return 0
 	}
-	return d.fetchTime().Add(retryDelay(d.cfg.Execution.RetryInterval, attempt)).UnixMilli()
+	now := d.fetchTime()
+	return now.Add(d.readDelay(now, attempt, cause)).UnixMilli()
 }

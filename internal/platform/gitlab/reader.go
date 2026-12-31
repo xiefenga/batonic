@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/xiefenga/batonic/internal/platform"
 )
@@ -63,7 +64,7 @@ func (r *Reader) request(ctx context.Context, method, endpoint, token string, ou
 	}
 	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK && (method != http.MethodPost || res.StatusCode != http.StatusCreated) {
-		return nil, platform.HTTPFailure(res.StatusCode, readStatus(res.StatusCode))
+		return nil, platform.WithRetryHint(platform.HTTPFailure(res.StatusCode, readStatus(res.StatusCode)), res.Header, time.Now())
 	}
 	const limit = 16 << 20
 	data, err := io.ReadAll(io.LimitReader(res.Body, limit+1))

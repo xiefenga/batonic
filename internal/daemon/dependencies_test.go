@@ -128,22 +128,6 @@ func TestDependencyGraphAndControls(t *testing.T) {
 	check("wrong target #39")
 	src.changes[39] = append(src.changes[39], merged)
 	check("ambiguous changes #39")
-	src.failure = platform.ErrPermission
-	check("evidence unavailable #42")
-	src.failure = platform.ErrTransient
-	s := newScheduler(1)
-	retries := 0
-	s.after = func(delay time.Duration) <-chan time.Time {
-		if delay != retryDelay(d.cfg.Execution.RetryInterval, retries) {
-			t.Error(delay)
-		}
-		retries++
-		return time.After(0)
-	}
-	results, err := s.pass(ctx, d, 42, Resume{})
-	if err != nil || len(results) != 1 || results[0].Reason != "evidence unavailable #42" || retries != d.cfg.Execution.MaxRetries {
-		t.Fatal(results, err, retries)
-	}
 	task, err := d.db.Task(ctx, d.p.ID, 42)
 	if err != nil {
 		t.Fatal(err)
@@ -266,7 +250,7 @@ func testDependencyScreening(t *testing.T, live bool) {
 			t.Fatal(results, err)
 		}
 		for k, r := range results {
-			if r.Issue != items[k].issue.Number || (r.Phase == "Waiting") != (r.Issue == 1) {
+			if r.Issue != items[k].issue.Number || r.Issue == 1 && (r.Phase != "Blocked" || r.Reason != "permission") || r.Issue == 2 && r.Phase == "Waiting" {
 				t.Fatal(results)
 			}
 		}

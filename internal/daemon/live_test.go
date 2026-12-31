@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
@@ -450,15 +451,57 @@ func TestLiveDependencyLookupRecovers(t *testing.T) {
 		t.Fatal(err, d.live.retries)
 	}
 	now = now.Add(d.cfg.Execution.RetryInterval)
+	d.source = src
 	results, err := s.pass(ctx, d, 42, Resume{})
-	if err != nil || len(results) != 1 || results[0].Phase != "Waiting" || results[0].Reason != "evidence unavailable #42" || len(d.live.jobs) != 0 {
+	if err != nil || len(results) != 1 || results[0].Phase != "Waiting" || results[0].Reason != "awaiting merge #41" || len(d.live.jobs) != 0 {
 		t.Fatal(results, err)
 	}
 	waiting := recoveryTask(t, d)
-	d.source = src
 	src.links = nil
 	if _, err := s.pass(ctx, d, 0, Resume{}); err != nil || d.live.jobs[42] == nil || d.live.jobs[42].tracked.ID != waiting.ID {
 		t.Fatal("claim failed to recover", err)
+	}
+}
+
+func TestLiveRetryRestartDuringDiscoveryBackoff(t *testing.T) {
+	ctx := t.Context()
+	d, g, task := pollingTask(t)
+	d.cfg.CI.Mode = "disabled"
+	d.cfg.Execution.MaxRetries = 1
+	now := time.Unix(1700000000, 0)
+	start := now
+	scan := &unavailableScan{source: d.source, failure: platform.WithRetryHint(platform.ErrRateLimit, http.Header{"Retry-After": {"90"}}, now)}
+	d.source = scan
+	remote := &flakyRevision{gates: g, failures: []error{platform.ErrTransient, platform.ErrTransient}}
+	d.remote = remote
+	startPoll := func() *scheduler {
+		d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
+		s := newScheduler(1)
+		s.active = 1
+		s.now = func() time.Time { return now }
+		s.after = func(time.Duration) <-chan time.Time { t.Fatal("inline wait"); return nil }
+		if _, err := s.pass(ctx, d, 0, Resume{}); err != nil {
+			t.Fatal(err)
+		}
+		if !d.live.discoveryDue.Equal(start.Add(90*time.Second)) || len(d.live.retries) != 1 || remote.calls != 1 || scan.calls != 1 {
+			t.Fatal(d.live.discoveryDue, d.live.retries, remote.calls, scan.calls)
+		}
+		return s
+	}
+	startPoll()
+	d.db = openOfflineStore(t, d.home)
+	now = now.Add(10 * time.Second)
+	s := startPoll()
+	var waits []time.Duration
+	s.after = func(delay time.Duration) <-chan time.Time {
+		waits = append(waits, delay)
+		now = now.Add(delay)
+		return time.After(0)
+	}
+	d.live.wait(ctx, s, d, nil, time.Minute)
+	saved := recoveryTask(t, d)
+	if !slices.Equal(waits, []time.Duration{20 * time.Second, 40 * time.Second}) || saved.Reason != "retry_exhausted" || saved.RunID != task.RunID || saved.RepairRounds != 0 || remote.calls != 2 || scan.calls != 1 {
+		t.Fatal(waits, saved, remote.calls, scan.calls)
 	}
 }
 

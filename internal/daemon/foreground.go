@@ -205,7 +205,10 @@ func (s *scheduler) pollProject(ctx context.Context, id int64, path string, inte
 				wait -= elapsed
 			}
 		}
-		if err == nil && len(live.retries) > 0 {
+		if err == nil && !live.discoveryDue.IsZero() {
+			wait = min(wait, live.discoveryDue.Sub(s.now()))
+		}
+		if d.live != nil && len(live.retries) > 0 {
 			d.live = nil
 			live.wait(ctx, s, d, changed, wait)
 			continue

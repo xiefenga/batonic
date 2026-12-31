@@ -104,8 +104,6 @@ func (d dispatcher) recordStatus(ctx context.Context, t store.Task, r platform.R
 	})
 }
 
-var errRetryObservation = errors.New("retry platform observation")
-
 // Retry reads only. A failed or ambiguous remote write is never replayed.
 func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (platform.Revision, platform.CI, error) {
 	if err := ctx.Err(); err != nil {
@@ -133,6 +131,13 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 		return r, ci, nil
 	}
 	if err != nil {
+		// Concurrent failures share a budget. A denial takes priority and
+		// the later provider deadline governs two temporary failures.
+		if platform.Retryable(err) || errors.Is(err, github.ErrMergeabilityPending) {
+			if ciErr != nil && (!platform.Retryable(ciErr) || platform.RetryAt(ciErr).After(platform.RetryAt(err))) {
+				return r, ci, ciErr
+			}
+		}
 		return r, ci, err
 	}
 	if ciErr != nil {
@@ -143,7 +148,7 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 	}
 	// Runner outages do not delay an independent first review.
 	if ci.State == "infrastructure" && (r.Verdict != "" || t.Reviewed || ciErr != nil) && attempt < d.cfg.Execution.MaxRetries {
-		return r, ci, errRetryObservation
+		return r, ci, retryRead{"ci", ciErr}
 	}
 	if errors.Is(ciErr, platform.ErrRateLimit) {
 		return r, ci, ciErr
@@ -228,22 +233,31 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		return d.blockAuthorization(ctx, t, r.IssueState)
 	}
 	if errors.Is(err, github.ErrMergeabilityPending) {
-		if attempt < d.cfg.Execution.MaxRetries {
-			return Result{}, errRetryObservation
+		if t.Phase != "Blocked" && attempt < d.cfg.Execution.MaxRetries {
+			return Result{}, retryRead{"mergeability", err}
 		}
 		// Keep the current observation queued for a later poll. No verdict or CI
 		// from this incomplete snapshot may authorize a writer.
 		return result(t), nil
 	}
+	var read retryRead
+	retryCI := errors.As(err, &read)
+	stage := "revision"
 	var allowed bool
-	if err == nil && !r.Merged && !r.Closed && t.Phase != "Blocked" && r.HeadSHA == t.HeadSHA && r.BaseSHA == t.BaselineSHA && !r.Conflict {
+	if (err == nil || retryCI) && !r.Merged && !r.Closed && t.Phase != "Blocked" && r.HeadSHA == t.HeadSHA && r.BaseSHA == t.BaselineSHA && !r.Conflict {
+		stage = "trigger"
 		allowed, err = d.authority(ctx, t)
 		if err == nil && !allowed {
 			return d.blockAuthorization(ctx, t, r.IssueState)
 		}
 	}
-	if errors.Is(err, errRetryObservation) || platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
-		return Result{}, errRetryObservation
+	// A trigger denial stops dispatch. If both reads are retryable, the
+	// next observation repeats both and must respect the later deadline.
+	if retryCI && (err == nil || platform.Retryable(err) && platform.RetryAt(read.cause).After(platform.RetryAt(err))) {
+		return Result{}, read
+	}
+	if t.Phase != "Blocked" && platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
+		return Result{}, retryRead{stage, err}
 	}
 	if ctx.Err() != nil {
 		return Result{}, ctx.Err()

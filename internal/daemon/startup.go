@@ -204,7 +204,7 @@ func (d dispatcher) retryImplementation(ctx context.Context, t store.Task, r Res
 	// Report a wait without consuming the explicit, version-bound retry.
 	reason, lookupErr := d.dependencyWait(ctx, i, t.Target)
 	if platform.Retryable(lookupErr) && attempt < d.cfg.Execution.MaxRetries {
-		return Result{}, errRetryObservation
+		return Result{}, retryRead{"dependencies", lookupErr}
 	}
 	if reason != "" {
 		return Result{Issue: t.Issue, Phase: "Waiting", Reason: reason}, nil
@@ -292,7 +292,7 @@ func (d dispatcher) retryFetch(ctx context.Context, t store.Task) (Result, error
 			return saved, err
 		}
 		if platform.Retryable(err) && ctx.Err() == nil {
-			return d.finishCoding(ctx, active, store.Outcome{Reason: store.StartupFetch, BeforeLaunch: true, FetchCategory: "transport", FetchDue: d.fetchDeadline(active.FetchAttempt)})
+			return d.finishCoding(ctx, active, store.Outcome{Reason: store.StartupFetch, BeforeLaunch: true, FetchCategory: "transport", FetchDue: d.fetchDeadline(active.FetchAttempt, err)})
 		}
 		return d.finishCoding(ctx, active, store.Outcome{Reason: "uncertain", BeforeLaunch: true})
 	}
@@ -323,8 +323,8 @@ func (d dispatcher) fetchReady(ctx context.Context, t store.Task, i platform.Iss
 	// Dependency reads share the fetch budget. A confirmed wait before
 	// reservation leaves the version-bound retry intact for the next poll.
 	reason, lookupErr := d.dependencyWait(ctx, i, t.Target)
-	if platform.Retryable(lookupErr) {
-		return lookupErr
+	if lookupErr != nil {
+		return fetchReadError(lookupErr)
 	}
 	if reason != "" {
 		return fetchDependencyWait(reason)

@@ -63,7 +63,32 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 15
+const currentSchemaVersion = 16
+
+// Retry previews numbered their schemas one ahead of the corresponding
+// release. Use the same layout for read-only status and migration so a
+// version 15 preview never tries to join the missing fetch failure table.
+func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
+	var version int
+	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return 0, err
+	}
+	if version == 14 || version == 15 {
+		expected := "publication_effects"
+		if version == 15 {
+			expected = "fetch_failures"
+		}
+		var preview bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='read_retries')
+ AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)`, expected).Scan(&preview); err != nil {
+			return 0, err
+		}
+		if preview {
+			version--
+		}
+	}
+	return version, nil
+}
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
@@ -71,8 +96,8 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("open registration database: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	var version int
-	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+	version, err := schemaVersion(ctx, tx)
+	if err != nil {
 		return err
 	}
 	switch version {
@@ -201,6 +226,11 @@ PRAGMA user_version=11;`); err != nil {
  ) STRICT;
  PRAGMA user_version=15;`); err != nil {
 			return fmt.Errorf("migrate fetch failures: %w", err)
+		}
+		fallthrough
+	case 15:
+		if _, err := tx.ExecContext(ctx, retrySchema); err != nil {
+			return fmt.Errorf("migrate read retries: %w", err)
 		}
 	case currentSchemaVersion:
 	default:
