@@ -32,7 +32,8 @@ func Isolated(id uint64) Endpoint { return Endpoint{suffix: fmt.Sprintf("-test-%
 // Response is the complete allowlist of live daemon metadata.
 type Response struct {
 	Command  string
-	Reloaded bool `json:",omitempty"`
+	Retry    *RetryResult `json:",omitempty"`
+	Reloaded bool         `json:",omitempty"`
 	Enabled  int
 	Projects []store.ProjectSummary
 	Tasks    []store.TaskSummary
@@ -57,6 +58,10 @@ func validCommand(cmd string) bool {
 }
 
 func (r Response) valid(cmd string) bool {
+	c, _ := parseCommand(cmd)
+	if (c.Action == "retry") != (r.Retry != nil) || r.Retry != nil && !r.Retry.valid() {
+		return false
+	}
 	if r.Reloaded && !isReload(cmd) || !validCommand(cmd) || r.Command != cmd || r.Enabled < 0 || cmd != "status" && r.Enabled != 0 ||
 		cmd != "projects" && r.Projects != nil || cmd != "tasks" && r.Tasks != nil ||
 		len(r.Projects)+len(r.Tasks) > maxRows || r.More && len(r.Projects)+len(r.Tasks) != maxRows {
@@ -141,6 +146,7 @@ func (e Endpoint) Call(ctx context.Context, cmd string) (Response, error) {
 
 // Server owns the listener and all accepted connections.
 type Server struct {
+	retry         func(context.Context, string) *RetryResult
 	reloadCommand string
 	reload        func(context.Context) bool
 	listener      *listener
@@ -226,7 +232,9 @@ func (s *Server) handle(ctx context.Context, c io.ReadWriter, stop context.Cance
 		}
 		r.Reloaded = s.reload(ctx)
 	default:
-		if s.control == nil || !s.control(ctx, cmd) {
+		if control, ok := parseCommand(cmd); ok && control.Action == "retry" && s.retry != nil {
+			r.Retry = s.retry(ctx, cmd)
+		} else if s.control == nil || !s.control(ctx, cmd) {
 			return
 		}
 	}

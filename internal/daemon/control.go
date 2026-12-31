@@ -102,7 +102,12 @@ func (d dispatcher) canResume(ctx context.Context, t store.Task) bool {
 	} else if !d.current(ctx, i, t) {
 		return false
 	}
-	if t.Phase == "Blocked" {
+	if t.Phase == "Blocked" && store.VerificationFailure(t.Reason) {
+		r, err := d.db.Recovery(ctx, t)
+		if err != nil || t.PullRequest <= 0 || !r.Exited || !r.Verified || !d.exactRun(ctx, t, r) {
+			return false
+		}
+	} else if t.Phase == "Blocked" {
 		legacyRepair := t.Reason == "session" && t.PullRequest > 0 && t.RunWorkspace == t.Workspace && t.Turns == 0
 		if t.Reason != "interrupted" && !store.StartupFailure(t.Reason) && !legacyRepair {
 			return false

@@ -14,6 +14,7 @@ import (
 // Only the project's polling goroutine touches jobs. Completion channels
 // allow a pass to collect finished runs without waiting for slower siblings.
 type liveProjectPoll struct {
+	wake    chan struct{}
 	jobs    map[int64]*job
 	retries map[int64]readRetry
 	log     *slog.Logger
@@ -59,7 +60,11 @@ func (r *liveRead) run(ctx context.Context, d dispatcher) {
 		r.err = errors.Join(ctx.Err(), store.ErrStale)
 		return
 	}
-	d.queueRun = func(t store.Task) { r.next = &t }
+	d.queueRun = func(t store.Task) {
+		// The admitted worker starts its own checks after screening.
+		t.Backoff = store.Backoff{}
+		r.next = &t
+	}
 	r.result, r.err = d.process(ctx, &r.item, r.attempt)
 }
 
@@ -80,7 +85,21 @@ func (p *liveProjectPoll) observe(ctx context.Context, s *scheduler, d dispatche
 			return results, errors.Join(ctx.Err(), store.ErrStale)
 		}
 		number := item.issue.Number
+		// Worker retries must reacquire capacity, even after a restart.
+		if item.workerRetry() {
+			delete(p.retries, number)
+			for _, j := range s.submit(ctx, d, []candidate{item}) {
+				p.jobs[number] = j
+			}
+			continue
+		}
 		attempt := 0
+		if t := item.tracked; t != nil && t.Backoff.Attempt > 0 {
+			attempt = t.Backoff.Attempt
+			if _, ok := p.retries[number]; !ok && !s.reserved(d.p.ID, number) {
+				p.retries[number] = readRetry{item: item, policy: d.observations, attempt: t.Backoff.Attempt, due: time.UnixMilli(t.Backoff.DueMillis)}
+			}
+		}
 		if retry, ok := p.retries[number]; ok {
 			if retry.policy == d.observations && item.tracked != nil && retry.item.tracked.ID == item.tracked.ID &&
 				retry.item.tracked.Version == item.tracked.Version && retry.item.tracked.HeadSHA == item.tracked.HeadSHA {
@@ -92,7 +111,13 @@ func (p *liveProjectPoll) observe(ctx context.Context, s *scheduler, d dispatche
 			delete(p.retries, number)
 		}
 		queued := p.jobs[number]
-		if queued != nil {
+		if queued == nil {
+			// IPC workers belong to the scheduler, outside this poll's jobs.
+			// Do not mistake a live retry for an orphaned run.
+			if s.reserved(d.p.ID, number) {
+				continue
+			}
+		} else {
 			if item.tracked == nil || item.tracked.Pending || !s.beginRefresh(queued) {
 				continue
 			}
@@ -111,6 +136,16 @@ func (p *liveProjectPoll) observe(ctx context.Context, s *scheduler, d dispatche
 	// reservations and retry deadlines, in completion order.
 	screenLive(ctx, d, pending, finish)
 	return results, errors.Join(errs...)
+}
+
+func (s *scheduler) reserved(project, issue int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if q := s.projects[project]; q != nil {
+		quarantined, held := q.seen[issue]
+		return held && !quarantined
+	}
+	return false
 }
 
 func screenLive(ctx context.Context, d dispatcher, pending []*liveRead, finish func(*liveRead)) {
@@ -154,9 +189,13 @@ func (p *liveProjectPoll) finishRead(ctx context.Context, s *scheduler, d dispat
 	if !errors.Is(read.err, errRetryObservation) {
 		return read.result, read.err
 	}
+	due, err := s.saveBackoff(ctx, d, *item.tracked, read.attempt, false)
+	if err != nil {
+		return Result{}, err
+	}
 	p.retries[number] = readRetry{
 		item: item, policy: d.observations, attempt: read.attempt + 1,
-		due: s.now().Add(retryDelay(d.cfg.Execution.RetryInterval, read.attempt)),
+		due: due,
 	}
 	return result(*item.tracked), nil
 }
@@ -174,14 +213,7 @@ func (p *liveProjectPoll) wait(ctx context.Context, s *scheduler, d dispatcher, 
 				next = retry.due
 			}
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-changed:
-			return
-		case <-s.after(next.Sub(s.now())):
-		}
-		if next.Equal(poll) {
+		if !p.waitUntil(ctx, s, d.p.ID, changed, next, poll) {
 			return
 		}
 		now := s.now()
@@ -204,6 +236,30 @@ func (p *liveProjectPoll) wait(ctx context.Context, s *scheduler, d dispatcher, 
 				p.log.Warn("daemon.task_blocked", "project_id", uint64(d.p.ID))
 			}
 		}
+	}
+}
+
+// Only while the polling goroutine sleeps may IPC advance a deadline.
+// Transfer ownership back under the same lock before inspecting retries.
+func (p *liveProjectPoll) waitUntil(ctx context.Context, s *scheduler, project int64, changed <-chan struct{}, next, poll time.Time) bool {
+	s.mu.Lock()
+	p.wake = make(chan struct{}, 1)
+	s.sleeping[project] = p
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.sleeping, project)
+		s.mu.Unlock()
+	}()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-changed:
+		return false
+	case <-p.wake:
+		return true
+	case <-s.after(next.Sub(s.now())):
+		return !next.Equal(poll)
 	}
 }
 

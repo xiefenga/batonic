@@ -91,7 +91,7 @@ func (d dispatcher) pollTask(ctx context.Context, t store.Task, attempt int) (Re
 		return result(t), nil
 	}
 	if t.Phase == "Blocked" && t.Reason == store.StartupFetch {
-		if t.FetchDue == 0 || d.fetchTime().UnixMilli() < t.FetchDue {
+		if t.RetryStep != "" || t.FetchDue == 0 || d.fetchTime().UnixMilli() < t.FetchDue {
 			return result(t), nil
 		}
 		if t.FetchAttempt >= d.cfg.Execution.MaxRetries {
@@ -104,18 +104,7 @@ func (d dispatcher) pollTask(ctx context.Context, t store.Task, attempt int) (Re
 			d.queueRun(t)
 			return result(t), nil
 		}
-		r := Resume{Run: t.RunID, Version: t.Version, SHA: t.BaselineSHA, Coding: true}
-		next, err := d.retryStartup(ctx, t.Issue, r, attempt)
-		if platform.Retryable(err) && ctx.Err() == nil {
-			attempt := t.FetchAttempt + 1
-			saved, err := d.db.UpdateFetchRetry(ctx, t, attempt, d.fetchDeadline(attempt))
-			return result(saved), err
-		}
-		if errors.Is(err, store.ErrStale) && ctx.Err() == nil {
-			stopped, err := d.db.UpdateFetchRetry(ctx, t, t.FetchAttempt, 0)
-			return result(stopped), err
-		}
-		return next, err
+		return d.scheduledFetch(ctx, t, attempt)
 	}
 	if t.Pending {
 		i, err := d.pendingIssue(ctx, t)
@@ -427,4 +416,21 @@ func (d dispatcher) fetchDeadline(attempt int) int64 {
 		return 0
 	}
 	return d.fetchTime().Add(retryDelay(d.cfg.Execution.RetryInterval, attempt)).UnixMilli()
+}
+
+// An online request may advance a scheduled fetch. Provider reads and
+// transport failures still spend the same automatic retry budget.
+func (d dispatcher) scheduledFetch(ctx context.Context, t store.Task, attempt int) (Result, error) {
+	r := Resume{Run: t.RunID, Version: t.Version, SHA: t.BaselineSHA, Coding: true}
+	next, err := d.retryStartup(ctx, t.Issue, r, attempt)
+	if platform.Retryable(err) && ctx.Err() == nil {
+		attempt := t.FetchAttempt + 1
+		saved, err := d.db.UpdateFetchRetry(ctx, t, attempt, d.fetchDeadline(attempt))
+		return result(saved), err
+	}
+	if errors.Is(err, store.ErrStale) && ctx.Err() == nil {
+		stopped, err := d.db.UpdateFetchRetry(ctx, t, t.FetchAttempt, 0)
+		return result(stopped), err
+	}
+	return next, err
 }

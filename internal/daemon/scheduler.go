@@ -16,6 +16,8 @@ import (
 // Share one scheduler across concurrent project passes. Only admitted tasks
 // get goroutines. The mutex serializes admission with short control updates.
 type scheduler struct {
+	sleeping                   map[int64]*liveProjectPoll
+	retryWorkers               sync.WaitGroup
 	reloadMu                   sync.Mutex
 	settings                   map[int64]projectSettings
 	changed                    chan struct{}
@@ -30,20 +32,29 @@ type scheduler struct {
 
 type projectQueue struct {
 	limit, active, quarantined int
+	backoff                    map[int64]*job
 	pending                    []*job
 	stops                      map[int64]context.CancelFunc
 	seen                       map[int64]bool // present while reserved, true when quarantined
 }
 
 type candidate struct {
+	retry   bool
 	order   uint64 // retained across live follow-up refreshes
 	issue   platform.Issue
 	tracked *store.Task
 	resume  Resume
 }
 
+// A pending worker already passed live screening. Replaying only the
+// screen would clear its attempt before the worker reads the baseline.
+func (c candidate) workerRetry() bool {
+	return c.retry || c.tracked != nil && c.tracked.Pending && c.tracked.Backoff.PendingWorker
+}
+
 type job struct {
 	candidate
+	wake       chan struct{}
 	refreshing bool // pending snapshot is being revalidated by the live poll
 	attempt    int
 	ctx        context.Context
@@ -54,7 +65,7 @@ type job struct {
 }
 
 func newScheduler(global int) *scheduler {
-	return &scheduler{changed: make(chan struct{}), now: time.Now, after: time.After, limit: global, projects: make(map[int64]*projectQueue)}
+	return &scheduler{sleeping: make(map[int64]*liveProjectPoll), changed: make(chan struct{}), now: time.Now, after: time.After, limit: global, projects: make(map[int64]*projectQueue)}
 }
 
 // submit admits a batch atomically so repeated pages and overlapping polls
@@ -62,6 +73,10 @@ func newScheduler(global int) *scheduler {
 func (s *scheduler) submit(ctx context.Context, d dispatcher, items []candidate) []*job {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.submitLocked(ctx, d, items)
+}
+
+func (s *scheduler) submitLocked(ctx context.Context, d dispatcher, items []candidate) []*job {
 	if len(items) == 0 || ctx.Err() != nil {
 		return nil
 	}
@@ -77,7 +92,7 @@ func (s *scheduler) submit(ctx context.Context, d dispatcher, items []candidate)
 		if p, ok := s.settings[d.p.ID]; ok {
 			limit = p.cfg.Scheduler.Project
 		}
-		q = &projectQueue{limit: limit, seen: make(map[int64]bool), stops: make(map[int64]context.CancelFunc)}
+		q = &projectQueue{backoff: make(map[int64]*job), limit: limit, seen: make(map[int64]bool), stops: make(map[int64]context.CancelFunc)}
 		s.projects[d.p.ID] = q
 	}
 	var jobs []*job
@@ -108,6 +123,15 @@ func (s *scheduler) submit(ctx context.Context, d dispatcher, items []candidate)
 		}
 		j.ctx, q.stops[item.issue.Number] = context.WithCancel(ctx)
 		q.seen[item.issue.Number] = false
+		if t := item.tracked; t != nil && t.Backoff.Attempt > 0 {
+			j.attempt = t.Backoff.Attempt
+			if delay := time.UnixMilli(t.Backoff.DueMillis).Sub(s.now()); item.workerRetry() && delay > 0 {
+				j.wake = make(chan struct{})
+				q.backoff[item.issue.Number] = j
+				go s.retry(q, j, delay)
+				continue
+			}
+		}
 		s.enqueue(q, j)
 	}
 	s.fill()
@@ -173,6 +197,11 @@ func (s *scheduler) execute(q *projectQueue, j *job) {
 	defer s.complete(q, j)
 	if j.err = j.ctx.Err(); j.err == nil {
 		j.result, j.err = j.d.process(j.ctx, &j.candidate, j.attempt)
+		if errors.Is(j.err, errRetryObservation) && j.tracked != nil {
+			if _, err := s.saveBackoff(j.ctx, j.d, *j.tracked, j.attempt, j.tracked.Pending); err != nil {
+				j.err = err
+			}
+		}
 	}
 }
 
@@ -204,21 +233,37 @@ func (s *scheduler) complete(q *projectQueue, j *job) {
 	// Keep the task key, but let another project run throughout backoff.
 	// Re-enter through normal admission and reload the original snapshot
 	// before repeating any platform reads.
-	s.fill()
-	s.mu.Unlock()
-	s.retry(q, j)
-}
-
-func (s *scheduler) retry(q *projectQueue, j *job) {
 	delay := retryDelay(j.d.cfg.Execution.RetryInterval, j.attempt)
 	j.attempt++
+	j.wake = make(chan struct{})
+	q.backoff[j.issue.Number] = j
+	s.fill()
+	s.mu.Unlock()
+	s.retry(q, j, delay)
+}
+
+func (s *scheduler) saveBackoff(ctx context.Context, d dispatcher, t store.Task, attempt int, pendingWorker bool) (time.Time, error) {
+	limit := d.cfg.Execution.MaxRetries
+	if t.Backoff.Attempt > 0 {
+		limit = min(limit, t.Backoff.MaxRetries)
+	}
+	due := s.now().Add(retryDelay(d.cfg.Execution.RetryInterval, attempt))
+	// Shutdown must not erase a completed transient read.
+	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return due, d.db.SaveBackoff(finish, t, attempt+1, limit, due, pendingWorker)
+}
+
+func (s *scheduler) retry(q *projectQueue, j *job, delay time.Duration) {
 	select {
 	case <-j.ctx.Done():
 	case <-j.d.observations.done():
+	case <-j.wake:
 	case <-s.after(delay):
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(q.backoff, j.issue.Number)
 	if j.err = j.ctx.Err(); j.err != nil {
 		s.finish(q, j)
 		return

@@ -172,13 +172,17 @@ func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool
 		if t.Role == "Coder" && t.PullRequest > 0 {
 			retry = t.RetryRepair
 		}
+		verify := t.PullRequest > 0 && store.VerificationFailure(t.Reason)
 		if t.Phase != "Done" && !t.Cancelled {
 			key := fmt.Sprintf("%d.%d.%d.%d", t.ProjectID, t.Issue, t.ID, t.Version)
 			fmt.Fprintf(out, "  Control key %s (add --live with daemon, cancel is permanent)\n", key)
 			switch {
 			case !t.Paused:
 				fmt.Fprintf(out, "  batonic task pause %s\n", key)
-			case t.Reason == "termination_unconfirmed" || (t.Phase == "Blocked" && !retry && t.Reason != "interrupted"):
+				if t.Phase == "Blocked" && t.RunID > 0 && (retry || t.Reason == "interrupted" || verify) {
+					fmt.Fprintf(out, "  Check recovery with the running daemon: batonic task retry %s\n", key)
+				}
+			case t.Reason == "termination_unconfirmed" || (t.Phase == "Blocked" && !retry && !verify && t.Reason != "interrupted"):
 				out.WriteString("  Manual recovery required before resume.\n")
 			default:
 				fmt.Fprintf(out, "  batonic task resume %s\n", key)

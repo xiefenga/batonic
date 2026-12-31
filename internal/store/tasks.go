@@ -61,12 +61,13 @@ PRAGMA user_version=2;`
 // Task is one durable task snapshot, including its most recent run.
 // Use the newly returned version after each successful operation.
 type Task struct {
+	Backoff                                      Backoff
+	SettingsDigest, RetryStep                    string
 	InitialSHA                                   string // Original implementation baseline, even after fetch retries.
 	FetchCategory                                string
 	FetchAttempt                                 int
 	FetchDue                                     int64 // Unix milliseconds, zero when no automatic retry is scheduled.
 	IssueDigest                                  string
-	SettingsDigest                               string
 	ID, ProjectID, Issue, CoderID                int64
 	Version, RunID, PullRequest                  int64
 	Phase, Agent, Workspace, SessionID           string
@@ -160,6 +161,7 @@ const taskQuery = `SELECT t.id,t.project_id,t.issue,t.coder_id,t.version,t.phase
  coalesce(r.id,0),coalesce(r.writer,''),coalesce(r.agent,''),coalesce((SELECT baseline_sha FROM runs WHERE task_id=t.id AND purpose IN ('implementation','retry_coding') ORDER BY id DESC LIMIT 1),''),
  coalesce(r.session_id,''),coalesce(r.options,'{}'),coalesce(r.turns,0),coalesce(r.status='running' AND r.reason='authorization',0)
 , coalesce((SELECT digest FROM task_settings WHERE task_id=t.id),'')
+, coalesce(retry.step,''),coalesce(b.attempt,0),coalesce(b.max_retries,0),coalesce(b.due_ms,0),coalesce(b.advanced,0),coalesce(b.pending_worker,0)
  ,coalesce(f.category,''),coalesce(f.attempt,(SELECT coalesce(max(past.attempt+1),0) FROM fetch_failures past JOIN runs old ON old.id=past.run_id WHERE old.task_id=t.id AND past.category='transport')),
  CASE WHEN f.version=t.version THEN f.due ELSE 0 END,
  coalesce((SELECT baseline_sha FROM runs WHERE task_id=t.id AND purpose='implementation' ORDER BY id LIMIT 1),'')
@@ -167,6 +169,8 @@ const taskQuery = `SELECT t.id,t.project_id,t.issue,t.coder_id,t.version,t.phase
  FROM tasks t LEFT JOIN pending_actions a ON a.task_id=t.id
  LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE task_id=t.id)
  LEFT JOIN fetch_failures f ON f.run_id=r.id
+ LEFT JOIN task_retries retry ON retry.task_id=t.id AND retry.version=t.version AND retry.run_id=r.id AND retry.head=t.head_sha
+ LEFT JOIN task_backoff b ON b.task_id=t.id AND b.version=t.version AND b.run_id=coalesce(r.id,0) AND b.head=t.head_sha
 `
 
 func readTask(ctx context.Context, r reader, projectID, issue int64) (Task, error) {
@@ -180,7 +184,9 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 		&task.ID, &task.ProjectID, &task.Issue, &task.CoderID, &task.Version, &task.Phase, &task.Paused, &task.Cancelled,
 		&task.Workspace, &task.Target, &task.Branch, &task.HeadSHA, &task.PullRequest, &task.Reason, &task.Pending,
 		&task.RepairRounds, &task.CIStarted, &task.CIState, &task.ReviewSHA, &task.IssueState, &task.RunWorkspace,
-		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest, &task.FetchCategory, &task.FetchAttempt, &task.FetchDue, &task.InitialSHA, &task.IssueDigest)
+		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest,
+		&task.RetryStep, &task.Backoff.Attempt, &task.Backoff.MaxRetries, &task.Backoff.DueMillis, &task.Backoff.Advanced, &task.Backoff.PendingWorker,
+		&task.FetchCategory, &task.FetchAttempt, &task.FetchDue, &task.InitialSHA, &task.IssueDigest)
 	if err != nil {
 		return Task{}, err
 	}
@@ -224,6 +230,8 @@ func (s *Store) change(ctx context.Context, expected Task, apply func(*sql.Tx, *
 	if err != nil {
 		return Task{}, err
 	}
+	task.RetryStep = ""
+	task.Backoff = Backoff{}
 	if task.PullRequest > 0 {
 		if err := track(ctx, tx, task); err != nil {
 			return Task{}, err

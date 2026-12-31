@@ -244,7 +244,7 @@ func TestBetaRecoveryMigrations(t *testing.T) {
 			for range 2 {
 				db = openStore(t, home)
 				var schema, effects int
-				if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&schema); err != nil || schema != 15 {
+				if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&schema); err != nil || schema != currentSchemaVersion {
 					t.Fatal(schema, err)
 				}
 				if err := db.db.QueryRowContext(ctx, "SELECT count(*) FROM publication_effects WHERE run_id=?", run.RunID).Scan(&effects); err != nil || effects != 1 {

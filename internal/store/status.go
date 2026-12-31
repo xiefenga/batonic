@@ -106,7 +106,14 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
  CASE WHEN ?3 THEN (SELECT json_group_array(json_object('At',at,'Fact',fact) ORDER BY at,id) FROM task_events WHERE task_id=t.id) ELSE '[]' END`
 	}
 	fetch, fetchJoin := "'',0,0", ""
-	if version >= 15 {
+	hasFetch := version >= 18
+	if version >= 15 && !hasFetch {
+		// Read-only status must also support pre-merge retry databases.
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='fetch_failures')`).Scan(&hasFetch); err != nil {
+			return nil, err
+		}
+	}
+	if hasFetch {
 		fetchJoin = " LEFT JOIN fetch_failures f ON f.run_id=r.id"
 		fetch = `coalesce(f.category,''),CASE WHEN f.version=t.version THEN f.due ELSE 0 END,coalesce(f.attempt,0)`
 	}

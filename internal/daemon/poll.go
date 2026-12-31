@@ -133,7 +133,7 @@ func (s *scheduler) pass(ctx context.Context, d dispatcher, number int64, resume
 	var items []candidate
 	for _, t := range tracked {
 		if number == 0 || number == t.Issue {
-			items = append(items, candidate{issue: platform.Issue{Number: t.Issue}, tracked: &t})
+			items = append(items, candidate{issue: platform.Issue{Number: t.Issue}, tracked: &t, retry: t.RetryStep != "" && d.policy != nil})
 		}
 	}
 	if number != 0 && len(items) > 0 {
@@ -211,7 +211,21 @@ func (d dispatcher) process(ctx context.Context, item *candidate, attempt int) (
 		if t.Version != expected.Version || t.ID != expected.ID || t.HeadSHA != expected.HeadSHA {
 			return Result{}, store.ErrStale
 		}
-		return d.pollTask(ctx, t, attempt)
+		if t.Backoff.Attempt > 0 {
+			if attempt != t.Backoff.Attempt || t.Backoff.PendingWorker && d.queueRun != nil {
+				return Result{}, store.ErrStale
+			}
+			item.tracked = &t
+			d.cfg.Execution.MaxRetries = min(d.cfg.Execution.MaxRetries, t.Backoff.MaxRetries)
+		}
+		if item.retry {
+			return d.dispatchRetry(ctx, t, attempt)
+		}
+		out, err := d.pollTask(ctx, t, attempt)
+		if err == nil && t.Backoff.Attempt > 0 {
+			err = d.db.FinishBackoff(ctx, t)
+		}
+		return out, err
 	}
 	return d.claim(ctx, item)
 }
