@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
+
 	"strconv"
 
 	"github.com/spf13/cobra"
@@ -18,8 +18,8 @@ import (
 
 func messageCommand() *cobra.Command {
 	var stdin bool
-	var receipt string
-	cmd := &cobra.Command{Use: "message ISSUE [TEXT]", Short: "Queue private context for the current run from its registered root", RunE: func(cmd *cobra.Command, args []string) error {
+	var receipt, project string
+	cmd := &cobra.Command{Use: "message ISSUE [TEXT]", Short: "Queue private context for the current run in a registered checkout", RunE: func(cmd *cobra.Command, args []string) error {
 		home, err := config.Home()
 		if err != nil {
 			return registrationFailure("Check BATONIC_HOME.")
@@ -37,19 +37,16 @@ func messageCommand() *cobra.Command {
 			return registrationFailure("Use task message ISSUE TEXT, task message ISSUE --stdin or task message --status ID.")
 		}
 		issue, err := strconv.ParseInt(args[0], 10, 64)
-		if err != nil || issue <= 0 {
+		if err != nil || issue <= 0 || strconv.FormatInt(issue, 10) != args[0] {
 			return registrationFailure("Specify a positive issue number.")
 		}
-		path, err := filepath.Abs(".")
-		if err == nil {
-			path, err = filepath.EvalSymlinks(path)
-		}
+		path, _, err := checkoutRoot(ctx, project)
 		if err != nil {
-			return registrationFailure("Run from the registered checkout root.")
+			return err
 		}
 		target, err := store.MessageRecipient(ctx, home, path, issue)
 		if err != nil {
-			return registrationFailure("Run from the enabled checkout root during an active coding or review turn. Check batonic status --issue N.")
+			return registrationFailure("Select an enabled checkout during an active coding or review turn. Check batonic status --issue N.")
 		}
 		var m store.Instruction
 		if stdin {
@@ -84,9 +81,10 @@ func messageCommand() *cobra.Command {
 		return err
 	}}
 	cmd.SetFlagErrorFunc(func(*cobra.Command, error) error { return errInvalidArguments })
+	cmd.Flags().StringVar(&project, "project", ".", "Registered checkout or subdirectory")
 	cmd.Flags().BoolVar(&stdin, "stdin", false, "Read context from standard input")
 	cmd.Flags().StringVar(&receipt, "status", "", "Look up a message ID without sending")
-	cmd.SetHelpTemplate("Usage:\n  batonic task message ISSUE TEXT\n  batonic task message ISSUE --stdin\n  batonic task message --status ID\n")
+	cmd.SetHelpTemplate("Usage:\n  batonic task message ISSUE TEXT [--project PATH]\n  batonic task message ISSUE --stdin [--project PATH]\n  batonic task message --status ID\n")
 	return cmd
 }
 

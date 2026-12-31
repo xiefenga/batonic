@@ -64,6 +64,12 @@ func (d dispatcher) retryStep(ctx context.Context, t store.Task) string {
 }
 
 func (s *scheduler) requestRetry(ctx context.Context, db *store.Store, c ipc.Control, load projectLoader) (ipc.RetryResult, error) {
+	return s.retryAdmission(ctx, db, c, load, false)
+}
+
+// A probe shares the exact admission checks but never advances a read,
+// queues work or wakes the scheduler.
+func (s *scheduler) retryAdmission(ctx context.Context, db *store.Store, c ipc.Control, load projectLoader, probe bool) (ipc.RetryResult, error) {
 	var refused ipc.RetryResult
 	paths, err := db.Enabled(ctx)
 	if err != nil || paths[c.Project] == "" {
@@ -84,7 +90,7 @@ func (s *scheduler) requestRetry(ctx context.Context, db *store.Store, c ipc.Con
 	if err != nil || current.ID != t.ID || current.Paused || current.Cancelled {
 		return refused, store.ErrStale
 	}
-	if current.RetryStep != "" && c.Version == current.Version-1 {
+	if !probe && current.RetryStep != "" && c.Version == current.Version-1 {
 		return ipc.RetryResult{Step: current.RetryStep, Queued: true}, nil
 	}
 	if current.Version != c.Version || t.Version != current.Version {
@@ -102,6 +108,12 @@ func (s *scheduler) requestRetry(ctx context.Context, db *store.Store, c ipc.Con
 		}
 		if saved.Reason == "rate_limit" && saved.ProviderUntil == 0 && now.Before(saved.Due) {
 			return refused, store.ErrStale
+		}
+		if probe {
+			if saved.ProviderUntil > now.UnixNano() {
+				return refused, store.ErrStale
+			}
+			return ipc.RetryResult{Step: "check"}, nil
 		}
 		if err = db.AdvanceRead(ctx, saved, now); err != nil {
 			return refused, err
@@ -129,6 +141,9 @@ func (s *scheduler) requestRetry(ctx context.Context, db *store.Store, c ipc.Con
 	}
 	if step == "" {
 		return refused, store.ErrStale
+	}
+	if probe {
+		return ipc.RetryResult{Step: step}, nil
 	}
 	if err = db.QueueRetry(ctx, t, step, d.cfg.Execution.MaxRetries); err != nil {
 		return refused, err
