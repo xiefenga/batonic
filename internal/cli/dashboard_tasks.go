@@ -46,6 +46,8 @@ func (d *dashboard) phase(t store.TaskStatus) phase {
 		return blockedPhase(t.Reason, t.GitLab)
 	case t.Phase == "Done":
 		return phase{"✓", "Done", "done", "Finished", muted}
+	case t.MergeState == "waiting":
+		return phase{"◷", "Waiting", "waiting", "Waiting for the daemon to recheck this merge request", amber}
 	case t.MergeState == "pending":
 		return phase{"◷", "Merging", "waiting", "Verify the original merge request before retrying", amber}
 	case t.MergeState == "queued":

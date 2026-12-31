@@ -49,6 +49,8 @@ type MergeIntent struct {
 	RepositoryID, CoderID, MergerID         int64
 	Target, Head, State, RequestID, Method  string
 	Queue                                   bool
+	Automatic                               bool
+	ConsentRevision                         int64
 }
 
 // ReserveMerge atomically consumes a confirmation for this task version.
@@ -59,6 +61,10 @@ func (s *Store) ReserveMerge(ctx context.Context, t Task, id platform.MergeIdent
 
 // ReserveMergeMethod stores the exact method from the confirmed operation.
 func (s *Store) ReserveMergeMethod(ctx context.Context, t Task, id platform.MergeIdentity, queue bool, method string) (Task, error) {
+	return s.reserveMerge(ctx, t, id, queue, method, nil)
+}
+
+func (s *Store) reserveMerge(ctx context.Context, t Task, id platform.MergeIdentity, queue bool, method string, waiting *WaitingMerge) (Task, error) {
 	if method != "squash" && method != "merge" && method != "rebase" {
 		return Task{}, ErrStale
 	}
@@ -69,11 +75,25 @@ func (s *Store) ReserveMergeMethod(ctx context.Context, t Task, id platform.Merg
 		if !id.Valid() || c.CoderID != id.CoderID || c.Phase != "AwaitingMerge" || c.Paused || c.Pending || c.Revoked || c.PullRequest <= 0 || c.PullRequest != t.PullRequest || c.Target == "" || c.Target != t.Target || c.Branch != t.Branch || c.CoderID != t.CoderID || !fullSHA(c.HeadSHA) {
 			return ErrStale
 		}
-		res, err := tx.ExecContext(ctx, `INSERT INTO merge_intents(task_id,version,pull_request,target,head,queued,state,project_id,host,repository,repository_id,coder_id,merger_id,branch,method)
- SELECT ?,?,?,?,?,?,'pending',id,host,repository,repository_id,?,?,?,? FROM projects WHERE id=? AND host=? AND repository=? COLLATE BINARY AND repository_id=? AND owner_id=? AND NOT EXISTS(SELECT 1 FROM runs WHERE task_id=? AND ended_at IS NULL)
- ON CONFLICT(task_id) DO UPDATE SET method=excluded.method,project_id=excluded.project_id,host=excluded.host,repository=excluded.repository,repository_id=excluded.repository_id,coder_id=excluded.coder_id,merger_id=excluded.merger_id,branch=excluded.branch,version=excluded.version,pull_request=excluded.pull_request,
+		if err := checkWaiting(ctx, tx, *c, waiting); err != nil {
+			return err
+		}
+		var revision sql.NullInt64
+		if waiting != nil {
+			revision = sql.NullInt64{Valid: waiting.Automatic, Int64: waiting.ConsentRevision}
+		}
+		var busy bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM merge_intents WHERE host=? AND repository_id=? AND target=? AND state IN ('pending','queued'))`, id.Host, id.RepositoryID, c.Target).Scan(&busy); err != nil {
+			return err
+		}
+		if busy {
+			return ErrStale
+		}
+		res, err := tx.ExecContext(ctx, `INSERT INTO merge_intents(task_id,version,pull_request,target,head,queued,state,project_id,host,repository,repository_id,coder_id,merger_id,branch,method,auto_revision)
+ SELECT ?,?,?,?,?,?,'pending',id,host,repository,repository_id,?,?,?,?,? FROM projects WHERE id=? AND host=? AND repository=? COLLATE BINARY AND repository_id=? AND owner_id=? AND NOT EXISTS(SELECT 1 FROM runs WHERE task_id=? AND ended_at IS NULL)
+ ON CONFLICT(task_id) DO UPDATE SET auto_revision=excluded.auto_revision,method=excluded.method,project_id=excluded.project_id,host=excluded.host,repository=excluded.repository,repository_id=excluded.repository_id,coder_id=excluded.coder_id,merger_id=excluded.merger_id,branch=excluded.branch,version=excluded.version,pull_request=excluded.pull_request,
  target=excluded.target,head=excluded.head,queued=excluded.queued,request_id='',state='pending'
- WHERE merge_intents.state='rejected' AND merge_intents.version<excluded.version`, c.ID, c.Version+1, c.PullRequest, c.Target, c.HeadSHA, queue, c.CoderID, id.MergerID, c.Branch, method, c.ProjectID, id.Host, id.Repository, id.RepositoryID, id.OwnerID, c.ID)
+ WHERE merge_intents.state='rejected' AND merge_intents.version<excluded.version`, c.ID, c.Version+1, c.PullRequest, c.Target, c.HeadSHA, queue, c.CoderID, id.MergerID, c.Branch, method, revision, c.ProjectID, id.Host, id.Repository, id.RepositoryID, id.OwnerID, c.ID)
 		if err != nil {
 			return err
 		}
@@ -94,22 +114,25 @@ func (s *Store) MergeIntent(ctx context.Context, id int64) (MergeIntent, error) 
 	return scanIntent(s.db.QueryRowContext(ctx, intentQuery+" WHERE task_id=?", id))
 }
 
-const intentQuery = `SELECT task_id,version,pull_request,target,head,queued,state,request_id,project_id,host,repository,repository_id,coder_id,merger_id,branch,method FROM merge_intents`
+const intentQuery = `SELECT task_id,version,pull_request,target,head,queued,state,request_id,project_id,host,repository,repository_id,coder_id,merger_id,branch,method,auto_revision FROM merge_intents`
 
 func scanIntent(row interface{ Scan(...any) error }) (MergeIntent, error) {
 	var m MergeIntent
-	err := row.Scan(&m.TaskID, &m.Version, &m.PullRequest, &m.Target, &m.Head, &m.Queue, &m.State, &m.RequestID, &m.ProjectID, &m.Host, &m.Repository, &m.RepositoryID, &m.CoderID, &m.MergerID, &m.Branch, &m.Method)
+	var revision sql.NullInt64
+	err := row.Scan(&m.TaskID, &m.Version, &m.PullRequest, &m.Target, &m.Head, &m.Queue, &m.State, &m.RequestID, &m.ProjectID, &m.Host, &m.Repository, &m.RepositoryID, &m.CoderID, &m.MergerID, &m.Branch, &m.Method, &revision)
+	m.Automatic, m.ConsentRevision = revision.Valid, revision.Int64
 	if errors.Is(err, sql.ErrNoRows) {
 		return m, ErrNotFound
 	}
 	return m, err
 }
 
-// MergeTargets lists targets with outstanding submissions, independently of
-// the current task phase, branch, or control flags.
+// MergeTargets returns original target branches with pending work. Never
+// derive recovery scope from today's task branch, phase or control flags.
 func (s *Store) MergeTargets(ctx context.Context, projectID int64) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT target FROM merge_intents
- WHERE project_id=? AND state IN ('pending','queued') ORDER BY target`, projectID)
+	rows, err := s.db.QueryContext(ctx, `SELECT target FROM waiting_merges WHERE project_id=?
+ UNION SELECT target FROM merge_intents WHERE project_id=? AND state IN ('pending','queued')
+ ORDER BY target`, projectID, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -174,9 +197,9 @@ func (s *Store) RetireMerge(ctx context.Context, m MergeIntent) error {
 func (s *Store) updateIntent(ctx context.Context, m MergeIntent, state, requestID string) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE merge_intents SET state=?,request_id=?
  WHERE task_id=? AND version=? AND pull_request=? AND target=? AND head=? AND queued=? AND state=? AND request_id=?
- AND project_id=? AND host=? AND repository=? AND repository_id=? AND coder_id=? AND merger_id=? AND branch=? AND method=?
+ AND project_id=? AND host=? AND repository=? AND repository_id=? AND coder_id=? AND merger_id=? AND branch=? AND method=? AND auto_revision IS ?
  AND state IN ('pending','queued')`, state, requestID, m.TaskID, m.Version, m.PullRequest, m.Target, m.Head, m.Queue, m.State, m.RequestID,
-		m.ProjectID, m.Host, m.Repository, m.RepositoryID, m.CoderID, m.MergerID, m.Branch, m.Method)
+		m.ProjectID, m.Host, m.Repository, m.RepositoryID, m.CoderID, m.MergerID, m.Branch, m.Method, sql.NullInt64{Valid: m.Automatic, Int64: m.ConsentRevision})
 	if err != nil {
 		return err
 	}

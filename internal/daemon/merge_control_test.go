@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"math/rand/v2"
 	"os"
@@ -12,7 +13,6 @@ import (
 	"time"
 
 	"github.com/xiefenga/batonic/internal/config"
-
 	"github.com/xiefenga/batonic/internal/ipc"
 	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
@@ -30,7 +30,8 @@ func (w *controlMerger) Submit(context.Context, platform.MergeWrite) (platform.M
 func TestMergeControl(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	d, _ := reviewFixture(t)
+	d, r := reviewFixture(t)
+	d.source = queueSource{r.source}
 	task, err := d.db.Task(ctx, d.p.ID, 42)
 	if err != nil {
 		t.Fatal(err)
@@ -40,12 +41,12 @@ func TestMergeControl(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := platform.MergeIdentity{Host: d.p.Host, Repository: d.p.Repository, RepositoryID: d.p.RepositoryID, OwnerID: 2, CoderID: d.p.CoderID, ReviewerID: d.p.ReviewerID, MergerID: 88}
-	e := workflow.MergeEvidence{Identity: id, Change: platform.PullRequest{Number: task.PullRequest, HeadSHA: task.HeadSHA, Target: task.Target, Branch: task.Branch}, AuthorID: id.CoderID, ApproverID: id.ReviewerID, ApprovedHead: task.HeadSHA, ChecksHead: task.HeadSHA, Authorized: true, Managed: true, OpenNonDraft: true, WriterIdle: true, RequiredChecksSatisfied: true, DiscussionsClear: true, ConflictFree: true, RequirementsVerified: true, QueuePolicyKnown: true, ConditionalQueue: true}
+	e := workflow.MergeEvidence{TargetSHA: strings.Repeat("a", 40), Identity: id, Change: platform.PullRequest{Number: task.PullRequest, HeadSHA: task.HeadSHA, Target: task.Target, Branch: task.Branch}, AuthorID: id.CoderID, ApproverID: id.ReviewerID, ApprovedHead: task.HeadSHA, ChecksHead: task.HeadSHA, Authorized: true, Managed: true, OpenNonDraft: true, WriterIdle: true, RequiredChecksSatisfied: true, DiscussionsClear: true, ConflictFree: true, RequirementsVerified: true, QueuePolicyKnown: true, ConditionalQueue: true}
 	writer := new(controlMerger)
 	s := newScheduler(1)
 	var revoke atomic.Bool
 	c := mergeControls{d.db, d.home, s, func(_ context.Context, _ *store.Store, _ string, _ int64, authorize MergeAuthorization) (MergeService, error) {
-		return MergeService{Store: d.db, Identity: id, Writer: writer, Observe: func(ctx context.Context, current store.Task) (workflow.MergeEvidence, error) {
+		return MergeService{generation: "test", Store: d.db, Identity: id, Writer: writer, Observe: func(ctx context.Context, current store.Task) (workflow.MergeEvidence, error) {
 			if revoke.Swap(false) {
 				if err := os.WriteFile(filepath.Join(d.home, "config.yaml"), []byte("merge: {mode: manual}"), 0600); err != nil {
 					return workflow.MergeEvidence{}, err
@@ -102,6 +103,9 @@ func TestMergeControl(t *testing.T) {
 	if refusal.State != "refused" || !strings.Contains(refusal.Reason, "Merger") || submit != nil {
 		t.Fatal("missing registration did not block preview", refusal)
 	}
+	if err = d.db.BindMerger(ctx, d.p.ID, id, store.MergerBinding{BotID: id.MergerID, Generation: "test"}, ""); err != nil {
+		t.Fatal(err)
+	}
 	ticket := call("", "ready")
 	mode("manual")
 	call(ticket, "refused")
@@ -115,10 +119,30 @@ func TestMergeControl(t *testing.T) {
 	call(ticket, "refused")
 	call(ticket, "refused")
 	mode("confirm")
-	m.Version++
 	ticket = call("", "ready")
-	call(ticket, "queued")
+	call(ticket, "waiting")
 	call(ticket, "refused")
+	call(call("", "ready"), "refused")
+	rows, err := d.db.WaitingMerges(ctx, d.p.ID, task.Target)
+	if err != nil || len(rows) != 1 || rows[0].Automatic || rows[0].TargetSHA != e.TargetSHA || writer.writes.Load() != 0 {
+		t.Fatal(rows, err, writer.writes.Load())
+	}
+	status, err := store.ReadStatus(ctx, d.home, true, task.Issue)
+	if err != nil || len(status) != 1 || status[0].MergeState != "waiting" {
+		t.Fatal(status, err)
+	}
+	r.source.baseline = strings.Repeat("b", 40)
+	if err = s.pollMerges(ctx, d, []Result{result(task)}, c.prepare); !errors.Is(err, store.ErrStale) || writer.writes.Load() != 0 {
+		t.Fatal("stale target evidence", err)
+	}
+	e.TargetSHA = r.source.baseline
+	if err = s.pollMerges(ctx, d, []Result{result(task)}, c.prepare); err != nil {
+		t.Fatal(err)
+	}
+	intent, err := d.db.MergeIntent(ctx, task.ID)
+	if err != nil || intent.Automatic || intent.State != "queued" || intent.Version != task.Version+1 {
+		t.Fatal(intent, err)
+	}
 	if writer.writes.Load() != 1 {
 		t.Fatal("incorrect dispatch count")
 	}
@@ -159,6 +183,7 @@ func TestReconcileMergesAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.db = openOfflineStore(t, d.home)
+	s := newScheduler(1)
 	reader := new(pollReceiptReader)
 	opens := 0
 	open := func(_ context.Context, db *store.Store, home string, project int64, authorize MergeAuthorization) (MergeService, error) {
@@ -171,7 +196,7 @@ func TestReconcileMergesAfterRestart(t *testing.T) {
 	poll := func(receipt platform.MergeReceipt, want string) {
 		t.Helper()
 		reader.result = receipt
-		if err := reconcileMerges(ctx, d, open); err != nil {
+		if err := s.pollMerges(ctx, d, nil, open); err != nil {
 			t.Fatal(err)
 		}
 		got, err := d.db.MergeIntent(ctx, task.ID)
@@ -182,7 +207,7 @@ func TestReconcileMergesAfterRestart(t *testing.T) {
 	poll(platform.MergeReceipt{ID: "unrelated", Rejected: true}, "pending")
 	poll(platform.MergeReceipt{ID: "original", Queued: true}, "queued")
 	poll(platform.MergeReceipt{ID: "original", Rejected: true}, "rejected")
-	if err := reconcileMerges(ctx, d, open); err != nil || opens != 3 {
+	if err := s.pollMerges(ctx, d, nil, open); err != nil || opens != 3 {
 		t.Fatal("revisited resolved request", opens, err)
 	}
 	if _, err = d.db.ReserveMerge(ctx, reserved, id, true); err != nil {
@@ -235,5 +260,37 @@ func TestMergeFailureKeepsProjectInterval(t *testing.T) {
 	}
 	if m, err := d.db.MergeIntent(t.Context(), task.ID); err != nil || m.State != "pending" {
 		t.Fatal(m, err)
+	}
+}
+
+type failedMergeDiscovery struct{ source }
+
+func (failedMergeDiscovery) PollIssues(context.Context, string, []string) ([]platform.Issue, error) {
+	return nil, errors.New("unrelated timeline unavailable")
+}
+
+func TestMergeRefreshSurvivesDiscoveryFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d, r := reviewFixture(t)
+	r.revision.Verdict, r.ci.State = "APPROVED", "passed"
+	reviewPass(t, d, "AwaitingMerge")
+	task := recoveryTask(t, d)
+	d.source = failedMergeDiscovery{d.source}
+	s := newScheduler(1)
+	var seen []Result
+	s.refreshAutoMerges = func(_ context.Context, _ dispatcher, results []Result) error {
+		seen = results
+		return nil
+	}
+	s.after = func(time.Duration) <-chan time.Time {
+		cancel()
+		return nil
+	}
+	var logs strings.Builder
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	s.pollProject(ctx, d.p.ID, d.p.Path, time.Minute, log, func(context.Context, int64, string) (dispatcher, error) { return d, nil })
+	if len(seen) != 1 || seen[0].Issue != task.Issue || seen[0].Phase != "AwaitingMerge" || seen[0].observedVersion != task.Version || !strings.Contains(logs.String(), "daemon.poll_failed") {
+		t.Fatal(seen, task.Version, logs.String())
 	}
 }

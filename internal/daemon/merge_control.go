@@ -23,35 +23,6 @@ func mergeFailure(err error) ipc.MergeResult {
 
 type mergeFactory func(context.Context, *store.Store, string, int64, MergeAuthorization) (MergeService, error)
 
-// reconcileMerges only reads the platform. A failed observation leaves its
-// reservation intact and must not prevent other requests from progressing.
-func reconcileMerges(ctx context.Context, d dispatcher, open mergeFactory) error {
-	targets, err := d.db.MergeTargets(ctx, d.p.ID)
-	if err != nil || len(targets) == 0 {
-		return err
-	}
-	service, err := open(ctx, d.db, d.home, d.p.ID, nil)
-	if err != nil {
-		return err
-	}
-	var failures error
-	for _, target := range targets {
-		intents, err := d.db.UnresolvedMerges(ctx, d.p.ID, target)
-		if err != nil {
-			return errors.Join(failures, err)
-		}
-		for _, intent := range intents {
-			if ctx.Err() != nil {
-				return errors.Join(failures, ctx.Err())
-			}
-			if _, err := service.ReconcileIntent(ctx, intent); err != nil {
-				failures = errors.Join(failures, err)
-			}
-		}
-	}
-	return failures
-}
-
 type mergeControls struct {
 	db        *store.Store
 	home      string
@@ -59,7 +30,7 @@ type mergeControls struct {
 	prepare   mergeFactory
 }
 
-func (c mergeControls) current(ctx context.Context, m ipc.MergeTarget, reserving bool) (store.Task, MergeService, error) {
+func (c mergeControls) current(ctx context.Context, m ipc.MergeTarget) (store.Task, MergeService, error) {
 	var none MergeService
 	t, err := c.db.Task(ctx, m.Project, m.Issue)
 	if err != nil {
@@ -69,7 +40,7 @@ func (c mergeControls) current(ctx context.Context, m ipc.MergeTarget, reserving
 		return store.Task{}, none, store.ErrStale
 	}
 	svc, err := c.prepare(ctx, c.db, c.home, m.Project, func(ctx context.Context, current store.Task) (string, bool) {
-		return c.scheduler.confirmMerge(ctx, c.home, m, current, reserving)
+		return c.scheduler.confirmMerge(ctx, c.home, m, current, false)
 	})
 	if err != nil {
 		return store.Task{}, none, err
@@ -81,7 +52,7 @@ func (c mergeControls) current(ctx context.Context, m ipc.MergeTarget, reserving
 }
 
 func (c mergeControls) preview(ctx context.Context, m ipc.MergeTarget) (ipc.MergeResult, ipc.MergeSubmit) {
-	task, svc, err := c.current(ctx, m, false)
+	task, svc, err := c.current(ctx, m)
 	if err != nil {
 		return mergeFailure(err), nil
 	}
@@ -91,18 +62,20 @@ func (c mergeControls) preview(ctx context.Context, m ipc.MergeTarget) (ipc.Merg
 	}
 	p := confirmation.Preview()
 	return ipc.MergeResult{State: "ready", Method: p.Method, Checks: p.Checks, Queue: p.Queue}, func(ctx context.Context) ipc.MergeResult {
-		_, fresh, err := c.current(ctx, m, true)
+		current, fresh, err := c.current(ctx, m)
 		if err != nil {
 			return mergeFailure(err)
 		}
-		err = fresh.Submit(ctx, confirmation)
-		if err != nil && !errors.Is(err, ErrMergeUncertain) {
+		checked, err := fresh.Readiness(ctx, current)
+		if err != nil {
 			return mergeFailure(err)
 		}
-		intent, readErr := c.db.MergeIntent(ctx, m.Task)
-		if readErr != nil || intent.Version != m.Version+1 || intent.Head != m.Head || intent.Target != m.Target || intent.PullRequest != m.Change || intent.Method != p.Method || intent.Queue != p.Queue || err != nil && intent.State == "pending" {
-			return ipc.MergeResult{State: "uncertain"}
+		if checked.write != confirmation.write || checked.generation != confirmation.generation {
+			return mergeFailure(store.ErrStale)
 		}
-		return ipc.MergeResult{State: intent.State}
+		if err = fresh.Enqueue(ctx, confirmation, checked.targetSHA); err != nil {
+			return mergeFailure(err)
+		}
+		return ipc.MergeResult{State: "waiting"}
 	}
 }

@@ -349,6 +349,10 @@ func (s *Store) ObserveCI(ctx context.Context, t Task, state string) (Task, erro
 		if !current.waiting() || current.Paused {
 			return ErrStale
 		}
+		// Repeating a complete observation must not expire a queued confirmation.
+		if current.Phase == "AwaitingMerge" && current.CIStarted != 0 && current.CIState == state && (state == "passed" || state == "absent") {
+			return errUnchanged
+		}
 		return current.observeCI(state)
 	})
 }
@@ -402,6 +406,9 @@ func (s *Store) Transition(ctx context.Context, t Task, phase, reason, issueStat
 			(phase == "Reviewing" || phase == "Blocked" && (reason == "authorization" || reason == "merge_conflict" || reason == "base_changed" || reason == "head_changed" || reason == "closed_unmerged"))
 		if current.Paused || !current.waiting() && !mergedWhileBlocked && !revoked && !unsafeSync && !ciRecheck {
 			return ErrStale
+		}
+		if phase == "AwaitingMerge" && current.Phase == phase && current.Reason == reason && (issueState == "" || current.IssueState == issueState) {
+			return errUnchanged
 		}
 		if phase == "Done" {
 			if _, err := tx.ExecContext(ctx, `UPDATE merge_intents SET state='merged' WHERE task_id=? AND pull_request=? AND target=? AND head=? AND branch=? AND state IN ('pending','queued')`, current.ID, current.PullRequest, current.Target, current.HeadSHA, current.Branch); err != nil {

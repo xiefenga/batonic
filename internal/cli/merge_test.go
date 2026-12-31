@@ -44,7 +44,7 @@ func TestMergeResolution(t *testing.T) {
 	if _, _, err = uniqueChange([]store.TaskStatus{task, other}); err == nil {
 		t.Fatal("ambiguous issue accepted")
 	}
-	for state, want := range map[string]string{"pending": "Merging", "queued": "Queued", "uncertain": "uncertain", "merged": "Merged", "refused": "Refused", "rejected": "Refused"} {
+	for state, want := range map[string]string{"waiting": "Waiting", "pending": "Merging", "queued": "Queued", "uncertain": "uncertain", "merged": "Merged", "refused": "Refused", "rejected": "Refused"} {
 		if msg := mergeOutcome(ipc.MergeResult{State: state}, nil, true); !strings.Contains(msg, want) {
 			t.Fatal(msg)
 		}
@@ -241,7 +241,7 @@ func TestOutstandingMergeActions(t *testing.T) {
 	task := u.data.Tasks[0]
 	task.Phase = "AwaitingMerge"
 	task.Target = "main"
-	for state, want := range map[string]string{"pending": "Merging", "queued": "Queued", "merged": "Merged", "rejected": "Rejected"} {
+	for state, want := range map[string]string{"waiting": "Waiting", "pending": "Merging", "queued": "Queued", "merged": "Merged", "rejected": "Rejected"} {
 		task.MergeState = state
 		d := dashboard{}
 		if label := d.phase(task).label; label != want {

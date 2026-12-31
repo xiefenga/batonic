@@ -10,7 +10,7 @@ type MergeEvidence struct {
 	Identity                                                                      platform.MergeIdentity
 	Change                                                                        platform.PullRequest
 	AuthorID, ApproverID                                                          int64
-	ApprovedHead, ChecksHead                                                      string
+	ApprovedHead, ChecksHead, TargetSHA                                           string
 	Authorized, Managed, OpenNonDraft, WriterIdle                                 bool
 	RequiredChecksSatisfied, DiscussionsClear, ConflictFree, RequirementsVerified bool
 	QueuePolicyKnown, QueueRequired, ConditionalQueue, ConditionalDirect          bool

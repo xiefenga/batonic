@@ -55,6 +55,7 @@ type MergeService struct {
 type MergeConfirmation struct {
 	task       store.Task
 	write      platform.MergeWrite
+	targetSHA  string
 	generation string
 }
 
@@ -85,15 +86,11 @@ func (s MergeService) Readiness(ctx context.Context, t store.Task) (MergeConfirm
 	if err == nil && intent.State != "rejected" {
 		return MergeConfirmation{}, mergeRefusal("reconcile the previous merge with the platform")
 	}
-	w, err := s.check(ctx, t)
-	if err != nil {
-		return MergeConfirmation{}, err
-	}
-	return MergeConfirmation{t, w, s.generation}, nil
+	return s.check(ctx, t)
 }
 
-func (s MergeService) check(ctx context.Context, t store.Task) (platform.MergeWrite, error) {
-	var none platform.MergeWrite
+func (s MergeService) check(ctx context.Context, t store.Task) (MergeConfirmation, error) {
+	var none MergeConfirmation
 	if s.Observe == nil || s.Store == nil || t.Phase != "AwaitingMerge" || t.Paused || t.Revoked || t.Cancelled || t.Pending || t.CoderID != s.Identity.CoderID {
 		return none, store.ErrStale
 	}
@@ -125,17 +122,29 @@ func (s MergeService) check(ctx context.Context, t store.Task) (platform.MergeWr
 	if current.ID != t.ID || current.Version != t.Version || current.HeadSHA != t.HeadSHA || current.Branch != t.Branch || current.Target != t.Target || current.PullRequest != t.PullRequest || current.CoderID != t.CoderID || current.Phase != t.Phase || current.Cancelled || current.Paused || current.Revoked || current.Pending {
 		return none, store.ErrStale
 	}
-	return w, nil
+	return MergeConfirmation{task: t, write: w, generation: s.generation, targetSHA: e.TargetSHA}, nil
 }
 
 // Submit consumes an explicit confirmation. Persist before refreshing facts,
 // then compare the selected operation again. Never replay on transport error.
 func (s MergeService) Submit(ctx context.Context, confirmation MergeConfirmation) error {
+	return s.submit(ctx, confirmation, nil)
+}
+func (s MergeService) submit(ctx context.Context, confirmation MergeConfirmation, waiting *store.WaitingMerge) error {
 	t, confirmed := confirmation.task, confirmation.write
 	if confirmation.generation != s.generation || s.Store == nil || s.Writer == nil || s.Observe == nil || !confirmed.Valid() || confirmed.Identity != s.Identity || confirmed.PullRequest != (platform.PullRequest{Number: t.PullRequest, HeadSHA: t.HeadSHA, Branch: t.Branch, Target: t.Target}) {
 		return store.ErrStale
 	}
-	reserved, err := s.Store.ReserveMergeMethod(ctx, t, s.Identity, confirmed.Queue, confirmed.Method)
+	var reserved store.Task
+	var err error
+	if waiting != nil {
+		if waiting.Write != confirmed || waiting.Generation != s.generation {
+			return store.ErrStale
+		}
+		reserved, err = s.Store.ReserveWaitingMerge(ctx, t, *waiting)
+	} else {
+		reserved, err = s.Store.ReserveMergeMethod(ctx, t, s.Identity, confirmed.Queue, confirmed.Method)
+	}
 	if err != nil {
 		return err
 	}
@@ -170,7 +179,8 @@ func (s MergeService) submitReserved(ctx context.Context, reserved store.Task, c
 	if m.Version != reserved.Version || m.State != "pending" || m.Method != confirmed.Method {
 		return store.ErrStale
 	}
-	w, err := s.check(ctx, reserved)
+	checked, err := s.check(ctx, reserved)
+	w := checked.write
 	if err != nil || w != confirmed {
 		if err != nil {
 			return err
