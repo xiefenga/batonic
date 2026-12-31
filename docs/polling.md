@@ -2,7 +2,7 @@
 
 [Registration](registration.md) · [Roadmap](roadmap.md) · [简体中文](zh/polling.md)
 
-Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. The writer migrates task settings at schema version 12 and dashboard evidence at version 13. Older builds cannot open version 13. Read-only status can still inspect versions 11 and 12 without upgrading them.
+Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. Schema version 14 adds a digest of the coding issue identity and content. Older builds cannot open the upgraded database. Read-only status can still inspect versions 11 through 13 without upgrading them.
 
 ```sh
 batonic project poll ./checkout --issue 42
@@ -18,7 +18,7 @@ Run the poll above or enable daemon polling. Use `batonic status` or `batonic st
 
 The daemon checks dependencies for up to four issues per project in parallel. It queues each ready issue as its checks finish. If the default branch needed to verify a prerequisite remains unavailable after retries, the issue stays in `Waiting` for a later poll.
 
-Before the first coding prompt, `--retry-coding` and `--resume-session` recheck dependencies. If the command reports `Waiting`, the saved startup state stays unchanged. Repeat the explicit command after resolving the dependency. The original target SHA must still match.
+Before the first coding prompt, `--retry-coding` and `--resume-session` recheck dependencies. If the command reports `Waiting`, the saved startup state stays unchanged. Repeat the explicit command after resolving the dependency. The target may advance only by a verified fast-forward.
 
 - For each reachable prerequisite, Batonic requires a single native closing PR or MR merged into #42's target in the same repository. Use a closing link the provider recognizes. Approval, passing CI and closing the issue or an unmerged change are insufficient. For `ambiguous changes` or `wrong target`, check closing links and the destination branch. If no closing link is available, including on some non-default branches, verify delivery manually before removing the blocker.
 - For non-code work or an `external dependency`, confirm completion yourself and remove the blocking link. Batonic treats every link as requiring delivery and never follows it into another project. For `cycle #42 → #41 → #42`, correct a blocking link in the path and poll again.
@@ -130,7 +130,7 @@ Batonic saves the startup stage and exit proof together so a crash before the ru
 
 Resume requires an enabled project and network access to check registration, issue authorization and any existing target, base, head and session bindings. It only clears the pause. Polling still checks native evidence and verifies sessions and permissions before prompting. Safety blocks remain in effect. For interrupted runs inspect remote writes and local edits before using the specific recovery steps below.
 
-For a linked GitHub PR, resume checks the issue link and head and accepts a target advance only after verifying a fast-forward. The coding baseline stays unchanged. Initial coding and GitLab MRs still require the original target tip.
+Before first publication, GitHub and GitLab keep the original coding baseline and require the same target at its last verified commit or a proven fast-forward from it. Linked GitHub PRs can continue to follow verified advances. GitLab MRs remain pinned to the target verified at publication.
 
 ### Daemon diagnostics
 
@@ -209,7 +209,7 @@ Use `batonic status --history --issue 42 --limit 10` for a redacted text snapsho
 
 The latest row for each task shows its current local phase and cumulative repair rounds. `retry_*` identifies a startup retry or an explicit first prompt in a saved session. Read retries cost no rounds. A recorded `running` state cannot prove liveness. Verify uncertain writes remotely before intervening and never repeat them blindly. Inspect `batonic status --once --issue 42` privately for recovery options because it includes paths and session IDs. Role, version, revision and session checks still apply at execution.
 
-The default view lists unfinished tasks across registered projects, with runs marked `running` first. The single snapshot and expanded details show the repository and issue, phase, PR or MR when present, recorded CI state, repair count and any blocking reason. The latest run shows its ID, role, agent, recorded status and UTC start time. Tasks without runs remain visible. A dash means no value is recorded.
+The default view lists unfinished tasks across registered projects. The single snapshot and expanded details show the repository and issue, phase, PR or MR when present, recorded CI state, repair count and any blocking reason. The latest run shows its ID, role, agent, recorded status and UTC start time. Tasks without runs remain visible. A dash means no value is recorded.
 
 Use `--all` to include completed and cancelled tasks. Use `--issue 42` to see every matching task, including finished work, across repositories. Check the repository before copying the workspace path or session ID. For a Codex thread, copy the exact ID beside `Coder session` or `Reviewer session`. Each role shows its latest saved ID even if a newer run has no ID yet.
 
@@ -218,6 +218,10 @@ With interactive stdin and stdout, the dashboard opens on Tasks and refreshes ev
 Select a task and press `?` for available actions. Press `o` to open the linked PR or MR in your browser, or the issue if no change is linked. With a fresh snapshot and a compatible daemon for the same Batonic home, press `p` to pause or resume, or `x` to cancel permanently. Review the project, task, role, revision, reason and effect. Scroll with `j` if needed, then press `y` to confirm or Esc to go back. Freezing disables task changes. Quitting leaves the daemon running.
 
 Queued means the dashboard is checking the request. Completed confirms the daemon recorded the control. Check status for process shutdown. A stale selection or refusal requires a fresh check. If the outcome is unknown, verify it before retrying. The dashboard never resends automatically. Live retry, messaging and extra repair rounds are unavailable. See task details for applicable foreground recovery commands.
+
+Tasks and `--once` put decisions (`Needs input`, such as missing review evidence or an exhausted repair budget) and technical problems (`Needs attention`, such as permissions or unconfirmed process exit) first. Confirmed runs follow, then waiting, unverified and paused tasks, then merge candidates and any visible finished work. Counts reflect the filter. Selection follows the task across group changes. Details include recent events and recovery guidance. Text snapshots retain recorded phases and reason codes. Cancelled tasks stay visible under `Needs attention` until process exit is confirmed. If checks disappear, CI shows `Empty` until the workflow confirms absence or observes new checks.
+
+`Queued` awaits dispatch. `Verifying` awaits current evidence and `Waiting CI` indicates pending checks. `Retrying` requires a confirmed prompt on an explicit retry run. The snapshot has no reliable retry schedule. `Ready` requires a recorded merge candidate with current-head approval and passed or confirmed absent CI. If disabled CI leaves no evidence, the display stays at `Verifying`. Recheck live gates before a human merges.
 
 The top bar shows daemon connectivity over verified local IPC. `Offline` uses local records. `Stale` marks a failed database read or expired live sample. Space holds the snapshot and both clocks until a fresh read on resume. Only a confirmed Coder or Reviewer prompt animates. After a turn, the daemon shows a static `Verifying` while checking platform evidence. While waiting for the next prompt, the dashboard shows a static `Coding`, `Repairing` or `Reviewing`.
 
@@ -324,7 +328,17 @@ Batonic rechecks authorization, the clean review worktree, target and source com
 
 Use the latest interrupted run ID shown as `run=` and the full 40-character SHA. Both commands recheck authorization and reserve at most one prompt per interrupted run. Only the local operator can change permissions. Recheck the bot login against `BATONIC_BOT_LOGIN` before any write.
 
-For an interrupted implementation, first confirm the original writer has exited and no remote write is outstanding. Use `batonic project poll ./checkout --issue 42 --resume-coding <run-id>@<baseline-sha>` with the original full target SHA. This requires the original session, an unchanged target, a clean detached baseline and no matching PR. Inspect any existing branch or edits manually. Recovery does not grant network or Git metadata access.
+For an interrupted implementation, first confirm the original writer has exited and no remote write is outstanding. For a clean detached tree use `batonic project poll ./checkout --issue 42 --resume-coding <run-id>@<baseline-sha>` with the original baseline.
+
+For a committed local branch, stop foreground polling and run `batonic status --once --issue 42`. Use the run number and the last component of the control key (task version). In the listed Coder workspace, check that `git status --porcelain` is empty and get the full commit and branch from `git rev-parse HEAD` and `git branch --show-current`. Substitute those values in this example.
+
+```sh
+batonic project poll ./checkout --issue 42 --resume-coding 31.18@89abcdef0123456789abcdef0123456789abcdef:fix/topic
+```
+
+Batonic requires recorded process exit and checks the original session, task, workspace, triggers and registered Coder. Legacy `authorization` records lack an issue digest and require a verified target advance. Check the original issue manually first. An exact late PR or MR resumes tracking at its published head. A remote branch alone, unresolved write or different writer prevents republication. Only confirmed branch absence permits one continuation of the original Coder without spending a repair round. Keep compatible commits intact. For conflicts, merge the verified target into the unpublished branch, resolve conflicts and retest. Never reset or force push.
+
+A changed target or rollback reports `base_changed`. Trigger loss reports `authorization`. Transient reads deny writes and can report `retry_exhausted` or `rate_limit`. After a possible write, `ambiguous` means the remote outcome needs verification.
 
 After confirming the old Reviewer has stopped and checking remote writes, run `batonic project poll ./checkout --issue 42 --resume-review <run-id>@<full-head-sha>` once. To continue an interrupted conversation, set `review.session: resume`. This requires a saved session, unchanged base and head, valid triggers, a clean review tree and no registered verdict. The next ordinary poll checks both gates. Inspect other blocked runs separately.
 
@@ -346,7 +360,7 @@ Use a simple branch name with ASCII letters, digits, underscores, dots, slashes 
 
 Batonic uses one task per project and issue number. Before pickup, a reopened issue or a reapplied label can qualify through the usual assignment, label history and actor checks. Batonic blocks new work if the registered owner is no longer the sole assignee, a required label disappears, authorization fails or the issue closes. Reopening or restoring a label does not clear that block or create a second writer. Changes between observations may be invisible. A completed task stays complete.
 
-Keep the selected target, including any explicit non-default branch. An unexpected head, unverified target change or confirmed merge conflict stops dispatch. Only a linked GitHub PR can follow a verified fast-forward of the same target. Initial coding and GitLab require the original target tip. GitHub reports conflicts through `mergeable`. GitLab uses `has_conflicts` or a `conflict` value in `detailed_merge_status` when available. Batonic does not rebase or discard edits.
+Keep the selected target, including any explicit non-default branch. An unexpected head, unverified target change or confirmed merge conflict stops dispatch. Verified fast-forwards are allowed before publication and for linked GitHub PRs. GitHub reports conflicts through `mergeable`. GitLab uses `has_conflicts` or a `conflict` value in `detailed_merge_status` when available. Batonic does not rebase or discard edits.
 
 For issue discovery, pending claims and tracked observations, temporary network failures, HTTP 408, 429, 500, 502, 503 and 504 can trigger up to `execution.max_retries` additional attempts. GitHub also signals limits with GraphQL `RATE_LIMITED` or a 403 with zero remaining requests or a retry header. The delay starts at `execution.retry_interval` and doubles up to 16 times that interval. Backoff holds no run slot and consumes no repair round. After exhaustion, inspect the scan error or blocked task. Permission denials and identity changes require intervention.
 
@@ -360,7 +374,7 @@ Paused and cancelled tasks cannot dispatch or accept late work. A timeout does n
 
 The GitHub [embedded template](../internal/prompt/templates/coding.md) can be replaced by `prompts/coding.md` under the global Batonic home. The Go template receives `.Repository`, `.Issue`, `.Target` and `.Continuation`. Both renderings must be nonempty. Agent options and explicit environment values belong in the global configuration. Keep secrets out of templates. The managed Git and gh helpers use scoped App credentials.
 
-A session is saved before the first prompt. Implementation continuation is limited by `execution.max_turns` and requires a clean, unchanged detached baseline with no matching PR. Uncertain writes stop the writer. A subsequent poll can confirm a late PR for the recorded branch and SHA without starting another writer. Preserve blocked worktrees for inspection. `Reviewing` means the PR is being tracked for review and CI. Batonic never merges it.
+A session is saved before the first prompt. Automatic implementation continuation is limited by `execution.max_turns` and requires a clean, unchanged detached baseline with no matching PR. Uncertain writes stop the writer. A subsequent poll can confirm a late PR for the recorded branch and SHA without starting another writer. Preserve blocked worktrees for inspection. `Reviewing` means the PR is being tracked for review and CI. Batonic never merges it.
 
 ## Review and repair
 

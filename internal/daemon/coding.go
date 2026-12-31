@@ -106,6 +106,7 @@ func (d dispatcher) beginCoding(ctx context.Context, i platform.Issue, t *store.
 	if t.CoderID != d.p.CoderID {
 		return blocked("authorization")
 	}
+	t.IssueDigest = issueDigest(i)
 	next, err := d.observations.commit(func() (store.Task, error) { return d.db.Begin(ctx, *t, d.cfg.Coding.Agent, path, baseline, target) })
 	if err != nil {
 		return blocked("interrupted")
@@ -115,7 +116,7 @@ func (d dispatcher) beginCoding(ctx context.Context, i platform.Issue, t *store.
 		if err != nil && ctx.Err() != nil {
 			return store.Outcome{Reason: "interrupted", BeforeLaunch: true}
 		}
-		return store.Outcome{Reason: "authorization", BeforeLaunch: true}
+		return store.Outcome{Reason: codingFailure(err), BeforeLaunch: true}
 	}
 	if pr, err := d.source.DiscoverPullRequest(ctx, repo, i.Number, target, "", ""); err != nil || pr != nil {
 		return store.Outcome{Reason: "ambiguous", BeforeLaunch: true}
@@ -235,30 +236,62 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 		if branch == "" || inspectErr != nil {
 			branch, sha = "", ""
 		}
-		pr, lookupErr := d.source.DiscoverPullRequest(ctx, repo, i.Number, target, branch, sha)
+		resuming := t.HeadSHA != "" && t.Turns == 0
+		discover := d.source.DiscoverPullRequest
+		if resuming {
+			discover = d.source.RecoverPullRequest
+		}
+		pr, lookupErr := discover(ctx, repo, i.Number, target, branch, sha)
 		if errors.Is(lookupErr, platform.ErrTriggerRevoked) {
 			return blocked("authorization")
 		}
-		if inspectErr != nil {
+		if inspectErr != nil || !d.validContinuation(ctx, *t, rev) {
 			return blocked("workspace")
 		}
-		if turnErr != nil {
-			return blocked("agent")
-		}
 		authorized, authErr := d.checkCurrent(ctx, i, *t)
-		if platform.Retryable(authErr) && t.Turns > 0 {
-			// A write may already have landed. Only a later observation can settle it.
-			return store.Outcome{Reason: "ambiguous", Branch: branch, HeadSHA: sha}
+		if !authorized {
+			return store.Outcome{Reason: codingFailure(authErr), Branch: branch, HeadSHA: sha}
+		}
+		if turnErr != nil && pr == nil {
+			return store.Outcome{Reason: "agent", Branch: branch, HeadSHA: sha}
+		}
+		if pr == nil && branch != "" && t.Turns > 0 {
+			if _, e := d.source.BranchSHA(ctx, repo, branch); e == nil {
+				if err := d.db.RecordPublicationEffect(ctx, *t); err != nil {
+					return blocked("ambiguous")
+				}
+			}
+		}
+		if resuming {
+			remote, err := d.source.BranchSHA(ctx, repo, branch)
+			// A change can become visible while the saved session opens.
+			// Re-read discovery if the branch appeared after the first read.
+			if err == nil && remote == sha && pr == nil && lookupErr == nil {
+				pr, lookupErr = d.source.DiscoverPullRequest(ctx, repo, i.Number, target, branch, sha)
+			}
+			if errors.Is(lookupErr, platform.ErrTriggerRevoked) {
+				return blocked("authorization")
+			}
+			if lookupErr != nil || pr == nil && !errors.Is(err, platform.ErrBranchMissing) ||
+				pr != nil && (err != nil || remote != sha || pr.Number <= 0 || pr.HeadSHA != sha || pr.Branch != branch || pr.Target != target) {
+				return store.Outcome{Reason: "ambiguous", Branch: branch, HeadSHA: sha}
+			}
 		}
 		// The process remains alive during the network checks. Do not use
 		// the earlier observation if a tool moved HEAD in the meantime.
 		if after, err := tree.Inspect(ctx, baseline); err != nil || after != rev {
 			return blocked("workspace")
 		}
+		if resuming && pr != nil {
+			if !d.active(ctx, *t) || !d.compatible(ctx, *t) {
+				return blocked("interrupted")
+			}
+			return store.Outcome{PullRequest: pr.Number, Branch: branch, HeadSHA: sha}
+		}
 		facts := workflow.Coding{
 			Authorized: authorized, Stopped: ctx.Err() != nil || t.Paused || t.Cancelled,
 			Ambiguous: lookupErr != nil, Verified: pr != nil,
-			SafeToContinue: rev.Branch == "" && rev.SHA == baseline,
+			SafeToContinue: resuming || rev.Branch == "" && rev.SHA == baseline,
 			Turns:          t.Turns, Limit: d.cfg.Execution.MaxTurns,
 		}
 		decision := facts.Decide()
@@ -276,6 +309,13 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 			text := messages.Initial
 			if t.Turns > 0 {
 				text = messages.Continue
+			}
+			if resuming {
+				tip, err := d.db.GitHubTarget(ctx, *t)
+				if err != nil {
+					return blocked("uncertain")
+				}
+				text += "\nPreserve the current unpublished branch and commit. Check for late remote writes first and stop if any exist. Fetch and verify the selected target at " + tip + ". Keep compatible commits unchanged. If there are conflicts, merge that verified tip into this branch, resolve them and retest before publishing. Never reset, force push, duplicate a push or open a duplicate change."
 			}
 			started, err := d.db.StartTurn(ctx, *t)
 			if err != nil {

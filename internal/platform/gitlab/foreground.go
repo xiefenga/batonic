@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 
 	"github.com/xiefenga/batonic/internal/platform"
@@ -29,12 +30,37 @@ func (r *Reader) BranchSHA(ctx context.Context, _, name string) (string, error) 
 		Commit struct{ ID string }
 	}
 	if _, err := r.get(ctx, "repository/branches/"+url.PathEscape(name), &v); err != nil {
+		if errors.Is(err, readStatus(http.StatusNotFound)) {
+			return "", platform.ErrBranchMissing
+		}
 		return "", err
 	}
 	if v.Name != name || !validCommit(v.Commit.ID) {
 		return "", ErrPullRequestUncertain
 	}
 	return v.Commit.ID, nil
+}
+
+// VerifyAdvance requires the previous tip to be the merge base of both exact commits.
+func (r *Reader) VerifyAdvance(ctx context.Context, previous, tip string) error {
+	if !validCommit(previous) || !validCommit(tip) {
+		return ErrPullRequestUncertain
+	}
+	if previous == tip {
+		return nil
+	}
+	var base struct{ ID string }
+	refs := url.Values{"refs[]": {previous, tip}}
+	if _, err := r.get(ctx, "repository/merge_base?"+refs.Encode(), &base); err != nil {
+		return err
+	}
+	if !validCommit(base.ID) {
+		return ErrPullRequestUncertain
+	}
+	if base.ID != previous {
+		return platform.ErrTargetChanged
+	}
+	return nil
 }
 
 // Revision checks a tracked MR, including reciprocal links while open.

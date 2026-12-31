@@ -266,3 +266,17 @@ func TestHTTPReaderConsentAndRedirect(t *testing.T) {
 		t.Fatal("accepted redirect")
 	}
 }
+
+func TestVerifyAdvance(t *testing.T) {
+	tip := strings.Repeat("b", 40)
+	for _, base := range []string{fixtureSHA, tip, strings.Repeat("c", 40), "", "limit"} {
+		body := fmt.Sprintf(`{"id":%q}`, base)
+		if base == "limit" {
+			body = base
+		}
+		reader := fixtures{"repository/merge_base": body}.reader(t)
+		if err := reader.VerifyAdvance(t.Context(), fixtureSHA, tip); (err == nil) != (base == fixtureSHA) {
+			t.Fatal(base, err)
+		}
+	}
+}

@@ -116,11 +116,15 @@ func TestDashboardControlSafety(t *testing.T) {
 
 func TestDashboardControlBinding(t *testing.T) {
 	u := controlSnapshot()
+	// Task 1 sorts first while it is the only task needing input.
+	u.data.Tasks[0], u.data.Tasks[1] = u.data.Tasks[1], u.data.Tasks[0]
 	d := dashboard{}
 	d.apply(u)
 	d.frame(80, 20)
 	d.key('p')
-	u.data.Tasks[0], u.data.Tasks[1] = u.data.Tasks[1], u.data.Tasks[0]
+	// Task 2 joins the same group ahead of task 1 during confirmation.
+	other := &u.data.Tasks[0]
+	other.Phase, other.Status, other.Reason = "Blocked", "blocked", "turn_limit"
 	d.apply(u)
 	d.frame(80, 20)
 	d.key('y')

@@ -191,7 +191,7 @@ a   Include or hide finished tasks
 Space   Freeze or resume display
 ?   Toggle help     q   Quit
 ● Active daemon prompt   ◷ Verifying platform evidence
-? Unverified record   ! Blocked
+? Unverified record   ! Needs input or attention
 Run time uses the latest run's start and end or snapshot time.
 Only confirmed runs advance between reads.
 Polling shows saved preferences. Events use UTC.
@@ -304,7 +304,6 @@ func (d *dashboard) details(width, n int) []string {
 				content = store.DisplayTitle(t.Title) + "\n"
 			}
 			if r.state.group == "running" {
-				t.Phase = r.state.label
 				if slices.Contains(d.Waiting, t.Activity) {
 					t.Status = "running (waiting for next turn)"
 				}
@@ -312,12 +311,9 @@ func (d *dashboard) details(width, n int) []string {
 				t.Status = "running (unverified)"
 			}
 			var b strings.Builder
-			writeTask(&b, t, true)
-			verdict := d.ui(review(t))
-			if verdict == "Changes" {
-				verdict = "Changes requested"
-			}
-			content += strings.TrimSpace(b.String()) + "\n  Review: " + verdict + "\n  Head: " + statusValue(t.HeadSHA)
+			r.task = &t
+			d.writeTask(&b, r, true)
+			content += strings.TrimSpace(b.String())
 		}
 	}
 	if d.confirm == nil {

@@ -111,14 +111,19 @@ func formatStatus(tasks []store.TaskStatus, all bool, issue int64) string {
 	}
 	var out strings.Builder
 	out.WriteString("Local snapshot. Process liveness has not been verified.\n")
-	for _, t := range tasks {
-		writeTask(&out, t, issue > 0)
+	d := dashboard{all: all || issue > 0, theme: theme{ascii: true}}
+	d.data.Tasks = tasks
+	fmt.Fprintln(&out, d.table())
+	for _, r := range d.rows {
+		d.writeTask(&out, r, issue > 0)
 	}
 	return out.String()
 }
 
-func writeTask(out *strings.Builder, t store.TaskStatus, details bool) {
+func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool) {
+	t := *r.task
 	fmt.Fprintf(out, "\n%s/%s#%d  %s", statusValue(t.Host), statusValue(t.Repository), t.Issue, statusValue(t.Phase))
+	fmt.Fprintf(out, "  [%s]", r.state.label)
 	if t.Cancelled {
 		out.WriteString(" (cancelled)")
 	} else if t.Paused {
@@ -132,6 +137,7 @@ func writeTask(out *strings.Builder, t store.TaskStatus, details bool) {
 		fmt.Fprintf(out, "  %s%d", label, t.PullRequest)
 	}
 	fmt.Fprintf(out, "  CI %s  repairs %d", statusValue(t.CIState), t.RepairRounds)
+	fmt.Fprintf(out, "  Review %s", d.ui(review(t)))
 	if t.Reason != "" {
 		fmt.Fprintf(out, "  reason %s", statusValue(t.Reason))
 	}
@@ -142,8 +148,14 @@ func writeTask(out *strings.Builder, t store.TaskStatus, details bool) {
 	}
 	if t.Reason != "" || t.Paused || t.Cancelled {
 		fmt.Fprintf(out, "  %s\n", nextStep(t.Reason, t.Paused, t.Cancelled, t.GitLab))
+	} else {
+		fmt.Fprintf(out, "  %s\n", r.state.next)
 	}
 	if details {
+		fmt.Fprintf(out, "  Head: %s\n", statusValue(t.HeadSHA))
+		if events := d.events(t); len(events) > 1 {
+			fmt.Fprintln(out, strings.Join(events, "\n"))
+		}
 		retry := startupRetry(t)
 		if t.Phase != "Done" && !t.Cancelled {
 			key := fmt.Sprintf("%d.%d.%d.%d", t.ProjectID, t.Issue, t.ID, t.Version)
