@@ -18,6 +18,7 @@ import (
 )
 
 type followup struct {
+	changedCI           string
 	purpose, name, path string
 	tree                workspace.Tree
 	prior               *agent.Reference
@@ -166,7 +167,7 @@ func (d dispatcher) resumeReviewTask(ctx context.Context, t store.Task) (Result,
 }
 
 func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f followup) (store.Task, error) {
-	reason := d.prepareFollowup(ctx, active, f)
+	reason := d.prepareFollowup(ctx, active, &f)
 	beforeLaunch := reason != ""
 	var head string
 	if !beforeLaunch {
@@ -175,7 +176,7 @@ func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f fol
 			failure := d.launchFailure(ctx, active, err, f.prior != nil)
 			reason, beforeLaunch = failure.Reason, failure.BeforeLaunch
 		} else {
-			head, reason = d.runFollowup(ctx, &active, f, server)
+			head, reason = d.runFollowup(ctx, &active, &f, server)
 		}
 	}
 	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -189,7 +190,13 @@ func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f fol
 			reason = terminationUnconfirmed
 		}
 	}
-	final, err := d.db.EndRun(finish, active, head, reason)
+	var final store.Task
+	var err error
+	if reason == "repair_limit" && active.Grant != "" {
+		final, err = d.db.EndChangedGrant(finish, active, f.changedCI)
+	} else {
+		final, err = d.db.EndRun(finish, active, head, reason)
+	}
 	if errors.Is(err, store.ErrStale) && active.RunID > 0 {
 		final, err = d.db.FinishStopped(finish, active, controlledReason(reason, launchReason, beforeLaunch), beforeLaunch)
 	}
@@ -233,7 +240,7 @@ func stopReason(err error) string {
 	}
 }
 
-func (d dispatcher) prepareFollowup(ctx context.Context, t store.Task, f followup) string {
+func (d dispatcher) prepareFollowup(ctx context.Context, t store.Task, f *followup) string {
 	if !d.compatible(ctx, t) {
 		return "configuration"
 	}
@@ -243,7 +250,7 @@ func (d dispatcher) prepareFollowup(ctx context.Context, t store.Task, f followu
 	// A fresh GitLab review checks retained approval and the exact MR
 	// in gitLabEnv before authorizing withdrawal.
 	if d.lab == nil || d.lab.freshRun != t.RunID {
-		if _, why := d.beforeTurn(ctx, t, &f); why != "" {
+		if _, why := d.beforeTurn(ctx, t, f); why != "" {
 			return why
 		}
 	}
@@ -256,7 +263,7 @@ func (d dispatcher) prepareFollowup(ctx context.Context, t store.Task, f followu
 	return ""
 }
 
-func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, server coder) (head, reason string) {
+func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f *followup, server coder) (head, reason string) {
 	defer func() {
 		if err := d.closeRun(ctx, *t, server, reason); err != nil {
 			reason = closeReason(err)
@@ -304,7 +311,7 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 	defer d.clearActivity(t.ActivityID())
 	for t.Turns < d.cfg.Execution.MaxTurns {
 		d.waitForTurn(ctx, *t)
-		if received, why := d.beforeTurn(ctx, *t, &f); received {
+		if received, why := d.beforeTurn(ctx, *t, f); received {
 			return t.HeadSHA, ""
 		} else if why != "" {
 			return "", why
@@ -428,6 +435,7 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f *followup) (
 		if t.Grant != "" {
 			digest := d.repairSnapshot(t, r, ci)
 			if digest != t.Grant {
+				f.changedCI = ci.State
 				return false, "repair_limit"
 			}
 		} else if step.Action != workflow.Repair {

@@ -276,8 +276,19 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 			ci = platform.CI{}
 		}
 		digest := ""
-		if err == nil && d.authorized(ctx, t) && d.compatible(ctx, t) {
-			digest = d.repairSnapshot(t, r, ci)
+		if err == nil {
+			allowed, authErr := d.authority(ctx, t)
+			if authErr != nil && platform.Retryable(authErr) {
+				if attempt < d.cfg.Execution.MaxRetries {
+					return Result{}, retryRead{"trigger", authErr}
+				}
+				if t.Grant != "" {
+					return result(t), nil
+				}
+			}
+			if authErr == nil && allowed && d.compatible(ctx, t) {
+				digest = d.repairSnapshot(t, r, ci)
+			}
 		}
 		if t.Grant != "" && digest == t.Grant {
 			return result(t), nil

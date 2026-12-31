@@ -14,21 +14,26 @@ func TestGrantRequiresConfirmedExit(t *testing.T) {
 	}
 }
 
-func TestGrantUpgradeFromVersion17(t *testing.T) {
+func TestGrantUpgrades(t *testing.T) {
+	const noMessages = "DROP TRIGGER expire_run_messages; DROP TRIGGER expire_task_messages; DROP TABLE task_messages;"
+	const noGrants = "DROP TABLE repair_offers; DROP TABLE repair_grants;"
+	const grant = `INSERT INTO repair_grants(task_id,version,head,snapshot,round,retired)
+ SELECT id,1,'head','snapshot',1,1 FROM tasks;`
 	for _, tc := range []struct {
 		name, setup string
 		grants      int
 	}{
-		{"main", "DROP TABLE repair_offers; DROP TABLE repair_grants;", 0},
-		{"grant preview", `DROP TRIGGER reset_revision_status; DROP TABLE revision_status;
- INSERT INTO repair_grants(task_id,version,head,snapshot,round,retired)
- SELECT id,1,'head','snapshot',1,1 FROM tasks;`, 1},
+		{"revision status", noMessages + noGrants + "PRAGMA user_version=17;", 0},
+		{"messages", noGrants + "PRAGMA user_version=18;", 0},
+		{"grant preview 17", noMessages + grant + "DROP TRIGGER reset_revision_status; DROP TABLE revision_status; PRAGMA user_version=17;", 1},
+		{"grant preview 18", noMessages + grant + "PRAGMA user_version=18;", 1},
+		{"grant preview 19", noMessages + grant + "PRAGMA user_version=19;", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			s := openStore(t, home)
 			task := trackedPR(t, s)
-			if _, err := s.db.ExecContext(ctx, tc.setup+" PRAGMA user_version=17;"); err != nil {
+			if _, err := s.db.ExecContext(ctx, tc.setup); err != nil {
 				t.Fatal(err)
 			}
 			if err := s.Close(); err != nil {

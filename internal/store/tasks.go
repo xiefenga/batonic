@@ -413,6 +413,13 @@ func (s *Store) SetControls(ctx context.Context, t Task, paused, cancelled bool)
 		if current.Phase == "Done" || paused && cancelled || !cancelled && (current.Paused == paused || !paused && (current.running() || current.Reason == "termination_unconfirmed")) {
 			return ErrStale
 		}
+		// Pause invalidates the grant now. Remember the reservation across
+		// restart until the supervisor certifies that the writer exited.
+		if paused && current.Phase == "Repairing" && current.Grant != "" && current.Turns == 0 {
+			if _, err := tx.ExecContext(ctx, "INSERT INTO paused_grant_runs VALUES(?)", current.RunID); err != nil {
+				return err
+			}
+		}
 		if paused && current.Phase == "Blocked" && current.Grant != "" {
 			proof, err := readRecovery(ctx, tx, *current)
 			if err != nil {
@@ -692,6 +699,21 @@ func sealControlled(ctx context.Context, tx *sql.Tx, c Task, proof Recovery, rea
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE runs SET purpose=?,status=?,reason=?,ended_at=unixepoch(),head_sha=? WHERE id=? AND status='running'`, purpose, status, reason, c.HeadSHA, c.RunID); err != nil {
 		return Task{}, err
+	}
+	if c.Paused && !c.Revoked && c.Turns == 0 && proof.IsRepair() && proof.Exited && !proof.Observed && proof.Baseline == c.HeadSHA && (StartupFailure(reason) || reason == "interrupted") {
+		var granted bool
+		if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM paused_grant_runs WHERE run_id=?)", c.RunID).Scan(&granted); err != nil {
+			return Task{}, err
+		}
+		if granted {
+			if err = retireReservation(ctx, tx, c); err != nil {
+				return Task{}, err
+			}
+			c.Phase, c.Reason = "Reviewing", ""
+			if err = track(ctx, tx, c); err != nil {
+				return Task{}, err
+			}
+		}
 	}
 	if err = tx.QueryRowContext(ctx, `UPDATE tasks SET phase=?,reason=?,version=version+1 WHERE id=? RETURNING version`, c.Phase, c.Reason, c.ID).Scan(&c.Version); err != nil {
 		return Task{}, err

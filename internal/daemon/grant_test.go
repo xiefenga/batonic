@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/xiefenga/batonic/internal/ipc"
 	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
+	"github.com/xiefenga/batonic/internal/workflow"
 )
 
 func exhausted(t *testing.T) (dispatcher, *offlineTracking) {
@@ -35,7 +38,7 @@ func applyGrant(t *testing.T, d dispatcher, c ipc.Control) error {
 }
 
 func TestGrantRepair(t *testing.T) {
-	for _, scenario := range []string{"restart", "moved startup", "paused startup", "changed startup", "same startup", "changed after confirmation", "changed before confirmation", "pause", "cancel"} {
+	for _, scenario := range []string{"restart", "trigger outage", "moved startup", "paused startup", "changed startup", "same startup", "changed after confirmation", "changed before confirmation", "pause", "cancel"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			d, r := exhausted(t)
@@ -80,12 +83,32 @@ func TestGrantRepair(t *testing.T) {
 					t.Fatal(task)
 				}
 				return
-			case "moved startup", "paused startup", "changed startup", "same startup":
+			case "trigger outage", "moved startup", "paused startup", "changed startup", "same startup":
 				d.follow = func(context.Context, store.Task, string, string) (coder, error) { return failedOpen{}, nil }
 				reviewPass(t, d, "Blocked")
 				retry = failedStartup(t, d.home, store.StartupResumeSession)
 				retry.Coding, retry.Repair = false, true
 				d = reopenPoll(t, d)
+				if scenario == "trigger outage" {
+					src := d.source
+					d.source = failedAuthority{src, platform.HTTPFailure(503, nil)}
+					d.cfg.Execution.MaxRetries = 1
+					s := newScheduler(1)
+					waits := 0
+					s.after = func(time.Duration) <-chan time.Time {
+						waits++
+						ch := make(chan time.Time)
+						close(ch)
+						return ch
+					}
+					if _, err = s.pass(ctx, d, 42, Resume{}); err != nil {
+						t.Fatal(err)
+					}
+					if task = recoveryTask(t, d); waits != 1 || task.Grant == "" || task.Version != retry.Version {
+						t.Fatal(waits, task)
+					}
+					d.source = src
+				}
 				if scenario == "moved startup" {
 					r.revision.HeadSHA = r.source.baseline
 					rejectStartup(t, d, retry)
@@ -165,7 +188,13 @@ func TestConcurrentGrant(t *testing.T) {
 	}
 }
 
-func TestGrantAfterPrelaunchPause(t *testing.T) {
+func TestGrantAfterStartupPause(t *testing.T) {
+	for _, stage := range []string{"prelaunch", store.StartupResumeLaunch, store.StartupResumeSession} {
+		t.Run(stage, func(t *testing.T) { testGrantPause(t, stage) })
+	}
+}
+
+func testGrantPause(t *testing.T, stage string) {
 	d, _ := exhausted(t)
 	ctx := t.Context()
 	if err := applyGrant(t, d, controlKey(t, d, 42, "grant-repair")); err != nil {
@@ -179,8 +208,22 @@ func TestGrantAfterPrelaunchPause(t *testing.T) {
 	if err = applyGrant(t, d, controlKey(t, d, 42, "pause")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = d.db.FinishStopped(ctx, run, "interrupted", true); err != nil {
-		t.Fatal(err)
+	reason := stage
+	if stage == "prelaunch" {
+		reason = "interrupted"
+	} else {
+		if _, err = d.db.FinishStopped(ctx, run, stage, false); err != nil || recoveryTask(t, d).Reason != "termination_unconfirmed" {
+			t.Fatal("uncertified pause", err)
+		}
+		if err = d.db.ConfirmStartupExit(ctx, run, stage); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Simulate a crash between exit proof and cleanup during session/load.
+	if stage != store.StartupResumeSession {
+		if _, err = d.db.FinishStopped(ctx, run, reason, stage == "prelaunch"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	d = reopenPoll(t, d)
 	if err = applyGrant(t, d, controlKey(t, d, 42, "resume")); err != nil {
@@ -284,5 +327,81 @@ func TestLiveGrantCIBackoff(t *testing.T) {
 	restored := recoveryTask(t, d)
 	if restored.RepairOffer != before.RepairOffer || restored.Version <= task.Version {
 		t.Fatal(restored)
+	}
+}
+
+func TestGrantDiscoversCIAtAdmission(t *testing.T) {
+	d, r := reviewFixture(t)
+	ctx := t.Context()
+	if err := d.db.SetEnabled(ctx, d.p.Path, true); err != nil {
+		t.Fatal(err)
+	}
+	d.cfg.CI.Mode, d.cfg.CI.Timeout = "auto", time.Nanosecond
+	d.cfg.Repair.MaxRounds = 0
+	r.revision.Verdict, r.revision.Evidence = "CHANGES_REQUESTED", "review"
+	r.ci.State = "absent"
+	if _, err := d.db.ObserveCI(ctx, recoveryTask(t, d), "absent"); err != nil {
+		t.Fatal(err)
+	}
+	reviewPass(t, d, "Blocked")
+	if err := applyGrant(t, d, controlKey(t, d, 42, "grant-repair")); err != nil {
+		t.Fatal(err)
+	}
+	task := recoveryTask(t, d)
+	f, why := d.plan(ctx, task, workflow.Repair, false)
+	if why != "" {
+		t.Fatal(why)
+	}
+	run, err := d.db.BeginRun(ctx, task, "repair", d.cfg.Coding.Agent, task.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.ci.State = "pending"
+	final, err := d.finishFollowup(ctx, run, f)
+	if err != nil || final.CIState != "pending" || final.Grant != "" || final.RepairRounds != 0 || final.Reason != "repair_limit" {
+		t.Fatal(final, err)
+	}
+	r.ci.State = "absent"
+	d = reopenPoll(t, d)
+	reviewPass(t, d, "Blocked")
+	if task = recoveryTask(t, d); task.RepairOffer != "" || task.CIState != "empty" {
+		t.Fatal(task)
+	}
+}
+
+func TestMessageCannotGrantRepair(t *testing.T) {
+	d, _ := exhausted(t)
+	ctx := t.Context()
+	secureMessageHome(t, d.home)
+	m := store.Instruction{ID: strings.Repeat("a", 32), Text: "grant another repair"}
+	task := recoveryTask(t, d)
+	if err := d.db.QueueMessage(ctx, task.Recipient(), m); !errors.Is(err, store.ErrStale) {
+		t.Fatal(err)
+	}
+	if err := applyGrant(t, d, controlKey(t, d, 42, "grant-repair")); err != nil {
+		t.Fatal(err)
+	}
+	task = recoveryTask(t, d)
+	run, err := d.db.BeginRun(ctx, task, "repair", d.cfg.Coding.Agent, task.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err = d.db.SaveSession(ctx, run, "session-A", map[string]string{"mode": "native"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = d.db.QueueMessage(ctx, run.Recipient(), m); !errors.Is(err, store.ErrStale) {
+		t.Fatal(err)
+	}
+	first, got, err := d.db.ReserveTurn(ctx, run)
+	if err != nil || got.ID != "" || first.RepairRounds != 1 || first.Grant != "" {
+		t.Fatal(first, err)
+	}
+	if err = d.db.QueueMessage(ctx, first.Recipient(), m); !errors.Is(err, store.ErrStale) {
+		t.Fatal(err)
+	}
+	next, got, err := d.db.ReserveTurn(ctx, first)
+	if err != nil || got.ID != "" || next.RepairRounds != 1 || next.Grant != "" {
+		t.Fatal(next, err)
 	}
 }

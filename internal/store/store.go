@@ -67,7 +67,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 21
+const currentSchemaVersion = 22
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -295,6 +295,12 @@ PRAGMA user_version=11;`); err != nil {
 	case 20:
 		if _, err := tx.ExecContext(ctx, grantSchema); err != nil {
 			return fmt.Errorf("migrate repair grants: %w", err)
+		}
+		fallthrough
+	case 21:
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS paused_grant_runs(run_id INTEGER PRIMARY KEY REFERENCES runs(id)) STRICT;
+ PRAGMA user_version=22;`); err != nil {
+			return fmt.Errorf("migrate paused grant runs: %w", err)
 		}
 	case currentSchemaVersion:
 	default:

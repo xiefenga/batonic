@@ -264,6 +264,18 @@ func safeReason(reason string) bool {
 // EndRun records the verified result or a fixed blocking reason. A repair
 // advances only to a new head and resets observations for that revision.
 func (s *Store) EndRun(ctx context.Context, t Task, newHead, reason string) (Task, error) {
+	return s.endRun(ctx, t, newHead, reason, "")
+}
+
+// EndChangedGrant preserves CI discovery when admission invalidates a grant.
+func (s *Store) EndChangedGrant(ctx context.Context, t Task, state string) (Task, error) {
+	if t.Grant == "" || t.Turns != 0 || t.Phase != "Repairing" {
+		return Task{}, ErrStale
+	}
+	return s.endRun(ctx, t, "", "repair_limit", state)
+}
+
+func (s *Store) endRun(ctx context.Context, t Task, newHead, reason, state string) (Task, error) {
 	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
 		if !s.owns(current) || current.Phase == "Coding" {
 			return ErrStale
@@ -301,6 +313,11 @@ func (s *Store) EndRun(ctx context.Context, t Task, newHead, reason string) (Tas
 		current.Reason, current.Phase = reason, phase
 		_, err := tx.ExecContext(ctx, `UPDATE runs SET ended_at=unixepoch(),status=?,reason=?,head_sha=? WHERE id=?`, status, reason, current.HeadSHA, current.RunID)
 		if err == nil && reason == "repair_limit" && current.Grant != "" && current.Turns == 0 {
+			if state != "" {
+				if err = current.observeCI(state); err != nil {
+					return err
+				}
+			}
 			return retireReservation(ctx, tx, *current)
 		}
 		return err
