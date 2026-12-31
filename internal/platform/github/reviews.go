@@ -86,7 +86,7 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 		}
 		// Mergeability can settle between pages. Discard this read before
 		// comparing snapshots so a retry starts with both cursors empty.
-		if pr.State == "OPEN" && pr.Mergeable == "UNKNOWN" && snapshot.Number != 0 {
+		if snapshot.Number != 0 && snapshot.Mergeable != pr.Mergeable && (snapshot.Mergeable == "UNKNOWN" || pr.Mergeable == "UNKNOWN") {
 			display = Revision{}
 			return partial, ErrMergeabilityPending
 		}
@@ -120,6 +120,12 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 			}
 		}
 		if display.MergeUnknown {
+			// Complete the review connection on the same pending snapshot.
+			// Thread counts cannot authorize a verdict and can wait for retry.
+			if readReviews {
+				readThreads = false
+				continue
+			}
 			return partial, ErrMergeabilityPending
 		}
 		if readThreads {

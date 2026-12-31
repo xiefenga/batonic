@@ -124,7 +124,11 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 	go func() {
 		defer close(done)
 		if d.cfg.CI.Mode != "disabled" {
-			ci, ciErr = d.ci(ctx, t)
+			if d.lab != nil {
+				ci, ciErr = d.lab.PollCI(ctx, labPull(t))
+			} else {
+				ci, ciErr = d.ci(ctx, t)
+			}
 		}
 	}()
 	r, err := d.readRevision(ctx, t)

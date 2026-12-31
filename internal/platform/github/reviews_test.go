@@ -278,7 +278,7 @@ func TestPendingMergeabilityRestartsPagination(t *testing.T) {
 		name  string
 		pages []reviewStep
 	}{
-		{"first page", []reviewStep{{"", "", pending}}},
+		{"first page", []reviewStep{{"", "", pending}, {"r", "-", last}}},
 		// Both cursors must restart even when the only change on the
 		// second page is GitHub finishing its mergeability calculation.
 		{"same revision", []reviewStep{{"", "", first}, {"r", "t", strings.Replace(last, "MERGEABLE", "UNKNOWN", 1)}}},
@@ -372,5 +372,16 @@ func TestIndependentReviewAndMergeEvidence(t *testing.T) {
 		if r.Verdict != "CHANGES_REQUESTED" || r.HeadSHA != workspaceSHA || r.TargetSHA != reviewBaseSHA || r.Conflict != (state == "CONFLICTING") || r.MergeUnknown != (state == "UNKNOWN") {
 			t.Fatal(r)
 		}
+	}
+}
+
+func TestPendingMergeabilityCompletesReviewPages(t *testing.T) {
+	first := strings.ReplaceAll(revisionJSON(reviewJSON("first", "APPROVED", 1), resolvedThread), `"hasNextPage":false`, `"hasNextPage":true`)
+	last := revisionJSON(reviewJSON("last", "CHANGES_REQUESTED", 2), "")
+	pending := func(s string) string { return strings.Replace(s, "MERGEABLE", "UNKNOWN", 1) }
+	got, err := observe(t, reviewStep{"", "", pending(first)}, reviewStep{"r", "-", pending(last)})
+	facts, ok := IncompleteEvidence(err)
+	if !errors.Is(err, ErrMergeabilityPending) || got != (Revision{}) || !ok || !facts.MergeUnknown || !facts.ReviewObserved || facts.Verdict != "CHANGES_REQUESTED" || facts.HeadSHA != workspaceSHA {
+		t.Fatal(got, err, facts)
 	}
 }

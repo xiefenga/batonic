@@ -158,7 +158,10 @@ func TestConflictedMRStillReportsReviewAndPipeline(t *testing.T) {
 	if err != nil || e.Verdict(round, 8) != "CHANGES_REQUESTED" {
 		t.Fatal(e, err)
 	}
-	if ci, err := r.ObserveCI(t.Context(), revision()); err != nil || ci.State != "failed" {
+	if _, err := r.ObserveCI(t.Context(), revision()); !errors.Is(err, ErrPullRequestUncertain) {
+		t.Fatal("conflict admitted", err)
+	}
+	if ci, err := r.PollCI(t.Context(), revision()); err != nil || ci.State != "failed" {
 		t.Fatal(ci, err)
 	}
 	if _, err := r.openRevision(t.Context(), revision()); err == nil {

@@ -73,6 +73,18 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return 0, err
 	}
+	// The optional-CI preview also used 17. Read its v16-compatible fields
+	// until a writer installs revision_status, retaining the extra CI column.
+	if version == 17 {
+		var preview bool
+		if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status')
+ AND EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')`).Scan(&preview); err != nil {
+			return 0, err
+		}
+		if preview {
+			return 16, nil
+		}
+	}
 	if version == 14 || version == 15 {
 		expected := "publication_effects"
 		if version == 15 {

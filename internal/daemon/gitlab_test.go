@@ -30,6 +30,7 @@ import (
 // GitLab and the ACP peer are local fixtures. Each pass reopens the database,
 // credentials, transport, reader and dispatcher, including after approval.
 type labFixture struct {
+	mergeConflict, conflictDuringCI                bool
 	mu                                             sync.Mutex
 	t                                              *testing.T
 	remote, base, previous, head, finding          string
@@ -97,7 +98,7 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if f.merged {
 		state = "merged"
 	}
-	mr := fmt.Sprintf(`{"id":73,"iid":7,"project_id":41,"source_project_id":41,"target_project_id":41,"source_branch":"topic","target_branch":"main","author":{"id":2},"sha":%q,"state":%q,"merge_user":{"id":1,"username":"alex"}}`, f.head, state)
+	mr := fmt.Sprintf(`{"id":73,"iid":7,"project_id":41,"source_project_id":41,"target_project_id":41,"source_branch":"topic","target_branch":"main","author":{"id":2},"sha":%q,"state":%q,"has_conflicts":%t,"merge_user":{"id":1,"username":"alex"}}`, f.head, state, f.mergeConflict)
 	switch strings.TrimPrefix(path, "projects/41/") {
 	case "projects/team/sub/demo", "projects/41":
 		send(`{"id":41,"path_with_namespace":"team/sub/demo","http_url_to_repo":"http://internal.invalid/team/sub/demo.git","default_branch":"main","permissions":{"project_access":{"access_level":30}}}`)
@@ -227,6 +228,9 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send("{}")
 	case "pipelines":
 		f.ciReads++
+		if f.conflictDuringCI {
+			f.mergeConflict = true
+		}
 		if f.failReads > 0 {
 			f.failReads--
 			w.WriteHeader(503)
@@ -409,7 +413,7 @@ func TestGitLabForeground(t *testing.T) {
 	seed := mainSeed(t)
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
+	for _, mode := range []string{"blocked_review_refresh", "conflict_during_ci", "fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			f := &labFixture{t: t, approved: true, recoverReview: mode == "recover", revoke: mode == "revoke" || mode == "close-reopen" || mode == "label-503" || strings.HasPrefix(mode, "nested-"), revocation: mode}
@@ -487,7 +491,7 @@ func TestGitLabForeground(t *testing.T) {
 			starts := 0
 			var resume Resume
 			var reviewPath string
-			seedImplementation := control || f.revoke || mode == "disabled" || mode == "missing" ||
+			seedImplementation := mode == "blocked_review_refresh" || control || f.revoke || mode == "disabled" || mode == "missing" ||
 				mode == "startup" || mode == "retry_limit" || mode == "unpushed"
 			pass := func(phase string) Result {
 				t.Helper()
@@ -526,6 +530,11 @@ func TestGitLabForeground(t *testing.T) {
 						return transientStart(d)(ctx, task)
 					}
 					starts++
+					if mode == "conflict_during_ci" && purpose == "repair" {
+						f.mu.Lock()
+						f.conflictDuringCI = true
+						f.mu.Unlock()
+					}
 					if mode == "repair_startup" && purpose == "repair" && starts == 3 {
 						return failedOpen{}, nil
 					}
@@ -682,6 +691,23 @@ func TestGitLabForeground(t *testing.T) {
 				return
 			}
 			pass("Reviewing")
+			if mode == "blocked_review_refresh" {
+				for i, want := range []string{"changes requested", "pending", "changes requested"} {
+					f.mu.Lock()
+					f.approved = false
+					f.mergeConflict = i == 0
+					f.conflict = i != 1
+					f.mu.Unlock()
+					if got := pass("Blocked"); got.Reason != "merge_conflict" || got.Rounds != 0 || starts != 0 {
+						t.Fatal(got, starts)
+					}
+					rows, err := store.ReadStatus(ctx, home, false, 42)
+					if err != nil || len(rows) != 1 || rows[0].Review != want || rows[0].ReviewUnknown || (rows[0].Mergeability == "conflict") != (i == 0) {
+						t.Fatal(rows, err)
+					}
+				}
+				return
+			}
 			if control {
 				db, err := store.Open(ctx, home)
 				if err != nil {
@@ -789,6 +815,14 @@ func TestGitLabForeground(t *testing.T) {
 			view, err := store.ReadDashboard(ctx, home, 42)
 			if err != nil || len(view.Tasks) != 1 || view.Tasks[0].Title != "task" || view.Tasks[0].Review != "changes requested" || view.Tasks[0].CIState != "failed" {
 				t.Fatal(view, err)
+			}
+			if mode == "conflict_during_ci" {
+				got := pass("Blocked")
+				saved, err := openOfflineStore(t, home).Task(ctx, p.ID, 42)
+				if err != nil || !f.mergeConflict || got.Rounds != 0 || saved.Turns != 0 || saved.RepairRounds != 0 || f.reply || starts != 3 {
+					t.Fatal(got, saved, err, starts)
+				}
+				return
 			}
 			if mode == "repair_startup" {
 				if r := pass("Blocked"); r.Reason != store.StartupResumeSession || r.Rounds != 0 {

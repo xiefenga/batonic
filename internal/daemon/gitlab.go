@@ -107,8 +107,8 @@ func (s *gitLabSource) revision(ctx context.Context, t store.Task) (platform.Rev
 	round := gitlab.ReviewRound{HeadSHA: t.HeadSHA, Number: int(t.RunID)}
 	var evidence gitlab.ReviewEvidence
 	switch {
-	case r.Conflict && t.ReviewSHA != t.HeadSHA:
-		evidence, err = s.ReadReview(ctx, p, id, reviewer, round, false, true)
+	case (r.Conflict || t.Phase == "Blocked") && t.ReviewSHA != t.HeadSHA:
+		evidence, err = s.ReadReview(ctx, p, id, reviewer, round, false, r.Conflict)
 	case t.Phase == "RunningReview" && !r.Conflict && s.run == t.RunID && s.review != nil:
 		evidence, err = s.review.Observe(ctx)
 	case t.ReviewSHA == t.HeadSHA:

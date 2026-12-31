@@ -282,3 +282,39 @@ func TestRevisionEvidenceReplayAndReadErrors(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestOptionalCIPreviewUpgrade(t *testing.T) {
+	ctx, home := t.Context(), t.TempDir()
+	db := openStore(t, home)
+	task := trackedPR(t, db)
+	if err := db.ObserveStatus(ctx, task, 16, platform.Revision{HeadSHA: task.HeadSHA, Verdict: "CHANGES_REQUESTED"}, &platform.CI{HeadSHA: task.HeadSHA, State: "failed"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.ExecContext(ctx, `DROP TRIGGER reset_revision_status; DROP TABLE revision_status;
+ ALTER TABLE task_display ADD COLUMN ci_detail TEXT NOT NULL DEFAULT '';
+ UPDATE task_display SET ci_detail='check'; PRAGMA user_version=17;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if i > 0 {
+			db = openStore(t, home)
+			var detail string
+			if err := db.db.QueryRowContext(ctx, "SELECT ci_detail FROM task_display WHERE task_id=?", task.ID).Scan(&detail); err != nil || detail != "check" {
+				t.Fatal(detail, err)
+			}
+			if err := db.ObserveStatus(ctx, task, 16, platform.Revision{HeadSHA: task.HeadSHA, Verdict: "CHANGES_REQUESTED", Conflict: true}, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rows, err := ReadStatus(ctx, home, false, 42)
+		if err != nil || len(rows) != 1 || rows[0].Review != "changes requested" || rows[0].CIState != "failed" || rows[0].Version != task.Version || (rows[0].Mergeability == "conflict") != (i > 0) {
+			t.Fatal(rows, err)
+		}
+	}
+}
