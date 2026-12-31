@@ -76,7 +76,8 @@ func (a api) requestWithHeaders(ctx context.Context, method, path, bearer string
 	if headers != nil {
 		*headers = resp.Header
 	}
-	if headers != nil && method == http.MethodGet {
+	_, reviewPage := result.(*reviewResponse)
+	if headers != nil && (method == http.MethodGet || reviewPage) {
 		// A page can include the full body of every issue or comment.
 		limit = 16 << 20
 	}

@@ -67,7 +67,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 21
+const currentSchemaVersion = 22
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -97,6 +97,17 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 			return 17, nil
 		case version == 19 && !requests && preview:
 			return 18, nil
+		}
+	}
+	// Ownership, target sync and CI detail previews also used 21 on top of v20.
+	// Keep their evidence and install review inputs on the next writer open.
+	if version == 21 {
+		var installed bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_inputs')`).Scan(&installed); err != nil {
+			return 0, err
+		}
+		if !installed {
+			return 20, nil
 		}
 	}
 	if version == 14 || version == 15 {
@@ -280,6 +291,16 @@ PRAGMA user_version=11;`); err != nil {
 		}
 		fallthrough
 	case 20:
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS review_inputs (
+ run_id INTEGER NOT NULL REFERENCES runs(id),
+ digest TEXT NOT NULL,
+ PRIMARY KEY(run_id,digest)
+ ) STRICT;
+ PRAGMA user_version=21;`); err != nil {
+			return fmt.Errorf("migrate review inputs: %w", err)
+		}
+		fallthrough
+	case 21:
 		if _, err := tx.ExecContext(ctx, ownershipSchema); err != nil {
 			return fmt.Errorf("migrate run ownership: %w", err)
 		}

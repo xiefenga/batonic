@@ -93,13 +93,15 @@ func TestOwnershipUpgrade(t *testing.T) {
  ALTER TABLE read_retries DROP COLUMN budget;
  ALTER TABLE read_retries DROP COLUMN worker;
  ALTER TABLE read_retries DROP COLUMN advanced;`
-	const review = "CREATE TABLE review_inputs(run_id INTEGER, digest TEXT); INSERT INTO review_inputs VALUES(1,'fixture');"
+	const review = "INSERT INTO review_inputs VALUES(1,'fixture');"
 	for name, setup := range map[string]string{
 		"revision":    noMessages + noOwners + "PRAGMA user_version=17;",
 		"ownership17": noMessages + "DROP TRIGGER reset_revision_status; DROP TABLE revision_status; PRAGMA user_version=17;",
 		"ownership18": noMessages + "PRAGMA user_version=18;",
 		"ownership19": noRequests + "PRAGMA user_version=19;",
 		"main19":      noOwners + noDeadlines + "PRAGMA user_version=19;",
+		"ownership21": "PRAGMA user_version=21;",
+		"main21":      noOwners + review + "PRAGMA user_version=21;",
 		"main20":      noOwners + "PRAGMA user_version=20;",
 		"messages18":  noOwners + "PRAGMA user_version=18;",
 		"review18":    noMessages + noOwners + review + "PRAGMA user_version=18;",
@@ -112,12 +114,15 @@ func TestOwnershipUpgrade(t *testing.T) {
 			if err := db.RecordTree(ctx, task, "group"); err != nil {
 				t.Fatal(err)
 			}
-			withMessages := name == "messages18" || name == "review19" || name == "ownership19" || strings.HasPrefix(name, "main")
+			withMessages := name == "messages18" || name == "review19" || name == "ownership19" || name == "ownership21" || strings.HasPrefix(name, "main")
 			if withMessages {
 				if _, err := db.db.ExecContext(ctx, `INSERT INTO task_messages VALUES
  ('first',?,1,'binding',NULL,'delivered'),('second',?,2,'binding',x'010203','queued')`, task.RunID, task.RunID); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if !strings.HasPrefix(name, "review") && name != "main21" {
+				setup = "DROP TABLE review_inputs;" + setup
 			}
 			if _, err := db.db.ExecContext(ctx, setup); err != nil {
 				t.Fatal(err)
@@ -134,10 +139,10 @@ func TestOwnershipUpgrade(t *testing.T) {
 				}
 				db = openStore(t, home)
 				var count int
-				if err := db.db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('revision_status','task_messages','run_owners','daemon_starts','retry_requests')").Scan(&count); err != nil || count != 5 {
+				if err := db.db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('revision_status','task_messages','run_owners','daemon_starts','retry_requests','review_inputs')").Scan(&count); err != nil || count != 6 {
 					t.Fatal(count, err)
 				}
-				if strings.HasPrefix(name, "review") {
+				if strings.HasPrefix(name, "review") || name == "main21" {
 					var digest string
 					if err := db.db.QueryRowContext(ctx, "SELECT digest FROM review_inputs WHERE run_id=1").Scan(&digest); err != nil || digest != "fixture" {
 						t.Fatal("review data lost", err)

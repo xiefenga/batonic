@@ -2,7 +2,7 @@
 
 [Registration](registration.md) · [Roadmap](roadmap.md) · [简体中文](zh/polling.md)
 
-Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. Schema version 14 adds a digest of the coding issue identity and content. Version 15 records initial fetch failures. Version 16 adds durable platform read retries and preserves schedules from retry previews of versions 14 and 15. Version 17 tracks revision evidence. Version 18 adds private task messages. Version 19 adds online retries. Version 20 records provider deadlines. Version 21 stores process ownership, activity and daemon starts. Migration cannot reconstruct missing exit evidence. Older builds cannot open the upgraded database. Read-only status can still inspect versions 11 through 20 without upgrading them.
+Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. Schema version 14 adds a digest of the coding issue identity and content. Version 15 records initial fetch failures. Version 16 adds durable platform read retries and preserves schedules from retry previews of versions 14 and 15. Version 17 tracks revision evidence. Version 18 adds private task messages. Version 19 adds online retries. Version 20 records provider deadlines. Version 21 records review input digests. Version 22 stores process ownership, activity and daemon starts. Migration cannot reconstruct missing exit evidence. Older builds cannot open the upgraded database. Read-only status can still inspect versions 11 through 21 without upgrading them.
 
 ```sh
 batonic project poll ./checkout --issue 42
@@ -372,6 +372,22 @@ batonic project poll ./checkout --issue 42 --retry-repair 31.16@89abcdef01234567
 ```
 
 Batonic checks registration, issue triggers, target, revision and native evidence again. A retry reserves a new run once, preserves the failed record and starts a new process with the initial prompt for that revision. Poll normally afterward. Stop on stale arguments, an existing verdict for a review retry, uncertain writes, unconfirmed exit or missing required sessions. Runs with a saved session or reserved prompt cannot use startup retry. See the separate recovery commands below.
+
+## Continue a review without a verdict
+
+On the same PR or MR head, the Reviewer gets an initial prompt and one continuation on unchanged evidence. After two completed turns without a native verdict, Batonic releases the slot and shows `review_missing` under Needs input. A smaller `execution.max_turns` wins. New evidence before a prompt starts a new pair within the original run limit (default 10). ACP text never counts as a verdict.
+
+Batonic remembers fingerprints of nonempty GitHub PR conversation comments and GitLab MR discussion notes by the registered owner’s numeric ID. It hashes each comment ID and trimmed body. New comments and unseen edits count. Timestamps, ordering, deletions, repeated content on the same ID, system notes and discussions pinned to other heads do not. Ordinary polls check for a late exact-head verdict before any further work.
+
+For a completed Reviewer run with `review.session: resume`, check the remote writes and post new evidence, such as host test results. Use the latest run ID from `batonic status --once --issue 42` and the full head SHA.
+
+```sh
+batonic project poll ./checkout --issue 42 --resume-review <run-id>@<full-head-sha>
+```
+
+For older runs without saved inputs, run this command **before** posting the new result. The first call records the current conversation and stays blocked. Post a distinct result and run the same command again.
+
+Batonic requires recorded process exit, the saved Reviewer session, a clean review tree, valid authorization and the verified revision. It preserves the original run and allows one prompt in a new run. Replaying the command or the same evidence cannot start another turn. A late approval or change request returns the task to ordinary gate checks without a prompt. If an upgraded run has an unconfirmed review submission or a pending GitLab discussion write, even new evidence cannot start another prompt. Conflicting or uncertain writes require separate investigation.
 
 ## Recover an uncertain GitLab review
 

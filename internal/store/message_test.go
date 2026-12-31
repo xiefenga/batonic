@@ -133,7 +133,7 @@ func TestMessageMigrationFromVersion17(t *testing.T) {
 			if layout == "message-preview" {
 				setup = "DROP TRIGGER reset_revision_status; DROP TABLE revision_status;"
 			}
-			if _, err := db.db.ExecContext(ctx, setup+"PRAGMA user_version=17;"); err != nil {
+			if _, err := db.db.ExecContext(ctx, setup+"DROP TABLE review_inputs; PRAGMA user_version=17;"); err != nil {
 				t.Fatal(err)
 			}
 			if err := db.Close(); err != nil {
