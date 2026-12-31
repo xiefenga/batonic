@@ -191,10 +191,13 @@ func (d dispatcher) authorized(ctx context.Context, t store.Task) bool {
 
 func (d dispatcher) authority(ctx context.Context, t store.Task) (bool, error) {
 	i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
+	if err == nil && i.Incomplete {
+		return false, platform.ErrTransient
+	}
 	if err == nil && i.Number == t.Issue {
 		_ = d.db.SaveTitle(ctx, t.ProjectID, t.Issue, i.Title)
 	}
-	if err != nil || !i.Eligible || i.Number != t.Issue || t.CoderID != d.p.CoderID {
+	if err != nil || !i.Eligible || i.Number != t.Issue || t.CoderID != d.p.CoderID || strings.HasPrefix(t.IssueDigest, "id:") && t.IssueDigest != issueDigest(i) {
 		return false, err
 	}
 	def, err := d.source.DefaultBranch(ctx, d.p.Repository)
@@ -202,7 +205,10 @@ func (d dispatcher) authority(ctx context.Context, t store.Task) (bool, error) {
 		return false, err
 	}
 	target, err := targetBranch(i.Body, def)
-	return err == nil && target == t.Target, nil
+	if err != nil || target != t.Target {
+		return false, platform.ErrTargetChanged
+	}
+	return true, nil
 }
 
 // Use the same current CI policy and persisted discovery clock for polling
@@ -274,6 +280,10 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	if (err == nil || retryCI) && !r.Merged && !r.Closed && t.Phase != "Blocked" && r.HeadSHA == t.HeadSHA && r.BaseSHA == t.BaselineSHA && !r.Conflict {
 		stage = "trigger"
 		allowed, err = d.authority(ctx, t)
+		if errors.Is(err, platform.ErrTargetChanged) {
+			b, e := d.transition(ctx, t, "Blocked", "base_changed", r.IssueState)
+			return result(b), e
+		}
 		if err == nil && !allowed {
 			return d.blockAuthorization(ctx, t, r.IssueState)
 		}
@@ -283,7 +293,7 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	if retryCI && (err == nil || platform.Retryable(err) && platform.RetryAt(read.cause).After(platform.RetryAt(err))) {
 		return Result{}, read
 	}
-	if t.Phase != "Blocked" && platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
+	if (t.Phase != "Blocked" || d.queueRun != nil) && platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
 		return Result{}, retryRead{stage, err}
 	}
 	if ctx.Err() != nil {

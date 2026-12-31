@@ -67,7 +67,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 19
+const currentSchemaVersion = 21
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -77,28 +77,39 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return 0, err
 	}
-	// Several previews used 17. Read their v16-compatible fields
-	// until a writer installs revision_status without dropping preview data.
-	if version == 17 {
+	// Optional CI, message, review and online retry previews used overlapping version numbers.
+	// Read the common v16 fields until a writer installs revision_status.
+	if version == 17 || version == 18 {
 		var preview bool
 		if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status')
  AND (EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')
- OR EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('review_inputs','review_submissions','task_messages')))`).Scan(&preview); err != nil {
+ OR EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('task_messages','retry_requests','review_inputs','review_submissions')))`).Scan(&preview); err != nil {
 			return 0, err
 		}
 		if preview {
 			return 16, nil
 		}
 	}
-	// Review previews based on revision_status used 18 before task messages landed.
-	if version == 18 {
+	// Retry and review previews with revision evidence predate private task messages.
+	if version == 18 || version == 19 {
 		var preview bool
-		if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages')
- AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('review_inputs','review_submissions'))`).Scan(&preview); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('retry_requests','review_inputs','review_submissions'))
+ AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages')`).Scan(&preview); err != nil {
 			return 0, err
 		}
 		if preview {
 			return 17, nil
+		}
+	}
+	// Review previews based on task messages used 19 before online retry landed.
+	if version == 19 {
+		var preview bool
+		if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='retry_requests')
+ AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('review_inputs','review_submissions'))`).Scan(&preview); err != nil {
+			return 0, err
+		}
+		if preview {
+			return 18, nil
 		}
 	}
 	if version == 14 || version == 15 {
@@ -272,12 +283,22 @@ PRAGMA user_version=11;`); err != nil {
 		}
 		fallthrough
 	case 18:
+		if err := migrateRequests(ctx, tx); err != nil {
+			return fmt.Errorf("migrate online retry: %w", err)
+		}
+		fallthrough
+	case 19:
+		if err := migrateProviderDeadlines(ctx, tx); err != nil {
+			return fmt.Errorf("migrate provider deadlines: %w", err)
+		}
+		fallthrough
+	case 20:
 		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS review_inputs (
  run_id INTEGER NOT NULL REFERENCES runs(id),
  digest TEXT NOT NULL,
  PRIMARY KEY(run_id,digest)
  ) STRICT;
- PRAGMA user_version=19;`); err != nil {
+ PRAGMA user_version=21;`); err != nil {
 			return fmt.Errorf("migrate review inputs: %w", err)
 		}
 	case currentSchemaVersion:

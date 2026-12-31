@@ -328,10 +328,12 @@ func TestReviewInputUpgrade(t *testing.T) {
 	}{
 		{17, "discussion_only"}, {17, "revision_status"}, {17, "review_inputs"}, {17, "review_submissions"}, {17, "pending_gitlab_discussions"},
 		{18, "resolved_submission"}, {18, "task_messages"}, {18, "review_inputs"}, {18, "pending_gitlab_discussions"},
+		{19, "review_inputs"}, {19, "pending_gitlab_discussions"}, {20, "retry_requests"},
 	} {
 		t.Run(strconv.Itoa(tc.version)+"/"+tc.layout, func(t *testing.T) {
 			layout := tc.layout
-			revision := tc.version == 18 || layout == "revision_status"
+			messages := tc.version >= 19 || layout == "task_messages"
+			revision := tc.version >= 18 || layout == "revision_status"
 			discussionOnly := layout == "discussion_only"
 			pending := layout == "pending_gitlab_discussions" || discussionOnly
 			resolved := layout == "resolved_submission"
@@ -357,7 +359,17 @@ func TestReviewInputUpgrade(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if layout != "task_messages" {
+			if tc.version < 20 {
+				exec(`DROP TRIGGER retire_request; DROP TABLE retry_requests;
+ ALTER TABLE read_retries DROP COLUMN budget;
+ ALTER TABLE read_retries DROP COLUMN worker;
+ ALTER TABLE read_retries DROP COLUMN advanced;
+ ALTER TABLE read_retries DROP COLUMN provider_until;
+ ALTER TABLE fetch_failures DROP COLUMN provider_until;`)
+			} else {
+				exec("INSERT INTO retry_requests VALUES(?,?,'baseline',3)", task.ID, task.Version)
+			}
+			if !messages {
 				exec("DROP TRIGGER expire_run_messages; DROP TRIGGER expire_task_messages; DROP TABLE task_messages")
 			} else {
 				exec("INSERT INTO task_messages VALUES('receipt',?,?,'binding',NULL,'delivered')", task.RunID, task.Version)
@@ -429,8 +441,15 @@ func TestReviewInputUpgrade(t *testing.T) {
 				if err != nil || seen["original"] != (layout == "review_inputs") {
 					t.Fatal(seen, err)
 				}
+				got, err := db.Task(ctx, task.ProjectID, task.Issue)
+				if err != nil || got.Version != task.Version || (got.RetryStep == "baseline" && got.RetryLimit == 3) != (tc.version == 20) {
+					t.Fatal(got, err)
+				}
+				if _, err := db.ReadRetry(ctx, Retry{ProjectID: task.ProjectID, Issue: task.Issue, TaskID: task.ID, Version: task.Version, Head: task.HeadSHA}); err != nil {
+					t.Fatal(err)
+				}
 				var receipts int
-				if err := db.db.QueryRowContext(ctx, "SELECT count(*) FROM task_messages WHERE run_id=? AND state='delivered'", task.RunID).Scan(&receipts); err != nil || (receipts == 1) != (layout == "task_messages") {
+				if err := db.db.QueryRowContext(ctx, "SELECT count(*) FROM task_messages WHERE run_id=? AND state='delivered'", task.RunID).Scan(&receipts); err != nil || (receipts == 1) != messages {
 					t.Fatal(receipts, err)
 				}
 				if err := db.Close(); err != nil {

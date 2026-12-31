@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 func TestRecoveryMigration(t *testing.T) {
@@ -104,14 +106,14 @@ func TestRestartControlledExit(t *testing.T) {
 }
 
 func TestLegacyPublicationProof(t *testing.T) {
-	for _, mode := range []string{"legacy", "no exit", "revoked"} {
+	for _, mode := range []string{"legacy", "no exit", "revoked", "pause", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, ok := t.Context(), mustTask(t)
 			db := openStore(t, t.TempDir())
 			task := claim(t, db, register(t, db), 42)
 			digest := strings.Repeat("a", 64)
 			if mode == "revoked" {
-				task.IssueDigest = digest
+				task.IssueDigest = "id:" + strings.Repeat("0", 61)
 			}
 			run := ok(db.Begin(ctx, task, "agent", t.TempDir(), baseline, "main"))
 			run = ok(db.SaveSession(ctx, run, "exact", map[string]string{"mode": "native"}))
@@ -132,18 +134,31 @@ func TestLegacyPublicationProof(t *testing.T) {
 			if err := db.AdvanceGitHubTarget(ctx, blocked, baseline, tip); err != nil {
 				t.Fatal(err)
 			}
-			resumed, err := db.RecoverPublication(ctx, blocked, "topic", head, digest, tip, 0)
+			if _, err := db.RecoverPublication(ctx, blocked, "topic", head, digest, tip, 0); !errors.Is(err, ErrStale) {
+				t.Fatal("authorization allowed a writer", err)
+			}
+			if mode == "pause" || mode == "cancel" {
+				blocked = ok(db.SetControls(ctx, blocked, mode == "pause", mode == "cancel"))
+			}
+			pr := platform.PullRequest{Number: 7, Branch: "topic", HeadSHA: head, Target: "main"}
+			identity := "id:" + strings.Repeat("1", 61)
+			linked, err := db.ReauthorizeChange(ctx, blocked, pr, tip, tip, identity)
 			if mode != "legacy" {
 				if !errors.Is(err, ErrStale) {
 					t.Fatal(err)
 				}
 				return
 			}
-			if err != nil || resumed.SessionID != "exact" || resumed.HeadSHA != head || resumed.BaselineSHA != baseline || resumed.RunID == run.RunID || resumed.IssueDigest != digest {
-				t.Fatal(resumed, err)
+			if err != nil || linked.RunID != run.RunID || linked.Phase != "Reviewing" || linked.PullRequest != 7 || linked.RepairRounds != blocked.RepairRounds {
+				t.Fatal(linked, err)
 			}
-			checkTask(t, db, resumed)
-			if _, err := db.RecoverPublication(ctx, blocked, "topic", head, digest, tip, 0); !errors.Is(err, ErrStale) {
+			checkTask(t, db, linked)
+			var intact bool
+			err = db.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs r JOIN pending_actions a ON a.task_id=r.task_id WHERE r.id=? AND r.reason='authorization' AND r.status='blocked' AND r.pull_request=0 AND a.kind='observe')`, run.RunID).Scan(&intact)
+			if err != nil || !intact {
+				t.Fatal("lost history or observation", err)
+			}
+			if _, err := db.ReauthorizeChange(ctx, blocked, pr, tip, tip, identity); !errors.Is(err, ErrStale) {
 				t.Fatal("duplicate", err)
 			}
 		})

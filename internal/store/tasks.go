@@ -63,6 +63,9 @@ PRAGMA user_version=2;`
 // Task is one durable task snapshot, including its most recent run.
 // Use the newly returned version after each successful operation.
 type Task struct {
+	FetchProviderUntil                           int64 // Provider lower bound in Unix nanoseconds.
+	RetryStep                                    string
+	RetryLimit                                   int
 	InitialSHA                                   string // Original implementation baseline, even after fetch retries.
 	FetchCategory                                string
 	FetchAttempt                                 int
@@ -85,6 +88,7 @@ type Task struct {
 // Outcome records a verified pull request or a fixed blocking reason.
 // Never pass agent responses, command output or diagnostic text.
 type Outcome struct {
+	FetchProviderUntil      int64
 	FetchDeferred           bool // A dependency stopped a reserved fetch before launch.
 	FetchCategory           string
 	FetchDue                int64
@@ -163,10 +167,11 @@ const taskQuery = `SELECT t.id,t.project_id,t.issue,t.coder_id,t.version,t.phase
  coalesce(r.session_id,''),coalesce(r.options,'{}'),coalesce(r.turns,0),coalesce(r.status='running' AND r.reason='authorization',0)
 , coalesce((SELECT digest FROM task_settings WHERE task_id=t.id),'')
  ,coalesce(f.category,''),coalesce(f.attempt,(SELECT coalesce(max(past.attempt+1),0) FROM fetch_failures past JOIN runs old ON old.id=past.run_id WHERE old.task_id=t.id AND past.category='transport')),
- CASE WHEN f.version=t.version THEN f.due ELSE 0 END,
+ CASE WHEN f.version=t.version THEN f.due ELSE 0 END,coalesce(f.provider_until,0),
  coalesce((SELECT baseline_sha FROM runs WHERE task_id=t.id AND purpose='implementation' ORDER BY id LIMIT 1),'')
 , coalesce((SELECT digest FROM coding_issues WHERE task_id=t.id),'')
- FROM tasks t LEFT JOIN pending_actions a ON a.task_id=t.id
+,coalesce(q.step,''),coalesce(q.budget,0)
+ FROM tasks t LEFT JOIN retry_requests q ON q.task_id=t.id AND q.version=t.version LEFT JOIN pending_actions a ON a.task_id=t.id
  LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE task_id=t.id)
  LEFT JOIN fetch_failures f ON f.run_id=r.id
 `
@@ -182,7 +187,7 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 		&task.ID, &task.ProjectID, &task.Issue, &task.CoderID, &task.Version, &task.Phase, &task.Paused, &task.Cancelled,
 		&task.Workspace, &task.Target, &task.Branch, &task.HeadSHA, &task.PullRequest, &task.Reason, &task.Pending,
 		&task.RepairRounds, &task.CIStarted, &task.CIState, &task.ReviewSHA, &task.IssueState, &task.RunWorkspace,
-		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest, &task.FetchCategory, &task.FetchAttempt, &task.FetchDue, &task.InitialSHA, &task.IssueDigest)
+		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest, &task.FetchCategory, &task.FetchAttempt, &task.FetchDue, &task.FetchProviderUntil, &task.InitialSHA, &task.IssueDigest, &task.RetryStep, &task.RetryLimit)
 	if err != nil {
 		return Task{}, err
 	}
@@ -226,6 +231,8 @@ func (s *Store) change(ctx context.Context, expected Task, apply func(*sql.Tx, *
 	if err != nil {
 		return Task{}, err
 	}
+	task.RetryStep = ""
+	task.RetryLimit = 0
 	if task.PullRequest > 0 {
 		if err := track(ctx, tx, task); err != nil {
 			return Task{}, err
@@ -261,6 +268,24 @@ func branchName(s string) bool {
 	return s != "" && !strings.ContainsAny(s, " :\\~^?*[\t\r\n\x00") && !strings.Contains(s, "..")
 }
 
+// The dispatcher verifies the old content hash before requesting an upgrade.
+// Commit the identity with the reservation, never with a later ACP callback.
+// An existing identity cannot be replaced by a new identity or a legacy hash.
+func bindCodingIssue(ctx context.Context, tx *sql.Tx, c *Task, digest string) error {
+	if c.IssueDigest == digest {
+		return nil
+	}
+	if c.IssueDigest != "" && (!fullSHA(c.IssueDigest) || !strings.HasPrefix(digest, "id:")) {
+		return ErrStale
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO coding_issues(task_id,digest) VALUES(?,?)
+ ON CONFLICT(task_id) DO UPDATE SET digest=excluded.digest`, c.ID, digest); err != nil {
+		return err
+	}
+	c.IssueDigest = digest
+	return nil
+}
+
 // Begin consumes the pending action and reserves the writer before preparing
 // the workspace. Opening the database again never transfers a running writer.
 func (s *Store) Begin(ctx context.Context, t Task, agent, workspace, baselineSHA, target string) (Task, error) {
@@ -281,17 +306,14 @@ func (s *Store) Begin(ctx context.Context, t Task, agent, workspace, baselineSHA
 		if current.SettingsDigest != t.SettingsDigest {
 			return ErrStale
 		}
-		if current.Paused {
+		if current.Paused || current.Target != "" && current.Target != target {
 			return ErrStale
 		}
 		if err := consume(ctx, tx, current); err != nil {
 			return err
 		}
-		if t.IssueDigest != "" {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO coding_issues(task_id,digest) VALUES(?,?)`, t.ID, t.IssueDigest); err != nil {
-				return err
-			}
-			current.IssueDigest = t.IssueDigest
+		if err := bindCodingIssue(ctx, tx, current, t.IssueDigest); err != nil {
+			return err
 		}
 		current.Phase, current.Agent, current.Workspace, current.RunWorkspace = "Coding", agent, workspace, workspace
 		current.InitialSHA, current.BaselineSHA, current.Target, current.writer = baselineSHA, baselineSHA, target, s.writer
@@ -415,6 +437,9 @@ func (s *Store) Finish(ctx context.Context, t Task, result Outcome) (Task, error
 	if result.Branch != "" && !branchName(result.Branch) {
 		return Task{}, errors.New("invalid branch name")
 	}
+	if result.BeforeLaunch && dependencyReason.MatchString(result.Reason) {
+		return s.deferImplementation(ctx, t, result.Reason)
+	}
 	switch result.Reason {
 	case "":
 		if result.PullRequest <= 0 || result.Branch == "" || !fullSHA(result.HeadSHA) {
@@ -474,9 +499,9 @@ func (s *Store) Finish(ctx context.Context, t Task, result Outcome) (Task, error
 				}
 				// A dependency wait spends no retry. Carry forward the previous
 				// failure, respecting any control that invalidated its deadline.
-				err := tx.QueryRowContext(ctx, `SELECT category,attempt,CASE WHEN version=? THEN due ELSE 0 END
+				err := tx.QueryRowContext(ctx, `SELECT category,attempt,CASE WHEN version=? THEN due ELSE 0 END,provider_until
  FROM fetch_failures WHERE run_id=(SELECT max(id) FROM runs WHERE task_id=? AND id<?)`,
-					current.Version-1, current.ID, current.RunID).Scan(&result.FetchCategory, &current.FetchAttempt, &result.FetchDue)
+					current.Version-1, current.ID, current.RunID).Scan(&result.FetchCategory, &current.FetchAttempt, &result.FetchDue, &result.FetchProviderUntil)
 				if err != nil {
 					return err
 				}
@@ -487,10 +512,10 @@ func (s *Store) Finish(ctx context.Context, t Task, result Outcome) (Task, error
 			if _, err := tx.ExecContext(ctx, `INSERT INTO run_recovery(run_id,writer,exited) VALUES(?,?,1)`, current.RunID, s.writer); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO fetch_failures(run_id,version,category,attempt,due) VALUES(?,?,?,?,?)`, current.RunID, current.Version+1, result.FetchCategory, current.FetchAttempt, result.FetchDue); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO fetch_failures(run_id,version,category,attempt,due,provider_until) VALUES(?,?,?,?,?,?)`, current.RunID, current.Version+1, result.FetchCategory, current.FetchAttempt, result.FetchDue, result.FetchProviderUntil); err != nil {
 				return err
 			}
-			current.FetchCategory, current.FetchDue = result.FetchCategory, result.FetchDue
+			current.FetchCategory, current.FetchDue, current.FetchProviderUntil = result.FetchCategory, result.FetchDue, result.FetchProviderUntil
 		}
 		if current.Turns > 0 && (result.Reason == "agent" || result.Reason == "ambiguous" || result.Reason == "retry_exhausted" || result.Reason == "rate_limit") {
 			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO publication_effects VALUES(?)`, current.RunID); err != nil {
@@ -584,6 +609,9 @@ func (s *Store) ResumeCoding(ctx context.Context, t Task) (Task, error) {
 			return ErrStale
 		}
 		if err != nil {
+			return err
+		}
+		if err := bindCodingIssue(ctx, tx, c, t.IssueDigest); err != nil {
 			return err
 		}
 		c.Phase, c.Reason, c.Turns, c.writer = "Coding", "", 0, s.writer
@@ -682,11 +710,6 @@ func (s *Store) RecoverPublication(ctx context.Context, t Task, branch, head, di
 		}
 		switch c.Reason {
 		case "interrupted", "uncertain":
-		case "authorization":
-			// Only pre-migration blocks can conflate trigger loss with tip movement.
-			if c.IssueDigest != "" || tip == c.BaselineSHA {
-				return ErrStale
-			}
 		case "agent", "ambiguous", "retry_exhausted", "rate_limit":
 			if pr == 0 {
 				return ErrStale
@@ -722,14 +745,11 @@ func (s *Store) RecoverPublication(ctx context.Context, t Task, branch, head, di
 		if err != nil || !ok {
 			return ErrStale
 		}
-		if c.IssueDigest == "" {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO coding_issues(task_id,digest) VALUES(?,?)`, c.ID, digest); err != nil {
-				return err
-			}
-			c.IssueDigest = digest
-		}
-		if c.IssueDigest != digest {
+		if c.IssueDigest != t.IssueDigest {
 			return ErrStale
+		}
+		if err := bindCodingIssue(ctx, tx, c, digest); err != nil {
+			return err
 		}
 		c.Branch, c.HeadSHA, c.Reason = branch, head, ""
 		if pr > 0 {
@@ -740,5 +760,40 @@ func (s *Store) RecoverPublication(ctx context.Context, t Task, branch, head, di
 		c.Phase, c.Turns, c.writer = "Coding", 0, s.writer
 		return tx.QueryRowContext(ctx, `INSERT INTO runs(task_id,writer,role,purpose,agent,baseline_sha,workspace,session_id,options)
  SELECT task_id,?,role,'resume_coding',agent,baseline_sha,workspace,session_id,options FROM runs WHERE id=? RETURNING id`, s.writer, c.RunID).Scan(&c.RunID)
+	})
+}
+
+// ReauthorizeChange binds an already published change without rewriting the
+// original authorization block. change queues observation in this transaction.
+func (s *Store) ReauthorizeChange(ctx context.Context, t Task, pr platform.PullRequest, previous, tip, identity string) (Task, error) {
+	return s.change(ctx, t, func(tx *sql.Tx, c *Task) error {
+		if c.Phase != "Blocked" || c.Reason != "authorization" || c.Pending || c.Paused || c.PullRequest != 0 || c.ReviewSHA != "" ||
+			c.Turns <= 0 || c.SessionID == "" || c.Workspace == "" || c.RunWorkspace != c.Workspace || c.SessionID != t.SessionID ||
+			c.Agent != t.Agent || !maps.Equal(c.Options, t.Options) || c.Workspace != t.Workspace || c.CoderID != t.CoderID ||
+			c.IssueDigest != t.IssueDigest || strings.HasPrefix(c.IssueDigest, "id:") || !strings.HasPrefix(identity, "id:") ||
+			pr.Number <= 0 || !branchName(pr.Branch) || pr.Target != c.Target || pr.Branch == c.Target || c.Branch != "" && c.Branch != pr.Branch ||
+			!fullSHA(pr.HeadSHA) || pr.HeadSHA == c.BaselineSHA || c.HeadSHA != "" && c.HeadSHA != pr.HeadSHA || !fullSHA(previous) || !fullSHA(tip) {
+			return ErrStale
+		}
+		var ok bool
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs r
+ JOIN run_recovery x ON x.run_id=r.id AND x.writer=r.writer AND x.exited
+ WHERE r.id=? AND r.task_id=? AND r.role='Coder' AND r.status='blocked' AND r.reason='authorization'
+ AND r.purpose IN ('implementation','retry_coding','resume_coding') AND r.ended_at IS NOT NULL
+ AND r.pull_request=0 AND r.head_sha=? AND r.baseline_sha=?
+ AND coalesce((SELECT tip FROM github_targets WHERE task_id=r.task_id),?)=?
+ AND NOT EXISTS(SELECT 1 FROM runs WHERE task_id=r.task_id AND (role='Reviewer' OR ended_at IS NULL)))`, c.RunID, c.ID, c.HeadSHA, c.BaselineSHA, c.BaselineSHA, previous).Scan(&ok)
+		if err != nil || !ok {
+			return ErrStale
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO github_targets(task_id,tip) VALUES(?,?) ON CONFLICT(task_id) DO UPDATE SET tip=excluded.tip`, c.ID, tip); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO coding_issues(task_id,digest) VALUES(?,?) ON CONFLICT(task_id) DO UPDATE SET digest=excluded.digest`, c.ID, identity); err != nil {
+			return err
+		}
+		c.IssueDigest, c.Branch, c.HeadSHA, c.PullRequest = identity, pr.Branch, pr.HeadSHA, pr.Number
+		c.Phase, c.Reason = "Reviewing", ""
+		return nil
 	})
 }
