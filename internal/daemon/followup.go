@@ -23,7 +23,10 @@ type followup struct {
 	prior               *agent.Reference
 	messages            prompt.Coding
 	prepared            bool
+	sync                syncEvidence
 	findings            workflow.RepairContext
+	inputs              platform.ReviewInputs
+	continuation        bool
 }
 
 func (d dispatcher) plan(ctx context.Context, t store.Task, action workflow.Action, failed bool) (followup, string) {
@@ -118,8 +121,13 @@ func (d dispatcher) resumeReviewTask(ctx context.Context, t store.Task) (Result,
 	if t.Phase != "Blocked" || t.Paused || t.Cancelled || !t.Reviewed || t.PullRequest <= 0 {
 		return Result{}, store.ErrStale
 	}
+	sub, e := d.db.ReviewSubmission(ctx, t, d.p.ReviewerID)
+	if e != nil {
+		return Result{}, store.ErrStale
+	}
 	fresh := d.lab != nil && t.Reason == "uncertain" && d.cfg.Review.Session == "fresh"
-	if !fresh && (t.Reason != "interrupted" || d.cfg.Review.Session != "resume") {
+	missing := t.Reason == "review_missing"
+	if !fresh && (!missing && t.Reason != "interrupted" || d.cfg.Review.Session != "resume") {
 		return Result{}, store.ErrStale
 	}
 	f, why := d.plan(ctx, t, workflow.Review, false)
@@ -127,9 +135,10 @@ func (d dispatcher) resumeReviewTask(ctx context.Context, t store.Task) (Result,
 		return Result{}, store.ErrStale
 	}
 	if fresh {
-		if f.prior != nil || f.name != t.Agent {
+		if f.prior != nil || f.name != t.Agent || sub.Discussion || sub.Attempted && !sub.Possible {
 			return Result{}, store.ErrStale
 		}
+		d.lab.requireWithdrawal = sub.Possible
 		mr, err := d.lab.freshRevision(ctx, t)
 		if err != nil {
 			return Result{}, err
@@ -145,34 +154,59 @@ func (d dispatcher) resumeReviewTask(ctx context.Context, t store.Task) (Result,
 		next, err := d.finishFollowup(ctx, active, f)
 		return result(next), err
 	}
-	if f.prior == nil || f.prior.ID != t.SessionID {
+	if f.prior == nil || f.prior.ID != t.SessionID || f.name != t.Agent {
 		return Result{}, store.ErrStale
 	}
 	r, err := d.revision(ctx, t)
-	if err != nil || strings.EqualFold(r.IssueState, "closed") || r.Merged || r.Closed || r.Conflict || r.BaseSHA != t.BaselineSHA || r.HeadSHA != head || r.Verdict != "" {
+	if err != nil || strings.EqualFold(r.IssueState, "closed") || r.Merged || r.Closed || r.Conflict || r.BaseSHA != t.BaselineSHA || r.HeadSHA != head {
 		return Result{}, store.ErrStale
 	}
 	if !d.compatible(ctx, t) {
 		return Result{}, store.ErrStale
 	}
-	active, err := d.db.ResumeReview(ctx, t)
+	if missing && formalVerdict(r) {
+		next, err := d.db.AcceptLateReview(ctx, t)
+		return result(next), err
+	}
+	if r.Verdict != "" || sub.Attempted && (sub.Possible || sub.Retries >= min(2, d.cfg.Execution.MaxRetries) || sub.Turns >= d.cfg.Execution.MaxTurns) {
+		return Result{}, store.ErrStale
+	}
+	var active store.Task
+	if missing {
+		if d.lab != nil {
+			d.lab.retryMR, err = d.lab.retryRevision(ctx, t)
+			if err != nil {
+				return Result{}, err
+			}
+		}
+		active, err = d.db.ContinueMissingReview(ctx, t, r.OwnerInputs)
+		if err == nil && active.Phase == "Blocked" {
+			return result(active), nil
+		}
+	} else {
+		active, err = d.db.ResumeReview(ctx, t)
+	}
 	if err != nil {
 		return Result{}, err
 	}
-	d.cfg.Execution.MaxTurns = 1
+	f.continuation = true
 	f.messages.Initial = f.messages.Continue
 	next, err := d.finishFollowup(ctx, active, f)
 	return result(next), err
 }
 
 func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f followup) (store.Task, error) {
-	reason := d.prepareFollowup(ctx, active, f)
-	beforeLaunch := reason != ""
-	var head string
+	head, reason := d.prepareFollowup(ctx, active, f)
+	beforeLaunch := reason != "" || head != ""
 	if !beforeLaunch {
 		server, err := d.follow(ctx, active, f.purpose, f.path)
-		if err != nil {
+		if f.continuation && errors.Is(err, errLateVerdict) {
+			head, beforeLaunch = active.HeadSHA, true
+		} else if err != nil {
 			failure := d.launchFailure(ctx, active, err, f.prior != nil)
+			if errors.Is(err, workspace.ErrSyncTargetChanged) {
+				failure.Reason, failure.BeforeLaunch = "merge_conflict", true
+			}
 			reason, beforeLaunch = failure.Reason, failure.BeforeLaunch
 		} else {
 			head, reason = d.runFollowup(ctx, &active, f, server)
@@ -180,9 +214,21 @@ func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f fol
 	}
 	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer stop()
+	if beforeLaunch && active.SyncTarget != "" && reason == "merge_conflict" && d.confirmExit(finish, active, reason) != nil {
+		reason = terminationUnconfirmed
+	}
 	launchReason := reason
 	if interrupted(ctx, reason) {
 		reason = "interrupted"
+	}
+	if f.purpose == "review" && (reason == "interrupted" || reason == "agent") {
+		if sub, e := d.db.ReviewSubmission(finish, active, d.p.ReviewerID); e != nil || sub.Possible {
+			reason = "review_submission_uncertain"
+			if e == nil && d.lab != nil && !sub.Discussion {
+				// A retained approval without a receipt needs verified withdrawal.
+				reason = "uncertain"
+			}
+		}
 	}
 	final, err := d.db.EndRun(finish, active, head, reason)
 	if errors.Is(err, store.ErrStale) && active.RunID > 0 {
@@ -228,31 +274,37 @@ func stopReason(err error) string {
 	}
 }
 
-func (d dispatcher) prepareFollowup(ctx context.Context, t store.Task, f followup) string {
+func (d dispatcher) prepareFollowup(ctx context.Context, t store.Task, f followup) (string, string) {
 	if !d.compatible(ctx, t) {
-		return "configuration"
+		return "", "configuration"
 	}
 	if !f.prepared && !f.prepare(ctx, t) {
-		return "workspace"
+		return "", "workspace"
 	}
 	// A fresh GitLab review checks retained approval and the exact MR
 	// in gitLabEnv before authorizing withdrawal.
 	if d.lab == nil || d.lab.freshRun != t.RunID {
-		if _, why := d.beforeTurn(ctx, t, &f); why != "" {
-			return why
+		if received, why := d.beforeTurn(ctx, t, &f); received {
+			return t.HeadSHA, ""
+		} else if why != "" {
+			return "", why
 		}
 	}
 	if !d.compatible(ctx, t) {
-		return "configuration"
+		return "", "configuration"
 	}
 	if !d.active(ctx, t) {
-		return "interrupted"
+		return "", "interrupted"
 	}
-	return ""
+	return "", ""
 }
 
 func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, server coder) (head, reason string) {
+	closed := false
 	defer func() {
+		if closed {
+			return
+		}
 		if err := d.closeRun(ctx, *t, server, reason); err != nil {
 			reason = closeReason(err)
 		}
@@ -297,9 +349,24 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 		}
 	}
 	defer d.clearActivity(t.ActivityID())
-	for t.Turns < d.cfg.Execution.MaxTurns {
+	unchanged := 0
+	var sub store.Submission
+	if f.purpose == "review" && t.Reviewed && t.Turns == 0 && (d.lab == nil || d.lab.freshRun != t.RunID) {
+		sub, err = d.db.ReviewSubmission(ctx, *t, d.p.ReviewerID)
+		if err != nil || sub.Possible {
+			return "", "review_submission_uncertain"
+		}
+		if sub.Attempted {
+			if received, why := d.reconcileSubmission(ctx, *t, f, sub); received {
+				return t.HeadSHA, ""
+			} else if why != "" {
+				return "", why
+			}
+		}
+	}
+	for t.Turns < d.cfg.Execution.MaxTurns && (!f.continuation || t.Turns == 0 || sub.Attempted) {
 		d.waitForTurn(ctx, *t)
-		if received, why := d.beforeTurn(ctx, *t, &f); received {
+		if received, why := d.checkTurn(ctx, *t, &f, sub.Attempted); received {
 			return t.HeadSHA, ""
 		} else if why != "" {
 			return "", why
@@ -314,7 +381,33 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 		if actions := f.findings.Actions(); len(actions) > 0 {
 			text += "\nCurrent revision findings\n" + strings.Join(actions, "\n")
 		}
-		started, instruction, err := d.db.ReserveTurn(ctx, *t)
+		var started store.Task
+		var instruction store.Instruction
+		if sub.Attempted {
+			if !sameSession(ref, agent.Reference{ID: t.SessionID, Agent: t.Agent, Workspace: t.RunWorkspace, Options: t.Options, Role: agent.Reviewer}) {
+				return "", "session"
+			}
+			r := prompt.Revision{Repository: d.p.Repository, PullRequest: t.PullRequest, HeadSHA: t.HeadSHA, Branch: t.Branch, Target: t.Target}
+			if d.lab != nil {
+				r.ProjectID = d.p.RepositoryID
+			}
+			text = prompt.Submission(r)
+			started, instruction, err = d.db.StartSubmissionRetry(ctx, *t, f.inputs, d.p.ReviewerID, d.cfg.Execution.MaxRetries, d.cfg.Execution.MaxTurns)
+		} else if f.purpose == "review" {
+			seen, readErr := d.db.ReviewInputs(ctx, *t)
+			if readErr != nil {
+				return "", "uncertain"
+			}
+			if seen.New(f.inputs) {
+				unchanged = 0
+			}
+			if unchanged >= 2 {
+				return "", "review_missing"
+			}
+			started, instruction, err = d.db.ReserveReviewTurn(ctx, *t, f.inputs)
+		} else {
+			started, instruction, err = d.db.ReserveTurn(ctx, *t)
+		}
 		if err != nil {
 			return "", "interrupted"
 		}
@@ -326,37 +419,36 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 		if turn.StopReason != "end_turn" {
 			return "", "interrupted"
 		}
+		if t.SyncTarget != "" {
+			closed = true
+			if err := server.Close(); err != nil {
+				return "", closeReason(err)
+			}
+			head, reason = d.publishSync(ctx, *t, f.sync)
+			if reason != terminationUnconfirmed && d.confirmExit(ctx, *t, reason) != nil {
+				return "", terminationUnconfirmed
+			}
+			return head, reason
+		}
 		if f.purpose == "repair" {
 			return d.verifyRepair(ctx, *t)
 		}
-		r, err := d.revision(ctx, *t)
-		if triggerRevoked(r, err) {
-			return "", "authorization"
+		sub, err = d.db.ReviewSubmission(ctx, *t, d.p.ReviewerID)
+		if err != nil {
+			return "", "review_submission_uncertain"
 		}
-		if err != nil || r.Closed || r.Merged {
-			return "", "uncertain"
-		}
-		if r.Conflict {
-			return "", "merge_conflict"
-		}
-		if r.HeadSHA != t.HeadSHA {
-			return "", "head_changed"
-		}
-		if r.BaseSHA != t.BaselineSHA {
-			return "", "base_changed"
-		}
-		if ok, err := d.authority(ctx, *t); !ok {
-			return "", codingFailure(err)
-		}
-		if !f.clean(ctx, *t) {
-			return "", "workspace"
-		}
-		switch r.Verdict {
-		case "APPROVED", "CHANGES_REQUESTED":
+		if sub.Attempted {
+			if received, why := d.reconcileSubmission(ctx, *t, f, sub); received {
+				return t.HeadSHA, ""
+			} else if why != "" {
+				return "", why
+			}
+		} else if received, why := d.beforeTurn(ctx, *t, &f); received {
 			return t.HeadSHA, ""
-		case "": // The next turn is allowed only after another observation.
-		default:
-			return "", "review_conflict"
+		} else if why != "" {
+			return "", why
+		} else {
+			unchanged++
 		}
 	}
 	return "", "review_missing"
@@ -373,6 +465,10 @@ func (f followup) clean(ctx context.Context, t store.Task) bool {
 // Revalidate external facts after session initialization, before any prompt
 // can publish a review or spend a repair round.
 func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f *followup) (bool, string) {
+	return d.checkTurn(ctx, t, f, false)
+}
+
+func (d dispatcher) checkTurn(ctx context.Context, t store.Task, f *followup, submission bool) (bool, string) {
 	if ok, err := d.authority(ctx, t); !ok {
 		if err != nil && ctx.Err() != nil {
 			return false, "interrupted"
@@ -386,6 +482,19 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f *followup) (
 	if err != nil || r.Closed || r.Merged {
 		return false, "uncertain"
 	}
+	if t.SyncTarget != "" && f.purpose == "repair" {
+		e, why := d.refreshSyncEvidence(ctx, t, r)
+		if why != "" {
+			return false, why
+		}
+		if e != f.sync || e.target != t.SyncTarget {
+			return false, "merge_conflict"
+		}
+		if !f.clean(ctx, t) {
+			return false, "workspace"
+		}
+		return false, ""
+	}
 	if r.Conflict {
 		return false, "merge_conflict"
 	}
@@ -396,12 +505,20 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f *followup) (
 		return false, "base_changed"
 	}
 	if f.purpose == "review" {
-		if t.Turns > 0 && (r.Verdict == "APPROVED" || r.Verdict == "CHANGES_REQUESTED") && f.clean(ctx, t) {
+		if !f.clean(ctx, t) {
+			return false, "workspace"
+		}
+		if submission && !r.ReviewObserved {
+			return false, "uncertain"
+		}
+		f.inputs = r.OwnerInputs
+		if (t.Turns > 0 || f.continuation) && formalVerdict(r) {
 			return true, ""
 		}
 		if r.Verdict != "" {
 			return false, "review_conflict"
 		}
+		return false, ""
 	} else {
 		if r.Verdict != "APPROVED" && r.Verdict != "CHANGES_REQUESTED" {
 			return false, "review_missing"
@@ -436,7 +553,7 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f *followup) (
 
 func (d dispatcher) verifyRepair(ctx context.Context, t store.Task) (string, string) {
 	rev, err := d.tree(t.Issue).Inspect(ctx, t.BaselineSHA)
-	if err != nil || rev.Branch != t.Branch || !d.tree(t.Issue).Advances(ctx, t.HeadSHA, rev.SHA) {
+	if err != nil || rev.Branch != t.Branch || !d.tree(t.Issue).Advances(ctx, t.HeadSHA, rev.SHA) || t.SyncTarget != "" && !d.tree(t.Issue).Advances(ctx, t.SyncTarget, rev.SHA) {
 		return "", "repair_unverified"
 	}
 	t.HeadSHA = rev.SHA
@@ -444,7 +561,7 @@ func (d dispatcher) verifyRepair(ctx context.Context, t store.Task) (string, str
 	if triggerRevoked(r, err) {
 		return "", "authorization"
 	}
-	if err != nil || r.Merged || r.Closed || r.Conflict || r.HeadSHA != rev.SHA || r.BaseSHA != t.BaselineSHA {
+	if err != nil || r.Merged || r.Closed || r.Conflict && (t.SyncTarget == "" || r.TargetSHA == t.SyncTarget) || r.HeadSHA != rev.SHA || r.BaseSHA != t.BaselineSHA {
 		return "", "repair_unverified"
 	}
 	if ok, err := d.authority(ctx, t); !ok {

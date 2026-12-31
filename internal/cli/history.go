@@ -65,6 +65,10 @@ func nextStep(reason string, paused, cancelled, lab bool) string {
 		return "Check native dependency support, visibility and service availability, then poll again."
 	case strings.HasPrefix(reason, "awaiting merge ") || strings.HasPrefix(reason, "wrong target ") || strings.HasPrefix(reason, "ambiguous changes ") || strings.HasPrefix(reason, "external dependency "):
 		return "Verify one linked change merged into the selected target. Correct the closing links or remove the native blocker after manual verification."
+	case reason == "review_submission_uncertain":
+		return "Check the registered Reviewer’s exact-head verdict and poll again. Do not repeat an uncertain submission."
+	case reason == "review_submission_limit":
+		return "Submission retries exhausted. Check the managed tools, Reviewer identity and exact-head verdict before any further action."
 	case reason == "uncertain" || reason == "ambiguous" || reason == "repair_unverified":
 		return "Write outcome unknown. Compare the branch, linked change and exact head on the platform. Do not repeat the write."
 	case reason == "authorization":
@@ -77,6 +81,11 @@ func nextStep(reason string, paused, cancelled, lab bool) string {
 		return "Check agent setup and baseline access. Inspect 'batonic status --once --issue N' for a guarded startup retry before any prompt."
 	case reason == "ci_timeout" || reason == "ci_infrastructure" || reason == "retry_exhausted" || reason == "rate_limit":
 		return "Check service availability and current-head CI. Read retries do not consume repair rounds."
+	case reason == "review_missing":
+		if lab {
+			return "Check the MR revision, approval and blocking discussions. For an exited inconclusive Reviewer, post new owner evidence and use --resume-review RUN_ID@SHA."
+		}
+		return "Check the formal verdict on the PR head. For an exited inconclusive Reviewer, post new owner evidence and use --resume-review RUN_ID@SHA."
 	case strings.HasPrefix(reason, "review_"):
 		if lab {
 			return "Check the MR revision, Reviewer approval and blocking discussions."
@@ -84,6 +93,8 @@ func nextStep(reason string, paused, cancelled, lab bool) string {
 		return "Check the registered Reviewer's formal verdict on the exact PR head."
 	case reason == "repair_limit" || reason == "turn_limit":
 		return "Inspect outstanding findings and failed jobs manually. The execution limit was reached."
+	case reason == "sync_unverified":
+		return "Check the previous writer exit, Coder session and sync history. Do not repeat an attempted source and target pair."
 	case reason == "workspace" || reason == "head_changed" || reason == "base_changed" || reason == "merge_conflict":
 		return "Preserve local edits and compare the worktree, source and target revisions before recovery."
 	case reason == "configuration":

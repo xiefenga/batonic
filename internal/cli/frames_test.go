@@ -141,6 +141,10 @@ func TestTaskPhaseEvidence(t *testing.T) {
 	check("Ready")
 	task.HeadSHA = ""
 	check("Verifying")
+	for _, reason := range []string{"review_submission_limit", "review_submission_uncertain"} {
+		task = store.TaskStatus{Phase: "Blocked", Reason: reason}
+		check("Needs input")
+	}
 	for _, reason := range []string{"permission", "authentication", "authorization", "workspace", "configuration", "termination_unconfirmed", "retry_exhausted"} {
 		task = store.TaskStatus{Phase: "Blocked", Reason: reason}
 		check("Needs attention")

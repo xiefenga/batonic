@@ -69,7 +69,15 @@ type Recovery struct {
 }
 
 // IsRepair identifies both original and explicitly retried repair runs.
-func (r Recovery) IsRepair() bool { return r.Purpose == "repair" || r.Purpose == "retry_repair" }
+func (r Recovery) IsRepair() bool {
+	return r.Purpose == "repair" || r.Purpose == "retry_repair"
+}
+
+// UpdatesBranch includes syncs for push reconciliation only. A sync
+// reservation must never qualify for a startup repair retry.
+func (r Recovery) UpdatesBranch() bool {
+	return r.IsRepair() || r.Purpose == "sync"
+}
 
 // Recovery reads the process proof bound to this exact run and writer.
 func (s *Store) Recovery(ctx context.Context, t Task) (Recovery, error) {
@@ -79,7 +87,7 @@ func (s *Store) Recovery(ctx context.Context, t Task) (Recovery, error) {
 // Keep poll discovery and run inspection in sync. An interrupted prompt
 // can have completed a remote write before the execution deadline.
 const uncertainRun = `r.status='blocked' AND r.turns>0 AND coalesce(x.exited,0)
- AND (r.reason IN ('agent','uncertain','ambiguous','repair_unverified','interrupted')
+ AND (r.reason IN ('review_submission_limit','review_submission_uncertain','agent','uncertain','ambiguous','repair_unverified','interrupted')
  OR (r.pull_request=0 AND r.reason IN ('retry_exhausted','rate_limit')))`
 
 func readRecovery(ctx context.Context, db reader, t Task) (Recovery, error) {
@@ -131,7 +139,7 @@ func (s *Store) Reconcile(ctx context.Context, t Task, r Recovery, o Observation
 		}
 		if o.HeadSHA != "" && o.HeadSHA != c.HeadSHA {
 			if r.Role != "Coder" || c.Turns == 0 || c.SessionID == "" ||
-				c.PullRequest > 0 && (!r.IsRepair() || r.Baseline != c.HeadSHA) ||
+				c.PullRequest > 0 && (!r.UpdatesBranch() || r.Baseline != c.HeadSHA) ||
 				o.Branch == "" || o.Branch == c.Target || c.Branch != "" && c.Branch != o.Branch {
 				return ErrStale
 			}
@@ -187,7 +195,7 @@ func (s *Store) Reconcile(ctx context.Context, t Task, r Recovery, o Observation
 		} else if c.Reason == "" {
 			if c.PullRequest <= 0 || c.SessionID == "" || c.Turns == 0 ||
 				r.Role == "Reviewer" && o.Verdict != "APPROVED" && o.Verdict != "CHANGES_REQUESTED" ||
-				r.IsRepair() && c.HeadSHA == r.Baseline {
+				r.UpdatesBranch() && c.HeadSHA == r.Baseline {
 				return ErrStale
 			}
 			c.Phase, status = "Reviewing", "verified"
