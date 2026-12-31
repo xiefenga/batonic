@@ -77,19 +77,25 @@ func missingReview(ctx context.Context, tx *sql.Tx, t Task) error {
 // Preview databases can retain an unconfirmed remote write. Guard only
 // new prompts so a late native verdict can still complete the original run.
 func checkReviewSubmission(ctx context.Context, tx *sql.Tx, runID int64) error {
-	var exists bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_submissions')`).Scan(&exists); err != nil {
-		return err
-	}
-	if !exists {
-		return nil
-	}
-	var possible bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_submissions WHERE run_id=? AND possible=1)`, runID).Scan(&possible); err != nil {
-		return err
-	}
-	if possible {
-		return ErrStale
+	// A pending GitLab discussion can precede the submission record.
+	for _, check := range []struct{ table, query string }{
+		{"review_submissions", `SELECT EXISTS(SELECT 1 FROM review_submissions WHERE run_id=? AND possible=1)`},
+		{"pending_gitlab_discussions", `SELECT EXISTS(SELECT 1 FROM pending_gitlab_discussions WHERE run_id=?)`},
+	} {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)`, check.table).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			continue
+		}
+		var pending bool
+		if err := tx.QueryRowContext(ctx, check.query, runID).Scan(&pending); err != nil {
+			return err
+		}
+		if pending {
+			return ErrStale
+		}
 	}
 	return nil
 }

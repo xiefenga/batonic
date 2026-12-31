@@ -349,7 +349,7 @@ batonic project poll ./checkout --issue 42 --resume-review <run-id>@<full-head-s
 
 For older runs without saved inputs, run this command **before** posting the new result. The first call records the current conversation and stays blocked. Post a distinct result and run the same command again.
 
-Batonic requires recorded process exit, the saved Reviewer session, a clean review tree, valid authorization and the verified revision. It preserves the original run and allows one prompt in a new run. Replaying the command or the same evidence cannot start another turn. A late approval or change request returns the task to ordinary gate checks without a prompt. If an upgraded run has an unconfirmed review submission, even new evidence cannot start another prompt. Conflicting or uncertain writes require separate investigation.
+Batonic requires recorded process exit, the saved Reviewer session, a clean review tree, valid authorization and the verified revision. It preserves the original run and allows one prompt in a new run. Replaying the command or the same evidence cannot start another turn. A late approval or change request returns the task to ordinary gate checks without a prompt. If an upgraded run has an unconfirmed review submission or a pending GitLab discussion write, even new evidence cannot start another prompt. Conflicting or uncertain writes require separate investigation.
 
 ## Recover an uncertain GitLab review
 
