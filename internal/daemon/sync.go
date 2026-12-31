@@ -30,8 +30,8 @@ func (d dispatcher) refreshSyncEvidence(ctx context.Context, t store.Task, r pla
 		}
 		d.recordStatus(ctx, t, r, nil, &ci)
 	}
-	if !d.authorized(ctx, t) {
-		return syncEvidence{}, "authorization"
+	if ok, err := d.authority(ctx, t); !ok {
+		return syncEvidence{}, codingFailure(err)
 	}
 	return d.syncEvidence(ctx, t, &r, ci)
 }
@@ -101,7 +101,7 @@ func (d dispatcher) syncConflict(ctx context.Context, t store.Task, r platform.R
 		return Result{}, retryRead{"trigger", err}
 	}
 	if err != nil && !errors.Is(err, platform.ErrTriggerRevoked) {
-		return block(failureReason(err))
+		return block(codingFailure(err))
 	}
 	if !allowed {
 		return d.blockAuthorization(ctx, t, r.IssueState)

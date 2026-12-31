@@ -37,7 +37,7 @@ func (p syncPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 }
 
 func TestTargetSync(t *testing.T) {
-	for _, mode := range []string{"approved", "combined", "dirty", "exhausted", "stale", "lost-response", "late-push", "revoked", "drift"} {
+	for _, mode := range []string{"launcher", "retarget", "approved", "combined", "dirty", "exhausted", "stale", "lost-response", "late-push", "revoked", "drift"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
@@ -68,6 +68,8 @@ func TestTargetSync(t *testing.T) {
 				}
 			case "stale":
 				r.revision.HeadSHA = strings.Repeat("a", 40)
+			case "retarget":
+				r.source.issue.Body = "Target branch: other"
 			case "revoked":
 				r.source.revoked = true
 			}
@@ -80,6 +82,9 @@ func TestTargetSync(t *testing.T) {
 				r.ci = github.CI{HeadSHA: head, State: "pending"}
 			}
 			d.follow = func(ctx context.Context, run store.Task, purpose, path string) (coder, error) {
+				if mode == "launcher" {
+					return nil, agent.ErrInitializationStopped
+				}
 				if peer != nil || purpose != "repair" || run.SyncTarget != target {
 					t.Fatal("unexpected writer")
 				}
@@ -110,6 +115,17 @@ func TestTargetSync(t *testing.T) {
 				return nil
 			}
 			switch mode {
+			case "launcher", "retarget":
+				got := reviewPass(t, d, "Blocked")
+				blocked := recoveryTask(t, d)
+				wantReason := store.StartupResumeLaunch
+				if mode == "retarget" {
+					wantReason = "base_changed"
+				}
+				if step := d.retryStep(ctx, blocked); got.Reason != wantReason || step != "" || pushes != 0 || blocked.RepairRounds != 0 {
+					t.Fatal(got, step)
+				}
+				return
 			case "dirty", "stale", "exhausted", "revoked", "drift":
 				reviewPass(t, d, "Blocked")
 				if pushes != 0 || peer != nil && mode != "drift" {

@@ -161,6 +161,12 @@ INSERT INTO read_retries SELECT project_id,issue,id,version,head_sha,'baseline',
 					}
 				}
 				var count int
+				if syncPreview {
+					const pair = "SELECT count(*) FROM target_syncs WHERE run_id=? AND task_id=? AND source='source' AND target='target' AND combined=1"
+					if err := db.db.QueryRowContext(ctx, pair, task.RunID, task.ID).Scan(&count); err != nil || count != 1 {
+						t.Fatal(count, err)
+					}
+				}
 				if err := db.db.QueryRowContext(ctx, query).Scan(&count); err != nil || count != 1 {
 					t.Fatal(count, err)
 				}
