@@ -121,7 +121,7 @@ func pollProject(cmd *cobra.Command, path string, number int64, resume daemon.Re
 			}
 		}
 		if err != nil {
-			if resume.Coding && resume.Version > 0 && errors.Is(err, store.ErrStale) {
+			if resume.Coding && resume.Branch == "" && resume.Version > 0 && errors.Is(err, store.ErrStale) {
 				return registrationFailure("Coding retry is stale or unsafe. Refresh 'batonic status --once --issue N' and keep the recorded SHA. Check target ancestry, bot access, worktree, linked changes and confirmed exit.")
 			}
 			return registrationFailure("Polling failed. Check the registration, keychain, network and task state.")

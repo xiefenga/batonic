@@ -51,8 +51,8 @@ func (s *TokenSource) fastForward(ctx context.Context, repo, from, to string) er
 	return nil
 }
 
-// VerifyAdvance verifies a strict fast-forward before initial coding.
-func (s *TokenSource) VerifyAdvance(ctx context.Context, repo, from, to string) error {
+// VerifyFetchAdvance verifies a strict fast-forward before initial coding.
+func (s *TokenSource) VerifyFetchAdvance(ctx context.Context, repo, from, to string) error {
 	if from == to {
 		return ErrReviewUncertain
 	}

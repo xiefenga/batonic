@@ -239,7 +239,7 @@ func (w fetchDependencyWait) Error() string { return string(w) }
 type fetchVerifier interface {
 	VerifyCoder(context.Context) error
 	CheckFetchWork(context.Context, string, int64, string, string, string) error
-	VerifyAdvance(context.Context, string, string, string) error
+	VerifyFetchAdvance(context.Context, string, string, string) error
 }
 
 func (d dispatcher) fetchTip(ctx context.Context, i platform.Issue, expected string) (string, error) {
@@ -316,7 +316,7 @@ func (d dispatcher) fetchReady(ctx context.Context, t store.Task, i platform.Iss
 		return fetchReadError(err)
 	}
 	if t.BaselineSHA != from {
-		if err := verifier.VerifyAdvance(ctx, d.p.Repository, from, t.BaselineSHA); err != nil {
+		if err := verifier.VerifyFetchAdvance(ctx, d.p.Repository, from, t.BaselineSHA); err != nil {
 			return fetchReadError(err)
 		}
 	}
@@ -334,8 +334,7 @@ func (d dispatcher) fetchReady(ctx context.Context, t store.Task, i platform.Iss
 	if err := verifier.CheckFetchWork(ctx, d.p.Repository, t.Issue, t.Target, t.InitialSHA, t.BaselineSHA); err != nil {
 		return fetchReadError(err)
 	}
-	current, err := d.checkCurrent(ctx, i, t)
-	if err != nil || !current || !d.compatible(ctx, t) {
+	if _, err := d.publicationAt(ctx, t, &i, t.BaselineSHA); err != nil || !d.compatible(ctx, t) {
 		return fetchReadError(err)
 	}
 	tree := d.tree(t.Issue)

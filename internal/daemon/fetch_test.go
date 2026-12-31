@@ -161,7 +161,7 @@ func (s *offlineSource) VerifyCoder(context.Context) error {
 	return nil
 }
 
-func (s *offlineSource) VerifyAdvance(context.Context, string, string, string) error {
+func (s *offlineSource) VerifyFetchAdvance(context.Context, string, string, string) error {
 	return store.ErrStale
 }
 
@@ -170,7 +170,7 @@ type advancingSource struct {
 	from string
 }
 
-func (s advancingSource) VerifyAdvance(_ context.Context, _, from, to string) error {
+func (s advancingSource) VerifyFetchAdvance(_ context.Context, _, from, to string) error {
 	if s.from != from || s.baseline != to {
 		return store.ErrStale
 	}
@@ -183,6 +183,19 @@ func advanceRemote(t *testing.T, dir, base string) string {
 	tip := acceptanceGit(t, dir, "commit-tree", tree, "-p", base, "-m", "target advance")
 	acceptanceGit(t, dir, "update-ref", "refs/heads/main", tip, base)
 	return tip
+}
+
+type movingFetchTarget struct {
+	advancingSource
+	reads int
+}
+
+func (s *movingFetchTarget) BranchSHA(ctx context.Context, repo, target string) (string, error) {
+	s.reads++
+	if s.reads > 1 {
+		return strings.Repeat("e", 40), nil
+	}
+	return s.advancingSource.BranchSHA(ctx, repo, target)
 }
 
 func TestFetchAdvance(t *testing.T) {
@@ -208,6 +221,14 @@ func TestFetchAdvance(t *testing.T) {
 	c.source.baseline = advanceRemote(t, c.remote, retry.SHA)
 	d.source = advancingSource{c.source, ""}
 	rejectStartup(t, d, retry)
+	moving := &movingFetchTarget{advancingSource: advancingSource{c.source, retry.SHA}}
+	probe := d
+	probe.source = moving
+	probe.remote = advancingTarget{next: map[string]string{c.source.baseline: strings.Repeat("e", 40)}}
+	rejectStartup(t, probe, retry)
+	if moving.reads < 2 || recoveryTask(t, d).RunID != failed.RunID {
+		t.Fatal("target changed during fetch checks", moving.reads)
+	}
 	d.source = advancingSource{c.source, retry.SHA}
 	bad := retry
 	bad.SHA = c.source.baseline
@@ -296,12 +317,12 @@ type revokingAdvance struct {
 	checks int
 }
 
-func (s *revokingAdvance) VerifyAdvance(ctx context.Context, repo, from, to string) error {
+func (s *revokingAdvance) VerifyFetchAdvance(ctx context.Context, repo, from, to string) error {
 	s.checks++
 	if s.checks == 2 {
 		s.revoked = true
 	}
-	return s.advancingSource.VerifyAdvance(ctx, repo, from, to)
+	return s.advancingSource.VerifyFetchAdvance(ctx, repo, from, to)
 }
 
 func TestFetchDispatchGuard(t *testing.T) {

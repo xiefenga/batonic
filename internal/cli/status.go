@@ -145,11 +145,12 @@ func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool
 	} else {
 		fmt.Fprintf(out, "\n  Run %d  %s  %s  %s  started %s\n", t.RunID, statusValue(t.Role), statusValue(t.Agent), statusValue(t.Status), time.Unix(t.StartedAt, 0).UTC().Format(time.RFC3339))
 	}
-	if t.Reason != "" || t.Paused || t.Cancelled {
-		fmt.Fprintf(out, "  %s\n", nextStep(t.Reason, t.Paused, t.Cancelled, t.GitLab))
-	} else {
-		fmt.Fprintf(out, "  %s\n", r.state.next)
+	next := r.state.next
+	scheduledFetch := t.Reason == store.StartupFetch && t.FetchDue > 0
+	if t.Paused || t.Cancelled || (t.Reason != "" && !scheduledFetch) {
+		next = nextStep(t.Reason, t.Paused, t.Cancelled, t.GitLab)
 	}
+	fmt.Fprintf(out, "  %s\n", next)
 	if details {
 		fmt.Fprintf(out, "  Head: %s\n", statusValue(t.HeadSHA))
 		if events := d.events(t); len(events) > 1 {

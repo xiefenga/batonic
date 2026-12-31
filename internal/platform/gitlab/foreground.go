@@ -130,20 +130,12 @@ func (r *Reader) ReadReview(ctx context.Context, p PullRequest, mrID, reviewer i
 	return s.Observe(ctx)
 }
 
-// VerifyAdvance requires the previous target to be the merge base of both tips.
-func (r *Reader) VerifyAdvance(ctx context.Context, repo, from, to string) error {
-	if repo != r.binding.Repository || !validCommit(from) || !validCommit(to) || from == to {
+// VerifyFetchAdvance checks a strict advance in the registered repository.
+func (r *Reader) VerifyFetchAdvance(ctx context.Context, repo, from, to string) error {
+	if repo != r.binding.Repository || from == to {
 		return ErrPullRequestUncertain
 	}
-	var base struct{ ID string }
-	refs := url.Values{"refs[]": {from, to}}
-	if _, err := r.get(ctx, "repository/merge_base?"+refs.Encode(), &base); err != nil {
-		return err
-	}
-	if base.ID != from {
-		return ErrPullRequestUncertain
-	}
-	return nil
+	return r.VerifyAdvance(ctx, from, to)
 }
 
 // VerifyCoder checks the registered project bot and branch protections again.

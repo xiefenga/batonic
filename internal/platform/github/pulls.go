@@ -157,6 +157,7 @@ func (s *TokenSource) CheckFetchWork(ctx context.Context, repo string, issue int
 		return nil
 	}
 	reference := issueReference(repo, issue)
+	closingBody := closingDirective(repo, issue)
 	// A PR can both close and mention the issue. Compare it once per
 	// preflight, retaining only its identity and merge evidence.
 	seen := make(map[int64]fetchPull)
@@ -212,7 +213,11 @@ func (s *TokenSource) CheckFetchWork(ctx context.Context, repo string, issue int
 				if node.Kind != "PullRequest" || node.Body == nil || node.BaseRepository.DatabaseID <= 0 {
 					return ErrPullRequestUncertain
 				}
-				if node.BaseRepository.DatabaseID == s.binding.RepositoryID && reference.MatchString(*node.Body) {
+				bodyEvidence := reference
+				if target == result.DefaultBranchRef.Name && node.BaseRefName == target {
+					bodyEvidence = closingBody
+				}
+				if node.BaseRepository.DatabaseID == s.binding.RepositoryID && bodyEvidence.MatchString(*node.Body) {
 					if err := check(node); err != nil {
 						return err
 					}
