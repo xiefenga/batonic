@@ -184,6 +184,10 @@ func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f fol
 	if f.purpose == "review" && (reason == "interrupted" || reason == "agent") {
 		if sub, e := d.db.ReviewSubmission(finish, active, d.p.ReviewerID); e != nil || sub.Possible {
 			reason = "review_submission_uncertain"
+			if e == nil && d.lab != nil && !sub.Discussion {
+				// A retained approval without a receipt needs verified withdrawal.
+				reason = "uncertain"
+			}
 		}
 	}
 	final, err := d.db.EndRun(finish, active, head, reason)

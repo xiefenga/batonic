@@ -43,6 +43,10 @@ type labFixture struct {
 	discussions                                    int
 }
 
+func (f *labFixture) blocker(line string) string {
+	return fmt.Sprintf(`{"id":"thread%s","notes":[{"id":%s,"author":{"id":3},"system":false,"resolvable":true,"resolved":false,"position":{"head_sha":"%s","new_line":%s},"body":"Blocking: bug on line %s"}]}`, line, line, f.finding, line, line)
+}
+
 func (f *labFixture) optionalNote() string {
 	return `{"id":"thread","notes":[{"id":10,"author":{"id":3},"system":false,"resolvable":true,"resolved":false,"position":{"head_sha":"` + f.finding + `"},"body":"Optional: simplify this"}]}`
 }
@@ -209,7 +213,7 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.approvals++
 		f.approved = true
 		if f.recoverReview {
-			if f.approvals == 1 {
+			if f.approvals == 1 && f.revocation == "recover" {
 				send(`{}`)
 				return
 			}
@@ -228,11 +232,17 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			f.finding = f.head
+			if f.revocation == "blockers" {
+				send(f.blocker(r.URL.Query().Get("line")))
+				return
+			}
 			if f.revocation == "optional" {
 				send(f.optionalNote())
 				return
 			}
 			send("{}")
+		} else if f.finding != "" && f.revocation == "blockers" {
+			send("[" + f.blocker("12") + "," + f.blocker("35") + "]")
 		} else if f.finding != "" && f.revocation == "optional" {
 			send("[" + f.optionalNote() + "]")
 		} else if f.finding == "" {
@@ -404,6 +414,18 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 			}
 			return agent.Turn{StopReason: "end_turn"}, nil
 		}
+		if f.revocation == "blockers" {
+			for _, line := range []string{"12", "35"} {
+				path := "/7/discussions?line=" + line
+				if err := p.post(ctx, path); err != nil {
+					t.Fatal(err)
+				}
+				if p.post(ctx, path) == nil || p.post(ctx, "/7/approve?sha="+p.task.HeadSHA) == nil {
+					t.Fatal("duplicate note or approval after blocker")
+				}
+			}
+			return agent.Turn{StopReason: "end_turn"}, nil
+		}
 		if f.revocation == "optional" || f.revocation == "unknown-note" {
 			err := p.post(ctx, "/7/discussions")
 			if f.revocation == "unknown-note" {
@@ -433,6 +455,15 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 		f.mu.Lock()
 		firstApproval := f.recoverReview && p.task.RepairRounds > 0 && f.approvals == 1
 		f.mu.Unlock()
+		if firstApproval && f.revocation != "recover" {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if f.revocation == "approval-error" {
+				return agent.Turn{}, errors.New("prompt failed after approval")
+			}
+			return agent.Turn{StopReason: "cancelled"}, nil
+		}
 		if firstApproval {
 			if err == nil || p.post(ctx, "/7/"+path) == nil {
 				t.Fatal("accepted ambiguous approval or retry")
@@ -456,10 +487,10 @@ func TestGitLabForeground(t *testing.T) {
 	seed := mainSeed(t)
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"conflict_read_error", "conflict_receipt_error", "moved_target", "target_guard", "blocked_review_refresh", "conflict_during_ci", "fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "submission", "optional", "unknown-note", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
+	for _, mode := range []string{"conflict_read_error", "conflict_receipt_error", "moved_target", "target_guard", "blocked_review_refresh", "conflict_during_ci", "fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "submission", "blockers", "approval-error", "approval-stop", "optional", "unknown-note", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
-			f := &labFixture{t: t, approved: true, recoverReview: mode == "recover", revoke: mode == "revoke" || mode == "close-reopen" || mode == "label-503" || strings.HasPrefix(mode, "nested-"), revocation: mode}
+			f := &labFixture{t: t, approved: true, recoverReview: mode == "recover" || mode == "approval-error" || mode == "approval-stop", revoke: mode == "revoke" || mode == "close-reopen" || mode == "label-503" || strings.HasPrefix(mode, "nested-"), revocation: mode}
 			action, stage, _ := strings.Cut(mode, "/")
 			control := action == "pause" || action == "cancel"
 			f.approved = stage != "start"
@@ -511,7 +542,7 @@ func TestGitLabForeground(t *testing.T) {
 				t.Fatal(err)
 			}
 			cfg.GitLab.Trigger.Labels = []string{"implement"}
-			submission := mode == "submission" || mode == "optional" || mode == "unknown-note"
+			submission := mode == "blockers" || mode == "submission" || mode == "optional" || mode == "unknown-note"
 			if mode == "missing" || mode == "startup" || mode == "disabled" || submission {
 				cfg.CI.Mode = "disabled"
 			}
@@ -864,6 +895,12 @@ func TestGitLabForeground(t *testing.T) {
 					if r := pass("Blocked"); r.Reason != "authorization" || f.approvals != 0 || starts != 1 || strings.HasPrefix(mode, "nested-") && f.revokedReads != 2 {
 						t.Fatal(r, starts, f.approvals)
 					}
+				}
+				return
+			}
+			if mode == "blockers" {
+				if r := pass("Reviewing"); r.Verdict != "CHANGES_REQUESTED" || f.discussions != 2 || f.approvals != 0 || starts != 1 || r.Rounds != 0 {
+					t.Fatal(r, starts, f.discussions, f.approvals)
 				}
 				return
 			}

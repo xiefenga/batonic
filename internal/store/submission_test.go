@@ -102,6 +102,7 @@ func TestSubmissionPreviewUpgrade(t *testing.T) {
 		ledger, input bool
 	}{
 		{"revision", noLedger + "PRAGMA user_version=17", false, false},
+		{"pending", noRevision + "PRAGMA user_version=17", true, false},
 		{"submission", noRevision + "PRAGMA user_version=17", true, false},
 		{"input", noRevision + noLedger + inputs + "PRAGMA user_version=17", false, true},
 		{"revision-input", noLedger + inputs + "PRAGMA user_version=18", false, true},
@@ -120,7 +121,16 @@ func TestSubmissionPreviewUpgrade(t *testing.T) {
 				}
 				task = ok(db.StartSubmissionRetry(ctx, task, 23, 2, 10))
 			}
-			if _, err := db.db.ExecContext(ctx, "DROP TABLE pending_gitlab_discussions;"+tc.layout); err != nil {
+			pending := tc.name == "pending"
+			layout := tc.layout
+			if pending {
+				if err := db.BeginDiscussion(ctx, task); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				layout = "DROP TABLE pending_gitlab_discussions;" + layout
+			}
+			if _, err := db.db.ExecContext(ctx, layout); err != nil {
 				t.Fatal(err)
 			}
 			for range 2 {
@@ -137,7 +147,7 @@ func TestSubmissionPreviewUpgrade(t *testing.T) {
 				}
 				db = openStore(t, home)
 				sub, err := db.ReviewSubmission(ctx, task, 23)
-				if err != nil || sub.Attempted != tc.ledger || tc.ledger && sub.Retries != 1 {
+				if err != nil || sub.Discussion != pending || sub.Attempted != tc.ledger || tc.ledger && sub.Retries != 1 {
 					t.Fatal(sub, err)
 				}
 				if tc.input {

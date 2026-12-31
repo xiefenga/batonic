@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -70,6 +71,18 @@ func (p *ProcessEnv) configureProxy(ctx context.Context, origin *url.URL, b Bind
 			return
 		}
 		apiWrite := api && r.Method != http.MethodGet && r.Method != http.MethodHead
+		note := apiWrite && p.run != nil && p.run.Review != nil && r.Method == http.MethodPost && p.run.Discussion != nil && strings.HasSuffix(r.URL.EscapedPath(), "/discussions")
+		var key [32]byte
+		if note {
+			// Keep only a fingerprint of the request in the live prompt.
+			data, err := io.ReadAll(io.LimitReader(r.Body, (1<<20)+1))
+			if err != nil || len(data) > 1<<20 {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(data))
+			key = sha256.Sum256(append([]byte(r.URL.Query().Encode()+"\x00"), data...))
+		}
 		if p.run != nil && (apiWrite || git && strings.Contains(r.RequestURI, "git-receive-pack")) {
 			if !p.run.Authorize(r.Context()) {
 				w.WriteHeader(http.StatusForbidden)
@@ -102,8 +115,8 @@ func (p *ProcessEnv) configureProxy(ctx context.Context, origin *url.URL, b Bind
 				return
 			}
 		}
-		if apiWrite && p.run != nil && p.run.Review != nil && r.Method == http.MethodPost && p.run.Discussion != nil {
-			confirm := p.run.Discussion(r.Context())
+		if note {
+			confirm := p.run.Discussion(r.Context(), key)
 			if confirm == nil {
 				w.WriteHeader(http.StatusConflict)
 				return
@@ -114,8 +127,8 @@ func (p *ProcessEnv) configureProxy(ctx context.Context, origin *url.URL, b Bind
 				if err := proxy.ModifyResponse(resp); err != nil {
 					return err
 				}
-				if p.run.Review.optionalResponse(resp) {
-					confirm()
+				if blocking, ok := p.run.Review.discussionResponse(resp); ok {
+					confirm(blocking)
 				}
 				return nil
 			}
@@ -157,11 +170,11 @@ func allowedWrite(r *http.Request, prefix, purpose string) bool {
 	}
 }
 
-// optionalResponse preserves the upstream body for glab. Incomplete,
+// discussionResponse preserves the upstream body for glab. Incomplete,
 // oversized or unattributable responses leave the write fenced.
-func (s *ReviewSession) optionalResponse(resp *http.Response) bool {
+func (s *ReviewSession) discussionResponse(resp *http.Response) (blocking, confirmed bool) {
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		return false
+		return false, false
 	}
 	const limit = 1 << 20
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
@@ -171,12 +184,12 @@ func (s *ReviewSession) optionalResponse(resp *http.Response) bool {
 	}{io.MultiReader(bytes.NewReader(data), resp.Body), resp.Body}
 	var d discussion
 	if err != nil || len(data) > limit || json.Unmarshal(data, &d) != nil || d.ID == "" || len(d.Notes) != 1 {
-		return false
+		return false, false
 	}
 	n := d.Notes[0]
 	if n.ID <= 0 || n.System == nil || *n.System || n.Author.ID != s.reviewer || n.Position == nil || n.Position.Head != s.round.HeadSHA {
-		return false
+		return false, false
 	}
-	blocking, err := blockingFinding(n.Body, len(n.Suggestions) > 0)
-	return err == nil && !blocking
+	blocking, err = blockingFinding(n.Body, len(n.Suggestions) > 0)
+	return blocking, err == nil
 }
