@@ -140,7 +140,9 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 	} else {
 		d.recordStatus(ctx, t, r, err, &ci)
 	}
-	if err == nil && (r.Merged || r.Closed || r.Conflict || strings.EqualFold(r.IssueState, "closed") || r.HeadSHA != t.HeadSHA || r.BaseSHA != t.BaselineSHA) {
+	// A reported CI outage is still a complete observation for a conflict.
+	// Only failed reads need scheduler backoff before sync admission.
+	if err == nil && (r.Merged || r.Closed || r.Conflict && ciErr == nil || strings.EqualFold(r.IssueState, "closed") || r.HeadSHA != t.HeadSHA || r.BaseSHA != t.BaselineSHA) {
 		return r, ci, nil
 	}
 	if err != nil {
@@ -228,7 +230,7 @@ func triggerRevoked(r platform.Revision, err error) bool {
 
 // Persist confirmed revocation even when the observation deadline expires.
 func (d dispatcher) blockAuthorization(ctx context.Context, t store.Task, state string) (Result, error) {
-	if t.Phase == "Blocked" && t.Reason != "uncertain" {
+	if t.Phase == "Blocked" && t.Reason != "uncertain" && t.Reason != "merge_conflict" {
 		return result(t), nil
 	}
 	return d.blockObservation(ctx, t, "authorization", state)
@@ -271,6 +273,12 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	}
 	var read retryRead
 	retryCI := errors.As(err, &read)
+	if retryCI && r.Conflict {
+		if t.Phase == "Blocked" && t.Reason != "merge_conflict" {
+			return result(t), nil
+		}
+		return Result{}, read
+	}
 	stage := "revision"
 	var allowed bool
 	if (err == nil || retryCI) && !r.Merged && !r.Closed && t.Phase != "Blocked" && r.HeadSHA == t.HeadSHA && r.BaseSHA == t.BaselineSHA && !r.Conflict {
@@ -311,7 +319,7 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		return d.recoverFirstReview(ctx, t, r.TargetSHA)
 	}
 	if !r.Merged && !r.Closed && r.Conflict && (t.Phase != "Blocked" || t.Reason == "merge_conflict") {
-		return d.syncConflict(ctx, t, r)
+		return d.syncConflict(ctx, t, r, ci)
 	}
 	if r.Merged || r.Closed || t.Phase == "Blocked" {
 		return d.terminal(ctx, t, r)
