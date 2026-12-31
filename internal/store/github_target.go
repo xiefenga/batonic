@@ -40,7 +40,7 @@ func (s *Store) RecoverGitHubReview(ctx context.Context, t Task, tip string) (Ta
 		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs r
  JOIN run_recovery x ON x.run_id=r.id AND x.writer=r.writer
  JOIN github_targets g ON g.task_id=r.task_id
- WHERE r.id=? AND r.task_id=? AND r.role='Coder' AND r.purpose='implementation'
+ WHERE r.id=? AND r.task_id=? AND r.role='Coder' AND r.purpose IN ('implementation','retry_coding')
  AND r.status='verified' AND r.reason='' AND r.ended_at IS NOT NULL AND r.turns>0
  AND r.head_sha=? AND r.pull_request=? AND r.baseline_sha=? AND x.exited AND g.tip=?
  AND NOT EXISTS(SELECT 1 FROM runs WHERE task_id=r.task_id AND (role='Reviewer' OR ended_at IS NULL))

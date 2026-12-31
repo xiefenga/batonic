@@ -7,7 +7,6 @@ import (
 	"io"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -205,9 +204,9 @@ func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, pat
 				}
 				// RunFetch reports a completed failure only after checking
 				// the tree. A raw exit status provides no such guarantee.
-				var exit *exec.ExitError
+				var failure agent.FetchFailure
 				interrupted := ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
-				if interrupted || errors.As(err, &exit) {
+				if interrupted || (!errors.As(err, &failure) && !errors.Is(err, agent.ErrFetchNotStarted)) {
 					return errors.Join(errBaselineFetch, agent.ErrTerminationUnconfirmed)
 				}
 				return errors.Join(errBaselineFetch, err)

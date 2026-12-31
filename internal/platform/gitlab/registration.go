@@ -201,11 +201,6 @@ func (p Project) client() (*http.Client, error) {
 func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 func (p Project) verify(ctx context.Context, client *http.Client, role, token string) (Binding, []string, error) {
-	if !p.ValidRepository() ||
-		!regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`).MatchString(p.Owner) ||
-		(role != "Coder" && role != "Reviewer") || token == "" || strings.ContainsAny(token, " \t\r\n\x00") {
-		return Binding{}, nil, failure("Check the GitLab origin and HTTP consent, project, username, role and token.")
-	}
 	c := *client
 	c.CheckRedirect = refuseRedirect
 	get := func(path string, out any) bool {
@@ -224,6 +219,15 @@ func (p Project) verify(ctx context.Context, client *http.Client, role, token st
 		}
 		data, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 		return err == nil && json.Unmarshal(data, out) == nil
+	}
+	return p.verifyBinding(role, token, get)
+}
+
+func (p Project) verifyBinding(role, token string, get func(string, any) bool) (Binding, []string, error) {
+	if !p.ValidRepository() ||
+		!regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`).MatchString(p.Owner) ||
+		(role != "Coder" && role != "Reviewer") || token == "" || strings.ContainsAny(token, " \t\r\n\x00") {
+		return Binding{}, nil, failure("Check the GitLab origin and HTTP consent, project, username, role and token.")
 	}
 	var project projectInfo
 	endpoint := "projects/" + url.PathEscape(p.Repository)

@@ -18,7 +18,7 @@ Run the poll above or enable daemon polling. Use `batonic status` or `batonic st
 
 The daemon checks dependencies for up to four issues per project in parallel. It queues each ready issue as its checks finish. If the default branch needed to verify a prerequisite remains unavailable after retries, the issue stays in `Waiting` for a later poll.
 
-Before the first coding prompt, `--retry-coding` and `--resume-session` recheck dependencies. If the command reports `Waiting`, the saved startup state stays unchanged. Repeat the explicit command after resolving the dependency. The target may advance only by a verified fast-forward.
+Before the first coding prompt, `--retry-coding` and `--resume-session` recheck dependencies. A dependency found before reservation leaves the saved startup state unchanged. If a dependency appears after a fetch retry is reserved, Batonic records that the run never started and preserves the retry budget and schedule. For a manual retry, use the latest command from status after resolving the dependency. A scheduled fetch retry also waits for dependencies and checks again on the next poll. The target may advance only by a verified fast-forward. Only `startup_fetch` can replace the initial coding baseline.
 
 - For each reachable prerequisite, Batonic requires a single native closing PR or MR merged into #42's target in the same repository. Use a closing link the provider recognizes. Approval, passing CI and closing the issue or an unmerged change are insufficient. For `ambiguous changes` or `wrong target`, check closing links and the destination branch. If no closing link is available, including on some non-default branches, verify delivery manually before removing the blocker.
 - For non-code work or an `external dependency`, confirm completion yourself and remove the blocking link. Batonic treats every link as requiring delivery and never follows it into another project. For `cycle #42 → #41 → #42`, correct a blocking link in the path and poll again.
@@ -130,7 +130,7 @@ Batonic saves the startup stage and exit proof together so a crash before the ru
 
 Resume requires an enabled project and network access to check registration, issue authorization and any existing target, base, head and session bindings. It only clears the pause. Polling still checks native evidence and verifies sessions and permissions before prompting. Safety blocks remain in effect. For interrupted runs inspect remote writes and local edits before using the specific recovery steps below.
 
-Before first publication, GitHub and GitLab keep the original coding baseline and require the same target at its last verified commit or a proven fast-forward from it. Linked GitHub PRs can continue to follow verified advances. GitLab MRs remain pinned to the target verified at publication.
+Once coding starts, the coding baseline stays fixed. Before first publication, GitHub and GitLab require the same target at its last verified commit or a proven fast-forward from it. Linked GitHub PRs can continue to follow verified advances. GitLab MRs remain pinned to the target verified at publication.
 
 ### Daemon diagnostics
 
@@ -278,17 +278,21 @@ This command requires confirmed process-tree exit and rechecks the task version,
 
 ## Retry a startup failure before the first prompt
 
-Stop foreground polling. Fix the local startup problem, check that the old process tree has exited and inspect the remote project for outstanding writes. Keep the existing role permissions. Read the latest local record for the registered project.
+Leave the daemon running for automatic recovery. After a confirmed, transient initial Git transport failure, the daemon saves the attempt and due time and releases capacity. It retries on the first eligible poll at or after each deadline, including after restart. The defaults are three retries after 30, 60 and 120 seconds. Set `execution.max_retries` to zero to disable them. Delays start at `execution.retry_interval` and double up to 16 times that interval. Temporary provider read failures during retry checks use the same retry budget as Git fetches. Confirmed loss of access stops retries. Fetch retries spend no repair rounds. Authentication, permission, missing repository or ref, local Git setup and unknown failures require inspection. Status reports fixed categories without Git output.
+
+For an explicit foreground retry, stop polling first. Fix the local startup problem, check that the old process tree has exited and inspect the remote project for outstanding writes. Keep the existing role permissions. Read the latest local record for the registered project.
 
 ```sh
-batonic status --issue 42
+batonic status --once --issue 42
 ```
 
 Look for `startup_fetch` (baseline fetch), `startup_launch` (launch or initialization) or `startup_session` (opening the session). For review, the `startup_resume_launch` and `startup_resume_session` variants require the exact prior Reviewer session and options. Use only the matching command below. Replace the example arguments after the checkout with the entire `Startup retry` value from status. It binds the issue, role, run ID, task version and full SHA.
 
 Batonic checks the fetch process group on macOS and Linux and the job object on Windows. An ordinary fetch failure allows a retry only after the group or job is empty. A timeout, cancellation, signal or unconfirmed cleanup records `termination_unconfirmed` and disables startup retry. Check for surviving Git processes and preserve the managed repository for inspection.
 
-For initial coding, the SHA identifies the original target commit. The coding tree may still be absent before setup completes. An existing tree must be clean and detached at that commit, with no matching PR or MR.
+For initial coding, keep the full SHA from the failed run, even if the branch advanced. The local command is an unverified hint. If it is stale, refresh status and check the target, access and linked changes. Never substitute a new SHA. At an unchanged tip a clean, detached coding tree at that commit is allowed.
+
+The target may advance only by a verified fast-forward. Only `startup_fetch` can replace the initial coding baseline. Batonic resolves the tip and checks GitHub comparison or GitLab merge-base evidence before reservation and dispatch. For an advanced GitHub target, Batonic also checks the issue’s closing links and timeline cross-references for PRs merged into that branch. A linked merge blocks recovery unless it was already in the original baseline. Recovery requires confirmed fetch exit or failure to start, unchanged authorization and settings, no prior coding session or prompt, no worktree and no published or uncertain work. Missing proof, including older records without exit evidence, blocks this recovery. The new run uses the verified tip. The original run keeps its baseline and end time. Pausing invalidates a scheduled retry. After resume, use the current explicit command.
 
 ```sh
 batonic project poll ./checkout --issue 42 --retry-coding 17.3@0123456789abcdef0123456789abcdef01234567

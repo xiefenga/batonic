@@ -143,7 +143,7 @@ func TestReadOnlyStatusBeforeEvidenceMigration(t *testing.T) {
 			}
 			db = openStore(t, home)
 			var schema int
-			if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&schema); err != nil || schema != 14 {
+			if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&schema); err != nil || schema != currentSchemaVersion {
 				t.Fatal(schema, err)
 			}
 			got, err := db.Task(ctx, task.ProjectID, task.Issue)

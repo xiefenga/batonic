@@ -268,3 +268,31 @@ func (t Tree) CoderDirectories(ctx context.Context, path string, rev Revision) (
 	admin, err := t.adminDir(ctx, path)
 	return t.Repository, admin, err
 }
+
+// CodingAbsent also checks Git's registrations. A removed directory can
+// still have a linked worktree with its own HEAD and index.
+func (t Tree) CodingAbsent(ctx context.Context, sha string) bool {
+	path, err := t.path(ctx, Revision{SHA: sha})
+	if err != nil || t.binding == nil || t.Role != Coding {
+		return false
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	// Git records canonical paths, including macOS /private/var aliases.
+	project, err := filepath.EvalSymlinks(filepath.Dir(t.Repository))
+	if err != nil {
+		return false
+	}
+	canonical := filepath.Join(project, strconv.FormatInt(t.Issue, 10), string(t.Role))
+	list, err := git(ctx, t.Repository, "worktree", "list", "--porcelain", "-z")
+	if err != nil || !strings.HasPrefix(list, "worktree ") {
+		return false
+	}
+	for field := range strings.SplitSeq(list, "\x00") {
+		if dir, ok := strings.CutPrefix(field, "worktree "); ok && (strings.EqualFold(filepath.Clean(dir), path) || strings.EqualFold(filepath.Clean(dir), canonical)) {
+			return false
+		}
+	}
+	return true
+}
