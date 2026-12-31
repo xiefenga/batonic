@@ -25,7 +25,7 @@ func (s *TokenSource) DiscoverPullRequest(ctx context.Context, repo string, issu
 	return s.discover(ctx, repo, issue, target, branch, sha, false)
 }
 
-// RecoverPullRequest also checks for a merge before the first local PR save.
+// RecoverPullRequest also checks for merged or closed work before the first local PR save.
 func (s *TokenSource) RecoverPullRequest(ctx context.Context, repo string, issue int64, target, branch, sha string) (*PullRequest, error) {
 	pr, err := s.DiscoverPullRequest(ctx, repo, issue, target, branch, sha)
 	if err != nil || pr != nil || branch == "" {
@@ -34,7 +34,7 @@ func (s *TokenSource) RecoverPullRequest(ctx context.Context, repo string, issue
 	return s.discover(ctx, repo, issue, target, branch, sha, true)
 }
 
-func (s *TokenSource) discover(ctx context.Context, repo string, issue int64, target, branch, sha string, merged bool) (*PullRequest, error) {
+func (s *TokenSource) discover(ctx context.Context, repo string, issue int64, target, branch, sha string, history bool) (*PullRequest, error) {
 	if _, err := repoName(repo); err != nil {
 		return nil, err
 	}
@@ -48,14 +48,15 @@ func (s *TokenSource) discover(ctx context.Context, repo string, issue int64, ta
 	}
 	seen := make(map[int64]pullIdentity)
 	reference := issueReference(repo, issue)
+	closing := closingDirective(repo, issue)
 	var match *PullRequest
 	var defaultBranch string
 	var pages pullPages
 	for {
 		query, state := listPulls, "OPEN"
 		params := map[string]any{"after": pages.cursor}
-		if merged {
-			query, state = listMerged, "MERGED"
+		if history {
+			query, state = listHistory, "MERGED"
 			params["branch"] = branch
 		}
 		result, err := s.pullQuery(ctx, query, params, repo)
@@ -67,7 +68,8 @@ func (s *TokenSource) discover(ctx context.Context, repo string, issue int64, ta
 		}
 		defaultBranch = result.DefaultBranchRef.Name
 		for _, node := range result.PullRequests.Nodes {
-			if node.Number <= 0 || node.State != state || node.Body == nil {
+			closed := history && node.State == "CLOSED"
+			if node.Number <= 0 || (!closed && node.State != state) || node.Body == nil {
 				return nil, ErrPullRequestUncertain
 			}
 			if prev, ok := seen[node.Number]; ok && prev != node.pullIdentity {
@@ -78,7 +80,14 @@ func (s *TokenSource) discover(ctx context.Context, repo string, issue int64, ta
 			if err != nil {
 				return nil, err
 			}
-			explicit := reference.MatchString(*node.Body)
+			// Default-target PRs can mention other work in prose. A closing
+			// directive without its native link may still be propagating,
+			// so keep it as a candidate but never accept it by itself.
+			bodyEvidence := reference
+			if target == defaultBranch && node.BaseRefName == defaultBranch && node.BaseRepository.DatabaseID == s.binding.RepositoryID {
+				bodyEvidence = closing
+			}
+			explicit := bodyEvidence.MatchString(*node.Body)
 			// A matching branch with a missing link is a possible partial
 			// success. Never ask the Coder to open a second PR for it.
 			sameBranch := branch != "" && node.HeadRefName == branch
@@ -93,7 +102,7 @@ func (s *TokenSource) discover(ctx context.Context, repo string, issue int64, ta
 			if target != defaultBranch {
 				validLink = explicit
 			}
-			if !validLink || !sameBranch || !node.matches(s.binding, target, sha) || (match != nil && match.Number != node.Number) {
+			if closed || !validLink || !sameBranch || !node.matches(s.binding, target, sha) || (match != nil && match.Number != node.Number) {
 				return nil, ErrPullRequestUncertain
 			}
 			match = &PullRequest{Number: node.Number, Branch: node.HeadRefName, Target: node.BaseRefName, HeadSHA: node.HeadRefOID}
@@ -119,6 +128,14 @@ func (pr pullIdentity) matches(binding Binding, target, sha string) bool {
 // Require a complete local shorthand, qualified name or GitHub issue URL.
 // A suffix of another repository's reference is never local evidence.
 func issueReference(repo string, issue int64) *regexp.Regexp {
+	return regexp.MustCompile(`(?i)(^|[[:space:](\[,:（，：])` + localIssuePattern(repo, issue))
+}
+
+func closingDirective(repo string, issue int64) *regexp.Regexp {
+	return regexp.MustCompile(`(?i)\b(close[sd]?|fix(es|ed)?|resolve[sd]?)\b[[:space:]]*:?[[:space:]]*` + localIssuePattern(repo, issue))
+}
+
+func localIssuePattern(repo string, issue int64) string {
 	full := regexp.QuoteMeta(repo)
-	return regexp.MustCompile(fmt.Sprintf(`(?i)(^|[[:space:](\[,:（，：])((%s)?#|https://github\.com/%s/issues/)%d($|[[:space:])\],.;:!?），。；：！？])`, full, full, issue))
+	return fmt.Sprintf(`((%s)?#|https://github\.com/%s/issues/)%d($|[[:space:])\],.;:!?），。；：！？])`, full, full, issue)
 }

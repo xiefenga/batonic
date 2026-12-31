@@ -453,3 +453,45 @@ func TestPendingWorkerBackoffAfterRestart(t *testing.T) {
 		t.Fatal(j.err, src.calls, saved)
 	}
 }
+
+func TestLiveVerifyAfterAdvancedCheck(t *testing.T) {
+	ctx := t.Context()
+	d, g, task := pollingTask(t)
+	d.cfg.Execution.MaxRetries = 1
+	d.cfg.Execution.RetryInterval = time.Minute
+	d.cfg.CI.Mode = "disabled"
+	f := &flakyRevision{gates: g, failures: []error{platform.ErrTransient}}
+	d.remote = f
+	if _, err := d.db.Transition(ctx, task, "Blocked", "retry_exhausted", "open"); err != nil {
+		t.Fatal(err)
+	}
+	load := retryLoader(t, d)
+	s := newScheduler(1)
+	d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
+	if _, err := s.pass(ctx, d, 42, Resume{}); err != nil {
+		t.Fatal(err)
+	}
+	key := controlKey(t, d, 42, "retry")
+	stop := make(chan struct{})
+	s.after = func(time.Duration) <-chan time.Time {
+		if len(d.live.retries) == 0 {
+			close(stop)
+		} else if got := s.requestRetry(ctx, ctx, d.db, key, load); got != (ipc.RetryResult{Step: "check", Outcome: "accepted"}) {
+			t.Fatal(got)
+		}
+		return nil
+	}
+	d.live.wait(ctx, s, d, stop, 10*time.Minute)
+	d = reopenPoll(t, d)
+	s = newScheduler(1)
+	load = retryLoader(t, d)
+	if got := s.requestRetry(ctx, ctx, d.db, key, load); got.Outcome != "stale" || f.calls != 2 {
+		t.Fatal(got, f.calls)
+	}
+	fresh := controlKey(t, d, 42, "retry")
+	got := s.requestRetry(ctx, ctx, d.db, fresh, load)
+	s.retryWorkers.Wait()
+	if got != (ipc.RetryResult{Step: "verify", Outcome: "accepted"}) || recoveryTask(t, d).Phase != "Reviewing" || f.calls != 3 {
+		t.Fatal(got, recoveryTask(t, d), f.calls)
+	}
+}

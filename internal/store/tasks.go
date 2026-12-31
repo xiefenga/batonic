@@ -63,6 +63,7 @@ PRAGMA user_version=2;`
 type Task struct {
 	Backoff                                      Backoff
 	SettingsDigest, RetryStep                    string
+	IssueDigest                                  string
 	ID, ProjectID, Issue, CoderID                int64
 	Version, RunID, PullRequest                  int64
 	Phase, Agent, Workspace, SessionID           string
@@ -154,6 +155,7 @@ const taskQuery = `SELECT t.id,t.project_id,t.issue,t.coder_id,t.version,t.phase
  coalesce(r.session_id,''),coalesce(r.options,'{}'),coalesce(r.turns,0),coalesce(r.status='running' AND r.reason='authorization',0)
 , coalesce((SELECT digest FROM task_settings WHERE task_id=t.id),'')
 , coalesce(retry.step,''),coalesce(b.attempt,0),coalesce(b.max_retries,0),coalesce(b.due_ms,0),coalesce(b.advanced,0),coalesce(b.pending_worker,0)
+, coalesce((SELECT digest FROM coding_issues WHERE task_id=t.id),'')
  FROM tasks t LEFT JOIN pending_actions a ON a.task_id=t.id
  LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE task_id=t.id)
  LEFT JOIN task_retries retry ON retry.task_id=t.id AND retry.version=t.version AND retry.run_id=r.id AND retry.head=t.head_sha
@@ -171,7 +173,7 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 		&task.ID, &task.ProjectID, &task.Issue, &task.CoderID, &task.Version, &task.Phase, &task.Paused, &task.Cancelled,
 		&task.Workspace, &task.Target, &task.Branch, &task.HeadSHA, &task.PullRequest, &task.Reason, &task.Pending,
 		&task.RepairRounds, &task.CIStarted, &task.CIState, &task.ReviewSHA, &task.IssueState, &task.RunWorkspace,
-		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest, &task.RetryStep, &task.Backoff.Attempt, &task.Backoff.MaxRetries, &task.Backoff.DueMillis, &task.Backoff.Advanced, &task.Backoff.PendingWorker)
+		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest, &task.RetryStep, &task.Backoff.Attempt, &task.Backoff.MaxRetries, &task.Backoff.DueMillis, &task.Backoff.Advanced, &task.Backoff.PendingWorker, &task.IssueDigest)
 	if err != nil {
 		return Task{}, err
 	}
@@ -278,6 +280,12 @@ func (s *Store) Begin(ctx context.Context, t Task, agent, workspace, baselineSHA
 		if err := consume(ctx, tx, current); err != nil {
 			return err
 		}
+		if t.IssueDigest != "" {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO coding_issues(task_id,digest) VALUES(?,?)`, t.ID, t.IssueDigest); err != nil {
+				return err
+			}
+			current.IssueDigest = t.IssueDigest
+		}
 		current.Phase, current.Agent, current.Workspace, current.RunWorkspace = "Coding", agent, workspace, workspace
 		current.BaselineSHA, current.Target, current.writer = baselineSHA, target, s.writer
 		return tx.QueryRowContext(ctx, `INSERT INTO runs(task_id,writer,role,purpose,agent,baseline_sha,workspace)
@@ -369,7 +377,7 @@ func (s *Store) Finish(ctx context.Context, t Task, result Outcome) (Task, error
 		if result.PullRequest <= 0 || result.Branch == "" || !fullSHA(result.HeadSHA) {
 			return Task{}, errors.New("expected a verified pull request, branch and head SHA")
 		}
-	case "rate_limit", "retry_exhausted", StartupFetch, StartupLaunch, StartupSession, "permission", "authentication", "authorization", "workspace", "ambiguous", "agent", "turn_limit", "uncertain", "interrupted", "termination_unconfirmed", "configuration":
+	case "base_changed", "rate_limit", "retry_exhausted", StartupFetch, StartupLaunch, StartupSession, "permission", "authentication", "authorization", "workspace", "ambiguous", "agent", "turn_limit", "uncertain", "interrupted", "termination_unconfirmed", "configuration":
 		if result.PullRequest != 0 || result.HeadSHA != "" && !fullSHA(result.HeadSHA) {
 			return Task{}, errors.New("invalid blocked outcome")
 		}
@@ -391,11 +399,24 @@ func (s *Store) Finish(ctx context.Context, t Task, result Outcome) (Task, error
 		if current.Revoked && result.Reason != "termination_unconfirmed" {
 			result = Outcome{Reason: "authorization"}
 		}
+		if result.Reason == "" && current.Turns == 0 {
+			if current.HeadSHA != result.HeadSHA || current.Branch != result.Branch || current.PullRequest != 0 {
+				return ErrStale
+			}
+			if err := verifyLatePublication(ctx, tx, *current, "running"); err != nil {
+				return err
+			}
+		}
+		// An interrupted continuation has no final observation. Retain its
+		// reservation so the next inspection cannot switch branches or discard work.
+		if current.HeadSHA != "" && (result.Reason == "interrupted" || result.HeadSHA == "") {
+			result.Branch, result.HeadSHA = current.Branch, current.HeadSHA
+		}
 		current.Phase, current.Reason = "Blocked", result.Reason
 		current.PullRequest, current.Branch, current.HeadSHA = result.PullRequest, result.Branch, result.HeadSHA
 		status := "blocked"
 		if result.Reason == "" {
-			if current.Turns == 0 || strings.EqualFold(current.BaselineSHA, result.HeadSHA) {
+			if strings.EqualFold(current.BaselineSHA, result.HeadSHA) {
 				return ErrStale
 			}
 			current.Phase, status = "Reviewing", "verified"
@@ -403,9 +424,50 @@ func (s *Store) Finish(ctx context.Context, t Task, result Outcome) (Task, error
 		if pending {
 			return nil
 		}
+		if current.Turns > 0 && (result.Reason == "agent" || result.Reason == "ambiguous" || result.Reason == "retry_exhausted" || result.Reason == "rate_limit") {
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO publication_effects VALUES(?)`, current.RunID); err != nil {
+				return err
+			}
+		}
 		_, err := tx.ExecContext(ctx, `UPDATE runs SET status=?,reason=?,head_sha=?,pull_request=?,ended_at=unixepoch() WHERE id=?`, status, result.Reason, result.HeadSHA, result.PullRequest, current.RunID)
 		return err
 	})
+}
+
+// A zero-turn continuation can only confirm its immediately preceding
+// prompted run. Both supervisors must have certified process-tree exit.
+func verifyLatePublication(ctx context.Context, tx *sql.Tx, t Task, status string) error {
+	var ok bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM runs r JOIN run_recovery x ON x.run_id=r.id AND x.writer=r.writer AND x.exited
+ JOIN runs p ON p.id=(SELECT max(id) FROM runs WHERE task_id=r.task_id AND id<r.id)
+ JOIN run_recovery y ON y.run_id=p.id AND y.writer=p.writer AND y.exited
+ WHERE r.id=? AND r.task_id=? AND r.role='Coder' AND r.purpose='resume_coding' AND r.status=? AND r.pull_request=0
+ AND (r.status='running' OR (r.ended_at IS NOT NULL AND r.head_sha=? AND r.reason=?))
+ AND r.turns=0 AND r.session_id!='' AND r.workspace=? AND r.baseline_sha=?
+ AND p.role='Coder' AND p.status='blocked' AND p.ended_at IS NOT NULL AND p.turns>0 AND p.pull_request=0
+ AND p.purpose IN ('implementation','retry_coding','resume_coding')
+ AND p.agent=r.agent AND p.workspace=r.workspace AND p.baseline_sha=r.baseline_sha
+ AND p.session_id=r.session_id AND p.options=r.options AND (p.head_sha='' OR p.head_sha=?))`,
+		t.RunID, t.ID, status, t.HeadSHA, t.Reason, t.Workspace, t.BaselineSHA, t.HeadSHA).Scan(&ok)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrStale
+	}
+	return nil
+}
+
+// CanConfirmPublication identifies blocks eligible for observation without a new prompt.
+func (t Task) CanConfirmPublication() bool {
+	switch t.Reason {
+	case "ambiguous", "uncertain":
+		return true
+	case "rate_limit", "retry_exhausted":
+		return t.Turns == 0
+	}
+	return false
 }
 
 // Confirm records fresh platform evidence for a stopped run without reopening
@@ -415,10 +477,15 @@ func (s *Store) Confirm(ctx context.Context, t Task, pr int64, branch, sha strin
 		return Task{}, ErrStale
 	}
 	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
-		if current.Phase != "Blocked" || current.PullRequest != 0 || current.Paused || current.Pending || current.Turns < 1 || current.SessionID == "" ||
-			(current.Reason != "ambiguous" && current.Reason != "uncertain") || current.Target == branch || current.BaselineSHA == sha ||
+		if current.Phase != "Blocked" || current.PullRequest != 0 || current.Paused || current.Pending || current.SessionID == "" ||
+			!current.CanConfirmPublication() || current.Target == branch || current.BaselineSHA == sha ||
 			current.Branch != branch || current.HeadSHA != sha {
 			return ErrStale
+		}
+		if current.Turns == 0 {
+			if err := verifyLatePublication(ctx, tx, *current, "blocked"); err != nil {
+				return err
+			}
 		}
 		current.PullRequest, current.Branch, current.HeadSHA = pr, branch, sha
 		current.Phase, current.Reason = "Reviewing", ""
@@ -438,6 +505,7 @@ func (s *Store) ResumeCoding(ctx context.Context, t Task) (Task, error) {
  SELECT task_id,?,role,'resume_coding',agent,baseline_sha,workspace,session_id,options FROM runs
  WHERE id=? AND task_id=? AND role='Coder' AND purpose IN ('implementation','retry_coding','resume_coding')
  AND status='blocked' AND reason='interrupted' AND ended_at IS NOT NULL AND turns>0
+ AND EXISTS(SELECT 1 FROM run_recovery x WHERE x.run_id=runs.id AND x.writer=runs.writer AND x.exited)
  AND baseline_sha=? AND pull_request=0 ON CONFLICT DO NOTHING RETURNING id`, s.writer, c.RunID, c.ID, c.BaselineSHA).Scan(&c.RunID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrStale
@@ -521,4 +589,83 @@ func sealControlled(ctx context.Context, tx *sql.Tx, c Task, proof Recovery, rea
 		return Task{}, err
 	}
 	return c, nil
+}
+
+// RecordPublicationEffect prevents a later branch deletion or a changed
+// diagnostic from turning a possible write into permission to repeat it.
+func (s *Store) RecordPublicationEffect(ctx context.Context, t Task) error {
+	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO publication_effects
+ SELECT id FROM runs WHERE id=? AND task_id=? AND writer=? AND role='Coder' AND turns>0`, t.RunID, t.ID, t.writer)
+	return err
+}
+
+// RecoverPublication adopts a late change or reserves one continuation on
+// the original Coder session. Never infer writer exit from a blocked status.
+func (s *Store) RecoverPublication(ctx context.Context, t Task, branch, head, digest, tip string, pr int64) (Task, error) {
+	return s.change(ctx, t, func(tx *sql.Tx, c *Task) error {
+		if c.Phase != "Blocked" || c.Paused || c.Pending || c.PullRequest != 0 || c.Turns == 0 || c.SessionID == "" || c.SessionID != t.SessionID || c.Agent != t.Agent || c.Workspace != c.RunWorkspace || c.Workspace != t.Workspace ||
+			!branchName(branch) || branch == c.Target || !fullSHA(head) || head == c.BaselineSHA || c.Branch != "" && c.Branch != branch || pr < 0 {
+			return ErrStale
+		}
+		switch c.Reason {
+		case "interrupted", "uncertain":
+		case "authorization":
+			// Only pre-migration blocks can conflate trigger loss with tip movement.
+			if c.IssueDigest != "" || tip == c.BaselineSHA {
+				return ErrStale
+			}
+		case "agent", "ambiguous", "retry_exhausted", "rate_limit":
+			if pr == 0 {
+				return ErrStale
+			}
+		default:
+			return ErrStale
+		}
+		proof, err := readRecovery(ctx, tx, *c)
+		if err != nil || !proof.Exited || proof.Role != "Coder" || proof.Baseline != c.BaselineSHA || proof.PullRequest != 0 {
+			return ErrStale
+		}
+		// The dispatcher has verified ancestry on both workspace inspections.
+		// Bind the previous run to that observed head before copying its session.
+		if c.HeadSHA != "" && c.HeadSHA != head {
+			if proof.Purpose != "resume_coding" || c.Reason != "interrupted" || c.Branch != branch {
+				return ErrStale
+			}
+			var id int64
+			err := tx.QueryRowContext(ctx, `UPDATE runs SET head_sha=? WHERE id=? AND head_sha=? RETURNING id`, head, c.RunID, c.HeadSHA).Scan(&id)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrStale
+			}
+			if err != nil {
+				return err
+			}
+		}
+		var ok bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND task_id=? AND status='blocked' AND ended_at IS NOT NULL
+ AND purpose IN ('implementation','retry_coding','resume_coding') AND reason=? AND (head_sha='' OR head_sha=?)
+ AND coalesce((SELECT tip FROM github_targets WHERE task_id=?),?)=?
+ AND (? > 0 OR NOT EXISTS(SELECT 1 FROM publication_effects WHERE run_id=?))
+ AND NOT EXISTS(SELECT 1 FROM runs WHERE task_id=? AND ended_at IS NULL))`, c.RunID, c.ID, c.Reason, head, c.ID, c.BaselineSHA, tip, pr, c.RunID, c.ID).Scan(&ok)
+		if err != nil || !ok {
+			return ErrStale
+		}
+		if c.IssueDigest == "" {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO coding_issues(task_id,digest) VALUES(?,?)`, c.ID, digest); err != nil {
+				return err
+			}
+			c.IssueDigest = digest
+		}
+		if c.IssueDigest != digest {
+			return ErrStale
+		}
+		c.Branch, c.HeadSHA, c.Reason = branch, head, ""
+		if pr > 0 {
+			c.PullRequest, c.Phase = pr, "Reviewing"
+			_, err = tx.ExecContext(ctx, `UPDATE runs SET status='verified',reason='',head_sha=?,pull_request=? WHERE id=?`, head, pr, c.RunID)
+			return err
+		}
+		c.Phase, c.Turns, c.writer = "Coding", 0, s.writer
+		return tx.QueryRowContext(ctx, `INSERT INTO runs(task_id,writer,role,purpose,agent,baseline_sha,workspace,session_id,options)
+ SELECT task_id,?,role,'resume_coding',agent,baseline_sha,workspace,session_id,options FROM runs WHERE id=? RETURNING id`, s.writer, c.RunID).Scan(&c.RunID)
+	})
 }

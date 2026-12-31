@@ -81,9 +81,8 @@ func (d dispatcher) canResume(ctx context.Context, t store.Task) bool {
 	if t.Pending {
 		return t.Phase == "Pending" && t.RunID == 0
 	}
-	// Linked GitHub PRs prove target ancestry in revision below. Initial
-	// coding and GitLab still require the original branch tip.
-	if t.PullRequest > 0 && d.lab == nil {
+	// Linked changes verify their target in revision below.
+	if t.PullRequest > 0 {
 		if !d.authorized(ctx, t) {
 			return false
 		}

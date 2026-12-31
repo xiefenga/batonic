@@ -32,7 +32,7 @@ import (
 type labFixture struct {
 	mu                                             sync.Mutex
 	t                                              *testing.T
-	remote, base, head, finding                    string
+	remote, base, previous, head, finding          string
 	approved, merged, reply, pushedOnly, pendingCI bool
 	recoverReview, conflict, revoke, revoked       bool
 	revocation                                     string
@@ -113,6 +113,12 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case "personal_access_tokens/self":
 		send(fmt.Sprintf(`{"user_id":%d,"active":true,"scopes":["api","%s"]}`, id, scope))
+	case "repository/merge_base":
+		refs := r.URL.Query()["refs[]"]
+		if len(refs) != 2 || refs[0] != f.previous || refs[1] != f.base || role != "Coder" {
+			f.t.Error("incorrect merge base request")
+		}
+		send(fmt.Sprintf(`{"id":%q}`, f.previous))
 	case "repository/branches/main":
 		send(`{"name":"main","commit":{"id":"` + f.base + `"}}`)
 	case "repository/branches/topic":
@@ -320,6 +326,11 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 			}
 		}
 		run("commit", "--allow-empty", "-m", p.purpose)
+		if p.purpose == "implement" && f.revocation == "advance" {
+			f.mu.Lock()
+			f.previous, f.base = f.base, strings.Repeat("b", 40)
+			f.mu.Unlock()
+		}
 		run("push", osOrigin(p.Env)+"/team/sub/demo.git", "HEAD:refs/heads/topic")
 		if got := fixtureGit(ctx, t, f.remote, "log", "-1", "--format=%an|%cn", "topic"); got != "Alex|alex Batonic Coder" {
 			t.Fatal(got)
@@ -392,7 +403,7 @@ func TestGitLabForeground(t *testing.T) {
 	seed := mainSeed(t)
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
+	for _, mode := range []string{"advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			f := &labFixture{t: t, approved: true, recoverReview: mode == "recover", revoke: mode == "revoke" || mode == "close-reopen" || mode == "label-503" || strings.HasPrefix(mode, "nested-"), revocation: mode}

@@ -109,6 +109,21 @@ func (s *Store) AdvanceBackoff(ctx context.Context, t Task) error {
 // be pending on the same task version, so keep the early-check receipt even
 // when a later regular poll gets its own read budget.
 func (s *Store) FinishBackoff(ctx context.Context, t Task) error {
+	// A blocked task needs a fresh key for recovery. Retire the consumed
+	// check with its version so replaying the old key cannot admit a run.
+	if t.Phase == "Blocked" && t.Backoff.Advanced && t.Backoff.Attempt > 0 && t.RetryStep == "" {
+		_, err := s.change(ctx, t, func(_ *sql.Tx, current *Task) error {
+			if current.Backoff != t.Backoff {
+				return errUnchanged
+			}
+			return nil
+		})
+		if errors.Is(err, ErrStale) {
+			// The observation or a concurrent control already changed the key.
+			return nil
+		}
+		return err
+	}
 	_, err := s.db.ExecContext(ctx, `UPDATE task_backoff SET attempt=0,max_retries=0,due_ms=0,pending_worker=0
  WHERE task_id=? AND version=? AND run_id=? AND head=? AND attempt=? AND pending_worker=?`, t.ID, t.Version, t.RunID, t.HeadSHA, t.Backoff.Attempt, t.Backoff.PendingWorker)
 	return err

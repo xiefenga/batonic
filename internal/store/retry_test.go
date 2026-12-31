@@ -10,7 +10,7 @@ func TestBackoffMigrationAndSnapshot(t *testing.T) {
 	ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
 	db := openStore(t, home)
 	task := trackedPR(t, db)
-	if _, err := db.db.ExecContext(ctx, "DROP TABLE task_backoff; PRAGMA user_version=14"); err != nil {
+	if _, err := db.db.ExecContext(ctx, "DROP TABLE task_backoff; DROP TABLE task_retries; PRAGMA user_version=14"); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {
@@ -112,4 +112,25 @@ func TestMigratePendingWorkerBackoff(t *testing.T) {
 	if err := db.SaveBackoff(ctx, pending, 2, 2, due, true); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestMigrateCompletedBlockedCheck(t *testing.T) {
+	ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
+	db := openStore(t, home)
+	task := ok(db.Transition(ctx, trackedPR(t, db), "Blocked", "retry_exhausted", "open"))
+	if err := db.SaveBackoff(ctx, task, 1, 1, time.Now(), false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.ExecContext(ctx, `UPDATE task_backoff SET advanced=1,attempt=0,max_retries=0,due_ms=0;
+ DROP TABLE coding_issues;
+ DROP TABLE publication_effects;
+ PRAGMA user_version=16;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = openStore(t, home)
+	task.Version++
+	checkTask(t, db, task)
 }
