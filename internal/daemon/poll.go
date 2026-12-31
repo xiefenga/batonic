@@ -223,7 +223,18 @@ func (d dispatcher) process(ctx context.Context, item *candidate, attempt int) (
 		if t.RetryStep != "" {
 			return d.runRequest(ctx, t, attempt)
 		}
-		return d.pollTask(ctx, t, attempt)
+		out, err := d.pollTask(ctx, t, attempt)
+		// Withdraw stale confirmations during backoff. Bind both live and
+		// foreground retries to the version returned by this exact write.
+		var retry retryRead
+		if t.RepairOffer != "" && errors.As(err, &retry) {
+			next, e := d.offerRepair(ctx, t, "", "")
+			if e != nil {
+				return Result{}, e
+			}
+			item.tracked = &next
+		}
+		return out, err
 	}
 	return d.claim(ctx, item)
 }

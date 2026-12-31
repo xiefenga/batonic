@@ -134,7 +134,8 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 	r, err := d.readRevision(ctx, t)
 	<-done
 	if ciErr != nil {
-		d.recordStatus(ctx, t, r, err, &platform.CI{})
+		ci = platform.CI{}
+		d.recordStatus(ctx, t, r, err, &ci)
 	} else if d.cfg.CI.Mode == "disabled" {
 		d.recordStatus(ctx, t, r, err, &platform.CI{HeadSHA: t.HeadSHA, State: "disabled"})
 	} else {
@@ -162,6 +163,11 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 	// Runner outages do not delay an independent first review.
 	if ci.State == "infrastructure" && (r.Verdict != "" || t.Reviewed || ciErr != nil) && attempt < d.cfg.Execution.MaxRetries {
 		return r, ci, retryRead{"ci", ciErr}
+	}
+	// A blocked refresh must preserve discovery history even after the last
+	// retry. A failed request is not an observed infrastructure failure.
+	if ciErr != nil && (t.Reason == "repair_limit" || t.Grant != "" && t.Reason != "") {
+		return r, platform.CI{}, ciErr
 	}
 	if errors.Is(ciErr, platform.ErrRateLimit) {
 		return r, ci, ciErr
@@ -256,8 +262,18 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	}
 	r, ci, err := d.observe(ctx, observed, attempt)
 	if refresh && !r.Merged {
-		if err != nil && t.Grant != "" && !triggerRevoked(r, err) {
-			return result(t), nil
+		if err != nil {
+			var retry retryRead
+			if errors.As(err, &retry) {
+				return Result{}, retry
+			}
+			if platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
+				return Result{}, retryRead{"revision", err}
+			}
+			if t.Grant != "" && !triggerRevoked(r, err) {
+				return result(t), nil
+			}
+			ci = platform.CI{}
 		}
 		digest := ""
 		if err == nil && d.authorized(ctx, t) && d.compatible(ctx, t) {

@@ -101,7 +101,7 @@ func (s *scheduler) runJob(j *job) {
 	}
 }
 
-// An unchanged dependency wait or pending mergeability can complete a poll
+// Dependency waits, grant refreshes and pending mergeability can finish
 // without a version change. Only retire the timer consumed by this read.
 // A queued run still needs the same budget for its dispatch checks.
 func (d dispatcher) finishObservation(ctx context.Context, saved store.Retry) error {

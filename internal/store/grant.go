@@ -20,6 +20,12 @@ CREATE TABLE IF NOT EXISTS repair_grants(
 CREATE UNIQUE INDEX IF NOT EXISTS pending_grant ON repair_grants(task_id) WHERE used_by IS NULL AND retired=0;
 PRAGMA user_version=21;`
 
+// Only sealControlled can certify a pre-launch pause. Keep that proof
+// distinct from an exit certificate for a process that actually started.
+func (r Recovery) safeForGrant(t Task) bool {
+	return !r.Uncertain && (r.Exited || r.neverLaunched && r.Baseline == t.HeadSHA && r.PullRequest == t.PullRequest)
+}
+
 // OfferRepair replaces a stale proposal or unused grant with a verified block.
 // An empty digest withdraws the proposal without clearing the block.
 func (s *Store) OfferRepair(ctx context.Context, t Task, digest, state string) (Task, error) {
@@ -32,7 +38,7 @@ func (s *Store) OfferRepair(ctx context.Context, t Task, digest, state string) (
 		if err != nil {
 			return err
 		}
-		if !proof.Exited || proof.Uncertain {
+		if !proof.safeForGrant(*c) {
 			digest = ""
 		}
 		if c.Phase == "Blocked" && c.Reason != "repair_limit" {
@@ -43,13 +49,14 @@ func (s *Store) OfferRepair(ctx context.Context, t Task, digest, state string) (
 				return err
 			}
 		}
-		if c.RepairOffer == digest && c.Reason == "repair_limit" && c.Grant == "" {
-			return errUnchanged
-		}
+		previous, started := c.CIState, c.CIStarted
 		if state != "" {
 			if err = c.observeCI(state); err != nil {
 				return err
 			}
+		}
+		if c.RepairOffer == digest && c.Reason == "repair_limit" && c.Grant == "" && c.CIState == previous && c.CIStarted == started {
+			return errUnchanged
 		}
 		c.Phase, c.Reason, c.RepairOffer = "Blocked", "repair_limit", digest
 		if digest == "" {
@@ -77,7 +84,7 @@ func (s *Store) GrantRepair(ctx context.Context, t Task, digest string) (Task, e
 			return ErrStale
 		}
 		proof, err := readRecovery(ctx, tx, *c)
-		if err != nil || !proof.Exited || proof.Uncertain {
+		if err != nil || !proof.safeForGrant(*c) {
 			return ErrStale
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO repair_grants(task_id,version,head,snapshot,round) VALUES(?,?,?,?,?)`, c.ID, c.Version, c.HeadSHA, digest, c.RepairRounds+1)

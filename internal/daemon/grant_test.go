@@ -3,9 +3,13 @@ package daemon
 import (
 	"context"
 	"testing"
+	"time"
+
+	"log/slog"
 
 	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/ipc"
+	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
 )
 
@@ -158,5 +162,127 @@ func TestConcurrentGrant(t *testing.T) {
 	unchanged, err := d.db.Task(t.Context(), d.p.ID, 43)
 	if err != nil || unchanged.Version != other.Version || unchanged.Grant != "" || unchanged.RepairRounds != 0 {
 		t.Fatal(unchanged, err)
+	}
+}
+
+func TestGrantAfterPrelaunchPause(t *testing.T) {
+	d, _ := exhausted(t)
+	ctx := t.Context()
+	if err := applyGrant(t, d, controlKey(t, d, 42, "grant-repair")); err != nil {
+		t.Fatal(err)
+	}
+	pending := recoveryTask(t, d)
+	run, err := d.db.BeginRun(ctx, pending, "repair", d.cfg.Coding.Agent, pending.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = applyGrant(t, d, controlKey(t, d, 42, "pause")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = d.db.FinishStopped(ctx, run, "interrupted", true); err != nil {
+		t.Fatal(err)
+	}
+	d = reopenPoll(t, d)
+	if err = applyGrant(t, d, controlKey(t, d, 42, "resume")); err != nil {
+		t.Fatal(err)
+	}
+	reviewPass(t, d, "Blocked")
+	task := recoveryTask(t, d)
+	if task.RepairOffer == "" || task.Grant != "" || task.RepairRounds != 0 {
+		t.Fatal("missing fresh proposal", task)
+	}
+	if err = applyGrant(t, d, controlKey(t, d, 42, "grant-repair")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func absentOffer(t *testing.T) (dispatcher, *gates) {
+	t.Helper()
+	d, g, task := pollingTask(t)
+	d.cfg.CI.Mode, d.cfg.CI.Timeout = "auto", time.Nanosecond
+	d.cfg.Repair.MaxRounds = 0
+	g.r.Verdict, g.r.Evidence = "CHANGES_REQUESTED", "review"
+	if _, err := d.db.ObserveCI(t.Context(), task, "absent"); err != nil {
+		t.Fatal(err)
+	}
+	reviewPass(t, d, "Blocked")
+	if recoveryTask(t, d).RepairOffer == "" {
+		t.Fatal("expected offer")
+	}
+	return d, g
+}
+
+func TestGrantTracksDisappearingCheck(t *testing.T) {
+	d, g := absentOffer(t)
+	g.r.Verdict = "APPROVED"
+	reviewPass(t, d, "Blocked")
+	g.ci.State = "pending"
+	reviewPass(t, d, "Blocked")
+	g.ci.State, g.r.Verdict = "absent", "CHANGES_REQUESTED"
+	reviewPass(t, d, "Blocked")
+	task := recoveryTask(t, d)
+	if task.RepairOffer != "" || task.CIState != "empty" {
+		t.Fatal("disappeared check authorized repair", task)
+	}
+	reviewPass(t, d, "Blocked")
+	if recoveryTask(t, d).Version != task.Version {
+		t.Fatal("unchanged normalized CI changed version")
+	}
+}
+
+func TestGrantCIReadFailure(t *testing.T) {
+	d, g := absentOffer(t)
+	d.cfg.Execution.MaxRetries = 1
+	d.remote = failedCI{g, platform.ErrTransient}
+	s := newScheduler(1)
+	waits := 0
+	s.after = func(time.Duration) <-chan time.Time {
+		waits++
+		task, err := d.db.Task(t.Context(), d.p.ID, 42)
+		if err != nil || task.RepairOffer != "" || task.CIState != "absent" {
+			t.Error("invalid offer during retry", task, err)
+		}
+		ch := make(chan time.Time)
+		close(ch)
+		return ch
+	}
+	if _, err := s.pass(t.Context(), d, 42, Resume{}); err != nil {
+		t.Fatal(err)
+	}
+	task := recoveryTask(t, d)
+	if waits != 1 || task.RepairOffer != "" || task.CIState != "absent" {
+		t.Fatal(waits, task)
+	}
+	d.remote = g
+	reviewPass(t, d, "Blocked")
+	if recoveryTask(t, d).RepairOffer == "" {
+		t.Fatal("failed read poisoned CI discovery")
+	}
+}
+
+func TestLiveGrantCIBackoff(t *testing.T) {
+	d, g := absentOffer(t)
+	d.cfg.Execution.MaxRetries = 1
+	d.remote = failedCI{g, platform.ErrTransient}
+	d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
+	s := newScheduler(1)
+	ctx := t.Context()
+	before := recoveryTask(t, d)
+	if _, err := s.pass(ctx, d, 42, Resume{}); err != nil {
+		t.Fatal(err)
+	}
+	task := recoveryTask(t, d)
+	saved, err := d.db.ReadRetry(ctx, taskRetry(task))
+	if err != nil || saved.Stage != "ci" || saved.Attempt != 1 || task.Version <= before.Version || task.RepairOffer != "" || task.CIState != "absent" {
+		t.Fatal(task, saved, err)
+	}
+	d.remote = g
+	s.now = func() time.Time { return saved.Due }
+	if _, err = s.pass(ctx, d, 42, Resume{}); err != nil {
+		t.Fatal(err)
+	}
+	restored := recoveryTask(t, d)
+	if restored.RepairOffer != before.RepairOffer || restored.Version <= task.Version {
+		t.Fatal(restored)
 	}
 }
