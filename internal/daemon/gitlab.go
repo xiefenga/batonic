@@ -48,11 +48,15 @@ func gitLabDispatcher(ctx context.Context, db *store.Store, p store.GitLabProjec
 		return dispatcher{}, err
 	}
 	lab := &gitLabSource{launch: dispatcher.launchGitLab, Reader: reader, project: p, db: db}
-	d := dispatcher{lab: lab, db: db, home: home, cfg: cfg, source: lab, p: project{
-		ID: p.ID, Path: p.Path, Host: p.Host, Repository: p.Repository, RepositoryID: p.ProjectID,
-		CoderID: p.Coder.ID, ReviewerID: p.Reviewer.ID}}
+	d := dispatcher{lab: lab, db: db, home: home, cfg: cfg, source: lab, p: gitLabProject(p)}
 	d.credentials = tokenCheck(p, "Coder", token)
 	return d, nil
+}
+
+func gitLabProject(p store.GitLabProject) project {
+	return project{
+		ID: p.ID, Path: p.Path, Host: p.Host, Repository: p.Repository, RepositoryID: p.ProjectID,
+		CoderID: p.Coder.ID, ReviewerID: p.Reviewer.ID}
 }
 
 func tokenCheck(p store.GitLabProject, role, token string) func() bool {

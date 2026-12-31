@@ -82,11 +82,18 @@ func (d *dashboard) actions() []taskAction {
 }
 
 func (u update) controlsFor(t store.TaskStatus) []taskAction {
+	if u.failed || !u.online || !u.controls || u.at.IsZero() {
+		return nil
+	}
+	return taskControls(t, u.data.Projects)
+}
+
+func taskControls(t store.TaskStatus, projects []store.ProjectStatus) []taskAction {
 	var actions []taskAction
-	if u.failed || !u.online || !u.controls || u.at.IsZero() || t.Cancelled || t.Phase == "Done" || t.ProjectID <= 0 || t.Issue <= 0 || t.ID <= 0 || t.Version <= 0 {
+	if t.Cancelled || t.Phase == "Done" || t.ProjectID <= 0 || t.Issue <= 0 || t.ID <= 0 || t.Version <= 0 {
 		return actions
 	}
-	for _, p := range u.data.Projects {
+	for _, p := range projects {
 		if p.ID != t.ProjectID || p.Host != t.Host || p.Repository != t.Repository {
 			continue
 		}
