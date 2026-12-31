@@ -95,49 +95,54 @@ func pollProject(cmd *cobra.Command, path string, number int64, resume daemon.Re
 		if err != nil {
 			return err
 		}
-		target, err := preparePoll(ctx, db, home, root)
-		if err != nil {
-			return err
-		}
-		p, lab, cfg := target.GitHub, target.GitLab, target.Settings
-		if _, err := fmt.Fprintln(cmd.ErrOrStderr(), "Check target branch protections separately. Human-only merging is unverified."); err != nil {
-			return err
-		}
-		var results []daemon.Result
-		if lab.ID != 0 {
-			if lab.AllowHTTP {
-				if _, err := fmt.Fprintln(cmd.ErrOrStderr(), "Warning: HTTP exposes GitLab tokens and code in cleartext."); err != nil {
-					return err
-				}
-			}
-			results, err = daemon.PollGitLab(ctx, db, lab, home, cfg, number, resume)
-		} else {
-			results, err = daemon.Poll(ctx, db, p, home, cfg, number, resume)
-		}
-		failed := false
-		for _, r := range results {
-			detail := taskDetail(r, lab.ID != 0)
-			if r.Phase == "Blocked" {
-				failed = true
-			}
-			if _, writeErr := fmt.Fprintf(cmd.OutOrStdout(), "#%d %s\n", r.Issue, strings.TrimSpace(r.Phase+" "+detail)); writeErr != nil {
-				return writeErr
-			}
-		}
-		if err != nil {
-			if resume.Reauthorize {
-				return registrationFailure("Change recovery refused. Refresh status and verify the legacy run, exit proof, clean branch, registered Coder, triggers and one matching open change.")
-			}
-			if resume.Coding && resume.Branch == "" && resume.Version > 0 && errors.Is(err, store.ErrStale) {
-				return registrationFailure("Coding retry is stale or unsafe. Refresh 'batonic status --once --issue N' and keep the recorded SHA. Check target ancestry, bot access, worktree, linked changes and confirmed exit.")
-			}
-			return registrationFailure("Polling failed. Check the registration, keychain, network and task state.")
-		}
-		if failed {
-			return registrationFailure("Task blocked. Inspect the issue, workspace and remote project before further writes.")
-		}
-		return nil
+		return pollRegistered(cmd, db, home, root, number, resume)
 	})
+}
+
+func pollRegistered(cmd *cobra.Command, db *store.Store, home, root string, number int64, resume daemon.Resume) error {
+	ctx := cmd.Context()
+	target, err := preparePoll(ctx, db, home, root)
+	if err != nil {
+		return err
+	}
+	p, lab, cfg := target.GitHub, target.GitLab, target.Settings
+	if _, err := fmt.Fprintln(cmd.ErrOrStderr(), "Check target branch protections separately. Human-only merging is unverified."); err != nil {
+		return err
+	}
+	var results []daemon.Result
+	if lab.ID != 0 {
+		if lab.AllowHTTP {
+			if _, err := fmt.Fprintln(cmd.ErrOrStderr(), "Warning: HTTP exposes GitLab tokens and code in cleartext."); err != nil {
+				return err
+			}
+		}
+		results, err = daemon.PollGitLab(ctx, db, lab, home, cfg, number, resume)
+	} else {
+		results, err = daemon.Poll(ctx, db, p, home, cfg, number, resume)
+	}
+	failed := false
+	for _, r := range results {
+		detail := taskDetail(r, lab.ID != 0)
+		if r.Phase == "Blocked" {
+			failed = true
+		}
+		if _, writeErr := fmt.Fprintf(cmd.OutOrStdout(), "#%d %s\n", r.Issue, strings.TrimSpace(r.Phase+" "+detail)); writeErr != nil {
+			return writeErr
+		}
+	}
+	if err != nil {
+		if resume.Reauthorize {
+			return registrationFailure("Change recovery refused. Refresh status and verify the legacy run, exit proof, clean branch, registered Coder, triggers and one matching open change.")
+		}
+		if resume.Coding && resume.Branch == "" && resume.Version > 0 && errors.Is(err, store.ErrStale) {
+			return registrationFailure("Coding retry is stale or unsafe. Refresh 'batonic status --once --issue N' and keep the recorded SHA. Check target ancestry, bot access, worktree, linked changes and confirmed exit.")
+		}
+		return registrationFailure("Polling failed. Check the registration, keychain, network and task state.")
+	}
+	if failed {
+		return registrationFailure("Task blocked. Inspect the issue, workspace and remote project before further writes.")
+	}
+	return nil
 }
 
 func taskDetail(r daemon.Result, gitLab bool) string {
