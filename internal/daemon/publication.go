@@ -69,10 +69,18 @@ func (d dispatcher) publicationAt(ctx context.Context, t store.Task, expected *p
 	// Prompts reference the live issue by number. Re-plan stale inputs
 	// before launch without treating issue prose as executable settings.
 	if expected != nil && t.Turns == 0 && (now.Title != expected.Title || now.Body != expected.Body || now.BlockedBy != expected.BlockedBy || !now.UpdatedAt.Equal(expected.UpdatedAt)) {
-		if reason, err := d.dependencyWait(ctx, now, target); err != nil {
+		// Turns counts only this reservation. A resume_coding run
+		// continues a prompted writer, even before its first local turn.
+		run, err := d.db.Recovery(ctx, t)
+		if err != nil {
 			return "", err
-		} else if reason != "" {
-			return "", dependencyHold(reason)
+		}
+		if run.Purpose != "resume_coding" {
+			if reason, err := d.dependencyWait(ctx, now, target); err != nil {
+				return "", err
+			} else if reason != "" {
+				return "", dependencyHold(reason)
+			}
 		}
 	}
 	previous, err := d.db.GitHubTarget(ctx, t)

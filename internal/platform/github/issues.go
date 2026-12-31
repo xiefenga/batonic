@@ -134,15 +134,25 @@ func (s *TokenSource) checkIssue(ctx context.Context, repo string, labels []stri
 		out.Incomplete = true
 		return skip("Cannot verify the complete issue timeline.")
 	}
-	if evidence.assigner.ID <= 0 {
-		out.Incomplete = evidence.assigner.ID == 0
+	// A confirmed removal takes precedence over missing evidence for
+	// any other trigger, independent of label map iteration order.
+	if evidence.assigner.ID < 0 {
+		return skip("The owner assignment was removed.")
+	}
+	missingLabel := false
+	for _, a := range required {
+		if a.ID < 0 {
+			return skip("A required trigger label was removed.")
+		}
+		missingLabel = missingLabel || a.ID == 0
+	}
+	if evidence.assigner.ID == 0 {
+		out.Incomplete = true
 		return skip("Missing current assignment evidence.")
 	}
-	for _, a := range required {
-		if a.ID <= 0 {
-			out.Incomplete = a.ID == 0
-			return skip("Missing current trigger label evidence.")
-		}
+	if missingLabel {
+		out.Incomplete = true
+		return skip("Missing current trigger label evidence.")
 	}
 	checked := make(map[actor]bool)
 	if ok, err := s.authorized(ctx, repo, evidence.assigner, checked); err != nil {

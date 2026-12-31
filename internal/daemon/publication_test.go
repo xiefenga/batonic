@@ -217,6 +217,12 @@ func TestResumeUnpublished(t *testing.T) {
 				if mode == "retry_exhausted" {
 					s.targetErr = platform.ErrTransient
 				}
+				if mode == "during open" {
+					// Dependency screening belongs to the original first prompt.
+					// A newly visible PR still needs observation after this edit.
+					s.issue.Body = "new criteria and a blocker"
+					s.issue.BlockedBy = 1
+				}
 				if mode == "during open" || s.targetErr != nil {
 					s.remote, s.err = r.SHA, nil
 					s.pr = &platform.PullRequest{Number: 7, Branch: r.Branch, Target: "main", HeadSHA: r.SHA}
