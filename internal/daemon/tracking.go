@@ -264,6 +264,28 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		observed.Phase = "Repairing"
 	}
 	r, ci, err := d.observe(ctx, observed, attempt)
+	if err != nil && (refresh || t.Grant != "") && !triggerRevoked(r, err) && grantCIChanged(t, ci) {
+		// Commit discovery and retire incompatible authorization before
+		// scheduling another read against the resulting task version.
+		next, e := d.offerRepair(ctx, t, "", ci.State)
+		if e != nil {
+			return Result{}, e
+		}
+		if attempt < d.cfg.Execution.MaxRetries {
+			var read retryRead
+			switch {
+			case errors.As(err, &read):
+			case errors.Is(err, github.ErrMergeabilityPending):
+				read = retryRead{"mergeability", err}
+			case platform.Retryable(err):
+				read = retryRead{"revision", err}
+			default:
+				return result(next), nil
+			}
+			return Result{}, grantRetry{read, next}
+		}
+		return result(next), nil
+	}
 	if refresh && !r.Merged {
 		if err != nil {
 			var retry retryRead

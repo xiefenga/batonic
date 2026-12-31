@@ -24,8 +24,38 @@ func (d dispatcher) repairSnapshot(t store.Task, r platform.Revision, ci platfor
 	if d.evaluate(t, r, ci.HeadSHA, t.CIStarted == 0, true).Reason != "repair_limit" {
 		return ""
 	}
-	return platform.EvidenceDigest(t.ID, t.ProjectID, t.Issue, t.PullRequest, t.Branch, t.Target, t.RepairRounds, t.SettingsDigest,
+	full := platform.EvidenceDigest(t.ID, t.ProjectID, t.Issue, t.PullRequest, t.Branch, t.Target, t.RepairRounds, t.SettingsDigest,
 		d.p.ReviewerID, d.cfg.CI, d.cfg.Repair, r.HeadSHA, r.BaseSHA, r.TargetSHA, r.Verdict, r.Evidence, ci)
+	// Earlier offers and grants used only the full digest. Revalidate them
+	// normally without changing their identity on a complete read.
+	if t.Grant == full || t.RepairOffer == full {
+		return full
+	}
+	return full + "." + platform.EvidenceDigest(ci)
+}
+
+// A failed revision lookup cannot establish eligibility, but a successful
+// check lookup can independently disprove the authorized CI snapshot.
+func grantCIChanged(t store.Task, ci platform.CI) bool {
+	if ci.HeadSHA != t.HeadSHA || ci.State == "" {
+		return false
+	}
+	if ci.State != t.CIState {
+		return true
+	}
+	snapshot := t.Grant
+	if snapshot == "" {
+		snapshot = t.RepairOffer
+	}
+	if snapshot == "" {
+		return false
+	}
+	_, digest, ok := strings.Cut(snapshot, ".")
+	if !ok {
+		// Legacy grants cannot establish that failed checks are identical.
+		return ci.State == "failed"
+	}
+	return digest != platform.EvidenceDigest(ci)
 }
 
 func (d dispatcher) grantRepair(ctx context.Context, t store.Task) error {
@@ -47,6 +77,11 @@ func (d dispatcher) checkGrant(ctx context.Context, t store.Task) error {
 	observed.Phase = "Repairing"
 	r, ci, err := d.observe(ctx, observed, 0)
 	if err != nil && !triggerRevoked(r, err) {
+		if grantCIChanged(t, ci) {
+			if _, e := d.offerRepair(ctx, t, "", ci.State); e != nil {
+				return e
+			}
+		}
 		return store.ErrStale
 	}
 	ok, authErr := d.authority(ctx, t)

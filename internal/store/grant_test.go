@@ -24,7 +24,10 @@ func TestGrantUpgrades(t *testing.T) {
 		name, setup string
 		grants      int
 	}{
-		{"online retry", noGrants + "PRAGMA user_version=20;", 0},
+		{"online retry", noGrants + `INSERT INTO retry_requests SELECT id,version,'verify',3 FROM tasks;
+ INSERT INTO read_retries(project_id, issue, task_id, version, head, stage, reason, attempt, due, budget, provider_until)
+ SELECT project_id,issue,id,version,head_sha,'revision','rate_limit',1,500,3,450 FROM tasks;
+ PRAGMA user_version=20;`, 0},
 		{"grant preview with messages", noRequests + grant + "PRAGMA user_version=20;", 1},
 		{"revision status", noMessages + noGrants + "PRAGMA user_version=17;", 0},
 		{"messages", noGrants + `INSERT INTO task_messages(id,run_id,version,binding,state)
@@ -49,6 +52,16 @@ func TestGrantUpgrades(t *testing.T) {
 					t.Fatal(rows, err)
 				}
 				s = openStore(t, home)
+				if tc.name == "online retry" {
+					got, err := s.Task(ctx, task.ProjectID, task.Issue)
+					if err != nil || got.RetryStep != "verify" || got.RetryLimit != 3 {
+						t.Fatal(got, err)
+					}
+					saved, err := s.ReadRetry(ctx, Retry{ProjectID: task.ProjectID, Issue: task.Issue, TaskID: task.ID, Version: task.Version, Head: task.HeadSHA})
+					if err != nil || saved.ProviderUntil != 450 || saved.Due.UnixNano() != 500 || saved.Stage != "revision" || saved.Attempt != 1 {
+						t.Fatal(saved, err)
+					}
+				}
 				if tc.name == "messages" {
 					var state string
 					if err := s.db.QueryRowContext(ctx, "SELECT state FROM task_messages WHERE id='receipt'").Scan(&state); err != nil || state != "delivered" {

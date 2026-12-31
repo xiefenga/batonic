@@ -443,6 +443,14 @@ func TestGrantDispatchCIOutage(t *testing.T) {
 }
 
 func TestGrantCIChangeWithFailedTrigger(t *testing.T) {
+	testGrantCIChange(t, "trigger")
+}
+
+func TestGrantCIChangeWithFailedRevision(t *testing.T) {
+	testGrantCIChange(t, "revision")
+}
+
+func testGrantCIChange(t *testing.T, stage string) {
 	for _, scenario := range []string{"poll", "confirmation", "dispatch", "startup"} {
 		t.Run(scenario, func(t *testing.T) {
 			d, g := absentOffer(t)
@@ -469,7 +477,11 @@ func TestGrantCIChangeWithFailedTrigger(t *testing.T) {
 				}
 			}
 			src := d.source
-			d.source = failedAuthority{src, platform.HTTPFailure(503, nil)}
+			if stage == "revision" {
+				d.remote = &flakyRevision{gates: g, failures: []error{platform.HTTPFailure(503, nil)}}
+			} else {
+				d.source = failedAuthority{src, platform.HTTPFailure(503, nil)}
+			}
 			d.cfg.Execution.MaxRetries = 1
 			g.ci.State = "pending"
 			switch scenario {
@@ -483,7 +495,7 @@ func TestGrantCIChangeWithFailedTrigger(t *testing.T) {
 					t.Fatal(err)
 				}
 				saved, err := d.db.ReadRetry(ctx, taskRetry(recoveryTask(t, d)))
-				if err != nil || saved.Stage != "trigger" || saved.Attempt != 1 {
+				if err != nil || saved.Stage != stage || saved.Attempt != 1 {
 					t.Fatal(saved, err)
 				}
 			}
@@ -500,5 +512,89 @@ func TestGrantCIChangeWithFailedTrigger(t *testing.T) {
 				t.Fatal(task)
 			}
 		})
+	}
+}
+
+type grantReadFailure struct {
+	*flakyRevision
+	ciErr error
+}
+
+func (f grantReadFailure) ObserveCI(context.Context, string, string) (platform.CI, error) {
+	return f.ci, f.ciErr
+}
+
+func TestGrantPartialCI(t *testing.T) {
+	for _, scenario := range []string{"unchanged", "other head", "both failed", "changed failure", "last attempt"} {
+		t.Run(scenario, func(t *testing.T) {
+			d, g := absentOffer(t)
+			ctx := t.Context()
+			task := recoveryTask(t, d)
+			if scenario == "changed failure" {
+				g.ci.State, g.ci.Evidence = "failed", "check-1"
+				reviewPass(t, d, "Blocked")
+				task = recoveryTask(t, d)
+			}
+			task, err := d.db.GrantRepair(ctx, task, task.RepairOffer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			failure := platform.HTTPFailure(503, nil)
+			f := grantReadFailure{flakyRevision: &flakyRevision{gates: g, failures: []error{failure}}}
+			d.remote = &f
+			switch scenario {
+			case "other head":
+				g.ci.State, g.ci.HeadSHA = "pending", strings.Repeat("c", 40)
+			case "both failed":
+				g.ci.State, f.ciErr = "pending", failure
+			case "changed failure":
+				g.ci.Evidence = "check-2"
+			case "last attempt":
+				g.ci.State = "pending"
+			}
+			if _, err := d.track(ctx, task, d.cfg.Execution.MaxRetries); err != nil {
+				t.Fatal(err)
+			}
+			got := recoveryTask(t, d)
+			if scenario == "changed failure" || scenario == "last attempt" {
+				if got.Grant != "" || got.RepairOffer != "" || got.CIState != g.ci.State || got.Reason != "repair_limit" {
+					t.Fatal("stale grant survived", got)
+				}
+			} else if got.Grant != task.Grant || got.CIState != task.CIState || got.Version != task.Version {
+				t.Fatal("unverified change", got)
+			}
+		})
+	}
+}
+
+func TestGrantLegacySnapshot(t *testing.T) {
+	d, g := absentOffer(t)
+	task := recoveryTask(t, d)
+	full, _, ok := strings.Cut(task.RepairOffer, ".")
+	if !ok {
+		t.Fatal("missing separate CI digest")
+	}
+	task, err := d.db.OfferRepair(t.Context(), task, full, "absent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = d.checkGrant(t.Context(), task); err != nil {
+		t.Fatal(err)
+	}
+	task, err = d.db.GrantRepair(t.Context(), task, full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.remote = &flakyRevision{gates: g, failures: []error{platform.HTTPFailure(503, nil)}}
+	if _, err = d.track(t.Context(), task, d.cfg.Execution.MaxRetries); err != nil {
+		t.Fatal(err)
+	}
+	if saved := recoveryTask(t, d); saved.Grant != full || saved.Version != task.Version {
+		t.Fatal(saved)
+	}
+	var queued store.Task
+	d.queueRun = func(run store.Task) { queued = run }
+	if _, err = d.track(t.Context(), task, 0); err != nil || queued.Grant != full {
+		t.Fatal(queued, err)
 	}
 }
