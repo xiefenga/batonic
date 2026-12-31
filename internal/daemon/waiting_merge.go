@@ -68,6 +68,15 @@ func (s *scheduler) dispatchWaitingMerge(ctx context.Context, d dispatcher, serv
 				return store.ErrStale
 			}
 			if c.write != req.Write {
+				// Readiness verified the current queue policy. Retire only
+				// an automatic request whose sole difference is queue use.
+				updated := req.Write
+				updated.Queue = c.write.Queue
+				if req.Automatic && updated == c.write {
+					if _, err := d.db.WithdrawWaitingMerge(ctx, task, req); err != nil {
+						return err
+					}
+				}
 				continue
 			}
 			candidates = append(candidates, task)

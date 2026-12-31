@@ -60,17 +60,31 @@ func (s *scheduler) installAutoMerge(open mergeFactory) {
 			for _, row := range rows {
 				waiting[row.TaskID] = true
 				if !row.Automatic {
-					continue
+					// Retain the exact confirmation until a successful reload
+					// supersedes its mode or method. A failed read is not a change.
+					accepted, _ := s.snapshot(d.p.ID)
+					policy := accepted.cfg.Merge
+					if policy.Mode == "confirm" && policy.Method == row.Write.Method {
+						continue
+					}
+					if accepted.observations == nil || !accepted.cfg.Current(d.home, d.p.ID) || accepted.observations.stale() {
+						continue
+					}
 				}
 				task, err := d.db.Task(ctx, d.p.ID, row.Issue)
 				if err != nil {
 					return err
 				}
-				method, ok := s.autoMergeAuthorized(ctx, d.db, d.home, task, row.ConsentRevision)
-				if !ok || method != row.Write.Method {
-					if _, err = d.db.WithdrawWaitingMerge(ctx, task, row); err != nil {
-						return err
+				if row.Automatic {
+					method, ok := s.autoMergeAuthorized(ctx, d.db, d.home, task, row.ConsentRevision)
+					if ok && method == row.Write.Method {
+						continue
 					}
+				}
+				// Keep the task in waiting for this pass. Withdrawal advances
+				// its version so admission needs a new observation.
+				if _, err = d.db.WithdrawWaitingMerge(ctx, task, row); err != nil {
+					return err
 				}
 			}
 		}

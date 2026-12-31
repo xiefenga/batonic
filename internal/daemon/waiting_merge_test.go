@@ -588,7 +588,7 @@ func TestCombinedAutoQueue(t *testing.T) {
 }
 
 func combinedAutoQueue(t *testing.T, lab bool) {
-	for _, scenario := range []string{"manual", "confirm", "off", "disable", "project manual", "task opt-in", "late withdrawal", "inherited", "stale target", "changed head", "single confirmation"} {
+	for _, scenario := range []string{"manual", "confirm", "off", "disable", "project manual", "task opt-in", "late withdrawal", "inherited", "stale target", "changed head", "single confirmation", "confirm to auto", "direct to queue"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			d, owner := automaticFixture(t, lab)
@@ -647,13 +647,50 @@ func combinedAutoQueue(t *testing.T, lab bool) {
 					t.Fatalf("want %d waiting, got %+v %v", n, rows, err)
 				}
 			}
-			if scenario == "single confirmation" {
+			if scenario == "single confirmation" || scenario == "confirm to auto" {
 				load("confirm")
 				c, err := service.Readiness(ctx, task)
 				check(err)
 				check(service.Enqueue(ctx, c, task.BaselineSHA))
-				check(d.db.SetAutoMergeConsent(ctx, task, 0, "", false))
+				if scenario == "single confirmation" {
+					check(d.db.SetAutoMergeConsent(ctx, task, 0, "", false))
+					check(s.refreshAutoMerges(ctx, d, []Result{result(task)}))
+					queue(1)
+					return
+				}
+				// Editing settings without accepting the reload cannot invalidate a confirmation.
+				check(os.WriteFile(filepath.Join(d.home, "config.yaml"), []byte("merge: {mode: auto}"), 0600))
+				check(s.refreshAutoMerges(ctx, d, []Result{result(task)}))
 				queue(1)
+				load("auto")
+			}
+			if scenario == "direct to queue" || scenario == "confirm to auto" {
+				if scenario == "direct to queue" {
+					check(s.refreshAutoMerges(ctx, d, []Result{result(task)}))
+					queue(1)
+					observe := service.Observe
+					service.Observe = func(ctx context.Context, current store.Task) (workflow.MergeEvidence, error) {
+						e, err := observe(ctx, current)
+						e.ConditionalQueue = true
+						return e, err
+					}
+				}
+				check(s.pollMerges(ctx, d, []Result{result(task)}, open))
+				queue(0)
+				check(s.pollMerges(ctx, d, []Result{result(task)}, open))
+				queue(0)
+				if len(writer.writes) != 0 {
+					t.Fatal("submitted stale operation")
+				}
+				current, err := d.db.Task(ctx, d.p.ID, task.Issue)
+				check(err)
+				check(s.refreshAutoMerges(ctx, d, []Result{result(current)}))
+				queue(1)
+				rows, err := d.db.WaitingMerges(ctx, d.p.ID, task.Target)
+				check(err)
+				if !rows[0].Automatic || rows[0].Write.Queue != (scenario == "direct to queue") || rows[0].Version == task.Version {
+					t.Fatal(rows)
+				}
 				return
 			}
 			if scenario == "stale target" {
