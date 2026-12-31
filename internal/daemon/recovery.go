@@ -20,7 +20,8 @@ func (d dispatcher) closeRun(ctx context.Context, t store.Task, server coder, re
 	err := server.Close()
 	// Do not publish a standalone exit proof before persisting a permission
 	// block. A crash in that gap would let recovery advance a stopped turn.
-	if workflow.WriteStopped(reason) && (err == nil || errors.Is(err, errEnvironmentCleanup)) {
+	refresh := t.SyncTarget != "" && t.Turns == 0 && reason == "merge_conflict"
+	if workflow.WriteStopped(reason) && !refresh && (err == nil || errors.Is(err, errEnvironmentCleanup)) {
 		// Seal authorization loss before certifying exit, including during
 		// a pause. The helper may already have recorded the same denial.
 		if reason == "authorization" && err == nil {
@@ -165,7 +166,7 @@ func (d dispatcher) inspectRun(ctx context.Context, t store.Task, r store.Recove
 		return local, false
 	}
 	if r.IsRepair() {
-		return local, (t.HeadSHA == r.Baseline || t.HeadSHA == local.SHA) && tree.Advances(ctx, r.Baseline, local.SHA)
+		return local, (t.HeadSHA == r.Baseline || t.HeadSHA == local.SHA) && tree.Advances(ctx, r.Baseline, local.SHA) && (t.SyncTarget == "" || tree.Advances(ctx, t.SyncTarget, local.SHA))
 	}
 	if interruptedPublication(t, r) {
 		return local, d.validContinuation(ctx, t, local) && tree.Advances(ctx, t.BaselineSHA, local.SHA)
@@ -186,6 +187,8 @@ func (d dispatcher) exactBinding(ctx context.Context, t store.Task, r store.Reco
 	switch r.Purpose {
 	case "implementation", "retry_coding", "resume_coding":
 		return r.Role == "Coder" && t.Agent == d.cfg.Coding.Agent && r.Baseline == t.BaselineSHA
+	case "sync":
+		return r.Role == "Coder" && t.Agent == d.cfg.Coding.Agent && t.SyncTarget != "" && t.PullRequest > 0
 	case "repair", "retry_repair":
 		return r.Role == "Coder" && t.Agent == d.cfg.Coding.Agent && t.RepairRounds > 0 && t.PullRequest > 0
 	case "review", "fresh_review", "resume_review", "retry_review", "retry_fresh_review":

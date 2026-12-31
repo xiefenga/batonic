@@ -69,7 +69,9 @@ type Recovery struct {
 }
 
 // IsRepair identifies both original and explicitly retried repair runs.
-func (r Recovery) IsRepair() bool { return r.Purpose == "repair" || r.Purpose == "retry_repair" }
+func (r Recovery) IsRepair() bool {
+	return r.Purpose == "sync" || r.Purpose == "repair" || r.Purpose == "retry_repair"
+}
 
 // Recovery reads the process proof bound to this exact run and writer.
 func (s *Store) Recovery(ctx context.Context, t Task) (Recovery, error) {
