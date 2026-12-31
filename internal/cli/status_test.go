@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xiefenga/batonic/internal/ipc"
 	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
 )
@@ -258,5 +259,29 @@ func TestDefaultStatusDuringTransitions(t *testing.T) {
 				assertViews("1 waiting", "Verifying")
 			}
 		})
+	}
+}
+
+func TestRecoveryActivity(t *testing.T) {
+	entry := store.HistoryEntry{ID: 42, Activity: "opaque", Status: "running", LastActivity: 123}
+	for _, tc := range []struct {
+		sample ipc.Activity
+		want   string
+	}{
+		{ipc.Activity{Active: []string{"opaque"}}, "live prompt"},
+		{ipc.Activity{Active: []string{"foreign"}}, "stale or unverified"},
+		{ipc.Activity{Recovering: []string{"opaque"}}, "recovering"},
+	} {
+		got := formatHistory([]store.HistoryEntry{entry}, tc.sample)
+		if !strings.Contains(got, tc.want) || !strings.Contains(got, "1970-01-01T00:02:03Z") || strings.Contains(got, "opaque") {
+			t.Fatal(got)
+		}
+	}
+	request, err := parseRecovery("resume-repair", "42.3@"+strings.Repeat("a", 40), 11)
+	if err != nil || !request.ContinueRepair || request.Run != 42 || request.Version != 3 {
+		t.Fatal(request, err)
+	}
+	if _, err = parseRecovery("resume-repair", "42@"+strings.Repeat("a", 40), 11); err == nil {
+		t.Fatal("unscoped resume")
 	}
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/xiefenga/batonic/internal/config"
+	"github.com/xiefenga/batonic/internal/ipc"
 	"github.com/xiefenga/batonic/internal/store"
 )
 
@@ -44,7 +45,7 @@ func statusCommand() *cobra.Command {
 				if err != nil {
 					return registrationFailure("Cannot read local run history. Check BATONIC_HOME, database permissions and schema version.")
 				}
-				_, err = fmt.Fprint(cmd.OutOrStdout(), formatHistory(entries))
+				_, err = fmt.Fprint(cmd.OutOrStdout(), formatHistory(entries, liveActivity(cmd.Context())))
 				return err
 			}
 			if cmd.Flags().Changed("limit") {
@@ -62,7 +63,7 @@ func statusCommand() *cobra.Command {
 			if err != nil {
 				return registrationFailure("Cannot read local status. Check BATONIC_HOME, database permissions and schema version.")
 			}
-			_, err = fmt.Fprint(cmd.OutOrStdout(), formatStatus(tasks, all, issue))
+			_, err = fmt.Fprint(cmd.OutOrStdout(), formatStatus(tasks, all, issue, liveActivity(cmd.Context())))
 			return err
 		},
 	}
@@ -75,7 +76,7 @@ Tasks/Projects/Runs, ? for help and q to quit. Redirect either stream
 or use --once for a single text snapshot.
 Select a task and press ? for available controls.
 Space freezes the display. Only confirmed daemon prompts animate.
-Single snapshots do not verify whether processes are alive.
+Snapshots match live prompts using local daemon activity.
 
 {{.LocalFlags.FlagUsages}}`)
 	cmd.SetFlagErrorFunc(func(*cobra.Command, error) error {
@@ -99,7 +100,7 @@ func statusValue(value string) string {
 	return value
 }
 
-func formatStatus(tasks []store.TaskStatus, all bool, issue int64) string {
+func formatStatus(tasks []store.TaskStatus, all bool, issue int64, samples ...ipc.Activity) string {
 	if len(tasks) == 0 {
 		if issue > 0 {
 			return fmt.Sprintf("No local tasks match issue #%d.\n", issue)
@@ -110,8 +111,12 @@ func formatStatus(tasks []store.TaskStatus, all bool, issue int64) string {
 		return "No unfinished local tasks.\n"
 	}
 	var out strings.Builder
-	out.WriteString("Local snapshot. Process liveness has not been verified.\n")
+	out.WriteString("Local snapshot. Only matching live samples confirm activity.\n")
 	d := dashboard{all: all || issue > 0, theme: theme{ascii: true}}
+	if len(samples) > 0 {
+		d.Activity = samples[0]
+		d.online = true
+	}
 	d.data.Tasks = tasks
 	fmt.Fprintln(&out, d.table())
 	for _, r := range d.rows {
@@ -144,7 +149,13 @@ func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool
 	if t.RunID == 0 {
 		out.WriteString("\n  No runs recorded\n")
 	} else {
-		fmt.Fprintf(out, "\n  Run %d  %s  %s  %s  started %s\n", t.RunID, statusValue(t.Role), statusValue(t.Agent), statusValue(t.Status), time.Unix(t.StartedAt, 0).UTC().Format(time.RFC3339))
+		fmt.Fprintf(out, "\n  Run %d  %s  %s  %s  started %s\n", t.RunID, statusValue(t.Role), statusValue(t.Agent), runState(t.Status, t.Activity, t.Reason, d.Activity), time.Unix(t.StartedAt, 0).UTC().Format(time.RFC3339))
+	}
+	if t.LastActivity > 0 {
+		fmt.Fprintf(out, "  Last confirmed activity %s\n", time.Unix(t.LastActivity, 0).UTC().Format(time.RFC3339))
+	}
+	if details && t.ResumeRepair && !t.Paused && !t.Cancelled {
+		fmt.Fprintf(out, "  Inspect and confirm edits before continuing: --issue %d --resume-repair %d.%d@%s\n", t.Issue, t.RunID, t.Version, statusValue(t.HeadSHA))
 	}
 	next := r.state.next
 	scheduledFetch := t.Reason == store.StartupFetch && t.FetchDue > 0

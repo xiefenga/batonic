@@ -139,6 +139,7 @@ func (d dispatcher) startAgent(ctx context.Context, t store.Task, purpose, path 
 	if err != nil {
 		return nil, err
 	}
+	command.RecordTree = func(key string) error { return d.db.RecordTree(ctx, t, key) }
 	server, err := agent.Start(ctx, command)
 	if err != nil {
 		return nil, err
@@ -236,6 +237,23 @@ func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, pat
 		}
 	} else if purpose != "repair" && purpose != "implement" {
 		return nil, errWorkspace
+	}
+	if purpose == "repair" {
+		proof, e := d.db.Recovery(ctx, t)
+		if e != nil {
+			return nil, coderSetupError(ctx, e)
+		}
+		if proof.Purpose == "resume_repair" {
+			tip, e := d.db.GitHubTarget(ctx, t)
+			if e != nil {
+				return nil, coderSetupError(ctx, e)
+			}
+			bare, admin, e := tree.ResumeDirectories(ctx, path, rev, tip)
+			if e != nil {
+				return nil, coderSetupError(ctx, e)
+			}
+			return append(env, "BATONIC_MANAGED_GIT_DIR="+bare, "BATONIC_CODER_GIT_DIR="+admin), nil
+		}
 	}
 	return preparedCoderEnv(ctx, tree, path, rev, env)
 }

@@ -37,8 +37,9 @@ type Result struct {
 }
 
 // Resume identifies a run and its expected revision. A positive Version
-// binds a zero-turn recovery to the current task snapshot.
+// binds a recovery request to the current task snapshot.
 type Resume struct {
+	ContinueRepair          bool
 	Run, Version            int64
 	SHA, Branch             string
 	Coding, Repair, Session bool
@@ -148,6 +149,28 @@ func (s *scheduler) scan(ctx context.Context, d dispatcher, number int64, items 
 		return nil, store.ErrStale
 	}
 	d.observations = accepted.observations
+	seen := make(map[int64]bool)
+	for _, item := range items {
+		seen[item.issue.Number] = true
+	}
+	// Reconcile interrupted work before a potentially slow discovery request.
+	// Preserve the original deduplication set even if a run advances.
+	var recovered []Result
+	var recoveryErr error
+	if d.live != nil && !d.live.startupChecked {
+		d.live.startupChecked = true
+		var interrupted []candidate
+		remaining := items[:0]
+		for _, item := range items {
+			if t := item.tracked; t != nil && (t.Phase == "Repairing" || t.Phase == "Coding" || t.Phase == "RunningReview" || t.Reason == "interrupted" || t.Reason == terminationUnconfirmed || t.Reason == "uncertain") {
+				interrupted = append(interrupted, item)
+			} else {
+				remaining = append(remaining, item)
+			}
+		}
+		items = remaining
+		recovered, recoveryErr = d.live.observe(ctx, s, d, interrupted)
+	}
 	// Run known tasks during discovery backoff. Keep their issue numbers
 	// in the deduplication set even if they finish before the scan.
 	var jobs []*job
@@ -157,10 +180,6 @@ func (s *scheduler) scan(ctx context.Context, d dispatcher, number int64, items 
 		submitted = len(items)
 	})
 	if scanErr == nil {
-		seen := make(map[int64]bool)
-		for _, item := range items {
-			seen[item.issue.Number] = true
-		}
 		for _, i := range issues {
 			if seen[i.Number] || !i.Eligible {
 				_ = d.db.SaveTitle(ctx, d.p.ID, i.Number, i.Title)
@@ -174,11 +193,11 @@ func (s *scheduler) scan(ctx context.Context, d dispatcher, number int64, items 
 	}
 	if submitted == 0 {
 		results, err := s.schedule(ctx, d, items)
-		return results, errors.Join(err, scanErr)
+		return append(recovered, results...), errors.Join(recoveryErr, err, scanErr)
 	}
 	jobs = append(jobs, s.admit(ctx, d, items[submitted:])...)
 	results, err := s.wait(ctx, d.p.ID, jobs)
-	return results, errors.Join(err, scanErr)
+	return append(recovered, results...), errors.Join(recoveryErr, err, scanErr)
 }
 
 func (d dispatcher) process(ctx context.Context, item *candidate, attempt int) (Result, error) {
@@ -193,6 +212,9 @@ func (d dispatcher) process(ctx context.Context, item *candidate, attempt int) (
 		t, err := d.db.Task(ctx, d.p.ID, number)
 		if err != nil || !d.compatible(ctx, t) {
 			return Result{}, store.ErrStale
+		}
+		if r.ContinueRepair {
+			return d.resumeRepair(ctx, t, r)
 		}
 		if r.Branch != "" && r.Coding && r.Version > 0 {
 			return d.resumePublication(ctx, t, r)

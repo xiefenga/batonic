@@ -120,3 +120,38 @@ func TestServiceLifecycle(t *testing.T) {
 		}
 	}
 }
+
+func TestSupervisedBlockedStartup(t *testing.T) {
+	ctx, home := t.Context(), logTestHome(t)
+	t.Setenv("BATONIC_HOME", home)
+	db, err := store.Open(ctx, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	project := offlineProject(filepath.Join(home, "missing"))
+	id, err := db.Register(ctx, project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, _, err := db.Claim(ctx, id, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Begin(ctx, task, "coder", t.TempDir(), strings.Repeat("b", 40), "main"); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(home, "config.yaml"), []byte("broken: ["), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var diag strings.Builder
+	if err = Execute(ctx, []string{"daemon", "--supervised"}, "test", io.Discard, &diag); err != nil || !strings.Contains(diag.String(), "Supervised startup blocked") {
+		t.Fatal(err, diag.String())
+	}
+	rows, err := store.ReadStatus(ctx, home, false, 42)
+	if err != nil || len(rows) != 1 || rows[0].Reason != "termination_unconfirmed" {
+		t.Fatal(rows, err)
+	}
+}

@@ -27,14 +27,15 @@ var ErrTerminationUnconfirmed = errors.New("cannot confirm ACP process tree term
 // Command specifies a server executable, its arguments, the managed working
 // directory and the complete child environment. A nil Env means no inheritance.
 type Command struct {
-	Agent    string // Local registration name used for session continuity.
-	Role     Role
-	Path     string
-	Args     []string
-	Dir      string
-	Env      []string
-	Options  map[string]string // Required effective session settings.
-	MaxTurns int               // Zero selects the default limit of ten prompts.
+	RecordTree func(string) error
+	Agent      string // Local registration name used for session continuity.
+	Role       Role
+	Path       string
+	Args       []string
+	Dir        string
+	Env        []string
+	Options    map[string]string // Required effective session settings.
+	MaxTurns   int               // Zero selects the default limit of ten prompts.
 }
 
 // Server owns one process tree and ACP connection. Call Close before replacing it.
@@ -94,7 +95,7 @@ func Start(ctx context.Context, command Command) (*Server, error) {
 	}
 	s.conn = acp.NewConnection(s.handle, writer, reader)
 	s.conn.SetLogger(slog.New(slog.DiscardHandler))
-	tree, err := startTree(cmd)
+	tree, key, err := startOwnedTree(cmd)
 	// Close parent copies now so a quiet or short-lived peer signals EOF.
 	_ = input.Close()
 	_ = output.Close()
@@ -111,6 +112,9 @@ func Start(ctx context.Context, command Command) (*Server, error) {
 	}
 	go s.supervise(lifetime, cmd, tree, reader, writer)
 
+	if command.RecordTree != nil && command.RecordTree(key) != nil {
+		return nil, s.stopInitialization(errors.New("cannot record process ownership"))
+	}
 	response, err := acp.SendRequest[acp.InitializeResponse](s.conn, lifetime, acp.AgentMethodInitialize, acp.InitializeRequest{ProtocolVersion: acp.ProtocolVersionNumber})
 	if err != nil || ctx.Err() != nil {
 		cause := ctx.Err()

@@ -210,7 +210,8 @@ func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace 
 			}
 			var ok bool
 			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND task_id=? AND purpose IN ('review','retry_review','retry_fresh_review','resume_review','fresh_review')
- AND role='Reviewer' AND status='blocked' AND reason=? AND ended_at IS NOT NULL AND baseline_sha=? AND pull_request=? AND turns>0
+ AND role='Reviewer' AND status='blocked' AND reason=? AND ended_at IS NOT NULL AND baseline_sha=? AND pull_request=?
+ AND NOT EXISTS(SELECT 1 FROM run_owners o WHERE o.run_id=runs.id AND o.orphan AND (o.write_access OR o.revoked)) AND turns>0
  AND (reason='interrupted' OR (head_sha=baseline_sha AND EXISTS(SELECT 1 FROM gitlab_bots WHERE project_id=?))))`, current.RunID, current.ID, recovery, current.HeadSHA, current.PullRequest, current.ProjectID).Scan(&ok); err != nil {
 				return err
 			}

@@ -136,6 +136,9 @@ func TestRecoveryChild(t *testing.T) {
 			os.Exit(77)
 		}
 	}
+	if stage == "repaired" {
+		check(db.RecoverOwners(ctx, func(key string) bool { return key == "fixture-group" }))
+	}
 	task := recoveryTask(t, d)
 	crash := func() {
 		active, err := db.Task(ctx, d.p.ID, 42)
@@ -169,9 +172,11 @@ func TestRecoveryChild(t *testing.T) {
 			}
 			check(os.WriteFile(filepath.Join(home, "head"), []byte(head), 0600))
 		}
-		// Simulate the original supervisor certifying the fixture peer exit,
-		// then lose the dispatcher before it persists the outcome.
-		check(db.ConfirmExit(ctx, active))
+		// Lose the repair supervisor before cleanup. Earlier stages lose
+		// only the dispatcher after recording the fixture peer exit.
+		if stage != "repair" {
+			check(db.ConfirmExit(ctx, active))
+		}
 		os.Exit(77)
 	}
 	d.start = func(ctx context.Context, active store.Task) (coder, error) {
@@ -185,6 +190,9 @@ func TestRecoveryChild(t *testing.T) {
 	d.follow = func(_ context.Context, active store.Task, purpose, path string) (coder, error) {
 		if purpose != stage {
 			t.Fatal("unexpected followup", purpose)
+		}
+		if stage == "repair" {
+			check(db.RecordTree(ctx, active, "fixture-group"))
 		}
 		return &crashPeer{t: t, active: active, path: path, crash: crash}, nil
 	}

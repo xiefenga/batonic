@@ -24,6 +24,7 @@ type followup struct {
 	messages            prompt.Coding
 	prepared            bool
 	findings            workflow.RepairContext
+	resumeTarget        string
 }
 
 func (d dispatcher) plan(ctx context.Context, t store.Task, action workflow.Action, failed bool) (followup, string) {
@@ -167,6 +168,9 @@ func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f fol
 			failure := d.launchFailure(ctx, active, err, f.prior != nil)
 			reason, beforeLaunch = failure.Reason, failure.BeforeLaunch
 		} else {
+			if guard, ok := server.(*turnGuard); ok {
+				guard.resumeTarget = f.resumeTarget
+			}
 			head, reason = d.runFollowup(ctx, &active, f, server)
 		}
 	}
@@ -358,6 +362,10 @@ func (f followup) clean(ctx context.Context, t store.Task) bool {
 	rev := workspace.Revision{SHA: t.HeadSHA}
 	if f.purpose == "repair" {
 		rev.Branch = t.Branch
+		if f.resumeTarget != "" {
+			_, _, err := f.tree.ResumeDirectories(ctx, f.path, rev, f.resumeTarget)
+			return err == nil
+		}
 	}
 	return f.tree.Verify(ctx, f.path, rev) == nil
 }
@@ -377,6 +385,16 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f *followup) (
 	}
 	if err != nil || r.Closed || r.Merged {
 		return false, "uncertain"
+	}
+	if f.resumeTarget != "" {
+		if r.TargetSHA != f.resumeTarget || !d.repairRefs(ctx, t, f.resumeTarget) {
+			return false, "head_changed"
+		}
+		// Evaluate the existing round against the same pre-admission budget.
+		t.RepairRounds--
+		if r.Conflict && f.tree.ResolvedMerge(ctx, f.path, f.resumeTarget) {
+			r.Conflict = false
+		}
 	}
 	if r.Conflict {
 		return false, "merge_conflict"

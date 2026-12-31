@@ -18,7 +18,7 @@ func RunFetch(cmd *exec.Cmd) error {
 	cmd.Stderr = &diagnostic
 	// An orphan can inherit stderr. Bound the pipe drain before checking the group.
 	cmd.WaitDelay = time.Second
-	tree, err := startTree(cmd)
+	tree, _, err := startOwnedTree(cmd)
 	if err != nil {
 		if cmd.Process == nil {
 			return ErrFetchNotStarted

@@ -174,10 +174,10 @@ func sameDir(a, b string) bool {
 }
 
 func (t Tree) verify(ctx context.Context, path string, rev Revision) error {
-	return t.verifyWorktree(ctx, path, rev, false)
+	return t.verifyWorktree(ctx, path, rev, false, "")
 }
 
-func (t Tree) verifyWorktree(ctx context.Context, path string, rev Revision, forRemoval bool) error {
+func (t Tree) verifyWorktree(ctx context.Context, path string, rev Revision, forRemoval bool, resumeTarget string) error {
 	admin, err := t.adminDir(ctx, path)
 	if err != nil {
 		return err
@@ -187,7 +187,13 @@ func (t Tree) verifyWorktree(ctx context.Context, path string, rev Revision, for
 		return errors.New("cannot verify managed worktree ownership")
 	}
 	for _, name := range []string{"locked", "index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge", "sequencer", "BISECT_START"} {
-		if _, err := os.Lstat(filepath.Join(admin, name)); !errors.Is(err, os.ErrNotExist) {
+		if info, err := os.Lstat(filepath.Join(admin, name)); !errors.Is(err, os.ErrNotExist) {
+			if name == "MERGE_HEAD" && resumeTarget != "" && err == nil && info.Mode().IsRegular() {
+				data, e := os.ReadFile(filepath.Join(admin, name))
+				if e == nil && string(data) == resumeTarget+"\n" {
+					continue
+				}
+			}
 			return errors.New("worktree locked or Git operation in progress")
 		}
 	}
@@ -223,8 +229,37 @@ func (t Tree) verifyWorktree(ctx context.Context, path string, rev Revision, for
 	if err != nil {
 		return err
 	}
-	if status != "" {
+	if status != "" && resumeTarget == "" {
 		return errors.New("worktree has local changes; inspect before continuing")
 	}
 	return nil
+}
+
+// ResumeDirectories accepts inspected edits only on the original managed
+// branch. Unresolved entries and operations other than a pinned merge fail.
+func (t Tree) ResumeDirectories(ctx context.Context, path string, rev Revision, target string) (string, string, error) {
+	expected, err := t.path(ctx, rev)
+	if err != nil || t.Role != Coding || t.binding == nil || expected != path || rev.Branch == "" || !validSHA(target) {
+		return "", "", errors.New("cannot verify repair workspace")
+	}
+	if err = t.verifyWorktree(ctx, path, rev, false, target); err != nil {
+		return "", "", err
+	}
+	admin, err := t.adminDir(ctx, path)
+	return t.Repository, admin, err
+}
+
+// ResolvedMerge checks that the index has no unresolved stages and the merge
+// names exactly the expected target. ResumeDirectories also verifies ownership.
+func (t Tree) ResolvedMerge(ctx context.Context, path, target string) bool {
+	admin, err := t.adminDir(ctx, path)
+	if err != nil {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(admin, "MERGE_HEAD"))
+	if err != nil || string(data) != target+"\n" {
+		return false
+	}
+	unresolved, err := git(ctx, path, "ls-files", "-u", "-z")
+	return err == nil && unresolved == ""
 }

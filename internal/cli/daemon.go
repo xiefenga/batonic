@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/config"
 	"github.com/xiefenga/batonic/internal/daemon"
 	"github.com/xiefenga/batonic/internal/ipc"
@@ -33,12 +36,19 @@ func withPollingStore(cmd *cobra.Command, run func(*store.Store, string) error) 
 		return registrationFailure("Check the Batonic home and database version.")
 	}
 	defer func() { _ = db.Close() }()
+	if cmd.Name() == "daemon" || cmd.Name() == "poll" {
+		if err := db.RecoverOwners(ctx, agent.TreeEmpty); err != nil {
+			return registrationFailure("Cannot verify interrupted runs. Check the local database before polling.")
+		}
+	}
 	return run(db, home)
 }
 
 func daemonCommand() *cobra.Command {
+	var supervised bool
 	cmd := &cobra.Command{Use: "daemon", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
-		return withPollingStore(cmd, func(db *store.Store, home string) error {
+		started := false
+		err := withPollingStore(cmd, func(db *store.Store, home string) error {
 			ctx := cmd.Context()
 			if _, err := fmt.Fprintln(cmd.ErrOrStderr(), "Check target protections separately. Human-only merging is unverified. GitLab HTTP exposes tokens and code in cleartext."); err != nil {
 				return err
@@ -51,17 +61,36 @@ func daemonCommand() *cobra.Command {
 			log, update, closeLog := daemonDiagnostics(home, cmd.ErrOrStderr(), level, days)
 			defer closeLog()
 			logging := func(next config.Settings) { update(logSettings(next)) }
+			unclean, err := db.StartDaemon(ctx, supervised)
+			if err != nil {
+				return registrationFailure("Supervised startup blocked. Inspect recent daemon exits and database access.")
+			}
+			if unclean {
+				log.Warn("daemon.previous_shutdown_unrecorded")
+			}
+			started = true
 			if err := daemon.Serve(ctx, db, home, cfg, log, controlEndpoint, logging, preparePoll); err != nil && ctx.Err() == nil {
 				log.Error("daemon.start_failed")
 				return registrationFailure("Check the local control endpoint, global settings and registrations. Enable at least one trusted project with 'batonic project enable <path>'.")
 			}
+			finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if db.StopDaemon(finish) != nil {
+				return registrationFailure("Cannot record daemon shutdown.")
+			}
 			return nil
 		})
+		if supervised && !started && err != nil {
+			_, writeErr := fmt.Fprintln(cmd.ErrOrStderr(), "Supervised startup blocked. Check the polling lock, state, settings and recent exits before restarting.")
+			return writeErr
+		}
+		return err
 	}}
+	cmd.Flags().BoolVar(&supervised, "supervised", false, "Use bounded restarts under a per-user service manager")
 	for _, action := range []string{"status", "projects", "tasks", "reload", "stop"} {
 		cmd.AddCommand(controlCommand(action))
 	}
-	cmd.SetHelpTemplate("Usage:\n  batonic daemon [status|projects|tasks|reload|stop]\n\nPoll enabled projects in the foreground. Press Ctrl+C to stop.\n")
+	cmd.SetHelpTemplate("Usage:\n  batonic daemon [--supervised | status|projects|tasks|reload|stop]\n\nPoll enabled projects in the foreground. Press Ctrl+C to stop.\n")
 	return cmd
 }
 

@@ -216,3 +216,77 @@ func TestCancelWaitsForDescendant(t *testing.T) {
 		t.Fatal("descendant still holds connection")
 	}
 }
+
+func TestRecordedTreeLiveness(t *testing.T) {
+	cmd := helperCommand(t, "noisy")
+	var key string
+	cmd.RecordTree = func(k string) error { key = k; return nil }
+	s, err := Start(t.Context(), cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if key == "" || TreeEmpty(key) || TreeEmpty("") || TreeEmpty("foreign:1") {
+		t.Fatal("invalid tree proof")
+	}
+	if err = s.Close(); err != nil || !TreeEmpty(key) {
+		t.Fatal("missing exit proof", err)
+	}
+}
+
+// Simulate loss of the ACP leader without running Server.supervise. The
+// descendant holds a loopback connection until this test releases it.
+func TestOrphanedTree(t *testing.T) {
+	if os.Getenv("BATONIC_TEST_LEADER") == "1" {
+		child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestACPHelper$", "--", "child")
+		child.Env = []string{"BATONIC_TEST_SERVER=1", "BATONIC_TEST_ADDRESS=" + os.Getenv("BATONIC_TEST_ADDRESS")}
+		if err := child.Run(); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	var config net.ListenConfig
+	listener, err := config.Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
+	defer stop()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestOrphanedTree$")
+	cmd.Dir = helperCommand(t, "child").Dir
+	cmd.Env = []string{"BATONIC_TEST_LEADER=1", "BATONIC_TEST_ADDRESS=" + listener.Addr().String()}
+	tree, key, err := startOwnedTree(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.release()
+	defer func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err == nil {
+		t.Fatal("leader was not killed")
+	}
+	if TreeEmpty(key) {
+		t.Fatal("surviving descendant ignored")
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !tree.waitEmpty() || !TreeEmpty(key) {
+		t.Fatal("group still populated")
+	}
+}

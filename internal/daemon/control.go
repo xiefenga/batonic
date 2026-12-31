@@ -118,6 +118,17 @@ func (d dispatcher) canResume(ctx context.Context, t store.Task) bool {
 			if err != nil || !r.Exited || !d.unprompted(t, r) && !d.exactRun(ctx, t, r) {
 				return false
 			}
+			if r.IsRepair() && t.Turns > 0 && r.Baseline == t.HeadSHA && t.RunWorkspace == t.Workspace && t.Branch != t.Target {
+				if tip, e := d.db.RepairTarget(ctx, t); e == nil {
+					tree := d.tree(t.Issue)
+					_, _, e = tree.ResumeDirectories(ctx, t.Workspace, workspace.Revision{SHA: t.HeadSHA, Branch: t.Branch}, tip)
+					if e != nil || !d.repairRefs(ctx, t, tip) {
+						return false
+					}
+					rev, e := d.revision(ctx, t)
+					return e == nil && !rev.Closed && !rev.Merged && !triggerRevoked(rev, e) && rev.HeadSHA == t.HeadSHA && rev.TargetSHA == tip && rev.BaseSHA == t.BaselineSHA && (!rev.Conflict || tree.ResolvedMerge(ctx, t.Workspace, tip))
+				}
+			}
 		}
 	} else if t.Phase != "Reviewing" && t.Phase != "AwaitingMerge" {
 		return false

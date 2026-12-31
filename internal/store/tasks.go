@@ -357,10 +357,19 @@ func (s *Store) ReserveTurn(ctx context.Context, t Task) (Task, Instruction, err
 		if current.Turns == 0 {
 			switch current.Phase {
 			case "Repairing":
-				current.RepairRounds++
+				var resumed bool
+				if err := tx.QueryRowContext(ctx, "SELECT purpose='resume_repair' FROM runs WHERE id=?", current.RunID).Scan(&resumed); err != nil {
+					return err
+				}
+				if !resumed {
+					current.RepairRounds++
+				}
 			case "RunningReview":
 				current.ReviewSHA, current.Reviewed = current.HeadSHA, true
 			}
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE run_owners SET activity=unixepoch() WHERE run_id=? AND writer=?", current.RunID, s.writer); err != nil {
+			return err
 		}
 		return tx.QueryRowContext(ctx, `UPDATE runs SET turns=turns+1 WHERE id=? RETURNING turns`, current.RunID).Scan(&current.Turns)
 	})

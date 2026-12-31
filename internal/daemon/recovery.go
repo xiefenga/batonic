@@ -14,8 +14,8 @@ import (
 	"github.com/xiefenga/batonic/internal/workspace"
 )
 
-// Only the supervisor with the original process group or job handle can
-// certify exit. A restart never signals or adopts a numeric PID.
+// Normal completion requires the original supervisor to reap the tree.
+// Restart probes run separately under the polling lock.
 func (d dispatcher) closeRun(ctx context.Context, t store.Task, server coder, reason string) error {
 	err := server.Close()
 	// Do not publish a standalone exit proof before persisting a permission
@@ -186,7 +186,7 @@ func (d dispatcher) exactBinding(ctx context.Context, t store.Task, r store.Reco
 	switch r.Purpose {
 	case "implementation", "retry_coding", "resume_coding":
 		return r.Role == "Coder" && t.Agent == d.cfg.Coding.Agent && r.Baseline == t.BaselineSHA
-	case "repair", "retry_repair":
+	case "repair", "retry_repair", "resume_repair":
 		return r.Role == "Coder" && t.Agent == d.cfg.Coding.Agent && t.RepairRounds > 0 && t.PullRequest > 0
 	case "review", "fresh_review", "resume_review", "retry_review", "retry_fresh_review":
 		return r.Role == "Reviewer" && t.Agent == d.cfg.Review.Agent && t.Reviewed && r.Baseline == t.HeadSHA && t.PullRequest > 0
@@ -222,6 +222,10 @@ func (d dispatcher) recoverHead(ctx context.Context, t store.Task, r store.Recov
 }
 
 func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recovery) (Result, error) {
+	if id := t.ActivityID(); d.activities != nil && id != "" {
+		d.activities.Store(id, func() runActivity { return recovering })
+		defer d.clearActivity(id)
+	}
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
 	defer cancel()
 	if !d.registered(ctx) || t.CoderID != d.p.CoderID {
@@ -327,7 +331,7 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 	}
 	// With no verified effect, keep the exact interrupted session eligible
 	// for explicit resume. Resume rechecks authorization, trees and platform.
-	if t.Reason == "interrupted" && (o.Reason == "uncertain" || o.Reason == "workspace") && (o.HeadSHA == "" || interruptedPublication(t, run) && expected.PullRequest == 0) && !o.Merged {
+	if t.Reason == "interrupted" && (o.Reason == "uncertain" || o.Reason == "workspace" || run.IsRepair() && o.Reason == "merge_conflict") && (o.HeadSHA == "" || interruptedPublication(t, run) && expected.PullRequest == 0) && !o.Merged {
 		o.Reason = "interrupted"
 	}
 	policy := d.observations

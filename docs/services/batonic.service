@@ -1,12 +1,16 @@
 [Unit]
 Description=Batonic per-user daemon
 
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
 [Service]
 Type=simple
 Environment="BATONIC_HOME=/home/alex/Batonic State"
 Environment="PATH=/home/alex/Tools & Agents:/usr/local/bin:/usr/bin:/bin"
-ExecStart="/home/alex/Tools & Agents/batonic" daemon
-Restart=no
+ExecStart="/home/alex/Tools & Agents/batonic" daemon --supervised
+Restart=on-failure
+RestartSec=30s
 UMask=0077
 
 [Install]

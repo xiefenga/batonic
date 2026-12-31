@@ -25,7 +25,7 @@ if ($exe -match '[%"]' -or !(Test-Path -LiteralPath $exe -PathType Leaf)) {
 }
 $name = "Batonic-$sid"
 if (!$Install) {
-    Write-Output "Task $name, executable [$exe], argument [daemon]"
+    Write-Output "Task $name, executable [$exe], argument [daemon --supervised]"
     return
 }
 $scheduler = New-Object -ComObject Schedule.Service
@@ -39,7 +39,9 @@ $trigger = $task.Triggers.Create(9) # At logon
 $trigger.UserId = $sid
 $action = $task.Actions.Create(0) # Exec
 $action.Path = $exe
-$action.Arguments = 'daemon'
+$action.Arguments = 'daemon --supervised'
+$task.Settings.RestartInterval = 'PT1M'
+$task.Settings.RestartCount = 2
 $task.Settings.ExecutionTimeLimit = 'PT0S'
 $task.Settings.MultipleInstances = 2 # IgnoreNew
 $task.Settings.DisallowStartIfOnBatteries = $false
