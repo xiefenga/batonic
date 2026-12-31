@@ -112,6 +112,17 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 			return 18, nil
 		}
 	}
+	// Target sync and CI detail previews also used 21 on top of v20.
+	// Keep their evidence and install review inputs on the next writer open.
+	if version == 21 {
+		var installed bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_inputs')`).Scan(&installed); err != nil {
+			return 0, err
+		}
+		if !installed {
+			return 20, nil
+		}
+	}
 	if version == 14 || version == 15 {
 		expected := "publication_effects"
 		if version == 15 {

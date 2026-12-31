@@ -480,3 +480,95 @@ func TestReviewInputUpgrade(t *testing.T) {
 		})
 	}
 }
+
+// Both previews extended v20 independently before review_inputs landed.
+func TestReviewInputV21Previews(t *testing.T) {
+	for _, tc := range []struct{ name, setup, verify string }{
+		{"target_syncs", `
+CREATE TABLE IF NOT EXISTS target_syncs (
+ run_id INTEGER PRIMARY KEY REFERENCES runs(id),
+ task_id INTEGER NOT NULL REFERENCES tasks(id),
+ source TEXT NOT NULL COLLATE NOCASE,
+ target TEXT NOT NULL COLLATE NOCASE,
+ combined INTEGER NOT NULL CHECK(combined IN (0,1)),
+ UNIQUE(task_id,source,target)
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS sync_progress AFTER INSERT ON task_events
+ WHEN new.fact='Repairing' AND EXISTS(
+ SELECT 1 FROM runs WHERE task_id=new.task_id AND purpose='sync' AND ended_at IS NULL)
+ BEGIN
+ UPDATE task_events SET fact='Syncing' WHERE id=new.id;
+ END;
+PRAGMA user_version=21;
+ INSERT INTO target_syncs SELECT id,task_id,'source','target',1 FROM runs WHERE role='Coder';`,
+			`SELECT count(*) FROM target_syncs WHERE task_id=? AND source='source' AND target='target' AND combined=1`},
+		{"ci_detail", `ALTER TABLE task_display ADD COLUMN ci_detail TEXT NOT NULL DEFAULT '';
+ CREATE TRIGGER IF NOT EXISTS reset_ci_detail AFTER UPDATE OF head ON task_display
+ WHEN new.head='' AND new.ci_detail<>'' BEGIN
+ UPDATE task_display SET ci_detail='' WHERE task_id=new.task_id;
+END;
+PRAGMA user_version=21;
+ UPDATE task_display SET ci_detail='check';`,
+			`SELECT count(*) FROM task_display WHERE task_id=? AND ci_detail='check'`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
+			db := openStore(t, home)
+			task := ok(db.BeginRun(ctx, trackedPR(t, db), "review", "codex", t.TempDir()))
+			task = ok(db.SaveSession(ctx, task, "reviewer", nil))
+			task = ok(db.StartTurn(ctx, task))
+			if err := db.ConfirmExit(ctx, task); err != nil {
+				t.Fatal(err)
+			}
+			task = ok(db.EndRun(ctx, task, "", "review_missing"))
+			if err := db.ObserveStatus(ctx, task, 16, platform.Revision{HeadSHA: task.HeadSHA, Conflict: true}, &platform.CI{HeadSHA: task.HeadSHA, State: "failed"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.db.ExecContext(ctx, "DROP TABLE review_inputs;"+tc.setup); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			for i := range 3 {
+				if i > 0 {
+					db = openStore(t, home)
+					if i == 1 {
+						task = ok(db.ContinueMissingReview(ctx, task, "original"))
+					}
+					seen, err := db.ReviewInputs(ctx, task)
+					if err != nil || !seen["original"] || task.Phase != "Blocked" {
+						t.Fatal(seen, err)
+					}
+					if err := db.Close(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				rows, err := ReadStatus(ctx, home, false, 42)
+				if err != nil || len(rows) != 1 || rows[0].Version != task.Version || rows[0].CIState != "failed" || rows[0].Mergeability != "conflict" {
+					t.Fatal(rows, err)
+				}
+				err = readSnapshot(ctx, home, func(tx *sql.Tx, _ int) error {
+					var count int
+					if err := tx.QueryRowContext(ctx, tc.verify, task.ID).Scan(&count); err != nil {
+						return err
+					}
+					if count != 1 {
+						t.Error("lost preview evidence", count)
+					}
+					var installed bool
+					if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='review_inputs')").Scan(&installed); err != nil {
+						return err
+					}
+					if installed != (i > 0) {
+						t.Error("unexpected review_inputs table state", installed)
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
