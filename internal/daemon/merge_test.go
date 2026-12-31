@@ -59,7 +59,7 @@ func (w receiptWriter) Submit(context.Context, platform.MergeWrite) (platform.Me
 }
 
 func TestConditionalMerge(t *testing.T) {
-	for _, scenario := range []string{"direct rejection", "rotation", "receipt lost", "permission lost", "observation failed", "changed method", "changed head", "stale review", "revoked", "writer", "unknown checks", "mandatory queue unavailable", "paused", "timeout after success"} {
+	for _, scenario := range []string{"cancel refresh", "direct rejection", "rotation", "receipt lost", "permission lost", "observation failed", "changed method", "changed head", "stale review", "revoked", "writer", "unknown checks", "mandatory queue unavailable", "paused", "timeout after success"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			d, _ := reviewFixture(t)
@@ -111,6 +111,11 @@ func TestConditionalMerge(t *testing.T) {
 			switch scenario {
 			case "rotation":
 				s.generation = "replacement"
+			case "cancel refresh":
+				s.Observe = func(ctx context.Context, _ store.Task) (workflow.MergeEvidence, error) {
+					cancel()
+					return workflow.MergeEvidence{}, ctx.Err()
+				}
 			case "observation failed":
 				s.Observe = func(context.Context, store.Task) (workflow.MergeEvidence, error) {
 					return workflow.MergeEvidence{}, errors.New("private provider detail")
@@ -175,6 +180,12 @@ func TestConditionalMerge(t *testing.T) {
 					t.Fatal(m, err)
 				}
 				return
+			}
+			if scenario == "cancel refresh" {
+				m, err := d.db.MergeIntent(ctx, task.ID)
+				if err != nil || m.State != "rejected" {
+					t.Fatal("cancelled refresh blocked future work", m, err)
+				}
 			}
 			if scenario != "timeout after success" {
 				if writes != 0 {
@@ -358,5 +369,99 @@ func TestLiveMergeEvidence(t *testing.T) {
 	remote.source.revoked = true
 	if _, err := s.Readiness(ctx, task); err == nil {
 		t.Fatal("revocation passed")
+	}
+}
+
+type changedHeadReader struct {
+	request string
+	result  platform.MergeReceipt
+}
+
+func (r *changedHeadReader) ConfirmMerge(context.Context, platform.MergeWrite) (bool, error) {
+	return false, store.ErrStale
+}
+
+func (r *changedHeadReader) QueueResult(_ context.Context, _ int64, id string) (platform.MergeReceipt, error) {
+	r.request = id
+	return r.result, nil
+}
+
+func TestMergeReservationCleanup(t *testing.T) {
+	ctx := t.Context()
+	d, _ := reviewFixture(t)
+	task, err := d.db.Task(ctx, d.p.ID, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err = d.db.Transition(ctx, task, "AwaitingMerge", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := platform.MergeIdentity{Host: d.p.Host, Repository: d.p.Repository, RepositoryID: d.p.RepositoryID, OwnerID: 2, CoderID: d.p.CoderID, ReviewerID: d.p.ReviewerID, MergerID: 88}
+	reserved, err := d.db.ReserveMerge(ctx, task, id, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := MergeService{Store: d.db, Identity: id}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := s.submitReserved(cancelled, reserved, platform.MergeWrite{Method: "squash"}); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	next, err := d.db.ReserveMerge(ctx, reserved, id, true)
+	if err != nil {
+		t.Fatal("cancelled read blocked a new confirmation", err)
+	}
+	if err := s.submitReserved(cancelled, reserved, platform.MergeWrite{Method: "squash"}); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	m, err := d.db.MergeIntent(ctx, task.ID)
+	if err != nil || m.Version != next.Version || m.State != "pending" {
+		t.Fatal("stale cleanup affected replacement", m, err)
+	}
+}
+
+func TestMergeFailedRequestAfterHeadChange(t *testing.T) {
+	ctx := t.Context()
+	d, _ := reviewFixture(t)
+	task, err := d.db.Task(ctx, d.p.ID, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err = d.db.Transition(ctx, task, "AwaitingMerge", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := platform.MergeIdentity{Host: d.p.Host, Repository: d.p.Repository, RepositoryID: d.p.RepositoryID, OwnerID: 2, CoderID: d.p.CoderID, ReviewerID: d.p.ReviewerID, MergerID: 88}
+	reserved, err := d.db.ReserveMerge(ctx, task, id, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := d.db.MergeIntent(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = d.db.ObserveMerge(ctx, m, platform.MergeReceipt{ID: "original"}); err != nil {
+		t.Fatal(err)
+	}
+	m.RequestID = "original"
+	reader := &changedHeadReader{}
+	s := MergeService{Store: d.db, Identity: id, reader: reader}
+	for _, r := range []platform.MergeReceipt{{ID: "other", Rejected: true}, {ID: "original", Queued: true}, {ID: "original"}, {ID: "original", Queued: true, Rejected: true}} {
+		reader.result = r
+		if got, err := s.ReconcileIntent(ctx, m); err == nil || got != "unresolved" {
+			t.Fatal(r, got, err)
+		}
+	}
+	reader.result = platform.MergeReceipt{ID: "original", Rejected: true}
+	if got, err := s.ReconcileIntent(ctx, m); err != nil || got != "rejected" || reader.request != "original" {
+		t.Fatal(got, err, reader.request)
+	}
+	current, err := d.db.Task(ctx, task.ProjectID, task.Issue)
+	if err != nil || current.Phase == "Done" || current.Version != reserved.Version {
+		t.Fatal(current, err)
+	}
+	if rows, err := d.db.UnresolvedMerges(ctx, task.ProjectID, task.Target); err != nil || len(rows) != 0 {
+		t.Fatal(rows, err)
 	}
 }

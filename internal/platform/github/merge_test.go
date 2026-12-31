@@ -146,3 +146,21 @@ func TestMergerPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestMergeQueueRefusal(t *testing.T) {
+	id := platform.MergeIdentity{Host: "github.com", Repository: "org/repo", RepositoryID: 1, OwnerID: 2, CoderID: 3, ReviewerID: 4, MergerID: 5}
+	op := platform.MergeWrite{Method: "squash", Identity: id, Queue: true, PullRequest: platform.PullRequest{Number: 7, Branch: "topic", Target: "main", HeadSHA: strings.Repeat("a", 40)}}
+	for _, code := range []int{http.StatusBadRequest, http.StatusConflict, http.StatusBadGateway} {
+		m := &Merger{identity: id, token: "secret", api: mockAPI(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != "PUT" || r.URL.Path != "/repos/org/repo/pulls/7/merge-async" {
+				t.Fatal("unexpected fallback")
+			}
+			w.WriteHeader(code)
+		})}
+		got, err := m.Submit(t.Context(), op)
+		refused := code == http.StatusBadRequest
+		if (err == nil) != refused || got != (platform.MergeReceipt{Rejected: refused}) {
+			t.Fatal(code, got, err)
+		}
+	}
+}

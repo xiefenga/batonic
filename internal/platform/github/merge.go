@@ -64,6 +64,10 @@ func (m *Merger) Submit(ctx context.Context, w platform.MergeWrite) (platform.Me
 
 	var result asyncResult
 	if err := m.api.request(ctx, http.MethodPut, path, m.token, body, &result); err != nil {
+		// A draft or closed PR is refused before an async request starts.
+		if w.Queue && errors.Is(err, statusError(http.StatusBadRequest)) {
+			return platform.MergeReceipt{Rejected: true}, nil
+		}
 		// Direct merge rejects a stale head. A queue conflict can instead
 		// mean a request is already active, so retain its reservation.
 		if !w.Queue && (errors.Is(err, statusError(http.StatusConflict)) || errors.Is(err, statusError(http.StatusMethodNotAllowed))) {

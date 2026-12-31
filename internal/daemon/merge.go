@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
@@ -138,6 +139,30 @@ func (s MergeService) Submit(ctx context.Context, confirmation MergeConfirmation
 	if err != nil {
 		return err
 	}
+	return s.submitReserved(ctx, reserved, confirmed)
+}
+
+func (s MergeService) submitReserved(ctx context.Context, reserved store.Task, confirmed platform.MergeWrite) (err error) {
+	// The caller may cancel even the first read after the reservation commits.
+	// Only this version, before any possible dispatch, is safe to release.
+	dispatched := false
+	defer func() {
+		if dispatched {
+			return
+		}
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		owned, readErr := s.Store.MergeIntent(cleanup, reserved.ID)
+		if readErr != nil {
+			err = errors.Join(err, readErr)
+			return
+		}
+		if owned.Version == reserved.Version && owned.State == "pending" && owned.RequestID == "" {
+			if releaseErr := s.Store.ObserveMerge(cleanup, owned, platform.MergeReceipt{Rejected: true}); releaseErr != nil {
+				err = errors.Join(err, releaseErr)
+			}
+		}
+	}()
 	m, err := s.Store.MergeIntent(ctx, reserved.ID)
 	if err != nil {
 		return err
@@ -147,15 +172,15 @@ func (s MergeService) Submit(ctx context.Context, confirmation MergeConfirmation
 	}
 	w, err := s.check(ctx, reserved)
 	if err != nil || w != confirmed {
-		// This invocation owns the reservation and has not attempted a write.
-		if release := s.Store.ObserveMerge(ctx, m, platform.MergeReceipt{Rejected: true}); release != nil {
-			return release
-		}
 		if err != nil {
 			return err
 		}
 		return mergeRefusal("merge policy changed, confirm the new operation")
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dispatched = true
 	receipt, err := s.Writer.Submit(ctx, w)
 	if err != nil {
 		return ErrMergeUncertain
@@ -200,26 +225,26 @@ func (s MergeService) InspectIntent(ctx context.Context, m store.MergeIntent) (s
 		return unknown, err
 	}
 	w := platform.MergeWrite{Method: m.Method, Identity: id, Queue: m.Queue, PullRequest: platform.PullRequest{Number: m.PullRequest, Branch: m.Branch, Target: m.Target, HeadSHA: m.Head}}
-	merged, err := reader.ConfirmMerge(ctx, w)
-	if err != nil {
-		return unknown, err
-	}
+	merged, confirmErr := reader.ConfirmMerge(ctx, w)
 	result := unknown
 	switch {
-	case merged:
+	case confirmErr == nil && merged:
 		result = "merged"
 	case m.Queue && m.RequestID != "":
+		// A changed head prevents merge confirmation but cannot invalidate a
+		// definitive rejection of the original asynchronous request.
 		r, err := reader.QueueResult(ctx, m.PullRequest, m.RequestID)
 		if err != nil {
 			return unknown, err
 		}
-		if r.ID == m.RequestID && r.Queued != r.Rejected {
-			if r.Queued {
-				result = "queued"
-			} else {
-				result = "rejected"
-			}
+		if r.ID == m.RequestID && r.Rejected && !r.Queued {
+			result = "rejected"
+		} else if confirmErr == nil && r.ID == m.RequestID && r.Queued && !r.Rejected {
+			result = "queued"
 		}
+	}
+	if confirmErr != nil && result != "rejected" {
+		return unknown, confirmErr
 	}
 	if err := verify(); err != nil {
 		return unknown, err
