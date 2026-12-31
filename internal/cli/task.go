@@ -22,17 +22,19 @@ func taskCommand() *cobra.Command {
 type taskEndpoint interface {
 	SupportsControls(context.Context, string) bool
 	SupportsMessages(context.Context, string) bool
+	CanRetry(context.Context, string, ipc.Control) bool
+	Retry(context.Context, string, ipc.Control) (ipc.RetryResult, error)
 	Apply(context.Context, string, ipc.Control) error
 }
 
 func taskCommands(endpoint taskEndpoint, open func(context.Context, string) error) *cobra.Command {
 	root := &cobra.Command{Use: "task", Short: "Inspect or control a registered task", RunE: func(*cobra.Command, []string) error { return errInvalidArguments }}
 	root.AddCommand(messageCommand())
-	root.SetHelpTemplate("Usage:\n  batonic task show|open|pause|resume|cancel|retry ISSUE [--project PATH]\n  batonic task message ISSUE TEXT|--stdin [--project PATH]\n  batonic task pause|resume|cancel PROJECT.ISSUE.TASK.VERSION [--live]\n\nCancellation is permanent. Use cancel ISSUE --yes for noninteractive confirmation. Retry requires offline startup recovery.\n")
+	root.SetHelpTemplate("Usage:\n  batonic task show|open|pause|resume|cancel|retry ISSUE [--project PATH]\n  batonic task message ISSUE TEXT|--stdin [--project PATH]\n  batonic task pause|resume|cancel|retry PROJECT.ISSUE.TASK.VERSION [--live]\n\nCancellation is permanent. Use cancel ISSUE --yes for noninteractive confirmation. Exact-key retry requires the daemon. Offline retry by issue number is limited to startup recovery.\n")
 	for _, action := range []string{"show", "open", "pause", "resume", "cancel", "retry"} {
 		var live, yes bool
 		var path string
-		control := action == "pause" || action == "resume" || action == "cancel"
+		control := action == "pause" || action == "resume" || action == "cancel" || action == "retry"
 		cmd := &cobra.Command{Use: action + " ISSUE", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 			if !strings.Contains(args[0], ".") {
 				n, err := strconv.ParseInt(args[0], 10, 64)
@@ -60,15 +62,34 @@ func taskCommands(endpoint taskEndpoint, open func(context.Context, string) erro
 	return root
 }
 
+func liveRetry(cmd *cobra.Command, endpoint taskEndpoint, home string, c ipc.Control) error {
+	r, err := endpoint.Retry(cmd.Context(), home, c)
+	if errors.Is(err, ipc.ErrRefused) {
+		return registrationFailure("Retry refused. Refresh 'batonic status --issue N'. Check project enablement, pause, authorization, settings and confirmed process exit. Cancelled tasks, uncertain writes and completed missing reviews cannot be retried online.")
+	}
+	if err != nil {
+		return registrationFailure(fmt.Sprintf("Retry not confirmed. Check the daemon and 'batonic status --issue %d' before replaying the same key %d.%d.%d.%d.", c.Issue, c.Project, c.Issue, c.Task, c.Version))
+	}
+	outcome := "accepted"
+	if r.Queued {
+		outcome = "already queued"
+	}
+	_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n", r.Step, outcome)
+	return err
+}
+
 func exactControl(cmd *cobra.Command, endpoint taskEndpoint, key string, live bool) error {
 	c, err := ipc.ParseControl(cmd.Name(), key)
 	if err != nil {
 		return registrationFailure("Copy the exact control key from 'batonic status --issue N'.")
 	}
-	if live {
+	if live || c.Action == "retry" {
 		home, e := config.Home()
 		if e != nil {
 			return registrationFailure("Check BATONIC_HOME.")
+		}
+		if c.Action == "retry" {
+			return liveRetry(cmd, endpoint, home, c)
 		}
 		err = endpoint.Apply(cmd.Context(), home, c)
 	} else {
@@ -105,7 +126,8 @@ func issueCommand(cmd *cobra.Command, endpoint taskEndpoint, open func(context.C
 		return nil
 	}
 	controls := taskControls(t, []store.ProjectStatus{p})
-	retry, canRetry := taskRetry(t, p.Enabled)
+	retryKey := ipc.Control{Action: "retry", Project: t.ProjectID, Issue: t.Issue, Task: t.ID, Version: t.Version}
+	retryCandidate := p.Enabled && !t.Paused && !t.Cancelled && t.Phase != "Done"
 	var selected taskAction
 	for _, a := range controls {
 		if a.control.Action == cmd.Name() {
@@ -115,8 +137,8 @@ func issueCommand(cmd *cobra.Command, endpoint taskEndpoint, open func(context.C
 	switch cmd.Name() {
 	case "show":
 	case "retry":
-		if !canRetry {
-			return registrationFailure("No eligible startup retry. Check project enablement and 'batonic status --once --issue N'.")
+		if !retryCandidate {
+			return registrationFailure("Retry unavailable. Check project enablement and 'batonic status --once --issue N'.")
 		}
 	default:
 		if selected.control.Task == 0 {
@@ -136,17 +158,25 @@ func issueCommand(cmd *cobra.Command, endpoint taskEndpoint, open func(context.C
 			offline = true
 		}
 	}
-	if !offline && cmd.Name() == "retry" {
-		return registrationFailure("Online retry is unavailable. Offline retry requires the account lock.")
+	var retry daemon.Resume
+	var canRetry bool
+	if offline && (cmd.Name() == "show" || cmd.Name() == "retry") {
+		retry, canRetry = taskRetry(t, p.Enabled)
+		if cmd.Name() == "retry" && !canRetry {
+			return registrationFailure("No eligible offline startup retry. Check 'batonic status --once --issue N'.")
+		}
 	}
-	available := offline || endpoint.SupportsControls(ctx, home)
+	available := offline || cmd.Name() == "retry" || endpoint.SupportsControls(ctx, home)
 	if cmd.Name() == "show" {
+		if !offline && retryCandidate {
+			canRetry = endpoint.CanRetry(ctx, home, retryKey)
+		}
 		message := false
 		if !offline && p.Enabled && t.Status == "running" {
 			settings, e := config.Load(home, p.ID)
 			message = e == nil && store.MessageAvailable(ctx, home, t, settings.Execution.MaxTurns) && endpoint.SupportsMessages(ctx, home)
 		}
-		return showTask(cmd, t, p, controls, available, offline && canRetry, message)
+		return showTask(cmd, t, p, controls, available, canRetry, message)
 	}
 	if !available {
 		return registrationFailure("Account lock unavailable and no verified control handler. Check daemon status and BATONIC_HOME.")
@@ -166,6 +196,9 @@ func issueCommand(cmd *cobra.Command, endpoint taskEndpoint, open func(context.C
 		}
 		err = daemon.Control(ctx, db, home, selected.control, preparePoll)
 	} else {
+		if cmd.Name() == "retry" {
+			return liveRetry(cmd, endpoint, home, retryKey)
+		}
 		err = endpoint.Apply(ctx, home, selected.control)
 	}
 	switch {

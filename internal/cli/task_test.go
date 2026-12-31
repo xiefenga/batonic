@@ -18,6 +18,10 @@ type taskPeer struct {
 	err   error
 }
 
+func (p *taskPeer) CanRetry(context.Context, string, ipc.Control) bool { return false }
+func (p *taskPeer) Retry(ctx context.Context, home string, c ipc.Control) (ipc.RetryResult, error) {
+	return ipc.RetryResult{}, p.Apply(ctx, home, c)
+}
 func (p *taskPeer) SupportsMessages(context.Context, string) bool { return false }
 func (p *taskPeer) SupportsControls(context.Context, string) bool { return p.probe() }
 func (p *taskPeer) Apply(_ context.Context, _ string, c ipc.Control) error {
@@ -128,6 +132,25 @@ func TestIssueCommands(t *testing.T) {
 		t.Fatal(got)
 	}
 	if len(peer.sent) != 1 || peer.sent[0] != (ipc.Control{Project: 1, Task: 1, Issue: 148, Version: 2, Action: "cancel"}) {
+		t.Fatal(peer.sent)
+	}
+	if err = db.SetEnabled(t.Context(), first, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := run(false, "retry", "148"); !strings.Contains(got, "Retry unavailable") {
+		t.Fatal(got)
+	}
+	task, err := db.Task(t.Context(), 1, 148)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.SetControls(t.Context(), task, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := run(false, "retry", "148"); !strings.Contains(got, "Retry not confirmed") || !strings.Contains(got, "1.148.1.3") {
+		t.Fatal(got)
+	}
+	if len(peer.sent) != 2 || peer.sent[1] != (ipc.Control{Action: "retry", Project: 1, Issue: 148, Task: 1, Version: 3}) {
 		t.Fatal(peer.sent)
 	}
 	if err = lock.Close(); err != nil {

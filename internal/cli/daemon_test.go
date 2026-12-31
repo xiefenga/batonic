@@ -220,7 +220,38 @@ func TestTaskRetryCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	dir := testCheckout(t)
+	path, _, err := checkoutRoot(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(ctx, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	id, err := db.Register(ctx, offlineProject(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.SetEnabled(ctx, path, true); err != nil {
+		t.Fatal(err)
+	}
+	task, _, err := db.Claim(ctx, id, 148)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := ipc.Control{Action: "retry", Project: id, Task: task.ID, Issue: 148, Version: task.Version}
+	lock, err := acquirePollingLock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	server.SetRetryCheck(home, func(_ context.Context, c ipc.Control) bool { return c == key })
 	server.SetRetry(home, func(_ context.Context, c ipc.Control) (ipc.RetryResult, error) {
+		if c == key {
+			return ipc.RetryResult{Step: "check"}, nil
+		}
 		if c.Version != 4 {
 			return ipc.RetryResult{}, store.ErrStale
 		}
@@ -234,6 +265,15 @@ func TestTaskRetryCommand(t *testing.T) {
 			t.Error(err)
 		}
 	}()
+	if controlEndpoint.CanRetry(ctx, home+"-other", key) {
+		t.Fatal("wrong home accepted")
+	}
+	for action, want := range map[string]string{"show": "Controls: open, retry", "retry": "check accepted"} {
+		var out strings.Builder
+		if err := Execute(ctx, []string{"task", action, "148", "--project", dir}, "test", &out, io.Discard); err != nil || !strings.Contains(out.String(), want) {
+			t.Fatal(action, err, out.String())
+		}
+	}
 	for _, args := range [][]string{{"1.2.3.4"}, {"1.2.3.4", "--live"}, {"1.2.3.04"}, {"1.2.3.5"}} {
 		var out, diag strings.Builder
 		err := Execute(ctx, append([]string{"task", "retry"}, args...), "test", &out, &diag)

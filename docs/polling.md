@@ -122,7 +122,7 @@ batonic task cancel 42
 
 `show` lists the current phase, reason, next action and available controls. `open` uses the registered repository and recorded PR/MR number, falling back to the issue. Permanent cancellation requires pressing `y` in a terminal or passing `--yes` explicitly.
 
-Issue-number controls use the account lock for offline writes or verified same-user IPC for the same Batonic home. A changed snapshot, missing handler or timeout never triggers a second attempt. Check status after an unknown outcome. Only eligible startup failures can use `retry` offline, with the recorded run, version and revision. Online retry is unavailable. Messaging requires the live daemon and an eligible active run.
+Issue-number controls use the account lock for offline writes or verified same-user IPC for the same Batonic home. A changed snapshot, missing handler or timeout never triggers a second attempt. Check status after an unknown outcome. Only eligible startup failures can use `retry` offline, with the recorded run, version and revision. With the daemon running, `task retry 42` requests the same live recovery as an exact key. Use `--live` to require the daemon. Messaging requires the live daemon and an eligible active run.
 
 For automation, exact keys keep their existing behavior, including cancellation without a prompt.
 
@@ -142,7 +142,7 @@ batonic status --once --issue 42
 batonic task retry 1.42.7.15
 ```
 
-`retry` always uses live IPC. The optional `--live` flag has the same effect. The reply names the step, for example `retry-coding accepted` or `resume-session already queued`. Acceptance records a request. The daemon checks eligibility again under normal capacity before dispatch. Check status for the outcome. After a timeout, replay the same key. A stale key requires fresh status. During backoff, a refreshed key can advance one safe read without restoring spent attempts. Provider rate limits still apply.
+Exact-key `retry` always uses live IPC. The optional `--live` flag has the same effect. The reply names the step, for example `retry-coding accepted` or `resume-session already queued`. Acceptance records a request. The daemon checks eligibility again under normal capacity before dispatch. Check status for the outcome. After a timeout, replay the same key. A stale key requires fresh status. During backoff, a refreshed key can advance one safe read without restoring spent attempts. Provider rate limits still apply.
 
 Use `resume` to clear a pause first. Retry can repeat safe startup, restore a saved interrupted session, check a scheduled fetch or reopen verification of a verified revision. An interrupted publication requires the recorded clean branch, commit and original session. Unconfirmed exit, uncertain writes and a completed review without a verdict require separate investigation. For offline recovery, the explicit commands below remain available.
 
