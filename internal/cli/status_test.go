@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
 )
 
@@ -158,5 +159,104 @@ func TestDependencyStatus(t *testing.T) {
 		if !strings.Contains(once, reason) || !strings.Contains(once, hint) || state.next != reason || state.label != "Waiting" || state.group != "waiting" {
 			t.Fatal(once, state)
 		}
+	}
+}
+
+func TestFetchStatus(t *testing.T) {
+	task := store.TaskStatus{Phase: "Blocked", Issue: 42, Role: "Coder", Reason: store.StartupFetch, Status: "blocked", Revision: strings.Repeat("a", 40), RunID: 192, Version: 3}
+	if got := formatStatus([]store.TaskStatus{task}, false, 42); strings.Contains(got, "--retry-coding") || !strings.Contains(got, "exit evidence unavailable") {
+		t.Fatal(got)
+	}
+	task.FetchCategory = "transport"
+	if got := (&dashboard{}).phase(task).group; got != "attention" {
+		t.Fatal(got)
+	}
+	task.FetchDue = 1800000000000
+	if got := (&dashboard{}).phase(task).group; got != "waiting" {
+		t.Fatal(got)
+	}
+	got := formatStatus([]store.TaskStatus{task}, false, 42)
+	for _, want := range []string{"Unverified local hint", "Automatic fetch retry 1", "--retry-coding 192.3@" + task.Revision} {
+		if !strings.Contains(got, want) {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestDefaultStatusDuringTransitions(t *testing.T) {
+	for _, scenario := range []string{"cancel", "disappearing checks", "confirmed absence"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, home := t.Context(), t.TempDir()
+			t.Setenv("BATONIC_HOME", home)
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			db, err := store.Open(ctx, home)
+			check(err)
+			defer func() { _ = db.Close() }()
+			project := offlineProject(t.TempDir())
+			id, err := db.Register(ctx, project)
+			check(err)
+			task, _, err := db.Claim(ctx, id, 42)
+			check(err)
+			must := func(task store.Task, err error) store.Task { t.Helper(); check(err); return task }
+			task = must(db.Begin(ctx, task, "codex", t.TempDir(), strings.Repeat("a", 40), "main"))
+			task = must(db.SaveSession(ctx, task, "coder", nil))
+			task = must(db.StartTurn(ctx, task))
+			assertViews := func(count, label string) {
+				t.Helper()
+				data, err := store.ReadDashboard(ctx, home, 0)
+				check(err)
+				d := dashboard{}
+				d.apply(update{data: data})
+				frame := d.frame(120, 24)
+				var out, diag bytes.Buffer
+				check(Execute(ctx, []string{"status", "--once"}, "test", &out, &diag))
+				if label == "" {
+					if len(d.rows) != 0 || !strings.Contains(out.String(), "No unfinished") {
+						t.Fatal(frame, out.String())
+					}
+					return
+				}
+				for _, view := range []string{frame, out.String()} {
+					if !strings.Contains(view, count) || !strings.Contains(view, label) || label != "Ready" && strings.Contains(view, "Ready") {
+						t.Errorf("want %s %s in %s", count, label, view)
+					}
+				}
+			}
+			if scenario == "cancel" {
+				must(db.SetControls(ctx, task, false, true))
+				must(db.FinishStopped(ctx, task, "interrupted", false))
+				assertViews("1 attention", "Needs attention")
+				check(db.ConfirmExit(ctx, task))
+				must(db.FinishStopped(ctx, task, "interrupted", false))
+				assertViews("", "")
+				return
+			}
+			task = must(db.Finish(ctx, task, store.Outcome{PullRequest: 7, Branch: "topic", HeadSHA: strings.Repeat("b", 40)}))
+			initial := "passed"
+			if scenario == "confirmed absence" {
+				initial = "absent"
+			}
+			task = must(db.ObserveCI(ctx, task, initial))
+			task = must(db.Transition(ctx, task, "AwaitingMerge", "", "open"))
+			observe := func(state string) {
+				check(db.ObserveStatus(ctx, task, project.Reviewer.BotID, platform.Revision{HeadSHA: task.HeadSHA, Verdict: "APPROVED"}, &platform.CI{HeadSHA: task.HeadSHA, State: state}))
+			}
+			observe(initial)
+			assertViews("1 ready", "Ready")
+			if initial == "passed" {
+				observe("absent")
+				assertViews("1 waiting", "Verifying")
+				task = must(db.ObserveCI(ctx, task, "absent"))
+				if task.CIState != "empty" {
+					t.Fatal(task.CIState)
+				}
+				assertViews("1 waiting", "Verifying")
+			}
+		})
 	}
 }

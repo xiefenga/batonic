@@ -93,7 +93,7 @@ Use two independent servers for acceptance. Check that address mismatches, proje
 - The first release targets macOS, Windows and Linux. One daemon per user manages multiple projects. Hosting platforms and model providers may require network access.
 - The CLI shows projects, task phase, workspace, PR/MR, run history, blocking reason and next action. Users can pause, resume and cancel. Cancellation preserves uncommitted work.
 - Registration and configuration stay on the local machine. Managed repositories need no Batonic files. Users can customize prompts globally. Projects cannot override them. Agents still follow existing repository guidelines.
-- Agents inherit their effective native permissions by default. Requests for additional permission or human input move the task to `Blocked`. A continuation must never bypass a permission request.
+- Direct Codex defaults to full access for implementation and repair and a read-only filesystem with networking for review. Other agents inherit native permissions by default. Requests for additional permission or human input move the task to `Blocked`. A continuation must never bypass a permission request.
 - After a restart, wake or network interruption, reconcile in-flight operations, sessions and remote state first. Report an unavailable session without silently substituting the most recent one.
 - Fetch issue text, comments and CI logs from the platform on demand. Batonic cannot reconstruct deleted remote content from its local database.
 

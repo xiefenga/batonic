@@ -300,6 +300,10 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 				return Result{}, err
 			}
 		}
+		if d.queueRun != nil {
+			d.queueRun(t)
+			return result(t), nil
+		}
 		next, err = d.executeFollowup(ctx, t, step.Action, ci.State == "failed")
 	case workflow.AwaitMerge:
 		next, err = d.transition(ctx, t, "AwaitingMerge", "", r.IssueState)

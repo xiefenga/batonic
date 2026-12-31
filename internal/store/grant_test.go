@@ -94,3 +94,30 @@ func TestGrantReservation(t *testing.T) {
 		})
 	}
 }
+
+func TestGrantMigrationFrom15(t *testing.T) {
+	ctx, home := t.Context(), t.TempDir()
+	db := openStore(t, home)
+	task := trackedPR(t, db)
+	if _, err := db.db.ExecContext(ctx, "DROP TABLE repair_grants; PRAGMA user_version=15"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Read-only clients must still work before a writer upgrades the database.
+	status, err := ReadStatus(ctx, home, true, 42)
+	if err != nil || len(status) != 1 || status[0].GrantState != "" {
+		t.Fatal(status, err)
+	}
+	history, err := ReadHistory(ctx, home, 42, 10)
+	if err != nil || len(history) != 1 || history[0].GrantsUsed != 0 {
+		t.Fatal(history, err)
+	}
+	db = openStore(t, home)
+	checkTask(t, db, task)
+	var version int
+	if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != 16 {
+		t.Fatal(version, err)
+	}
+}

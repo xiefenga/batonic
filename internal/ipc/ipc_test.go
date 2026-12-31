@@ -2,6 +2,7 @@ package ipc
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"math/rand/v2"
 	"strings"
@@ -191,7 +192,7 @@ func TestStatusActivity(t *testing.T) {
 	}{
 		{"status", []string{id}, true}, {"status", []string{"invalid"}, false}, {"tasks", []string{id}, false}, {"status", make([]string, maxRows+1), false},
 	} {
-		r := Response{Command: tc.cmd, Active: tc.ids}
+		r := Response{Command: tc.cmd, Activity: Activity{Active: tc.ids}}
 		if r.valid(tc.cmd) != tc.valid {
 			t.Fatalf("command %s, %d IDs", tc.cmd, len(tc.ids))
 		}
@@ -243,4 +244,28 @@ func TestRepairPreviewAndConfirmation(t *testing.T) {
 	}
 	cancel()
 	joined(t, done)
+}
+
+func TestStatusActivityCompatibility(t *testing.T) {
+	id := strings.Repeat("a", 32)
+	other := strings.Repeat("b", 32)
+	// Call requires an exact canonical round trip, including field order.
+	for _, suffix := range []string{"", `,"Active":["` + id + `"]`, `,"Verifying":["` + id + `"],"Waiting":["` + other + `"]`} {
+		wire := `{"Command":"status","Enabled":1,"Projects":null,"Tasks":null,"More":false` + suffix + "}"
+		var r Response
+		if err := json.Unmarshal([]byte(wire), &r); err != nil || !r.valid("status") {
+			t.Fatal(wire, err)
+		}
+		if encoded, err := json.Marshal(r); err != nil || string(encoded) != wire {
+			t.Fatal(string(encoded), err)
+		}
+	}
+	for _, sample := range []Activity{{Waiting: []string{"raw"}}, {Verifying: []string{"invalid"}}, {Active: []string{id}, Waiting: []string{id}}, {Verifying: []string{id}, Waiting: make([]string, maxRows)}} {
+		if (Response{Command: "status", Activity: sample}).valid("status") {
+			t.Fatal("invalid sample accepted")
+		}
+	}
+	if (Response{Command: "tasks", Activity: Activity{Verifying: []string{id}}}).valid("tasks") {
+		t.Fatal("activity outside status")
+	}
 }

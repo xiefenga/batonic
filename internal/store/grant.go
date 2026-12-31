@@ -16,7 +16,7 @@ const grantSchema = `CREATE TABLE IF NOT EXISTS repair_grants (
  PRIMARY KEY(task_id,version)
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS pending_grant ON repair_grants(task_id) WHERE state='pending';
-PRAGMA user_version=14;`
+PRAGMA user_version=16;`
 
 // GrantRepair returns one exhausted task to normal observation. The snapshot
 // version and the exit certificate are checked inside the write transaction.
@@ -68,7 +68,7 @@ func consumeGrant(ctx context.Context, tx *sql.Tx, t *Task) error {
 }
 
 func grantFields(version int) string {
-	if version < 14 {
+	if version < 16 {
 		return "'',0"
 	}
 	return `coalesce((SELECT state FROM repair_grants WHERE task_id=t.id ORDER BY version DESC LIMIT 1),''),

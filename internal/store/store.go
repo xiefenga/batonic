@@ -63,7 +63,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 14
+const currentSchemaVersion = 16
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
@@ -180,6 +180,30 @@ PRAGMA user_version=11;`); err != nil {
 		}
 		fallthrough
 	case 13:
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS coding_issues (
+ task_id INTEGER PRIMARY KEY REFERENCES tasks(id), digest TEXT NOT NULL CHECK(length(digest)=64)
+ ) STRICT;
+ CREATE TABLE IF NOT EXISTS publication_effects (
+ run_id INTEGER PRIMARY KEY REFERENCES runs(id)
+ ) STRICT;
+ INSERT OR IGNORE INTO publication_effects SELECT id FROM runs WHERE status='blocked' AND reason IN ('ambiguous','agent') AND role='Coder' AND pull_request=0;
+ PRAGMA user_version=14;`); err != nil {
+			return fmt.Errorf("migrate coding issue bindings: %w", err)
+		}
+		fallthrough
+	case 14:
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS fetch_failures (
+ run_id INTEGER PRIMARY KEY REFERENCES runs(id),
+ version INTEGER NOT NULL,
+ category TEXT NOT NULL CHECK(category IN ('transport','authentication','permission','missing','local','unknown')),
+ attempt INTEGER NOT NULL CHECK(attempt>=0),
+ due INTEGER NOT NULL CHECK(due=0 OR category='transport')
+ ) STRICT;
+ PRAGMA user_version=15;`); err != nil {
+			return fmt.Errorf("migrate fetch failures: %w", err)
+		}
+		fallthrough
+	case 15:
 		if _, err := tx.ExecContext(ctx, grantSchema); err != nil {
 			return fmt.Errorf("migrate repair grants: %w", err)
 		}

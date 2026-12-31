@@ -38,7 +38,14 @@ type Response struct {
 	Projects []store.ProjectSummary
 	Tasks    []store.TaskSummary
 	More     bool
-	Active   []string `json:",omitempty"`
+	Activity
+}
+
+// Activity contains mutually exclusive opaque run IDs for a single status sample.
+type Activity struct {
+	Active    []string `json:",omitempty"`
+	Verifying []string `json:",omitempty"`
+	Waiting   []string `json:",omitempty"`
 }
 
 func validCommand(cmd string) bool {
@@ -64,12 +71,19 @@ func (r Response) valid(cmd string) bool {
 		len(r.Projects)+len(r.Tasks) > maxRows || r.More && len(r.Projects)+len(r.Tasks) != maxRows {
 		return false
 	}
-	if len(r.Active) > maxRows || cmd != "status" && r.Active != nil {
-		return false
-	}
-	for _, id := range r.Active {
-		if _, err := hex.DecodeString(id); err != nil || len(id) != 32 {
+	seen := make(map[string]bool)
+	for _, ids := range [][]string{r.Active, r.Verifying, r.Waiting} {
+		if len(ids)+len(seen) > maxRows || cmd != "status" && ids != nil {
 			return false
+		}
+		for _, id := range ids {
+			if len(id) != 32 || seen[id] {
+				return false
+			}
+			if _, err := hex.DecodeString(id); err != nil {
+				return false
+			}
+			seen[id] = true
 		}
 	}
 	for _, p := range r.Projects {
@@ -141,8 +155,8 @@ type Server struct {
 	listener      *listener
 	preview       func(context.Context, string) string
 	control       func(context.Context, string) bool
-	// Active returns opaque in-flight prompt IDs. Set before Serve.
-	Active func() []string
+	// Activity samples up to the requested number of live runs. Set before Serve.
+	Activity func(limit int) Activity
 }
 
 // Listen reserves the endpoint while the caller holds the polling lock.
@@ -199,9 +213,8 @@ func (s *Server) handle(ctx context.Context, c io.ReadWriter, stop context.Cance
 	switch cmd {
 	case "status":
 		r.Enabled = enabled
-		if s.Active != nil {
-			ids := s.Active()
-			r.Active = ids[:min(len(ids), maxRows)]
+		if s.Activity != nil {
+			r.Activity = s.Activity(maxRows)
 		}
 	case "projects":
 		r.Projects, err = db.Projects(ctx, maxRows+1)

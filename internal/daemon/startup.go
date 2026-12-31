@@ -120,6 +120,9 @@ func (d dispatcher) retryStartup(ctx context.Context, number int64, r Resume, at
 		if t.PullRequest != 0 || r.SHA != t.BaselineSHA || t.Agent != d.cfg.Coding.Agent {
 			return Result{}, store.ErrStale
 		}
+		if t.Reason == store.StartupFetch {
+			return d.retryFetch(ctx, t)
+		}
 		return d.retryImplementation(ctx, t, r, attempt)
 	}
 	if t.PullRequest <= 0 || t.Reviewed || r.SHA != t.HeadSHA || t.Agent != d.cfg.Review.Agent {
@@ -190,7 +193,7 @@ func (d dispatcher) retryImplementation(ctx context.Context, t store.Task, r Res
 		if tree.Verify(ctx, path, workspace.Revision{SHA: t.BaselineSHA}) != nil {
 			return Result{}, store.ErrStale
 		}
-	} else if !errors.Is(err, os.ErrNotExist) || (t.Reason != store.StartupLaunch && t.Reason != store.StartupFetch) {
+	} else if !errors.Is(err, os.ErrNotExist) || t.Reason != store.StartupLaunch {
 		return Result{}, store.ErrStale
 	}
 	i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
@@ -227,4 +230,124 @@ func (d dispatcher) retryImplementation(ctx context.Context, t store.Task, r Res
 	}
 	outcome := d.code(ctx, i, &active, messages, prior)
 	return d.finishCoding(ctx, active, outcome)
+}
+
+type fetchDependencyWait string
+
+func (w fetchDependencyWait) Error() string { return string(w) }
+
+type fetchVerifier interface {
+	VerifyCoder(context.Context) error
+	CheckFetchWork(context.Context, string, int64, string, string, string) error
+	VerifyFetchAdvance(context.Context, string, string, string) error
+}
+
+func (d dispatcher) fetchTip(ctx context.Context, i platform.Issue, expected string) (string, error) {
+	target, err := d.codingTarget(ctx, i)
+	if err != nil {
+		return "", err
+	}
+	if target != expected {
+		return "", store.ErrStale
+	}
+	return d.source.BranchSHA(ctx, d.p.Repository, target)
+}
+
+// The caller supplies only the failed revision. Pin the provider's tip and
+// require the same evidence again after the atomic writer reservation.
+func (d dispatcher) retryFetch(ctx context.Context, t store.Task) (Result, error) {
+	i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
+	if err != nil || !i.Eligible || i.Number != t.Issue {
+		return Result{}, fetchReadError(err)
+	}
+	tip, err := d.fetchTip(ctx, i, t.Target)
+	if err != nil {
+		return Result{}, fetchReadError(err)
+	}
+	messages, err := d.codingPrompt(t.Issue, t.Target)
+	if err != nil {
+		return Result{}, err
+	}
+	candidate := t
+	candidate.BaselineSHA = tip
+	if err := d.fetchReady(ctx, candidate, i, t.BaselineSHA); err != nil {
+		var wait fetchDependencyWait
+		if errors.As(err, &wait) {
+			return Result{Issue: t.Issue, Phase: "Waiting", Reason: string(wait)}, nil
+		}
+		return Result{}, err
+	}
+	active, err := d.observations.commit(func() (store.Task, error) { return d.db.RetryFetch(ctx, t, tip) })
+	if err != nil {
+		return Result{}, err
+	}
+	if err := d.fetchReady(ctx, active, i, t.BaselineSHA); err != nil {
+		// No fetch or ACP process started on this reservation.
+		var wait fetchDependencyWait
+		if errors.As(err, &wait) {
+			saved, err := d.finishCoding(ctx, active, store.Outcome{Reason: store.StartupFetch, BeforeLaunch: true, FetchDeferred: true})
+			if err == nil && saved.Reason == store.StartupFetch {
+				saved.Phase, saved.Reason = "Waiting", string(wait)
+			}
+			return saved, err
+		}
+		if platform.Retryable(err) && ctx.Err() == nil {
+			return d.finishCoding(ctx, active, store.Outcome{Reason: store.StartupFetch, BeforeLaunch: true, FetchCategory: "transport", FetchDue: d.fetchDeadline(active.FetchAttempt)})
+		}
+		return d.finishCoding(ctx, active, store.Outcome{Reason: "uncertain", BeforeLaunch: true})
+	}
+	out := d.code(ctx, i, &active, messages, nil)
+	return d.finishCoding(ctx, active, out)
+}
+
+func fetchReadError(err error) error {
+	if platform.Retryable(err) {
+		return err
+	}
+	return store.ErrStale
+}
+
+func (d dispatcher) fetchReady(ctx context.Context, t store.Task, i platform.Issue, from string) error {
+	verifier, ok := d.source.(fetchVerifier)
+	if !ok {
+		return store.ErrStale
+	}
+	if err := verifier.VerifyCoder(ctx); err != nil {
+		return fetchReadError(err)
+	}
+	if t.BaselineSHA != from {
+		if err := verifier.VerifyFetchAdvance(ctx, d.p.Repository, from, t.BaselineSHA); err != nil {
+			return fetchReadError(err)
+		}
+	}
+	// Dependency reads share the fetch budget. A confirmed wait before
+	// reservation leaves the version-bound retry intact for the next poll.
+	reason, lookupErr := d.dependencyWait(ctx, i, t.Target)
+	if platform.Retryable(lookupErr) {
+		return lookupErr
+	}
+	if reason != "" {
+		return fetchDependencyWait(reason)
+	}
+	// A transient read after reservation can leave the effective baseline
+	// advanced even though no Coder started. Cover the entire interval again.
+	if err := verifier.CheckFetchWork(ctx, d.p.Repository, t.Issue, t.Target, t.InitialSHA, t.BaselineSHA); err != nil {
+		return fetchReadError(err)
+	}
+	if _, err := d.publicationAt(ctx, t, &i, t.BaselineSHA); err != nil || !d.compatible(ctx, t) {
+		return fetchReadError(err)
+	}
+	tree := d.tree(t.Issue)
+	path, err := tree.CodingPath(ctx, t.BaselineSHA)
+	if err != nil || path != t.Workspace || path != t.RunWorkspace {
+		return store.ErrStale
+	}
+	_, err = os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) && (from == t.BaselineSHA || tree.CodingAbsent(ctx, t.BaselineSHA)) {
+		return nil
+	}
+	if err == nil && from == t.BaselineSHA && tree.Verify(ctx, path, workspace.Revision{SHA: from}) == nil {
+		return nil
+	}
+	return store.ErrStale
 }
