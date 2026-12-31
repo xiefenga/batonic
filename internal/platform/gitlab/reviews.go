@@ -1,6 +1,8 @@
 // Package gitlab maps GitLab merge request evidence to workflow facts.
 package gitlab
 
+import "github.com/xiefenga/batonic/internal/platform"
+
 // ReviewRound identifies a review attempt within one MR. Number starts at
 // one and changes even when a new review targets the same commit.
 type ReviewRound struct {
@@ -31,6 +33,7 @@ type Note struct {
 // ActiveChangeRequests contains numeric actors with active requested_changes
 // and is meaningful only on deployments supporting that signal.
 type ReviewEvidence struct {
+	OwnerInputs            platform.ReviewInputs
 	Observed               ReviewRound
 	ApprovedBy             []int64
 	Approval               ApprovalProof
