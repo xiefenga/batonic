@@ -217,3 +217,57 @@ func TestSyncCIDeadline(t *testing.T) {
 		})
 	}
 }
+
+type unavailableSyncBranch struct{ source }
+
+func (unavailableSyncBranch) DefaultBranch(context.Context, string) (string, error) {
+	return "", platform.HTTPFailure(http.StatusServiceUnavailable, nil)
+}
+
+func TestSyncTriggerRetry(t *testing.T) {
+	for _, phase := range []string{"Reviewing", "Blocked"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx := t.Context()
+			d, r := reviewFixture(t)
+			task := recoveryTask(t, d)
+			if phase == "Blocked" {
+				var err error
+				task, err = d.db.Transition(ctx, task, "Blocked", "merge_conflict", "open")
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.revision.TargetSHA, r.revision.Conflict = strings.Repeat("a", 40), true
+			d.remote = syncTracking{r}
+			d.cfg.Execution.MaxRetries = 2
+			now := time.Unix(1700000000, 0)
+			limited := platform.WithRetryHint(platform.ErrRateLimit, http.Header{"Retry-After": {"600"}}, now)
+			src := d.source
+			d.source = failedAuthority{src, limited}
+			d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
+			s := newScheduler(1)
+			s.now = func() time.Time { return now }
+			for attempt := 1; attempt <= 2; attempt++ {
+				if _, err := s.pass(ctx, d, 42, Resume{}); err != nil {
+					t.Fatal(err)
+				}
+				saved, err := d.db.ReadRetry(ctx, taskRetry(task))
+				if err != nil || saved.Stage != "trigger" || saved.Attempt != attempt || !saved.Due.After(now) || attempt == 1 && !saved.Due.Equal(now.Add(10*time.Minute)) {
+					t.Fatal(saved, err)
+				}
+				if got := recoveryTask(t, d); got.Version != task.Version || got.RepairRounds != task.RepairRounds || got.RunID != task.RunID {
+					t.Fatal(got)
+				}
+				now = saved.Due
+				d.source = unavailableSyncBranch{src}
+			}
+			d.source = failedAuthority{src, nil}
+			if _, err := s.pass(ctx, d, 42, Resume{}); err != nil {
+				t.Fatal(err)
+			}
+			if got := recoveryTask(t, d); got.Reason != "authorization" || got.RunID != task.RunID {
+				t.Fatal(got)
+			}
+		})
+	}
+}
