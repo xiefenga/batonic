@@ -361,7 +361,24 @@ func (s *Store) ReserveTurn(ctx context.Context, t Task) (Task, Instruction, err
 				if err := tx.QueryRowContext(ctx, "SELECT purpose='resume_repair' FROM runs WHERE id=?", current.RunID).Scan(&resumed); err != nil {
 					return err
 				}
-				if !resumed {
+				if resumed {
+					var moved bool
+					if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM run_owners o
+ WHERE o.run_id=? AND o.target<>coalesce((SELECT tip FROM github_targets WHERE task_id=?),?))`,
+						current.RunID, current.ID, current.BaselineSHA).Scan(&moved); err != nil {
+						return err
+					}
+					if moved {
+						return ErrStale
+					}
+				} else {
+					// The verified target may advance while ACP opens. Pin it
+					// when charging the round, never on a continuation.
+					if _, err := tx.ExecContext(ctx, `UPDATE run_owners SET target=coalesce(
+ (SELECT tip FROM github_targets WHERE task_id=?),?) WHERE run_id=? AND writer=?`,
+						current.ID, current.BaselineSHA, current.RunID, s.writer); err != nil {
+						return err
+					}
 					current.RepairRounds++
 				}
 			case "RunningReview":
@@ -569,6 +586,7 @@ func (s *Store) ResumeCoding(ctx context.Context, t Task) (Task, error) {
  WHERE id=? AND task_id=? AND role='Coder' AND purpose IN ('implementation','retry_coding','resume_coding')
  AND status='blocked' AND reason='interrupted' AND ended_at IS NOT NULL AND turns>0
  AND EXISTS(SELECT 1 FROM run_recovery x WHERE x.run_id=runs.id AND x.writer=runs.writer AND x.exited)
+ AND NOT EXISTS(SELECT 1 FROM run_owners o WHERE o.run_id=runs.id AND o.orphan AND o.write_access)
  AND baseline_sha=? AND pull_request=0 ON CONFLICT DO NOTHING RETURNING id`, s.writer, c.RunID, c.ID, c.BaselineSHA).Scan(&c.RunID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrStale

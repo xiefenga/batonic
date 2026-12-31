@@ -32,7 +32,9 @@ func (s *Store) RecordTree(ctx context.Context, t Task, key string) error {
 	}
 	var id int64
 	return s.db.QueryRowContext(ctx, `INSERT INTO run_owners(run_id,writer,tree,target)
- SELECT r.id,r.writer,?,coalesce(g.tip,?) FROM runs r JOIN tasks t ON t.id=r.task_id
+ SELECT r.id,r.writer,?,CASE WHEN r.purpose='resume_repair' THEN
+ (SELECT target FROM run_owners WHERE run_id=(SELECT max(id) FROM runs WHERE task_id=r.task_id AND id<r.id))
+ ELSE coalesce(g.tip,?) END FROM runs r JOIN tasks t ON t.id=r.task_id
  LEFT JOIN github_targets g ON g.task_id=t.id
  WHERE r.id=? AND r.writer=? AND t.id=? AND t.version=? AND r.status='running'
  AND r.reason='' AND NOT t.cancelled AND NOT t.paused RETURNING run_id`,
@@ -104,15 +106,16 @@ func (s *Store) sealOrphan(ctx context.Context, task, version, run int64, writer
 	res, err := tx.ExecContext(ctx, `UPDATE tasks SET phase='Blocked',version=version+1,
  reason=CASE WHEN ? AND EXISTS(SELECT 1 FROM run_owners WHERE run_id=? AND revoked) THEN 'authorization'
  WHEN ? AND EXISTS(SELECT 1 FROM run_owners WHERE run_id=? AND write_access) THEN 'uncertain' ELSE ? END
- WHERE id=? AND version=? AND NOT cancelled
- AND ((NOT paused AND phase IN ('Coding','Repairing','RunningReview'))
+ WHERE id=? AND version=?
+ AND ((NOT paused AND NOT cancelled AND phase IN ('Coding','Repairing','RunningReview'))
  OR (? AND phase='Blocked' AND reason='termination_unconfirmed'))
  AND ?=(SELECT max(id) FROM runs WHERE task_id=tasks.id)`, exited, run, exited, run, reason, task, version, exited, run)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 1 {
-		if _, err = tx.ExecContext(ctx, `UPDATE runs SET status='blocked',head_sha=(SELECT head_sha FROM tasks WHERE id=runs.task_id),reason=(SELECT reason FROM tasks WHERE id=?),ended_at=coalesce(ended_at,unixepoch())
+		if _, err = tx.ExecContext(ctx, `UPDATE runs SET status=CASE WHEN (SELECT cancelled FROM tasks WHERE id=runs.task_id) THEN 'cancelled' ELSE 'blocked' END,
+ head_sha=(SELECT head_sha FROM tasks WHERE id=runs.task_id),reason=(SELECT reason FROM tasks WHERE id=?),ended_at=coalesce(ended_at,unixepoch())
  WHERE id=? AND writer=?`, task, run, writer); err != nil {
 			return err
 		}

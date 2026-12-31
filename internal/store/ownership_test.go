@@ -176,3 +176,116 @@ func TestPausedQuarantineExit(t *testing.T) {
 		})
 	}
 }
+
+func TestPausedOrphanWrite(t *testing.T) {
+	t.Run("probe exit", func(t *testing.T) { pausedOrphanWrite(t, false) })
+	t.Run("recorded exit", func(t *testing.T) { pausedOrphanWrite(t, true) })
+}
+
+func pausedOrphanWrite(t *testing.T, recorded bool) {
+	ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
+	db := openStore(t, home)
+	run := ok(db.Begin(ctx, claim(t, db, register(t, db), 42), "agent", t.TempDir(), baseline, "main"))
+	if err := db.RecordTree(ctx, run, "group"); err != nil {
+		t.Fatal(err)
+	}
+	run = ok(db.SaveSession(ctx, run, "session", nil))
+	run = ok(db.StartTurn(ctx, run))
+	if err := db.RecordWriteAccess(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	ok(db.SetControls(ctx, run, true, false))
+	if recorded {
+		if err := db.ConfirmExit(ctx, run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db = openStore(t, home)
+	if err := db.RecoverOwners(ctx, func(string) bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	got := ok(db.Task(ctx, run.ProjectID, 42))
+	if !got.Paused || got.Reason != "uncertain" {
+		t.Error(got)
+	}
+	// Even a database sealed by the previous recovery path as interrupted
+	// must not authorize another initial publication.
+	if _, err := db.db.ExecContext(ctx, "UPDATE tasks SET reason='interrupted'; UPDATE runs SET reason='interrupted'"); err != nil {
+		t.Fatal(err)
+	}
+	got = ok(db.SetControls(ctx, ok(db.Task(ctx, run.ProjectID, 42)), false, false))
+	if _, err := db.ResumeCoding(ctx, got); !errors.Is(err, ErrStale) {
+		t.Fatal("replayed possible write", err)
+	}
+}
+
+func TestCancelledQuarantineExit(t *testing.T) {
+	ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
+	db := openStore(t, home)
+	run := ok(db.Begin(ctx, claim(t, db, register(t, db), 42), "agent", t.TempDir(), baseline, "main"))
+	if err := db.RecordTree(ctx, run, "group"); err != nil {
+		t.Fatal(err)
+	}
+	db = openStore(t, home)
+	if err := db.RecoverOwners(ctx, func(string) bool { return false }); err != nil {
+		t.Fatal(err)
+	}
+	cancelled := ok(db.SetControls(ctx, ok(db.Task(ctx, run.ProjectID, 42)), false, true))
+	for _, empty := range []bool{false, true, true} {
+		if err := db.RecoverOwners(ctx, func(string) bool { return empty }); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := ReadStatus(ctx, home, false, 0)
+		if err != nil || (len(rows) == 0) != empty {
+			t.Fatal(rows, err)
+		}
+		if !empty {
+			checkTask(t, db, cancelled)
+		}
+	}
+	history, err := ReadHistory(ctx, home, 42, 1)
+	if err != nil || len(history) != 1 || !history[0].Cancelled || history[0].Status != "cancelled" || history[0].Reason == "termination_unconfirmed" || history[0].Block == "termination_unconfirmed" {
+		t.Fatal(history, err)
+	}
+}
+
+func TestRepairAdmissionTarget(t *testing.T) {
+	ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
+	db := openStore(t, home)
+	initial := trackedPR(t, db)
+	run := ok(db.BeginRun(ctx, initial, "review", "codex", t.TempDir()))
+	run = ok(db.SaveSession(ctx, run, "review", nil))
+	run = ok(db.StartTurn(ctx, run))
+	run = ok(db.EndRun(ctx, run, head, ""))
+	run = ok(db.BeginRun(ctx, run, "repair", initial.Agent, initial.Workspace))
+	if err := db.RecordTree(ctx, run, "first"); err != nil {
+		t.Fatal(err)
+	}
+	run = ok(db.SaveSession(ctx, run, initial.SessionID, initial.Options))
+	tip := strings.Repeat("c", 40)
+	if err := db.AdvanceGitHubTarget(ctx, run, baseline, tip); err != nil {
+		t.Fatal(err)
+	}
+	run = ok(db.StartTurn(ctx, run))
+	db = openStore(t, home)
+	if err := db.RecoverOwners(ctx, func(string) bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	blocked := ok(db.Task(ctx, run.ProjectID, 42))
+	if saved, err := db.RepairTarget(ctx, blocked); err != nil || saved != tip {
+		t.Fatal(saved, err)
+	}
+	resumed := ok(db.ResumeRepair(ctx, blocked, tip))
+	if err := db.AdvanceGitHubTarget(ctx, resumed, tip, strings.Repeat("d", 40)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RecordTree(ctx, resumed, "second"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.StartTurn(ctx, resumed); !errors.Is(err, ErrStale) {
+		t.Fatal("accepted target movement", err)
+	}
+	if saved, err := db.RepairTarget(ctx, resumed); err != nil || saved != tip || resumed.RepairRounds != 1 {
+		t.Fatal(saved, err)
+	}
+}
