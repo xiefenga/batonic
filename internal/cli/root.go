@@ -20,7 +20,7 @@ Usage:
   batonic status [--once] [--all] [--issue N] Watch progress or print a snapshot
   batonic task merge ISSUE           Preview and confirm one PR or MR
   batonic task message ISSUE TEXT    Queue private context for the next turn
-  batonic task pause|resume|cancel|retry   Control an exact task snapshot
+  batonic task show|open|pause|resume|cancel|retry ISSUE [--project PATH]
   batonic project register <path>    Register a trusted GitHub checkout
   batonic project register-gitlab    Register a trusted GitLab checkout
   batonic daemon                     Poll enabled projects in the foreground

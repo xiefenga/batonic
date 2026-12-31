@@ -50,6 +50,11 @@ func TestOnlineAdmission(t *testing.T) {
 	s := newScheduler(1)
 	onlineRequest(t, s, d, key, "", false)
 	enableRetry(t, d)
+	load := func(context.Context, int64, string) (dispatcher, error) { return d, nil }
+	preview, err := s.retryAdmission(ctx, d.db, key, load, true)
+	if err != nil || preview.Step != "retry-coding" || preview.Queued || controlKey(t, d, 42, "retry") != key {
+		t.Fatal("probe changed admission", preview, err)
+	}
 	onlineRequest(t, s, d, key, "retry-coding", false)
 	d.db = openOfflineStore(t, d.home)
 	s = newScheduler(1)
@@ -66,6 +71,10 @@ func TestOnlineAdmission(t *testing.T) {
 	}
 	receive(t, held)
 	onlineRequest(t, s, d, key, "retry-coding", true)
+	preview, err = s.retryAdmission(ctx, d.db, current, load, true)
+	if err != nil || preview.Step != "check" || preview.Queued {
+		t.Fatal("unexpected check probe", preview, err)
+	}
 	onlineRequest(t, s, d, current, "check", false)
 	receive(t, held)
 	stop()

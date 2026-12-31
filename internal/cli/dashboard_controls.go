@@ -85,11 +85,18 @@ func (d *dashboard) actions() []taskAction {
 }
 
 func (u update) controlsFor(t store.TaskStatus) []taskAction {
+	if u.failed || !u.online || !u.controls || u.at.IsZero() {
+		return nil
+	}
+	return taskControls(t, u.data.Projects, u.mergeEnabled[t.ProjectID])
+}
+
+func taskControls(t store.TaskStatus, projects []store.ProjectStatus, mergeEnabled bool) []taskAction {
 	var actions []taskAction
-	if u.failed || !u.online || !u.controls || u.at.IsZero() || t.Cancelled || t.Phase == "Done" || t.ProjectID <= 0 || t.Issue <= 0 || t.ID <= 0 || t.Version <= 0 {
+	if t.Cancelled || t.Phase == "Done" || t.ProjectID <= 0 || t.Issue <= 0 || t.ID <= 0 || t.Version <= 0 {
 		return actions
 	}
-	for _, p := range u.data.Projects {
+	for _, p := range projects {
 		if p.ID != t.ProjectID || p.Host != t.Host || p.Repository != t.Repository {
 			continue
 		}
@@ -101,7 +108,7 @@ func (u update) controlsFor(t store.TaskStatus) []taskAction {
 		if a.reason == "-" {
 			a.reason = statusValue(t.Phase)
 		}
-		if u.mergeEnabled[p.ID] && p.Enabled && !t.Paused && t.Phase == "AwaitingMerge" && t.PullRequest > 0 && t.Target != "" && t.HeadSHA != "" {
+		if mergeEnabled && p.Enabled && !t.Paused && t.Phase == "AwaitingMerge" && t.PullRequest > 0 && t.Target != "" && t.HeadSHA != "" {
 			if link, _ := taskLink(t); link != "" {
 				m := a
 				m.key, m.label, m.link, m.target = 'm', "Merge", link, mergeTarget(t)

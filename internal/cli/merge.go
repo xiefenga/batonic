@@ -66,7 +66,7 @@ func uniqueChange(tasks []store.TaskStatus) (ipc.MergeTarget, string, error) {
 func mergeCommand() *cobra.Command {
 	cmd := &cobra.Command{Use: "merge ISSUE", Short: "Preview and confirm one PR or MR through the daemon", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		issue, err := strconv.ParseInt(args[0], 10, 64)
-		if err != nil || issue <= 0 {
+		if err != nil || issue <= 0 || strconv.FormatInt(issue, 10) != args[0] {
 			return registrationFailure("Specify a positive issue number.")
 		}
 		home, err := config.Home()
