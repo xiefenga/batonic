@@ -11,7 +11,11 @@ import (
 
 // Control applies an offline request under the caller's exclusive polling lock.
 func Control(ctx context.Context, db *store.Store, home string, c ipc.Control, prepare func(context.Context, *store.Store, string, string) (Target, error)) error {
-	return newScheduler(1).control(ctx, db, c, func(ctx context.Context, id int64, path string) (dispatcher, error) {
+	return newScheduler(1).control(ctx, db, c, controlLoader(db, home, prepare))
+}
+
+func controlLoader(db *store.Store, home string, prepare func(context.Context, *store.Store, string, string) (Target, error)) projectLoader {
+	return func(ctx context.Context, id int64, path string) (dispatcher, error) {
 		t, err := prepare(ctx, db, home, path)
 		if err != nil {
 			return dispatcher{}, err
@@ -23,10 +27,14 @@ func Control(ctx context.Context, db *store.Store, home string, c ipc.Control, p
 			return githubDispatcher(db, t.GitHub, home, t.Settings, nil, nil)
 		}
 		return dispatcher{}, store.ErrStale
-	})
+	}
 }
 
 func (s *scheduler) control(ctx context.Context, db *store.Store, c ipc.Control, load projectLoader) error {
+	if c.Action == "grant-repair" {
+		_, err := s.repairGrant(ctx, db, c, load)
+		return err
+	}
 	t, err := db.Task(ctx, c.Project, c.Issue)
 	if err != nil || t.ID != c.Task || t.Version != c.Version || t.Cancelled || t.Phase == "Done" {
 		return store.ErrStale

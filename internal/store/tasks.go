@@ -66,7 +66,7 @@ type Task struct {
 	FetchAttempt                                 int
 	FetchDue                                     int64 // Unix milliseconds, zero when no automatic retry is scheduled.
 	IssueDigest                                  string
-	SettingsDigest                               string
+	SettingsDigest, Grant                        string
 	ID, ProjectID, Issue, CoderID                int64
 	Version, RunID, PullRequest                  int64
 	Phase, Agent, Workspace, SessionID           string
@@ -160,6 +160,7 @@ const taskQuery = `SELECT t.id,t.project_id,t.issue,t.coder_id,t.version,t.phase
  coalesce(r.id,0),coalesce(r.writer,''),coalesce(r.agent,''),coalesce((SELECT baseline_sha FROM runs WHERE task_id=t.id AND purpose IN ('implementation','retry_coding') ORDER BY id DESC LIMIT 1),''),
  coalesce(r.session_id,''),coalesce(r.options,'{}'),coalesce(r.turns,0),coalesce(r.status='running' AND r.reason='authorization',0)
 , coalesce((SELECT digest FROM task_settings WHERE task_id=t.id),'')
+, coalesce((SELECT evidence FROM repair_grants WHERE task_id=t.id AND state='pending'),'')
  ,coalesce(f.category,''),coalesce(f.attempt,(SELECT coalesce(max(past.attempt+1),0) FROM fetch_failures past JOIN runs old ON old.id=past.run_id WHERE old.task_id=t.id AND past.category='transport')),
  CASE WHEN f.version=t.version THEN f.due ELSE 0 END,
  coalesce((SELECT baseline_sha FROM runs WHERE task_id=t.id AND purpose='implementation' ORDER BY id LIMIT 1),'')
@@ -180,7 +181,7 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 		&task.ID, &task.ProjectID, &task.Issue, &task.CoderID, &task.Version, &task.Phase, &task.Paused, &task.Cancelled,
 		&task.Workspace, &task.Target, &task.Branch, &task.HeadSHA, &task.PullRequest, &task.Reason, &task.Pending,
 		&task.RepairRounds, &task.CIStarted, &task.CIState, &task.ReviewSHA, &task.IssueState, &task.RunWorkspace,
-		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest, &task.FetchCategory, &task.FetchAttempt, &task.FetchDue, &task.InitialSHA, &task.IssueDigest)
+		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest, &task.Grant, &task.FetchCategory, &task.FetchAttempt, &task.FetchDue, &task.InitialSHA, &task.IssueDigest)
 	if err != nil {
 		return Task{}, err
 	}
@@ -212,6 +213,9 @@ func (s *Store) change(ctx context.Context, expected Task, apply func(*sql.Tx, *
 		if errors.Is(err, errUnchanged) {
 			return expected, tx.Commit()
 		}
+		return Task{}, err
+	}
+	if err := settleGrant(ctx, tx, &task); err != nil {
 		return Task{}, err
 	}
 	err = tx.QueryRowContext(ctx, `UPDATE tasks SET version=version+1,phase=?,paused=?,cancelled=?,workspace=?,target=?,branch=?,head_sha=?,pull_request=?,reason=?,
@@ -343,6 +347,9 @@ func (s *Store) StartTurn(ctx context.Context, t Task) (Task, error) {
 		if current.Turns == 0 {
 			switch current.Phase {
 			case "Repairing":
+				if err := consumeGrant(ctx, tx, current); err != nil {
+					return err
+				}
 				current.RepairRounds++
 			case "RunningReview":
 				current.ReviewSHA, current.Reviewed = current.HeadSHA, true

@@ -158,6 +158,11 @@ func (d dispatcher) resumeReview(ctx context.Context, number, run int64, head st
 func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f followup) (store.Task, error) {
 	reason := d.prepareFollowup(ctx, active, f)
 	beforeLaunch := reason != ""
+	// An evidence change before launch leaves no process to reap. Certify
+	// the unused reservation so a later decision can target the same head.
+	if reason == "repair_limit" && active.Grant != "" && d.confirmExit(ctx, active, reason) != nil {
+		reason = terminationUnconfirmed
+	}
 	var head string
 	if !beforeLaunch {
 		server, err := d.follow(ctx, active, f.purpose, f.path)
@@ -393,10 +398,9 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f followup) (b
 		if r.Verdict != "APPROVED" && r.Verdict != "CHANGES_REQUESTED" {
 			return false, "review_missing"
 		}
-		var ciHead string
+		var ci platform.CI
 		if d.cfg.CI.Mode != "disabled" {
-			ci, err := d.ci(ctx, t)
-			ciHead = ci.HeadSHA
+			ci, err = d.ci(ctx, t)
 			if err != nil || ci.HeadSHA != t.HeadSHA {
 				return false, "uncertain"
 			}
@@ -406,7 +410,7 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f followup) (b
 				return false, "uncertain"
 			}
 		}
-		step := d.evaluate(t, r, ciHead, t.CIStarted == 0, true)
+		step := d.evaluate(t, r, ci, t.CIStarted == 0, true)
 		if step.Action != workflow.Repair {
 			if step.Reason != "" {
 				return false, step.Reason

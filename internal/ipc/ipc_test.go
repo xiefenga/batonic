@@ -199,6 +199,53 @@ func TestStatusActivity(t *testing.T) {
 	}
 }
 
+func TestRepairPreviewAndConfirmation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	e := Isolated(rand.Uint64())
+	s, err := e.Listen(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := ParseControl("check-repair", "1.42.7.9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := strings.Repeat("b", 64)
+	s.SetRepairPreview("home", func(_ context.Context, request Control) (string, error) {
+		if request != c {
+			return "", errProtocol
+		}
+		return digest, nil
+	})
+	grant := c
+	grant.Action, grant.Snapshot = "grant-repair", digest
+	s.SetControl("home", func(_ context.Context, request Control) error {
+		if request != grant {
+			return errProtocol
+		}
+		return nil
+	})
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(ctx, cancel, nil, 1) }()
+	if _, err = e.RepairPreview(ctx, "other", c); err == nil {
+		t.Fatal("wrong home")
+	}
+	if got, err := e.RepairPreview(ctx, "home", c); err != nil || got != digest {
+		t.Fatal(got, err)
+	}
+	if e.Apply(ctx, "other", grant) == nil || e.Apply(ctx, "home", grant) != nil {
+		t.Fatal("confirmation binding")
+	}
+	for _, suffix := range []string{"", "@", "@invalid", "@" + digest + "0"} {
+		if _, err := ParseControl("grant-repair", c.key()+suffix); err == nil {
+			t.Fatal(suffix)
+		}
+	}
+	cancel()
+	joined(t, done)
+}
+
 func TestStatusActivityCompatibility(t *testing.T) {
 	id := strings.Repeat("a", 32)
 	other := strings.Repeat("b", 32)

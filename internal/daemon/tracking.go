@@ -36,6 +36,10 @@ func (d dispatcher) revision(ctx context.Context, t store.Task) (platform.Revisi
 }
 
 func (d dispatcher) readRevision(ctx context.Context, t store.Task) (platform.Revision, error) {
+	return d.inspectRevision(ctx, t, true)
+}
+
+func (d dispatcher) inspectRevision(ctx context.Context, t store.Task, record bool) (platform.Revision, error) {
 	if d.lab != nil {
 		return d.lab.revision(ctx, t)
 	}
@@ -72,7 +76,7 @@ func (d dispatcher) readRevision(ctx context.Context, t store.Task) (platform.Re
 		if pr == nil || pr.Number != t.PullRequest || pr.HeadSHA != t.HeadSHA || pr.Branch != t.Branch || pr.Target != t.Target {
 			return partial, github.ErrReviewUncertain
 		}
-		if previous != r.TargetSHA {
+		if record && previous != r.TargetSHA {
 			if err = d.db.AdvanceGitHubTarget(ctx, t, previous, r.TargetSHA); err != nil {
 				return partial, err
 			}
@@ -172,8 +176,12 @@ func (d dispatcher) authorized(ctx context.Context, t store.Task) bool {
 }
 
 func (d dispatcher) authority(ctx context.Context, t store.Task) (bool, error) {
+	return d.checkAuthority(ctx, t, true)
+}
+
+func (d dispatcher) checkAuthority(ctx context.Context, t store.Task, record bool) (bool, error) {
 	i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
-	if err == nil && i.Number == t.Issue {
+	if record && err == nil && i.Number == t.Issue {
 		_ = d.db.SaveTitle(ctx, t.ProjectID, t.Issue, i.Title)
 	}
 	if err != nil || !i.Eligible || i.Number != t.Issue || t.CoderID != d.p.CoderID {
@@ -189,12 +197,21 @@ func (d dispatcher) authority(ctx context.Context, t store.Task) (bool, error) {
 
 // Use the same current CI policy and persisted discovery clock for polling
 // and for repair admission, including explicit startup retries.
-func (d dispatcher) evaluate(t store.Task, r platform.Revision, ciHead string, first, authorized bool) workflow.Decision {
+func (d dispatcher) evaluate(t store.Task, r platform.Revision, ci platform.CI, first, authorized bool) workflow.Decision {
 	elapsed := time.Since(time.Unix(t.CIStarted, 0))
 	facts := workflow.Evaluation{Head: t.HeadSHA, ObservedHead: r.HeadSHA, Base: t.BaselineSHA, ObservedBase: r.BaseSHA,
-		Authorized: authorized, Conflict: r.Conflict, Verdict: r.Verdict, Reviewed: t.Reviewed, Mode: d.cfg.CI.Mode, CI: t.CIState, CIHead: ciHead,
+		Authorized: authorized, Conflict: r.Conflict, Verdict: r.Verdict, Reviewed: t.Reviewed, Mode: d.cfg.CI.Mode, CI: t.CIState, CIHead: ci.HeadSHA,
 		AbsenceConfirmed: !first && elapsed >= min(30*time.Second, d.cfg.CI.Timeout/2), TimedOut: elapsed >= d.cfg.CI.Timeout,
 		Rounds: t.RepairRounds, MaxRounds: d.cfg.Repair.MaxRounds}
+	if t.Grant != "" {
+		if t.Grant != d.repairEvidence(t, r, ci) {
+			if normal := facts.Decide(); normal.Action == workflow.AwaitMerge || normal.Action == workflow.Block {
+				return normal
+			}
+			return workflow.Decision{Action: workflow.Block, Reason: "repair_limit"}
+		}
+		facts.ExtraRepair = true
+	}
 	return facts.Decide()
 }
 
@@ -255,7 +272,7 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		b, e := d.transition(ctx, t, "Blocked", failureReason(err), "")
 		return result(b), e
 	}
-	if r.HeadSHA != t.HeadSHA && t.Phase != "Blocked" {
+	if r.HeadSHA != t.HeadSHA && (t.Phase != "Blocked" || t.Grant != "") {
 		b, e := d.transition(ctx, t, "Blocked", "head_changed", r.IssueState)
 		return result(b), e
 	}
@@ -273,7 +290,7 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 			return Result{}, err
 		}
 	}
-	step := d.evaluate(t, r, ci.HeadSHA, first, allowed)
+	step := d.evaluate(t, r, ci, first, allowed)
 	var next store.Task
 	switch step.Action {
 	case workflow.Review, workflow.Repair:

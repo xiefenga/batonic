@@ -9,7 +9,7 @@ import (
 
 // Control names one immutable task snapshot in the caller's Batonic home.
 type Control struct {
-	Action                        string
+	Action, Snapshot              string
 	Project, Issue, Task, Version int64
 }
 
@@ -17,7 +17,13 @@ type Control struct {
 func ParseControl(action, key string) (Control, error) {
 	c := Control{Action: action}
 	switch action {
-	case "pause", "resume", "cancel":
+	case "pause", "resume", "cancel", "check-repair":
+	case "grant-repair":
+		var ok bool
+		key, c.Snapshot, ok = strings.Cut(key, "@")
+		if !ok || !validDigest(c.Snapshot) {
+			return Control{}, errProtocol
+		}
 	default:
 		return Control{}, errProtocol
 	}
@@ -31,12 +37,18 @@ func (c Control) key() string {
 	return fmt.Sprintf("%d.%d.%d.%d", c.Project, c.Issue, c.Task, c.Version)
 }
 func (c Control) command(home string) string {
-	return fmt.Sprintf("%s %s %x", c.Action, c.key(), sha256.Sum256([]byte(home)))
+	key := c.key()
+	if c.Snapshot != "" {
+		key += "@" + c.Snapshot
+	}
+	return fmt.Sprintf("%s %s %x", c.Action, key, sha256.Sum256([]byte(home)))
 }
+
+func validDigest(s string) bool { return len(s) == 64 && strings.Trim(s, "0123456789abcdef") == "" }
 
 func parseCommand(cmd string) (Control, bool) {
 	fields := strings.Split(cmd, " ")
-	if len(fields) != 3 || len(fields[2]) != 64 || strings.Trim(fields[2], "0123456789abcdef") != "" {
+	if len(fields) != 3 || !validDigest(fields[2]) {
 		return Control{}, false
 	}
 	c, err := ParseControl(fields[0], fields[1])
@@ -77,4 +89,28 @@ func (e Endpoint) Reload(ctx context.Context, home string) (bool, error) {
 func (s *Server) SetReload(home string, apply func(context.Context) bool) {
 	s.reloadCommand = reloadCommand(home)
 	s.reload = apply
+}
+
+// RepairPreview returns only the digest of the verified task and findings.
+func (e Endpoint) RepairPreview(ctx context.Context, home string, c Control) (string, error) {
+	if c.Action != "check-repair" {
+		return "", errProtocol
+	}
+	r, err := e.Call(ctx, c.command(home))
+	return r.Snapshot, err
+}
+
+// SetRepairPreview binds the read-only eligibility check to this home.
+func (s *Server) SetRepairPreview(home string, check func(context.Context, Control) (string, error)) {
+	s.preview = func(ctx context.Context, cmd string) string {
+		c, ok := parseCommand(cmd)
+		if !ok || c.Action != "check-repair" || c.command(home) != cmd {
+			return ""
+		}
+		snapshot, err := check(ctx, c)
+		if err != nil {
+			return ""
+		}
+		return snapshot
+	}
 }

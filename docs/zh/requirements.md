@@ -115,7 +115,7 @@ Reviewer 从目标 SHA 的干净检出开始，检查完整差异和 Issue 验�
 | Coder 新建提交并发起 PR/MR | `git log --format=fuller` 显示 Owner 为作者、Coder Bot 为提交者。推送者与 PR/MR 作者均为 Coder Bot |
 | Coder 创建了两行文件，返修时只改第二行 | 默认 `git blame` 显示两行来自不同提交，作者均为 Owner。Coder Bot 在原 PR/MR 回复，自动审查结论只认独立的 Reviewer Bot |
 | CI 延迟创建、未配置、强制要求但缺失 | 分别等待、确认后跳过、超时转人工 |
-| 三轮返修后仍有阻塞问题 | 进入 Blocked，不启动第四轮 |
+| 三轮返修后仍有阻塞问题 | 进入 Blocked。第四轮需在本机针对该任务及当前问题[明确确认](polling.md#额外授权一轮返修) |
 | 恢复时权限冲突、原会话丢失或请求人工输入 | 暂停，CLI 显示原因，不扩大权限、不静默重建 |
 | 本机项目尝试配置 Prompt，或待审分支加入 Batonic 配置 | 项目覆盖不生效，本机非法字段给出诊断 |
 | PR/MR 合入非默认分支，Issue 保持开放 | 报告实际合并与 Issue 状态，不重复领取或擅自关单 |

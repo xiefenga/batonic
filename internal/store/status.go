@@ -14,6 +14,8 @@ import (
 // TaskStatus contains local progress without credentials, session options or writer metadata.
 // RunID is zero if no run has started.
 type TaskStatus struct {
+	GrantState                                            string
+	GrantsUsed                                            int
 	FetchCategory                                         string
 	FetchDue                                              int64
 	FetchAttempt                                          int
@@ -112,7 +114,7 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 	}
 	rows, err := db.QueryContext(ctx, `
  SELECT `+fetch+`,t.id,t.project_id,coalesce(r.ended_at,0),p.host,p.repository,b.project_id IS NOT NULL,t.issue,t.phase,t.pull_request,
- `+fields+`,t.repair_rounds,t.reason,t.paused,t.cancelled,
+ `+fields+`,`+grantFields(version)+`,t.repair_rounds,t.reason,t.paused,t.cancelled,
  `+recoveryFlags+`, coalesce(r.purpose IN ('retry_coding','retry_review','retry_fresh_review','retry_repair'),0),
  t.head_sha,CASE WHEN ?3 AND r.status='running' AND r.reason!='authorization' THEN r.writer ELSE '' END,t.version,coalesce(r.baseline_sha,''),coalesce(r.id,0),coalesce(r.role,''),coalesce(r.agent,''),coalesce(r.status,''),coalesce(r.started_at,0),
  CASE WHEN ?3 THEN t.workspace ELSE '' END,
@@ -134,7 +136,7 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 		var t TaskStatus
 		var writer, events string
 		if err := rows.Scan(&t.FetchCategory, &t.FetchDue, &t.FetchAttempt, &t.ID, &t.ProjectID, &t.EndedAt, &t.Host, &t.Repository, &t.GitLab, &t.Issue, &t.Phase, &t.PullRequest,
-			&t.Title, &t.Review, &t.Passed, &t.Total, &t.HasFailure, &t.CIState, &events, &t.RepairRounds, &t.Reason, &t.Paused, &t.Cancelled,
+			&t.Title, &t.Review, &t.Passed, &t.Total, &t.HasFailure, &t.CIState, &events, &t.GrantState, &t.GrantsUsed, &t.RepairRounds, &t.Reason, &t.Paused, &t.Cancelled,
 			&t.RetryRepair, &t.ResumeSession, &t.RetryRun, &t.HeadSHA, &writer, &t.Version, &t.Revision, &t.RunID, &t.Role, &t.Agent, &t.Status, &t.StartedAt, &t.Workspace, &t.CoderSession, &t.ReviewerSession); err != nil {
 			return nil, err
 		}

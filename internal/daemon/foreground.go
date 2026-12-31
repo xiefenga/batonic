@@ -80,6 +80,9 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 		}
 		return dispatcher{}, errors.New("registration changed")
 	}
+	server.SetRepairPreview(home, func(request context.Context, c ipc.Control) (string, error) {
+		return s.repairGrant(request, db, c, load)
+	})
 	server.SetControl(home, func(request context.Context, c ipc.Control) error {
 		return s.control(request, db, c, load)
 	})

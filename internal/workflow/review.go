@@ -21,6 +21,7 @@ type Evaluation struct {
 	Reviewed, Conflict                     bool
 	Mode, CIHead, CI                       string
 	AbsenceConfirmed, TimedOut             bool
+	ExtraRepair                            bool
 	Rounds, MaxRounds                      int
 }
 
@@ -80,7 +81,7 @@ func (e Evaluation) Decide() Decision {
 		return Decision{Block, "configuration"}
 	}
 	if failed || e.Verdict == "CHANGES_REQUESTED" {
-		if e.Rounds >= e.MaxRounds {
+		if e.Rounds >= e.MaxRounds && !e.ExtraRepair {
 			return Decision{Block, "repair_limit"}
 		}
 		return Decision{Action: Repair}

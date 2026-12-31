@@ -51,7 +51,7 @@ func statusCommand() *cobra.Command {
 				return registrationFailure("Use --limit with --history.")
 			}
 			if term, ok := statusTerminal(cmd.InOrStdin(), cmd.OutOrStdout(), once); ok {
-				return runDashboard(cmd.Context(), term, dashboard{theme: terminalTheme(), all: all || issue > 0, issue: issue}, func(ctx context.Context) update {
+				return runDashboard(cmd.Context(), term, dashboard{home: home, theme: terminalTheme(), all: all || issue > 0, issue: issue}, func(ctx context.Context) update {
 					at := time.Now()
 					data, err := store.ReadDashboard(ctx, home, issue)
 					reply, ipcErr := controlEndpoint.Call(ctx, "status")
@@ -136,6 +136,7 @@ func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool
 		fmt.Fprintf(out, "  %s%d", label, t.PullRequest)
 	}
 	fmt.Fprintf(out, "  CI %s  repairs %d", statusValue(t.CIState), t.RepairRounds)
+	out.WriteString(grantStatus(t.GrantState, t.GrantsUsed))
 	fmt.Fprintf(out, "  Review %s", d.ui(review(t)))
 	if t.Reason != "" {
 		fmt.Fprintf(out, "  reason %s", statusValue(t.Reason))
@@ -178,6 +179,9 @@ func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool
 			switch {
 			case !t.Paused:
 				fmt.Fprintf(out, "  batonic task pause %s\n", key)
+				if grantCandidate(t) {
+					fmt.Fprintf(out, "  Check eligibility with batonic task grant-repair %s\n", key)
+				}
 			case t.Reason == "termination_unconfirmed" || (t.Phase == "Blocked" && !retry && t.Reason != "interrupted"):
 				out.WriteString("  Manual recovery required before resume.\n")
 			default:

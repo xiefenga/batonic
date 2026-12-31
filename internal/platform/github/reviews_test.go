@@ -107,6 +107,12 @@ func TestReviewVerdicts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := observe(t, reviewStep{response: revisionJSON(tc.reviews, unresolvedThread+","+resolvedThread)})
 			want := Revision{IssueTitle: "Updated title", ReviewObserved: true, HeadSHA: workspaceSHA, BaseSHA: reviewBaseSHA, TargetSHA: reviewBaseSHA, Verdict: tc.want, IssueState: "OPEN", OpenThreads: 1}
+			if tc.want == "CHANGES_REQUESTED" {
+				if got.Findings == "" {
+					t.Fatal("missing findings digest")
+				}
+				want.Findings = got.Findings
+			}
 			if err != nil || got != want {
 				t.Fatalf("result %+v, error %v", got, err)
 			}

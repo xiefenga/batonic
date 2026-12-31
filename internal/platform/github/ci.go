@@ -131,6 +131,9 @@ func (s *TokenSource) ObserveCI(ctx context.Context, repo, sha string) (CI, erro
 			return result, nil
 		}
 	}
+	if outcome == ciFailed {
+		result.Failures = platform.EvidenceDigest(checks, statuses, runs)
+	}
 	if outcome == ciPending {
 		result.HasFailure = counts.failed
 		if !counts.incomplete {

@@ -32,7 +32,8 @@ func Isolated(id uint64) Endpoint { return Endpoint{suffix: fmt.Sprintf("-test-%
 // Response is the complete allowlist of live daemon metadata.
 type Response struct {
 	Command  string
-	Reloaded bool `json:",omitempty"`
+	Snapshot string `json:",omitempty"`
+	Reloaded bool   `json:",omitempty"`
 	Enabled  int
 	Projects []store.ProjectSummary
 	Tasks    []store.TaskSummary
@@ -57,6 +58,14 @@ func validCommand(cmd string) bool {
 }
 
 func (r Response) valid(cmd string) bool {
+	c, _ := parseCommand(cmd)
+	if c.Action == "check-repair" {
+		if !validDigest(r.Snapshot) {
+			return false
+		}
+	} else if r.Snapshot != "" {
+		return false
+	}
 	if r.Reloaded && !isReload(cmd) || !validCommand(cmd) || r.Command != cmd || r.Enabled < 0 || cmd != "status" && r.Enabled != 0 ||
 		cmd != "projects" && r.Projects != nil || cmd != "tasks" && r.Tasks != nil ||
 		len(r.Projects)+len(r.Tasks) > maxRows || r.More && len(r.Projects)+len(r.Tasks) != maxRows {
@@ -144,6 +153,7 @@ type Server struct {
 	reloadCommand string
 	reload        func(context.Context) bool
 	listener      *listener
+	preview       func(context.Context, string) string
 	control       func(context.Context, string) bool
 	// Activity samples up to the requested number of live runs. Set before Serve.
 	Activity func(limit int) Activity
@@ -194,7 +204,7 @@ func (s *Server) Serve(ctx context.Context, stop context.CancelFunc, db *store.S
 }
 
 func (s *Server) handle(ctx context.Context, c io.ReadWriter, stop context.CancelFunc, db *store.Store, enabled int) {
-	line, err := readLine(c, 160)
+	line, err := readLine(c, 256)
 	if err != nil || !bytes.HasPrefix(line, []byte("v1 ")) || ctx.Err() != nil {
 		return
 	}
@@ -226,7 +236,9 @@ func (s *Server) handle(ctx context.Context, c io.ReadWriter, stop context.Cance
 		}
 		r.Reloaded = s.reload(ctx)
 	default:
-		if s.control == nil || !s.control(ctx, cmd) {
+		if request, ok := parseCommand(cmd); ok && request.Action == "check-repair" && s.preview != nil {
+			r.Snapshot = s.preview(ctx, cmd)
+		} else if s.control == nil || !s.control(ctx, cmd) {
 			return
 		}
 	}

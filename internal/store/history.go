@@ -9,6 +9,8 @@ import (
 // HistoryEntry pairs a recorded run with the task's current local state.
 // Free-form fields, including session IDs and agent names, are excluded.
 type HistoryEntry struct {
+	GrantState                                        string
+	GrantsUsed                                        int
 	ID, TaskID, ProjectID, Issue, PullRequest, Rounds int64
 	Started, Ended, Turns                             int64
 	GitLab, Paused, Cancelled                         bool
@@ -21,8 +23,8 @@ func ReadHistory(ctx context.Context, home string, issue int64, limit int) ([]Hi
 		return nil, errors.New("invalid history parameters")
 	}
 	var entries []HistoryEntry
-	err := readSnapshot(ctx, home, func(tx *sql.Tx, _ int) error {
-		rows, err := tx.QueryContext(ctx, `SELECT r.id,t.id,t.project_id,t.issue,t.pull_request,t.repair_rounds,
+	err := readSnapshot(ctx, home, func(tx *sql.Tx, version int) error {
+		rows, err := tx.QueryContext(ctx, `SELECT r.id,t.id,t.project_id,t.issue,t.pull_request,t.repair_rounds,`+grantFields(version)+`,
  r.started_at,coalesce(r.ended_at,0),r.turns,b.project_id IS NOT NULL,t.paused,t.cancelled,
  r.role,r.purpose,r.status,r.reason,t.phase,t.reason
  FROM runs r JOIN tasks t ON t.id=r.task_id LEFT JOIN gitlab_bots b ON b.project_id=t.project_id
@@ -33,7 +35,7 @@ func ReadHistory(ctx context.Context, home string, issue int64, limit int) ([]Hi
 		defer func() { _ = rows.Close() }()
 		for rows.Next() {
 			var e HistoryEntry
-			if err := rows.Scan(&e.ID, &e.TaskID, &e.ProjectID, &e.Issue, &e.PullRequest, &e.Rounds, &e.Started, &e.Ended, &e.Turns, &e.GitLab, &e.Paused, &e.Cancelled, &e.Role, &e.Purpose, &e.Status, &e.Reason, &e.Phase, &e.Block); err != nil {
+			if err := rows.Scan(&e.ID, &e.TaskID, &e.ProjectID, &e.Issue, &e.PullRequest, &e.Rounds, &e.GrantState, &e.GrantsUsed, &e.Started, &e.Ended, &e.Turns, &e.GitLab, &e.Paused, &e.Cancelled, &e.Role, &e.Purpose, &e.Status, &e.Reason, &e.Phase, &e.Block); err != nil {
 				return err
 			}
 			switch e.Role {
