@@ -24,7 +24,7 @@ func (d dispatcher) refreshSyncEvidence(ctx context.Context, t store.Task, r pla
 	var ci platform.CI
 	if d.cfg.CI.Mode != "disabled" {
 		var err error
-		ci, err = d.ci(ctx, t)
+		ci, err = d.pollCI(ctx, t)
 		if err != nil {
 			return syncEvidence{}, "merge_conflict"
 		}
@@ -35,6 +35,13 @@ func (d dispatcher) refreshSyncEvidence(ctx context.Context, t store.Task, r pla
 
 func (d dispatcher) syncEvidence(ctx context.Context, t store.Task, r platform.Revision, ci platform.CI) (syncEvidence, string) {
 	e := syncEvidence{target: r.TargetSHA, verdict: r.Verdict}
+	if d.lab != nil && d.cfg.CI.Mode != "disabled" {
+		latest, err := d.revision(ctx, t)
+		if err != nil || latest.Closed || latest.Merged || latest.TargetSHA != r.TargetSHA || latest.Verdict != r.Verdict || !r.Conflict {
+			return e, "merge_conflict"
+		}
+		r = latest
+	}
 	if r.HeadSHA != t.HeadSHA {
 		return e, "head_changed"
 	}
