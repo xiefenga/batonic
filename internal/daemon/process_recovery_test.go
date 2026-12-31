@@ -127,7 +127,7 @@ func TestRecoveryChild(t *testing.T) {
 		d.remote = g
 	}
 	if stage == "claim" || stage == "coding" || stage == "push" {
-		_, created, err := d.claimTask(ctx, 42)
+		_, created, err := d.claimTask(ctx, 42, 0)
 		check(err)
 		if !created {
 			t.Fatal("duplicate claim")

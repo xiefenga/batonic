@@ -72,7 +72,7 @@ func reviewFixture(t *testing.T) (dispatcher, *offlineTracking) {
 
 func recordImplementation(ctx context.Context, t *testing.T, d dispatcher, c *offlineCoder, path string) store.Task {
 	t.Helper()
-	task, claimed, err := d.claimTask(ctx, 42)
+	task, claimed, err := d.claimTask(ctx, 42, 0)
 	if err != nil || !claimed {
 		t.Fatal(task, err)
 	}
@@ -110,7 +110,7 @@ func ambiguousImplementation(t *testing.T, target string) (dispatcher, *offlineC
 	t.Helper()
 	ctx := t.Context()
 	d, c := acceptanceFixture(t, target)
-	task, created, err := d.claimTask(ctx, 42)
+	task, created, err := d.claimTask(ctx, 42, 0)
 	if err != nil || !created {
 		t.Fatal(task, err)
 	}

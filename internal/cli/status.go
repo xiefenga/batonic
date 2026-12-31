@@ -185,7 +185,9 @@ func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool
 			}
 			fmt.Fprintf(out, "  batonic task cancel %s\n", key)
 		}
-		if t.ResumeSession && t.Status == "blocked" && !t.Paused && !t.Cancelled {
+		if t.Reauthorize {
+			fmt.Fprintf(out, "  Verify prior authorization and the published change before explicitly reauthorizing: --issue %d --reauthorize %d.%d@%s\n", t.Issue, t.RunID, t.Version, statusValue(t.Revision))
+		} else if t.ResumeSession && t.Status == "blocked" && !t.Paused && !t.Cancelled {
 			fmt.Fprintf(out, "  First prompt: --issue %d --resume-session %d.%d@%s\n", t.Issue, t.RunID, t.Version, statusValue(t.Revision))
 		} else if retry && t.Status == "blocked" && !t.Paused && !t.Cancelled {
 			flag := "--retry-review"

@@ -39,6 +39,7 @@ func TestInitialTargetAdvances(t *testing.T) {
 		}
 		c.after = func(c *offlineCoder) {
 			c.publishCommit(ctx)
+			c.source.issue.Body += "\nAdditional acceptance criteria"
 			for _, tip := range []string{first, second, second} {
 				c.source.baseline = tip
 				if !guard.allowToken(ctx) {
@@ -91,7 +92,7 @@ func (s *publicationSource) BranchSHA(ctx context.Context, repo, branch string) 
 func seedUnpublished(t *testing.T, d dispatcher, c *offlineCoder) {
 	t.Helper()
 	ctx := t.Context()
-	task, created, err := d.claimTask(ctx, 42)
+	task, created, err := d.claimTask(ctx, 42, c.source.issue.ID)
 	if err != nil || !created {
 		t.Fatal(task, err)
 	}
@@ -168,6 +169,7 @@ func TestResumeUnpublished(t *testing.T) {
 				s.issue.ID++
 				reject(r)
 				s.issue.ID--
+				s.issue.Body += "\nAdditional acceptance criteria"
 				s.err = platform.ErrTransient
 				reject(r)
 				s.err = platform.ErrBranchMissing

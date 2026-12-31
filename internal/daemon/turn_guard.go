@@ -181,7 +181,7 @@ func (g *turnGuard) rememberRemote(ctx context.Context, t store.Task, sha string
 func (g *turnGuard) deny(ctx context.Context, err error) bool {
 	// Incomplete reads deny only the request. A verified permission or
 	// credential failure, or an ineligible issue, stops the entire run.
-	if err != nil && !errors.Is(err, platform.ErrPermission) && !errors.Is(err, platform.ErrCredential) {
+	if err != nil && !errors.Is(err, platform.ErrPermission) && !errors.Is(err, platform.ErrCredential) && !errors.Is(err, errIssueIdentity) && !errors.Is(err, errTarget) {
 		return false
 	}
 	g.revoked.Store(true)

@@ -98,6 +98,21 @@ func TestResumeSessionArguments(t *testing.T) {
 	}
 }
 
+func TestReauthorizeArguments(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	task := store.TaskStatus{Issue: 42, Phase: "Blocked", Role: "Coder", Status: "blocked", RunID: 4, Version: 8, Revision: sha, Reason: "authorization", Reauthorize: true}
+	if out := formatStatus([]store.TaskStatus{task}, false, 42); !strings.Contains(out, "--issue 42 --reauthorize 4.8@"+sha) {
+		t.Fatal(out)
+	}
+	got, err := parseRecovery("reauthorize", "4.8@"+sha, 42)
+	if err != nil || got != (daemon.Resume{Run: 4, Version: 8, SHA: sha, Reauthorize: true}) {
+		t.Fatal(got, err)
+	}
+	if _, err = parseRecovery("reauthorize", "4@"+sha, 42); err == nil {
+		t.Fatal("missing version")
+	}
+}
+
 func TestPublicationArguments(t *testing.T) {
 	sha := strings.Repeat("a", 40)
 	r, err := parseRecovery("resume-coding", "4.8@"+sha+":fix/topic", 42)

@@ -129,7 +129,7 @@ func (d dispatcher) screenIssue(ctx context.Context, i platform.Issue, t *store.
 		return Result{}, nil
 	}
 	if t == nil {
-		claimed, created, err := d.claimTask(ctx, i.Number)
+		claimed, created, err := d.claimTask(ctx, i.Number, i.ID)
 		if err != nil {
 			return Result{}, err
 		}

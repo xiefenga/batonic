@@ -255,7 +255,7 @@ func safeReason(reason string) bool {
 	switch reason {
 	case StartupFetch, StartupLaunch, StartupSession, StartupResumeLaunch, StartupResumeSession, "authorization", "workspace", "ambiguous", "agent", "turn_limit", "uncertain", "interrupted", "termination_unconfirmed", "configuration",
 		"review_missing", "review_dismissed", "review_conflict", "ci_timeout", "ci_infrastructure", "repair_limit",
-		"rate_limit", "retry_exhausted", "merge_conflict", "head_changed", "closed_unmerged", "session", "permission", "base_changed", "repair_unverified", "authentication", "issue_closed":
+		"rate_limit", "retry_exhausted", "merge_conflict", "head_changed", "closed_unmerged", "session", "permission", "issue_changed", "base_changed", "repair_unverified", "authentication", "issue_closed":
 		return true
 	}
 	return false

@@ -329,7 +329,7 @@ func TestTaskSettingsMigration(t *testing.T) {
 	db = openStore(t, home)
 	checkTask(t, db, task)
 	digest := strings.Repeat("a", 64)
-	old, created, err := db.ClaimConfigured(ctx, task.ProjectID, task.Issue, digest)
+	old, created, err := db.ClaimConfigured(ctx, task.ProjectID, task.Issue, 100, digest)
 	if err != nil || created || old.SettingsDigest != "" {
 		t.Fatal("legacy run acquired new settings")
 	}
@@ -338,8 +338,39 @@ func TestTaskSettingsMigration(t *testing.T) {
 	if err != nil || active.SettingsDigest != digest {
 		t.Fatal(err)
 	}
-	replay, created, err := db.ClaimConfigured(ctx, pending.ProjectID, pending.Issue, strings.Repeat("b", 64))
+	replay, created, err := db.ClaimConfigured(ctx, pending.ProjectID, pending.Issue, 100, strings.Repeat("b", 64))
 	if err != nil || created || replay.SettingsDigest != digest {
 		t.Fatal("replay replaced settings")
 	}
+}
+
+func TestIssueIdentityMigration(t *testing.T) {
+	ctx, home := t.Context(), t.TempDir()
+	db := openStore(t, home)
+	original := trackedPR(t, db)
+	if _, err := db.db.ExecContext(ctx, "DROP TABLE task_issues; PRAGMA user_version=15"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadStatus(ctx, home, false, original.Issue); err != nil {
+		t.Fatal(err)
+	}
+	db = openStore(t, home)
+	checkTask(t, db, original)
+	digest := strings.Repeat("b", 64)
+	fresh, created, err := db.ClaimConfigured(ctx, original.ProjectID, original.Issue+1, 101, digest)
+	if err != nil || !created || fresh.IssueID != 101 {
+		t.Fatal(fresh, err)
+	}
+	replay, created, err := db.ClaimConfigured(ctx, fresh.ProjectID, fresh.Issue, 102, digest)
+	if err != nil || created || replay.IssueID != 101 {
+		t.Fatal(replay, err)
+	}
+	replay.IssueID = 102
+	if _, err = db.Begin(ctx, replay, "codex", t.TempDir(), baseline, "main"); !errors.Is(err, ErrStale) {
+		t.Fatal(err)
+	}
+	checkTask(t, db, fresh)
 }

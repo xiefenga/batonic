@@ -36,34 +36,25 @@ func (d dispatcher) publication(ctx context.Context, t store.Task, expected *pla
 // A fetch reservation must still match the exact tip whose links and ancestry
 // were checked. Never checkpoint a subsequent advance on its behalf.
 func (d dispatcher) publicationAt(ctx context.Context, t store.Task, expected *platform.Issue, pinned string) (string, error) {
-	now, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
+	now, err := d.eligibleIssue(ctx, t)
 	if err != nil {
 		return "", err
 	}
-	if !now.Eligible || now.Number != t.Issue || t.CoderID != d.p.CoderID || expected != nil && now.ID != expected.ID {
-		return "", platform.ErrTriggerRevoked
+	if expected != nil && now.ID != expected.ID {
+		return "", errIssueIdentity
 	}
 	if expected != nil && now.Title != expected.Title {
 		_ = d.db.SaveTitle(ctx, t.ProjectID, t.Issue, now.Title)
 	}
-	target, err := d.codingTarget(ctx, now)
-	if errors.Is(err, errTarget) || err == nil && target != t.Target {
-		return "", platform.ErrTargetChanged
-	}
-	if err != nil {
-		return "", err
-	}
-	if t.IssueDigest != "" && issueDigest(now) != t.IssueDigest {
-		return "", platform.ErrTriggerRevoked
-	}
-	if expected != nil && (now.Title != expected.Title || now.Body != expected.Body || t.Turns == 0 && !now.UpdatedAt.Equal(expected.UpdatedAt)) {
-		return "", platform.ErrTriggerRevoked
-	}
+	return d.publicationTip(ctx, t, pinned)
+}
+
+func (d dispatcher) publicationTip(ctx context.Context, t store.Task, pinned string) (string, error) {
 	previous, err := d.db.GitHubTarget(ctx, t)
 	if err != nil {
 		return "", err
 	}
-	tip, err := d.source.BranchSHA(ctx, d.p.Repository, target)
+	tip, err := d.source.BranchSHA(ctx, d.p.Repository, t.Target)
 	if err != nil {
 		return "", err
 	}
@@ -122,6 +113,11 @@ func (d dispatcher) resumePublication(ctx context.Context, t store.Task, r Resum
 	}
 	pr, err := d.source.RecoverPullRequest(ctx, d.p.Repository, t.Issue, t.Target, rev.Branch, rev.SHA)
 	if err != nil {
+		return Result{}, store.ErrStale
+	}
+	if t.Reason == "authorization" && pr != nil {
+		// Published legacy work requires explicit reauthorization and must
+		// preserve the original run even when the target advanced.
 		return Result{}, store.ErrStale
 	}
 	remote, err := d.source.BranchSHA(ctx, d.p.Repository, rev.Branch)

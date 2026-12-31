@@ -91,7 +91,7 @@ func (e Evaluation) Decide() Decision {
 // WriteStopped identifies safety blocks a restored trigger cannot clear.
 func WriteStopped(reason string) bool {
 	switch reason {
-	case "permission", "authentication", "authorization", "merge_conflict", "base_changed", "head_changed", "closed_unmerged":
+	case "permission", "authentication", "authorization", "merge_conflict", "issue_changed", "base_changed", "head_changed", "closed_unmerged":
 		return true
 	}
 	return false

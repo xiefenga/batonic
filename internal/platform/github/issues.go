@@ -109,6 +109,7 @@ func (s *TokenSource) checkIssue(ctx context.Context, repo string, labels []stri
 		return skip("Not an open issue.")
 	}
 	if row.ID <= 0 || row.UpdatedAt.IsZero() {
+		out.Incomplete = true
 		return skip("Missing issue identity or update time.")
 	}
 	if len(row.Assignees) != 1 || row.Assignees[0].ID != s.binding.OwnerID {
@@ -127,13 +128,16 @@ func (s *TokenSource) checkIssue(ctx context.Context, repo string, labels []stri
 		if platform.Retryable(err) || errors.Is(err, platform.ErrCredential) || errors.Is(err, platform.ErrPermission) {
 			return Issue{}, err
 		}
+		out.Incomplete = true
 		return skip("Cannot verify the complete issue timeline.")
 	}
 	if evidence.assigner.ID <= 0 {
+		out.Incomplete = true
 		return skip("Missing current assignment evidence.")
 	}
 	for _, a := range required {
 		if a.ID <= 0 {
+			out.Incomplete = true
 			return skip("Missing current trigger label evidence.")
 		}
 	}

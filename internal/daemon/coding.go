@@ -106,22 +106,51 @@ func (d dispatcher) beginCoding(ctx context.Context, i platform.Issue, t *store.
 	if t.CoderID != d.p.CoderID {
 		return blocked("authorization")
 	}
+	t.IssueID = i.ID
 	t.IssueDigest = issueDigest(i)
 	next, err := d.observations.commit(func() (store.Task, error) { return d.db.Begin(ctx, *t, d.cfg.Coding.Agent, path, baseline, target) })
 	if err != nil {
 		return blocked("interrupted")
 	}
 	*t = next
-	if ok, err := d.checkCurrent(ctx, i, *t); !ok {
-		if err != nil && ctx.Err() != nil {
-			return store.Outcome{Reason: "interrupted", BeforeLaunch: true}
-		}
-		return store.Outcome{Reason: codingFailure(err), BeforeLaunch: true}
+	i, err = d.refreshPlan(ctx, i, *t)
+	if err != nil {
+		return store.Outcome{Reason: failureReason(err), BeforeLaunch: true}
 	}
 	if pr, err := d.source.DiscoverPullRequest(ctx, repo, i.Number, target, "", ""); err != nil || pr != nil {
+		if workflow.WriteStopped(failureReason(err)) {
+			return store.Outcome{Reason: failureReason(err), BeforeLaunch: true}
+		}
 		return store.Outcome{Reason: "ambiguous", BeforeLaunch: true}
 	}
 	return d.code(ctx, i, t, messages, nil)
+}
+
+// A stale preflight can be replanned within the same reservation. The
+// templates read the current issue by number and never interpolate its body.
+func (d dispatcher) refreshPlan(ctx context.Context, i platform.Issue, t store.Task) (platform.Issue, error) {
+	for attempt := 0; ; attempt++ {
+		now, err := d.checkCurrent(ctx, i, t)
+		if err == nil && requirementsChanged(i, now) {
+			reason, e := d.dependencyWait(ctx, now, t.Target)
+			if reason != "" || e != nil {
+				return now, platform.ErrTransient
+			}
+			if attempt >= d.cfg.Execution.MaxRetries+1 {
+				return now, platform.ErrTransient
+			}
+			i = now
+			continue
+		}
+		if !platform.Retryable(err) || attempt >= d.cfg.Execution.MaxRetries {
+			return now, err
+		}
+		select {
+		case <-ctx.Done():
+			return now, ctx.Err()
+		case <-time.After(retryDelay(d.cfg.Execution.RetryInterval, attempt)):
+		}
+	}
 }
 
 func (d dispatcher) resumeCoding(ctx context.Context, number, run int64, baseline string) (Result, error) {
@@ -242,15 +271,28 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 			discover = d.source.RecoverPullRequest
 		}
 		pr, lookupErr := discover(ctx, repo, i.Number, target, branch, sha)
-		if errors.Is(lookupErr, platform.ErrTriggerRevoked) {
-			return blocked("authorization")
+		if workflow.WriteStopped(failureReason(lookupErr)) {
+			return blocked(failureReason(lookupErr))
+		}
+		var authErr error
+		if t.Turns == 0 && !resuming {
+			i, authErr = d.refreshPlan(ctx, i, *t)
+		} else {
+			i, authErr = d.checkCurrent(ctx, i, *t)
+		}
+		if authErr != nil && workflow.WriteStopped(failureReason(authErr)) {
+			return blocked(failureReason(authErr))
 		}
 		if inspectErr != nil || !d.validContinuation(ctx, *t, rev) {
 			return blocked("workspace")
 		}
-		authorized, authErr := d.checkCurrent(ctx, i, *t)
-		if !authorized {
-			return store.Outcome{Reason: codingFailure(authErr), Branch: branch, HeadSHA: sha}
+		if authErr != nil {
+			if resuming {
+				// Keep the zero-turn continuation eligible for late observation.
+				return store.Outcome{Reason: codingFailure(authErr), Branch: branch, HeadSHA: sha}
+			}
+			// A write may already have landed. Only a later observation can settle it.
+			return store.Outcome{Reason: "ambiguous", Branch: branch, HeadSHA: sha}
 		}
 		if turnErr != nil && pr == nil {
 			return store.Outcome{Reason: "agent", Branch: branch, HeadSHA: sha}
@@ -289,7 +331,7 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 			return store.Outcome{PullRequest: pr.Number, Branch: branch, HeadSHA: sha}
 		}
 		facts := workflow.Coding{
-			Authorized: authorized, Stopped: ctx.Err() != nil || t.Paused || t.Cancelled,
+			Authorized: true, Stopped: ctx.Err() != nil || t.Paused || t.Cancelled,
 			Ambiguous: lookupErr != nil, Verified: pr != nil,
 			SafeToContinue: resuming || rev.Branch == "" && rev.SHA == baseline,
 			Turns:          t.Turns, Limit: d.cfg.Execution.MaxTurns,

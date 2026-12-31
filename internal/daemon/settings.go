@@ -29,7 +29,7 @@ func (d dispatcher) settingsDigest(versions map[string][32]byte) string {
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
-func (d dispatcher) claimTask(ctx context.Context, number int64) (store.Task, bool, error) {
+func (d dispatcher) claimTask(ctx context.Context, number, issueID int64) (store.Task, bool, error) {
 	versions, err := prompt.Versions(d.home, d.lab != nil)
 	if err != nil {
 		return store.Task{}, false, err
@@ -40,7 +40,7 @@ func (d dispatcher) claimTask(ctx context.Context, number int64) (store.Task, bo
 	digest := d.settingsDigest(versions)
 	var created bool
 	task, err := d.observations.commit(func() (store.Task, error) {
-		claimed, fresh, err := d.db.ClaimConfigured(ctx, d.p.ID, number, digest)
+		claimed, fresh, err := d.db.ClaimConfigured(ctx, d.p.ID, number, issueID, digest)
 		created = fresh
 		return claimed, err
 	})

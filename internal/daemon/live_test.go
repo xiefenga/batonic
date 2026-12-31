@@ -119,7 +119,7 @@ func TestLivePollingAtCapacity(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				claimed, ok, err := d.claimTask(ctx, n)
+				claimed, ok, err := d.claimTask(ctx, n, 0)
 				if err != nil || !ok {
 					t.Fatal(err)
 				}

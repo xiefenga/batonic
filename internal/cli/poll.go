@@ -22,7 +22,7 @@ func pollCommand() *cobra.Command {
 	var resume daemon.Resume
 	cmd := &cobra.Command{Use: "poll <path>", Short: "Run one coding or review pass in a registered GitHub or GitLab project",
 		Args: func(cmd *cobra.Command, args []string) error {
-			for _, flag := range []string{"resume-coding", "resume-review", "retry-coding", "retry-review", "retry-repair", "resume-session"} {
+			for _, flag := range []string{"resume-coding", "resume-review", "retry-coding", "retry-review", "retry-repair", "resume-session", "reauthorize"} {
 				if !cmd.Flags().Changed(flag) {
 					continue
 				}
@@ -39,7 +39,7 @@ func pollCommand() *cobra.Command {
 		},
 		RunE: func(cmd *cobra.Command, args []string) error { return pollProject(cmd, args[0], number, resume) },
 	}
-	cmd.SetHelpTemplate("Usage:\n  batonic project poll <path> [--issue number [--resume-review RUN_ID@SHA | --resume-coding RUN_ID@SHA | --retry-coding RUN_ID.VERSION@SHA | --retry-review RUN_ID.VERSION@SHA | --retry-repair RUN_ID.VERSION@SHA | --resume-session RUN_ID.VERSION@SHA]]\n\nRun one pass for eligible issues and tracked PRs or MRs. This can publish reviews, push branches and open PRs or MRs. Use only trusted projects.\n\n{{.LocalFlags.FlagUsages}}")
+	cmd.SetHelpTemplate("Usage:\n  batonic project poll <path> [--issue number [--resume-review RUN_ID@SHA | --resume-coding RUN_ID@SHA | --retry-coding RUN_ID.VERSION@SHA | --retry-review RUN_ID.VERSION@SHA | --retry-repair RUN_ID.VERSION@SHA | --resume-session RUN_ID.VERSION@SHA | --reauthorize RUN_ID.VERSION@BASE_SHA]]\n\nRun one pass for eligible issues and tracked PRs or MRs. This can publish reviews, push branches and open PRs or MRs. Use only trusted projects.\n\n{{.LocalFlags.FlagUsages}}")
 	cmd.SetFlagErrorFunc(func(*cobra.Command, error) error {
 		return registrationFailure("Check flags with 'batonic project poll --help'.")
 	})
@@ -50,7 +50,8 @@ func pollCommand() *cobra.Command {
 	cmd.Flags().StringVar(&value, "retry-review", "", "Retry Reviewer startup with RUN_ID.VERSION@HEAD_SHA")
 	cmd.Flags().StringVar(&value, "retry-repair", "", "Retry opening the original repair session with RUN_ID.VERSION@HEAD_SHA")
 	cmd.Flags().StringVar(&value, "resume-session", "", "Restore a saved session before its first prompt with RUN_ID.VERSION@SHA")
-	cmd.MarkFlagsMutuallyExclusive("resume-review", "resume-coding", "retry-coding", "retry-review", "retry-repair", "resume-session")
+	cmd.Flags().StringVar(&value, "reauthorize", "", "Explicitly reauthorize a legacy block and link an existing PR or MR with RUN_ID.VERSION@BASE_SHA")
+	cmd.MarkFlagsMutuallyExclusive("resume-review", "resume-coding", "retry-coding", "retry-review", "retry-repair", "resume-session", "reauthorize")
 	return cmd
 }
 
@@ -61,13 +62,14 @@ func parseRecovery(flag, value string, issue int64) (daemon.Resume, error) {
 	id, sha, _ := strings.Cut(value, "@")
 	format := "RUN_ID@FULL_SHA"
 	r.Session = flag == "resume-session"
+	r.Reauthorize = flag == "reauthorize"
 	if flag == "resume-coding" && strings.Contains(id, ".") {
 		sha, r.Branch, _ = strings.Cut(sha, ":")
 		if r.Branch == "" {
 			return r, registrationFailure("Specify --resume-coding RUN_ID.VERSION@FULL_SHA:BRANCH.")
 		}
 	}
-	if r.Branch != "" || r.Session || strings.HasPrefix(flag, "retry-") {
+	if r.Branch != "" || r.Reauthorize || r.Session || strings.HasPrefix(flag, "retry-") {
 		format = "RUN_ID.VERSION@FULL_SHA"
 		run, version, _ := strings.Cut(id, ".")
 		n, err := strconv.ParseInt(version, 10, 64)
@@ -121,6 +123,9 @@ func pollProject(cmd *cobra.Command, path string, number int64, resume daemon.Re
 			}
 		}
 		if err != nil {
+			if resume.Reauthorize {
+				return registrationFailure("Could not verify the legacy block. Check the status key, exit proof, session, clean tree, trigger, unique open Coder change and target history before retrying.")
+			}
 			if resume.Coding && resume.Branch == "" && resume.Version > 0 && errors.Is(err, store.ErrStale) {
 				return registrationFailure("Coding retry is stale or unsafe. Refresh 'batonic status --once --issue N' and keep the recorded SHA. Check target ancestry, bot access, worktree, linked changes and confirmed exit.")
 			}

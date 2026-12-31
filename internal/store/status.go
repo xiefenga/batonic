@@ -14,22 +14,22 @@ import (
 // TaskStatus contains local progress without credentials, session options or writer metadata.
 // RunID is zero if no run has started.
 type TaskStatus struct {
-	FetchCategory                                         string
-	FetchDue                                              int64
-	FetchAttempt                                          int
-	Title, Review                                         string
-	Passed, Total                                         int
-	HasFailure                                            bool
-	Events                                                []StatusEvent
-	HeadSHA, Activity                                     string
-	ID, ProjectID, EndedAt                                int64
-	Host, Repository, Phase, CIState, Reason              string
-	Issue, PullRequest, RepairRounds                      int64
-	RetryRun                                              bool
-	GitLab, Paused, Cancelled, RetryRepair, ResumeSession bool
-	RunID, StartedAt, Version                             int64
-	Role, Agent, Status, Revision                         string
-	Workspace, CoderSession, ReviewerSession              string
+	FetchCategory                                                      string
+	FetchDue                                                           int64
+	FetchAttempt                                                       int
+	Title, Review                                                      string
+	Passed, Total                                                      int
+	HasFailure                                                         bool
+	Events                                                             []StatusEvent
+	HeadSHA, Activity                                                  string
+	ID, ProjectID, EndedAt                                             int64
+	Host, Repository, Phase, CIState, Reason                           string
+	Issue, PullRequest, RepairRounds                                   int64
+	RetryRun                                                           bool
+	GitLab, Paused, Cancelled, RetryRepair, ResumeSession, Reauthorize bool
+	RunID, StartedAt, Version                                          int64
+	Role, Agent, Status, Revision                                      string
+	Workspace, CoderSession, ReviewerSession                           string
 }
 
 // StatusEvent is a local observation in Unix seconds.
@@ -105,6 +105,11 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
       WHEN d.head=t.head_sha THEN d.ci ELSE t.ci_state END,
  CASE WHEN ?3 THEN (SELECT json_group_array(json_object('At',at,'Fact',fact) ORDER BY at,id) FROM task_events WHERE task_id=t.id) ELSE '[]' END`
 	}
+	if version >= 16 {
+		recoveryFlags += ",coalesce((" + legacyAuthorization + "),0)"
+	} else {
+		recoveryFlags += ",0"
+	}
 	fetch, fetchJoin := "'',0,0", ""
 	if version >= 15 {
 		fetchJoin = " LEFT JOIN fetch_failures f ON f.run_id=r.id"
@@ -135,7 +140,7 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 		var writer, events string
 		if err := rows.Scan(&t.FetchCategory, &t.FetchDue, &t.FetchAttempt, &t.ID, &t.ProjectID, &t.EndedAt, &t.Host, &t.Repository, &t.GitLab, &t.Issue, &t.Phase, &t.PullRequest,
 			&t.Title, &t.Review, &t.Passed, &t.Total, &t.HasFailure, &t.CIState, &events, &t.RepairRounds, &t.Reason, &t.Paused, &t.Cancelled,
-			&t.RetryRepair, &t.ResumeSession, &t.RetryRun, &t.HeadSHA, &writer, &t.Version, &t.Revision, &t.RunID, &t.Role, &t.Agent, &t.Status, &t.StartedAt, &t.Workspace, &t.CoderSession, &t.ReviewerSession); err != nil {
+			&t.RetryRepair, &t.ResumeSession, &t.Reauthorize, &t.RetryRun, &t.HeadSHA, &writer, &t.Version, &t.Revision, &t.RunID, &t.Role, &t.Agent, &t.Status, &t.StartedAt, &t.Workspace, &t.CoderSession, &t.ReviewerSession); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(events), &t.Events); err != nil {

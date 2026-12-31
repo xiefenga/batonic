@@ -246,3 +246,57 @@ func recoverControlled(ctx context.Context, tx *sql.Tx) error {
 	}
 	return nil
 }
+
+// Only old implementations lack the provider issue ID. Never reinterpret
+// revocation on a newly bound task as a possible requirements edit.
+const legacyAuthorization = `t.phase='Blocked' AND t.reason='authorization' AND t.pull_request=0
+ AND NOT t.paused AND NOT t.cancelled AND t.review_sha='' AND t.repair_rounds=0
+ AND r.role='Coder' AND r.purpose='implementation' AND r.status='blocked'
+ AND r.reason='authorization' AND r.ended_at IS NOT NULL AND r.turns>0 AND r.session_id<>''
+ AND r.workspace=t.workspace AND r.pull_request=0 AND r.head_sha=t.head_sha
+ AND EXISTS(SELECT 1 FROM run_recovery x WHERE x.run_id=r.id AND x.writer=r.writer AND x.exited AND NOT x.observed)
+ AND EXISTS(SELECT 1 FROM task_settings WHERE task_id=t.id)
+ AND NOT EXISTS(SELECT 1 FROM task_issues WHERE task_id=t.id)
+ AND NOT EXISTS(SELECT 1 FROM pending_actions WHERE task_id=t.id)
+ AND NOT EXISTS(SELECT 1 FROM runs WHERE task_id=t.id AND id<>r.id)`
+
+// Reauthorize links a verified published implementation without rewriting
+// the stopped run. change queues observation in this same transaction.
+func (s *Store) Reauthorize(ctx context.Context, t Task, issueID int64, linked Outcome, previous, tip string) (Task, error) {
+	return s.change(ctx, t, func(tx *sql.Tx, c *Task) error {
+		if issueID <= 0 || linked.PullRequest <= 0 || !fullSHA(linked.HeadSHA) || !branchName(linked.Branch) ||
+			linked.Branch == c.Target || strings.EqualFold(linked.HeadSHA, c.BaselineSHA) ||
+			c.Branch != "" && c.Branch != linked.Branch || c.HeadSHA != "" && c.HeadSHA != linked.HeadSHA ||
+			c.writer != t.writer || c.SessionID != t.SessionID || c.Agent != t.Agent || !maps.Equal(c.Options, t.Options) ||
+			c.Workspace != t.Workspace || c.Target != t.Target || c.SettingsDigest != t.SettingsDigest || c.CoderID != t.CoderID {
+			return ErrStale
+		}
+		var valid bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tasks t JOIN runs r ON r.task_id=t.id
+ WHERE t.id=? AND r.id=? AND `+legacyAuthorization+`)`, c.ID, c.RunID).Scan(&valid); err != nil {
+			return err
+		}
+		if !valid {
+			return ErrStale
+		}
+		if !fullSHA(tip) || !fullSHA(previous) {
+			return ErrStale
+		}
+		var id int64
+		err := tx.QueryRowContext(ctx, `INSERT INTO github_targets(task_id,tip)
+ SELECT id,? FROM tasks WHERE id=? AND coalesce((SELECT tip FROM github_targets WHERE task_id=tasks.id),?)=?
+ ON CONFLICT(task_id) DO UPDATE SET tip=excluded.tip RETURNING task_id`, tip, c.ID, c.BaselineSHA, previous).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrStale
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO task_issues(task_id,issue_id) VALUES(?,?)`, c.ID, issueID); err != nil {
+			return err
+		}
+		c.IssueID, c.PullRequest, c.HeadSHA, c.Branch = issueID, linked.PullRequest, linked.HeadSHA, linked.Branch
+		c.Phase, c.Reason, c.IssueState = "Reviewing", "", "open"
+		return nil
+	})
+}
