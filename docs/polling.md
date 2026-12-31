@@ -107,6 +107,23 @@ At claim time Batonic saves a digest covering the registration, workspace root, 
 
 ### Control one task
 
+From a registered checkout or any of its subdirectories, use an issue number. Elsewhere, pass `--project PATH` to any of these commands. Batonic requires a unique task in that checkout. It never guesses from other projects. These examples are independent.
+
+```sh
+batonic task show 42
+batonic task open 42 --project /path/to/checkout
+batonic task pause 42
+batonic task resume 42
+batonic task retry 42
+batonic task cancel 42 --yes
+```
+
+`show` reports the recorded phase, reason, next step and controls. `open` launches the registered repository’s linked PR or MR in your browser, falling back to the issue. No URL comes from issue text.
+
+Pause, resume and cancel take a fresh snapshot. Batonic uses the account lock for offline changes or sends one request to the same user’s daemon. On a stale key or an unconfirmed response, check `show` again. Batonic never stops the daemon or repeats an uncertain write offline. Permanent cancellation by issue number requires typing `yes` at a terminal or passing `--yes`.
+
+`retry` requires an enabled project, exclusive polling access and a recorded startup failure. It can push changes or publish a review. It checks the run, version and revision again before recovery. Live retry and task messages are unavailable. The exact-key commands and explicit recovery flags below remain available for automation.
+
 Press Enter on a task in the read-only dashboard or run `batonic status --once --issue 42` for a snapshot. Both show the applicable control commands. Run them in a separate terminal.
 
 Check the repository and copy the current `Control key` (project ID, issue number, task ID and version). Refresh it before each operation. The numbers below are examples. With polling stopped, run the command directly. With the foreground daemon running, add `--live` from the same OS account and `BATONIC_HOME`. You can also copy the key from `batonic daemon tasks`.

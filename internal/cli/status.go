@@ -156,7 +156,7 @@ func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool
 		if events := d.events(t); len(events) > 1 {
 			fmt.Fprintln(out, strings.Join(events, "\n"))
 		}
-		retry := store.StartupFailure(t.Reason)
+		retry := retryAvailable(t)
 		if t.Reason == store.StartupFetch {
 			fmt.Fprintf(out, "  %s\n", fetchAdvice(t.FetchCategory))
 			if t.FetchDue > 0 {
@@ -164,13 +164,9 @@ func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool
 			} else if t.FetchCategory == "transport" {
 				out.WriteString("  No automatic retries scheduled. Check the retry limit and current eligibility.\n")
 			}
-			retry = t.FetchCategory != ""
 			if retry && !t.Paused && !t.Cancelled {
 				out.WriteString("  Unverified local hint. Keep the recorded SHA. Batonic checks the live target and ancestry before retrying.\n")
 			}
-		}
-		if t.Role == "Coder" && t.PullRequest > 0 {
-			retry = t.RetryRepair
 		}
 		if t.Phase != "Done" && !t.Cancelled {
 			key := fmt.Sprintf("%d.%d.%d.%d", t.ProjectID, t.Issue, t.ID, t.Version)
@@ -199,6 +195,16 @@ func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool
 		}
 		fmt.Fprintf(out, "  Workspace: %s\n  Coder session: %s\n  Reviewer session: %s\n", statusValue(t.Workspace), statusValue(t.CoderSession), statusValue(t.ReviewerSession))
 	}
+}
+
+func retryAvailable(t store.TaskStatus) bool {
+	if t.Role == "Coder" && t.PullRequest > 0 {
+		return t.RetryRepair
+	}
+	if t.Reason == store.StartupFetch {
+		return t.FetchCategory != ""
+	}
+	return store.StartupFailure(t.Reason)
 }
 
 func fetchAdvice(category string) string {

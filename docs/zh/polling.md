@@ -107,6 +107,23 @@ batonic daemon stop
 
 ### 控制单个任务
 
+在已注册的工作树根目录或任意子目录中，可直接使用议题编号。在其他位置执行以下任一命令时，请指定 `--project PATH`。Batonic 要求该工作树中只有一个匹配任务，不会从其他项目猜测。以下示例相互独立。
+
+```sh
+batonic task show 42
+batonic task open 42 --project /path/to/checkout
+batonic task pause 42
+batonic task resume 42
+batonic task retry 42
+batonic task cancel 42 --yes
+```
+
+`show` 显示已记录的阶段、原因、下一步和可用操作。`open` 在浏览器中打开已注册仓库中关联的 PR 或 MR，尚未关联时打开议题。网址不取自议题正文。
+
+暂停、恢复和取消都会读取最新快照。Batonic 持有账户锁时可离线修改，否则向同一用户的 Daemon 发送一次请求。控制键过期或结果未确认时，请重新运行 `show`。Batonic 不会停止 Daemon，也不会离线重复结果不明的写入。按议题编号永久取消任务时，必须在终端输入 `yes` 或传入 `--yes`。
+
+`retry` 要求项目已启用、能够独占轮询锁，且有启动失败记录。重试可能推送更改或发布评审，恢复前会再次核对运行 ID、版本和提交。暂不支持在线重试和任务消息。自动化脚本仍可使用下文的精确控制键和显式恢复参数。
+
 在只读仪表盘的任务列表中按 Enter，或运行 `batonic status --once --issue 42` 查看快照。两处都会显示当前可用的控制命令。请在另一终端执行命令。
 
 核对仓库并复制最新的 `Control key`（项目 ID、议题编号、任务 ID、版本）。每次操作前都要重新读取，以下数字仅为示例。停止轮询后直接执行命令。前台 Daemon 运行时，在同一系统账户和同一 `BATONIC_HOME` 下加上 `--live`，也可从 `batonic daemon tasks` 获取键。

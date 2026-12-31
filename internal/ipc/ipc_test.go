@@ -159,6 +159,17 @@ func TestUntrustedReplies(t *testing.T) {
 	}
 }
 
+func TestMissingControlHandler(t *testing.T) {
+	e := Isolated(rand.Uint64())
+	cancel, done := start(t, e)
+	err := e.Apply(t.Context(), "home", Control{Action: "pause", Project: 1, Issue: 148, Task: 2, Version: 3})
+	cancel()
+	joined(t, done)
+	if err == nil {
+		t.Fatal("daemon without control handler acknowledged a write")
+	}
+}
+
 func TestControlProtocol(t *testing.T) {
 	for _, key := range []string{"1.2.3", "0.2.3.4", "1.2.3.+4", "1.2.3.04", "1.2.3.4 ", "1.2.3.4\nstop", "1.2.3.9223372036854775808"} {
 		if _, err := ParseControl("pause", key); err == nil {

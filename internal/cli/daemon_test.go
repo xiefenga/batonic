@@ -69,6 +69,9 @@ func TestDaemonCommands(t *testing.T) {
 	if _, _, err := db.Claim(ctx, 1, 42); err != nil {
 		t.Fatal(err)
 	}
+	if _, _, err := db.Claim(ctx, 1, 43); err != nil {
+		t.Fatal(err)
+	}
 	run(false, "task", "pause", "1.42.1.01")
 	run(true, "task", "pause", "1.42.1.1")
 	run(false, "task", "resume", "1.42.1.2")
@@ -129,6 +132,10 @@ func TestDaemonCommands(t *testing.T) {
 		if err := Execute(ctx, []string{"daemon", action}, "test", &out, io.Discard); err != nil || !strings.Contains(out.String(), "Live daemon") || !strings.Contains(out.String(), want) || strings.Contains(out.String(), root) {
 			t.Fatalf("%s: %v %s", action, err, out.String())
 		}
+	}
+	run(true, "task", "pause", "43", "--project", dir)
+	if task, err := db.Task(ctx, 1, 43); err != nil || !task.Paused {
+		t.Fatal("automatic live pause", err)
 	}
 	run(false, "task", "cancel", "1.42.1.2")
 	run(false, "task", "cancel", "1.42.1.1", "--live")
