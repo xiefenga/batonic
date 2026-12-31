@@ -81,6 +81,23 @@ func (s *Store) SetAutoMergeConsent(ctx context.Context, task Task, revision int
 		enabled && (current.Paused || current.Revoked || current.Cancelled || current.Phase == "Done") {
 		return ErrStale
 	}
+	// A repeated opt-in must preserve both the local queue position and
+	// the revision pinned by any native reservation. Check the displayed
+	// revision and enabled project inside the same transaction first.
+	if enabled && revision > 0 {
+		var unchanged bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM task_merge_consent WHERE task_id=? AND revision=? AND enabled=1
+ AND pull_request=? AND target=? AND method=?
+ AND EXISTS(SELECT 1 FROM enabled_projects WHERE project_id=?))`,
+			task.ID, revision, task.PullRequest, task.Target, method, task.ProjectID).Scan(&unchanged)
+		if err != nil {
+			return err
+		}
+		if unchanged {
+			return tx.Commit()
+		}
+	}
 	if !enabled {
 		method = ""
 	}

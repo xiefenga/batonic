@@ -415,7 +415,7 @@ func TestPollMergeConsentWithdrawal(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := int64(0); i < 3; i++ {
-		if err := d.db.SetAutoMergeConsent(ctx, task, i, "squash", true); err != nil {
+		if err := d.db.SetAutoMergeConsent(ctx, task, i, "squash", i != 1); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -676,6 +676,10 @@ func combinedAutoQueue(t *testing.T, lab bool) {
 				return
 			}
 			queue(1)
+			if scenario == "task opt-in" {
+				check(d.db.SetAutoMergeConsent(ctx, task, 1, "squash", true))
+				queue(1)
+			}
 			switch scenario {
 			case "off":
 				rows, err := d.db.WaitingMerges(ctx, d.p.ID, task.Target)

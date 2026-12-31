@@ -132,7 +132,8 @@ func TestDashboardMerge(t *testing.T) {
 	}
 }
 
-func TestMergeCommandRequiresInteractiveConfirmation(t *testing.T) {
+func mergeCommandFixture(t *testing.T) (string, *store.Store, store.Project, store.Task) {
+	t.Helper()
 	ctx, home := t.Context(), t.TempDir()
 	t.Setenv("BATONIC_HOME", home)
 	check := func(err error) {
@@ -143,7 +144,7 @@ func TestMergeCommandRequiresInteractiveConfirmation(t *testing.T) {
 	}
 	db, err := store.Open(ctx, home)
 	check(err)
-	defer func() { _ = db.Close() }()
+	t.Cleanup(func() { _ = db.Close() })
 	p := offlineProject(t.TempDir())
 	id, err := db.Register(ctx, p)
 	check(err)
@@ -155,6 +156,19 @@ func TestMergeCommandRequiresInteractiveConfirmation(t *testing.T) {
 	task = must(db.StartTurn(ctx, task))
 	task = must(db.Finish(ctx, task, store.Outcome{PullRequest: 7, Branch: "topic", HeadSHA: strings.Repeat("b", 40)}))
 	task = must(db.Transition(ctx, task, "AwaitingMerge", "", "open"))
+	return home, db, p, task
+}
+
+func TestMergeCommandRequiresInteractiveConfirmation(t *testing.T) {
+	ctx := t.Context()
+	home, db, p, task := mergeCommandFixture(t)
+	id := task.ProjectID
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, args := range [][]string{{"task", "auto-merge", "42"}, {"task", "auto-merge", "42", "--off"}} {
 		var out, diag bytes.Buffer
 		if err := Execute(ctx, args, "test", &out, &diag); err == nil || out.Len() != 0 || !strings.Contains(diag.String(), "interactive") {
@@ -175,7 +189,9 @@ func TestMergeCommandRequiresInteractiveConfirmation(t *testing.T) {
 		if err == nil || out.Len() != 0 || !strings.Contains(diag.String(), want) || !strings.Contains(diag.String(), "https://github.com/"+p.Repository+"/pull/7") {
 			t.Fatal(mode, err, out.String(), diag.String())
 		}
-		if current := must(db.Task(ctx, id, 42)); current.Version != task.Version {
+		current, err := db.Task(ctx, id, 42)
+		check(err)
+		if current.Version != task.Version {
 			t.Fatal("changed task without confirmation")
 		}
 	}
@@ -250,17 +266,17 @@ func TestOutstandingMergeActions(t *testing.T) {
 	task := u.data.Tasks[0]
 	task.Phase = "AwaitingMerge"
 	task.Target = "main"
-	for state, want := range map[string]string{"waiting": "Waiting", "pending": "Merging", "queued": "Queued", "merged": "Merged", "rejected": "Rejected"} {
+	for state, want := range map[string]string{"waiting": "Waiting", "pending": "Merging", "queued": "Queued", "merged": "Merged", "rejected": "Rejected", "withdrawn": "", "withdrawal unconfirmed": "Unconfirmed", "already merged": "Merged"} {
 		task.MergeState = state
 		d := dashboard{}
-		if label := d.phase(task).label; label != want {
+		if label := d.phase(task).label; want != "" && label != want {
 			t.Fatalf("state %s: %s", state, label)
 		}
 		offered := false
 		for _, a := range u.controlsFor(task) {
 			offered = offered || a.key == 'm'
 		}
-		if offered != (state == "rejected") {
+		if offered != (state == "rejected" || state == "withdrawn") {
 			t.Fatalf("offered merge for %s: %t", state, offered)
 		}
 	}

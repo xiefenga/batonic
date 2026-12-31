@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/xiefenga/batonic/internal/ipc"
+	"github.com/xiefenga/batonic/internal/platform"
+	"github.com/xiefenga/batonic/internal/store"
 )
 
 func TestAutoMergeDashboard(t *testing.T) {
@@ -121,5 +123,57 @@ func TestBufferedConsent(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestWithdrawalNotice(t *testing.T) {
+	for _, action := range []string{"pause", "cancel"} {
+		c := ipc.Control{Project: 1, Task: 2, Issue: 42, Action: action}
+		rows := []store.TaskStatus{{ProjectID: 3, ID: 4, Issue: 42, MergeState: "already merged"}, {ProjectID: 1, ID: 2, Issue: 42, Cancelled: action == "cancel", Paused: action == "pause"}}
+		for state, want := range map[string]string{"withdrawal unconfirmed": "removal unconfirmed", "already merged": "already merged", "withdrawn": "Automatic merge withdrawn", "": "recorded"} {
+			rows[1].MergeState = state
+			got := withdrawalNotice(c, rows, "recorded")
+			if !strings.Contains(got, want) || state != "" && !strings.HasPrefix(got, "Completed locally") {
+				t.Fatal(action, state, got)
+			}
+		}
+		if got := withdrawalNotice(c, rows[:1], "recorded"); !strings.Contains(got, "unavailable") {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestCancelledTaskWithdrawalReadback(t *testing.T) {
+	ctx := t.Context()
+	home, db, p, task := mergeCommandFixture(t)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(db.SetEnabled(ctx, p.Path, true))
+	id := platform.MergeIdentity{Host: p.Host, Repository: p.Repository, RepositoryID: p.RepositoryID, OwnerID: p.OwnerID, CoderID: p.Coder.BotID, ReviewerID: p.Reviewer.BotID, MergerID: 88}
+	check(db.BindMerger(ctx, task.ProjectID, id, store.MergerBinding{BotID: id.MergerID, Generation: "test"}, ""))
+	w := platform.MergeWrite{Identity: id, Method: "squash", Queue: true, PullRequest: platform.PullRequest{Number: task.PullRequest, HeadSHA: task.HeadSHA, Branch: task.Branch, Target: task.Target}}
+	check(db.WaitForAutomaticMerge(ctx, task, w, task.BaselineSHA, "test", 0))
+	rows, err := db.WaitingMerges(ctx, task.ProjectID, task.Target)
+	check(err)
+	task, err = db.ReserveWaitingMerge(ctx, task, rows[0])
+	check(err)
+	m, err := db.MergeIntent(ctx, task.ID)
+	check(err)
+	check(db.ObserveMerge(ctx, m, platform.MergeReceipt{ID: "7", Queued: true}))
+	c := ipc.Control{Action: "cancel", Task: task.ID, Project: task.ProjectID, Issue: task.Issue, Version: task.Version}
+	_, err = db.SetControls(ctx, task, false, true)
+	check(err)
+	if got := controlNotice(ctx, home, c, "recorded"); !strings.Contains(got, "removal unconfirmed") {
+		t.Fatal(got)
+	}
+	m, err = db.MergeIntent(ctx, task.ID)
+	check(err)
+	check(db.RetireMerge(ctx, m))
+	if got := controlNotice(ctx, home, c, "recorded"); !strings.Contains(got, "already merged") {
+		t.Fatal(got)
 	}
 }

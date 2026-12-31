@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/xiefenga/batonic/internal/config"
 	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
 )
@@ -37,7 +38,7 @@ func TestAutomaticWithdrawal(t *testing.T) {
 	t.Run("GitLab", func(t *testing.T) { automaticWithdrawal(t, true) })
 }
 func automaticWithdrawal(t *testing.T, lab bool) {
-	for _, scenario := range []string{"off", "disable", "pause", "policy", "timeout", "merged", "race", "revoked", "disconnect"} {
+	for _, scenario := range []string{"repeat", "off", "disable", "pause", "policy", "timeout", "merged", "race", "revoked", "disconnect"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			d, owner := automaticFixture(t, lab)
@@ -56,7 +57,12 @@ func automaticWithdrawal(t *testing.T, lab bool) {
 			w := platform.MergeWrite{Identity: svc.Identity, Queue: true, Method: "squash", PullRequest: platform.PullRequest{Number: task.PullRequest, HeadSHA: task.HeadSHA, Branch: task.Branch, Target: task.Target}}
 			writer.want = w
 			writer.merged = scenario == "merged"
-			check(d.db.WaitForAutomaticMerge(ctx, task, w, task.BaselineSHA, "test", 0))
+			var revision int64
+			if scenario == "repeat" {
+				check(d.db.SetAutoMergeConsent(ctx, task, 0, "squash", true))
+				revision = 1
+			}
+			check(d.db.WaitForAutomaticMerge(ctx, task, w, task.BaselineSHA, "test", revision))
 			rows, err := d.db.WaitingMerges(ctx, d.p.ID, task.Target)
 			check(err)
 			task, err = d.db.ReserveWaitingMerge(ctx, task, rows[0])
@@ -75,6 +81,19 @@ func automaticWithdrawal(t *testing.T, lab bool) {
 				return svc, nil
 			}
 			switch scenario {
+			case "repeat":
+				check(d.db.SetAutoMergeConsent(ctx, task, revision, "squash", true))
+				cfg, err := config.Load(d.home, d.p.ID)
+				check(err)
+				s := newScheduler(1)
+				s.settings = map[int64]projectSettings{d.p.ID: {cfg: cfg, observations: &observationPolicy{expired: make(chan struct{})}}}
+				check(s.checkWithdrawals(ctx, d, open))
+				list, err := d.db.AutomaticReservations(ctx, d.p.Path)
+				check(err)
+				if len(list) != 1 || list[0].Withdraw || client.writesAttempted != 0 {
+					t.Fatal(list, client.writesAttempted)
+				}
+				return
 			case "disable":
 				check(d.db.SetEnabled(ctx, d.p.Path, false))
 			case "pause":

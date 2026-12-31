@@ -59,6 +59,8 @@ func TestAutoMergeConsentUpgrade(t *testing.T) {
 		set(stale, 0, true, ErrStale)
 	}
 	set(task, 0, true, nil)
+	set(task, 0, true, ErrStale)
+	set(task, 1, true, nil)
 	set(task, 0, false, ErrStale)
 	if err = s.Close(); err != nil {
 		t.Fatal(err)

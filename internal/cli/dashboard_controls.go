@@ -116,7 +116,7 @@ func taskControls(t store.TaskStatus, projects []store.ProjectStatus, mergeEnabl
 				actions = append(actions, m)
 			}
 		}
-		if mergeEnabled && (t.MergeState == "" || t.MergeState == "rejected") && p.Enabled && !t.Paused && t.Phase == "AwaitingMerge" && t.PullRequest > 0 && t.Target != "" && t.HeadSHA != "" {
+		if mergeEnabled && (t.MergeState == "" || t.MergeState == "rejected" || t.MergeState == "withdrawn") && p.Enabled && !t.Paused && t.Phase == "AwaitingMerge" && t.PullRequest > 0 && t.Target != "" && t.HeadSHA != "" {
 			if link, _ := taskLink(t); link != "" {
 				m := a
 				m.key, m.label, m.link, m.target = 'm', "Merge", link, mergeTarget(t)
@@ -197,7 +197,7 @@ func (a taskAction) submit(ctx context.Context, home string, load func(context.C
 				err := apply(ctx, home, a.control)
 				switch {
 				case err == nil:
-					return "Completed: control recorded. Check shutdown in status."
+					return controlNotice(ctx, home, a.control, "Completed: control recorded. Check shutdown in status.")
 				case errors.Is(err, ipc.ErrRefused):
 					return "Refused: check version and permissions."
 				default:

@@ -309,7 +309,7 @@ func TestWaitingMergeConsent(t *testing.T) {
 			t.Fatal(err)
 		}
 		for i := int64(0); i < revision; i++ {
-			if err := db.SetAutoMergeConsent(ctx, task, i, w.Method, true); err != nil {
+			if err := db.SetAutoMergeConsent(ctx, task, i, w.Method, i%2 == 0); err != nil {
 				t.Fatal(err)
 			}
 		}
