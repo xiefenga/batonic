@@ -30,15 +30,19 @@ func TestSubmissionReservation(t *testing.T) {
 	if err := db.QueueMessage(ctx, task.Recipient(), message); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := db.StartSubmissionRetry(ctx, task, 24, 3, 10); !errors.Is(err, ErrStale) {
+	if _, _, err := db.StartSubmissionRetry(ctx, task, "focused", 24, 3, 10); !errors.Is(err, ErrStale) {
 		t.Fatal("different actor", err)
 	}
-	retry, instruction, err := db.StartSubmissionRetry(ctx, task, 23, 3, 10)
+	retry, instruction, err := db.StartSubmissionRetry(ctx, task, "focused", 23, 3, 10)
 	if err != nil || instruction != message || retry.Turns != 2 {
 		t.Fatal("expected private context with exactly one retry", err)
 	}
-	if _, _, err := db.StartSubmissionRetry(ctx, task, 23, 3, 10); !errors.Is(err, ErrStale) {
+	if _, _, err := db.StartSubmissionRetry(ctx, task, "focused", 23, 3, 10); !errors.Is(err, ErrStale) {
 		t.Fatal("duplicate dispatch", err)
+	}
+	seen, err := db.ReviewInputs(ctx, retry)
+	if err != nil || !seen["focused"] {
+		t.Fatal(seen, err)
 	}
 	if err := db.RecordSubmission(ctx, task, 23, true); !errors.Is(err, ErrStale) {
 		t.Fatal("late release", err)
@@ -53,11 +57,11 @@ func TestSubmissionReservation(t *testing.T) {
 	db = openStore(t, home)
 	resumed := ok(db.ResumeReview(ctx, blocked))
 	resumed = ok(db.SaveSession(ctx, resumed, "review-A", nil))
-	resumed, instruction, err = db.StartSubmissionRetry(ctx, resumed, 23, 4, 10)
+	resumed, instruction, err = db.StartSubmissionRetry(ctx, resumed, "focused", 23, 4, 10)
 	if err != nil || instruction != (Instruction{}) {
 		t.Fatal("replayed instruction", err)
 	}
-	if _, _, err := db.StartSubmissionRetry(ctx, resumed, 23, 4, 10); !errors.Is(err, ErrStale) {
+	if _, _, err := db.StartSubmissionRetry(ctx, resumed, "focused", 23, 4, 10); !errors.Is(err, ErrStale) {
 		t.Fatal("restart reset budget", err)
 	}
 	sub, err := db.ReviewSubmission(ctx, resumed, 23)
@@ -92,7 +96,7 @@ func TestDiscussionFence(t *testing.T) {
 	if err := db.BeginDiscussion(ctx, task); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := db.StartSubmissionRetry(ctx, task, 23, 2, 10); !errors.Is(err, ErrStale) {
+	if _, _, err := db.StartSubmissionRetry(ctx, task, "focused", 23, 2, 10); !errors.Is(err, ErrStale) {
 		t.Fatal("retried pending note", err)
 	}
 	if err := db.Close(); err != nil {
@@ -110,7 +114,7 @@ func TestSubmissionPreviewUpgrade(t *testing.T) {
 		noRevision = "DROP TRIGGER reset_revision_status; DROP TABLE revision_status;"
 		noMessages = "DROP TRIGGER expire_run_messages; DROP TRIGGER expire_task_messages; DROP TABLE task_messages;"
 		noRequests = "DROP TRIGGER retire_request; DROP TABLE retry_requests;"
-		inputs     = `CREATE TABLE review_inputs (run_id INTEGER NOT NULL REFERENCES runs(id), digest TEXT NOT NULL, PRIMARY KEY(run_id,digest)) STRICT;
+		inputs     = `DELETE FROM review_inputs;
  INSERT INTO review_inputs SELECT id,'saved' FROM runs WHERE purpose='review';`
 	)
 	for _, tc := range []struct {
@@ -143,7 +147,7 @@ func TestSubmissionPreviewUpgrade(t *testing.T) {
 					t.Fatal(err)
 				}
 				var err error
-				task, _, err = db.StartSubmissionRetry(ctx, task, 23, 2, 10)
+				task, _, err = db.StartSubmissionRetry(ctx, task, "focused", 23, 2, 10)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -168,6 +172,8 @@ func TestSubmissionPreviewUpgrade(t *testing.T) {
 			}
 			if tc.input {
 				layout += inputs
+			} else {
+				layout += "DROP TABLE review_inputs;"
 			}
 			if tc.pending {
 				if err := db.BeginDiscussion(ctx, task); err != nil {

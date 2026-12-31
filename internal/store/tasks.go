@@ -366,10 +366,15 @@ func (s *Store) StartTurn(ctx context.Context, t Task) (Task, error) {
 
 // ReserveTurn consumes queued context in the same transaction as the turn.
 func (s *Store) ReserveTurn(ctx context.Context, t Task) (Task, Instruction, error) {
-	return s.reserveTurn(ctx, t, nil)
+	return s.reserveTurn(ctx, t, nil, nil)
 }
 
-func (s *Store) reserveTurn(ctx context.Context, t Task, reserve func(*sql.Tx, Task) error) (Task, Instruction, error) {
+// ReserveReviewTurn records review inputs in the same reservation as private context.
+func (s *Store) ReserveReviewTurn(ctx context.Context, t Task, inputs platform.ReviewInputs) (Task, Instruction, error) {
+	return s.reserveTurn(ctx, t, &inputs, nil)
+}
+
+func (s *Store) reserveTurn(ctx context.Context, t Task, inputs *platform.ReviewInputs, reserve func(*sql.Tx, Task) error) (Task, Instruction, error) {
 	var instruction Instruction
 	next, err := s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
 		if reserve != nil {
@@ -377,14 +382,16 @@ func (s *Store) reserveTurn(ctx context.Context, t Task, reserve func(*sql.Tx, T
 				return err
 			}
 		} else if current.Phase == "RunningReview" {
-			var pending bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs r
- LEFT JOIN review_submissions s ON r.id=s.run_id LEFT JOIN pending_gitlab_discussions d ON r.id=d.run_id
- WHERE r.task_id=? AND r.baseline_sha=? AND r.pull_request=? AND (NOT s.withdrawn OR d.run_id IS NOT NULL))`, current.ID, current.HeadSHA, current.PullRequest).Scan(&pending); err != nil {
+			if err := checkReviewSubmission(ctx, tx, *current, false); err != nil {
 				return err
 			}
-			if pending {
+		}
+		if inputs != nil {
+			if current.Phase != "RunningReview" {
 				return ErrStale
+			}
+			if err := saveReviewInputs(ctx, tx, *current, *inputs); err != nil {
+				return err
 			}
 		}
 		if !s.owns(current) || current.Revoked || current.SessionID == "" {

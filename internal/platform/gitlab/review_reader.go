@@ -318,6 +318,14 @@ func (s *ReviewSession) signals(ctx context.Context, e *ReviewEvidence) error {
 			return errReview
 		}
 		seen[thread.ID] = true
+		root := thread.Notes[0]
+		if root.Position == nil || root.Position.Head == s.round.HeadSHA {
+			for _, note := range thread.Notes {
+				if note.Author.ID == s.reader.binding.OwnerID && note.ID > 0 && note.System != nil && !*note.System && (note.Position == nil || note.Position.Head == s.round.HeadSHA) {
+					e.OwnerInputs.Add(fmt.Sprint(note.ID), note.Body)
+				}
+			}
+		}
 		n := thread.Notes[0] // Replies cannot turn an unrelated thread into a finding.
 		if n.Resolvable == nil {
 			return errReview

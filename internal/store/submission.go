@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 const submissionSchema = `
@@ -18,7 +20,7 @@ CREATE TABLE IF NOT EXISTS review_submissions (
 CREATE TABLE IF NOT EXISTS pending_gitlab_discussions (
  run_id INTEGER PRIMARY KEY REFERENCES runs(id)
 ) STRICT;
-PRAGMA user_version=21;`
+PRAGMA user_version=22;`
 
 // Submission records managed transport evidence, never model output.
 type Submission struct {
@@ -72,8 +74,8 @@ func (s *Store) RecordSubmission(ctx context.Context, t Task, reviewer int64, po
 
 // StartSubmissionRetry charges a focused continuation in the same transaction
 // as its prompt. The caller has reconciled two complete native snapshots.
-func (s *Store) StartSubmissionRetry(ctx context.Context, t Task, reviewer int64, maxRetries, maxTurns int) (Task, Instruction, error) {
-	return s.reserveTurn(ctx, t, func(tx *sql.Tx, c Task) error {
+func (s *Store) StartSubmissionRetry(ctx context.Context, t Task, inputs platform.ReviewInputs, reviewer int64, maxRetries, maxTurns int) (Task, Instruction, error) {
+	return s.reserveTurn(ctx, t, &inputs, func(tx *sql.Tx, c Task) error {
 		if c.Phase != "RunningReview" || c.Paused {
 			return ErrStale
 		}

@@ -23,7 +23,7 @@ func (p *submissionPeer) ObservePullRequest(ctx context.Context, repo string, is
 	r.ReviewObserved = true
 	if p.prompts > 0 {
 		p.reads++
-		if p.mode == "late" && p.reads == 2 || p.mode == "retry" && p.prompts == 2 {
+		if p.mode == "late" && p.reads == 2 || p.mode == "retry" && p.prompts == 2 || p.mode == "second" && p.prompts == 3 {
 			r.Verdict = "APPROVED"
 		}
 		if p.mode == "stale" && p.reads == 2 {
@@ -38,14 +38,22 @@ func (p *submissionPeer) ObservePullRequest(ctx context.Context, repo string, is
 
 func (p *submissionPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 	p.prompts++
-	if p.prompts > 1 && (p.reads < 2 || !strings.Contains(text, "outstanding submission") || !strings.Contains(text, p.run.HeadSHA) || strings.Contains(text, "full diff")) {
+	if p.mode == "second" && p.prompts == 1 {
+		return agent.Turn{StopReason: "end_turn"}, nil
+	}
+	if p.mode == "second" && p.prompts == 2 {
+		p.reads = 0
+		if strings.Contains(text, "outstanding submission") {
+			p.t.Fatal("premature focused retry")
+		}
+	} else if p.prompts > 1 && (p.reads < 2 || !strings.Contains(text, "outstanding submission") || !strings.Contains(text, p.run.HeadSHA) || strings.Contains(text, "full diff")) {
 		p.t.Fatal("unsafe continuation", text)
 	}
 	release := p.guard.beginSubmission(ctx)
 	if release == nil {
 		p.t.Fatal("missing attempt")
 	}
-	if p.mode == "late" || p.mode == "timeout" || p.mode == "agent_timeout" || p.mode == "retry" && p.prompts == 2 {
+	if p.mode == "late" || p.mode == "timeout" || p.mode == "agent_timeout" || p.mode == "retry" && p.prompts == 2 || p.mode == "second" && p.prompts == 3 {
 		if !release(ctx) || release(ctx) || p.guard.beginSubmission(ctx) != nil {
 			p.t.Fatal("missing or duplicate release")
 		}
@@ -62,7 +70,7 @@ func TestSubmissionRecovery(t *testing.T) {
 		mode, reason    string
 		prompts, writes int
 	}{
-		{"retry", "", 2, 1}, {"late", "", 1, 1}, {"timeout", "review_submission_uncertain", 1, 1}, {"agent_timeout", "review_submission_uncertain", 1, 1},
+		{"retry", "", 2, 1}, {"second", "", 3, 1}, {"late", "", 1, 1}, {"timeout", "review_submission_uncertain", 1, 1}, {"agent_timeout", "review_submission_uncertain", 1, 1},
 		{"stale", "head_changed", 1, 0}, {"incomplete", "review_submission_uncertain", 1, 0},
 		{"limit", "review_submission_limit", 3, 0}, {"configured", "review_submission_limit", 2, 0}, {"disabled", "review_submission_limit", 1, 0},
 	} {
@@ -100,7 +108,11 @@ func TestSubmissionRecovery(t *testing.T) {
 			d = reopenPoll(t, d)
 			task := recoveryTask(t, d)
 			sub, err := d.db.ReviewSubmission(t.Context(), task, d.p.ReviewerID)
-			if err != nil || sub.Retries != tc.prompts-1 || sub.Possible != (tc.writes == 1) || task.SessionID != peer.ref.ID {
+			ordinary := 1
+			if tc.mode == "second" {
+				ordinary = 2
+			}
+			if err != nil || sub.Turns != tc.prompts || sub.Retries != tc.prompts-ordinary || sub.Possible != (tc.writes == 1) || task.SessionID != peer.ref.ID {
 				t.Fatal(sub, task, err)
 			}
 			if tc.mode == "timeout" || tc.mode == "limit" {

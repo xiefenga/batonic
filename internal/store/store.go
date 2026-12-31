@@ -67,7 +67,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 21
+const currentSchemaVersion = 22
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -77,13 +77,13 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return 0, err
 	}
-	// Optional CI, message and online retry previews used overlapping version numbers.
+	// Optional CI, message, review and online retry previews used overlapping version numbers.
 	// Read the common v16 fields until a writer installs revision_status.
 	if version == 17 || version == 18 {
 		var preview bool
 		if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status')
  AND (EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')
- OR EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('task_messages','retry_requests','review_inputs','review_submissions','pending_gitlab_discussions')))`).Scan(&preview); err != nil {
+ OR EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('task_messages','retry_requests','review_inputs','review_submissions')))`).Scan(&preview); err != nil {
 			return 0, err
 		}
 		if preview {
@@ -93,7 +93,7 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	// Retry and review previews with revision evidence predate private task messages.
 	if version == 18 || version == 19 {
 		var preview bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('retry_requests','review_inputs','review_submissions','pending_gitlab_discussions'))
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('retry_requests','review_inputs','review_submissions'))
  AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages')`).Scan(&preview); err != nil {
 			return 0, err
 		}
@@ -101,21 +101,35 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 			return 17, nil
 		}
 	}
-	// Review inputs were previewed before retry requests and again
-	// after provider deadlines, independently of submission recovery.
-	if version == 19 || version == 21 {
-		var inputs, requests, submissions bool
-		if err := tx.QueryRowContext(ctx, `SELECT
- EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_inputs'),
- EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='retry_requests'),
- (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('review_submissions','pending_gitlab_discussions'))=2`).Scan(&inputs, &requests, &submissions); err != nil {
+	// Review previews based on task messages used 19 before online retry landed.
+	if version == 19 {
+		var preview bool
+		if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='retry_requests')
+ AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('review_inputs','review_submissions'))`).Scan(&preview); err != nil {
 			return 0, err
 		}
-		if inputs && version == 19 && !requests {
+		if preview {
 			return 18, nil
 		}
-		if inputs && version == 21 && !submissions {
+	}
+	// Target sync and CI detail previews also used 21 on top of v20.
+	// Keep their evidence and install review inputs on the next writer open.
+	if version == 21 {
+		var installed bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_inputs')`).Scan(&installed); err != nil {
+			return 0, err
+		}
+		if !installed {
 			return 20, nil
+		}
+	}
+	if version == 22 {
+		var installed bool
+		if err := tx.QueryRowContext(ctx, `SELECT count(*)=2 FROM sqlite_schema WHERE type='table' AND name IN ('review_submissions','pending_gitlab_discussions')`).Scan(&installed); err != nil {
+			return 0, err
+		}
+		if !installed {
+			return 21, nil
 		}
 	}
 	if version == 14 || version == 15 {
@@ -299,6 +313,16 @@ PRAGMA user_version=11;`); err != nil {
 		}
 		fallthrough
 	case 20:
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS review_inputs (
+ run_id INTEGER NOT NULL REFERENCES runs(id),
+ digest TEXT NOT NULL,
+ PRIMARY KEY(run_id,digest)
+ ) STRICT;
+ PRAGMA user_version=21;`); err != nil {
+			return fmt.Errorf("migrate review inputs: %w", err)
+		}
+		fallthrough
+	case 21:
 		if _, err := tx.ExecContext(ctx, submissionSchema); err != nil {
 			return fmt.Errorf("migrate review submissions: %w", err)
 		}

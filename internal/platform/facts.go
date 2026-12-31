@@ -34,6 +34,7 @@ type CI struct {
 type Revision struct {
 	IssueTitle          string
 	ReviewObserved      bool
+	OwnerInputs         ReviewInputs
 	HeadSHA, BaseSHA    string
 	TargetSHA           string // Live target tip, independent of the coding baseline.
 	Verdict, IssueState string
