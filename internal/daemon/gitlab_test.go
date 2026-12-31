@@ -71,6 +71,9 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		cmd.Stdin, cmd.Stdout = r.Body, w
 		if err := cmd.Run(); err != nil {
 			f.t.Error(err)
+		} else if f.revocation == "sync" && f.previous != "" && service == "receive-pack" && r.Method == "POST" {
+			f.head = fixtureGit(r.Context(), f.t, f.remote, "rev-parse", "topic")
+			f.previous = ""
 		}
 		return
 	}
@@ -96,9 +99,9 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.revokedReads++
 		// The guard reads the issue twice. Recovery first checks authority.
 		switch {
-		case f.revocation == "close-reopen", f.revocation == "nested-close" && f.revokedReads == 2, f.revocation == "recovery-close" && f.revokedReads == 3:
+		case f.revocation == "sync-close" && f.revokedReads == 4, f.revocation == "close-reopen", f.revocation == "nested-close" && f.revokedReads == 2, f.revocation == "recovery-close" && f.revokedReads == 3:
 			issue = strings.Replace(issue, "opened", "closed", 1)
-		case f.revocation == "revoke", f.revocation == "label-503", f.revocation == "nested-label" && f.revokedReads == 2:
+		case f.revocation == "sync-label" && f.revokedReads == 4, f.revocation == "revoke", f.revocation == "label-503", f.revocation == "nested-label" && f.revokedReads == 2:
 			issue = strings.Replace(issue, `"labels":["implement"]`, `"labels":[]`, 1)
 		case f.revocation == "nested-assignee" && f.revokedReads == 2:
 			issue = strings.Replace(issue, `"id":1,"username":"alex"`, `"id":9,"username":"other"`, 1)
@@ -108,7 +111,7 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if f.merged {
 		state = "merged"
 	}
-	mr := fmt.Sprintf(`{"id":73,"iid":7,"project_id":41,"source_project_id":41,"target_project_id":41,"source_branch":"topic","target_branch":"main","author":{"id":2},"sha":%q,"state":%q,"has_conflicts":%t,"merge_user":{"id":1,"username":"alex"}}`, f.head, state, f.mergeConflict)
+	mr := fmt.Sprintf(`{"id":73,"iid":7,"project_id":41,"source_project_id":41,"target_project_id":41,"source_branch":"topic","target_branch":"main","author":{"id":2},"sha":%q,"state":%q,"has_conflicts":%t,"merge_user":{"id":1,"username":"alex"}}`, f.head, state, f.mergeConflict || f.revocation == "sync" && f.previous != "")
 	if f.checking {
 		mr = `{"detailed_merge_status":"checking",` + mr[1:]
 	}
@@ -331,6 +334,16 @@ func (p *labPeer) post(ctx context.Context, path string) error {
 
 func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 	f, t := p.f, p.f.t
+	if p.task.SyncTarget != "" {
+		if !strings.Contains(text, "MR !7") || !strings.Contains(text, p.task.SyncTarget) || !strings.Contains(text, "failed checks") {
+			t.Fatal(text)
+		}
+		if p.post(ctx, "/7/discussions/thread/notes") == nil {
+			t.Fatal("sync agent had write access")
+		}
+		fixtureGit(ctx, t, p.ref.Workspace, "merge", "--no-edit", "--no-ff", p.task.SyncTarget)
+		return agent.Turn{StopReason: "end_turn"}, nil
+	}
 	if !strings.Contains(text, "glab api") || strings.Contains(text, "GitHub") || strings.Contains(text, "fixture-") {
 		t.Fatal("unsafe prompt")
 	}
@@ -438,7 +451,7 @@ func TestGitLabForeground(t *testing.T) {
 	seed := mainSeed(t)
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"conflict_read_error", "conflict_receipt_error", "moved_target", "target_guard", "blocked_review_refresh", "conflict_during_ci", "edit", "legacy", "fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "resolved", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
+	for _, mode := range []string{"sync", "sync-close", "sync-label", "conflict_read_error", "conflict_receipt_error", "moved_target", "target_guard", "blocked_review_refresh", "conflict_during_ci", "edit", "legacy", "fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "resolved", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			f := &labFixture{t: t, approved: true, recoverReview: mode == "recover", revoke: mode == "revoke" || mode == "close-reopen" || mode == "label-503" || strings.HasPrefix(mode, "nested-"), revocation: mode}
@@ -519,7 +532,8 @@ func TestGitLabForeground(t *testing.T) {
 			starts := 0
 			var resume Resume
 			var reviewPath string
-			seedImplementation := mode == "conflict_read_error" || mode == "moved_target" || mode == "target_guard" || mode == "blocked_review_refresh" || control || f.revoke || mode == "disabled" || mode == "missing" ||
+			syncRevocation := mode == "sync-label" || mode == "sync-close"
+			seedImplementation := syncRevocation || mode == "conflict_read_error" || mode == "moved_target" || mode == "target_guard" || mode == "blocked_review_refresh" || control || f.revoke || mode == "disabled" || mode == "missing" ||
 				mode == "startup" || mode == "retry_limit" || mode == "unpushed" || mode == "resolved"
 			pass := func(phase string) Result {
 				t.Helper()
@@ -821,6 +835,48 @@ func TestGitLabForeground(t *testing.T) {
 					if err != nil || len(rows) != 1 || rows[0].Review != want || rows[0].ReviewUnknown || (rows[0].Mergeability == "conflict") != (i == 0) {
 						t.Fatal(rows, err)
 					}
+				}
+				return
+			}
+			if syncRevocation {
+				db := openOfflineStore(t, home)
+				original, err := db.Task(ctx, p.ID, 42)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.mu.Lock()
+				f.approved, f.conflict, f.mergeConflict = false, true, true
+				f.previous, f.base = f.base, advanceRemote(t, remote, f.base)
+				// The first revision reads the issue twice, then authority
+				// reads it once. Revoke only on the next revision read.
+				f.revoked = true
+				f.mu.Unlock()
+				for range 2 {
+					got := pass("Blocked")
+					f.mu.Lock()
+					f.revoked = false
+					reads := f.revokedReads
+					f.mu.Unlock()
+					if got.Reason != "authorization" || got.Rounds != 0 || starts != 0 || reads < 4 {
+						t.Fatal(got, starts, reads)
+					}
+					saved, err := db.Task(ctx, p.ID, 42)
+					if err != nil || saved.RunID != original.RunID || saved.Reason != "authorization" || mode == "sync-close" && saved.IssueState != "closed" {
+						t.Fatal(saved, err)
+					}
+				}
+				return
+			}
+			if mode == "sync" {
+				f.mu.Lock()
+				old := f.head
+				f.approved, f.conflict = false, true
+				f.previous, f.base = f.base, advanceRemote(t, remote, f.base)
+				f.mu.Unlock()
+				pass("Reviewing")
+				task, err := openOfflineStore(t, home).Task(ctx, p.ID, 42)
+				if err != nil || task.HeadSHA == old || task.HeadSHA != f.head || task.RepairRounds != 1 || starts != 2 || acceptanceGit(t, remote, "rev-parse", "main") != f.base {
+					t.Fatal(task, err)
 				}
 				return
 			}

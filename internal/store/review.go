@@ -276,6 +276,7 @@ func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace 
 		if err != nil {
 			return err
 		}
+		current.SyncTarget, current.SyncCombined = "", false
 		current.Phase, current.Agent, current.RunWorkspace, current.writer = phase, agent, workspace, s.writer
 		current.SessionID, current.Options, current.Turns, current.Reason = "", map[string]string{}, 0, ""
 		if inputs != nil {
@@ -290,7 +291,7 @@ func safeReason(reason string) bool {
 	switch reason {
 	case StartupFetch, StartupLaunch, StartupSession, StartupResumeLaunch, StartupResumeSession, "authorization", "workspace", "ambiguous", "agent", "turn_limit", "uncertain", "interrupted", "termination_unconfirmed", "configuration",
 		"review_missing", "review_dismissed", "review_conflict", "ci_timeout", "ci_infrastructure", "repair_limit",
-		"rate_limit", "retry_exhausted", "merge_conflict", "head_changed", "closed_unmerged", "session", "permission", "base_changed", "repair_unverified", "authentication", "issue_closed":
+		"sync_unverified", "rate_limit", "retry_exhausted", "merge_conflict", "head_changed", "closed_unmerged", "session", "permission", "base_changed", "repair_unverified", "authentication", "issue_closed":
 		return true
 	}
 	return false
@@ -404,7 +405,8 @@ func (s *Store) Transition(ctx context.Context, t Task, phase, reason, issueStat
 	return s.change(ctx, t, func(_ *sql.Tx, current *Task) error {
 		mergedWhileBlocked := current.Phase == "Blocked" && current.PullRequest > 0 && phase == "Done"
 		revoked := current.Phase == "Blocked" && current.Reason == "uncertain" && current.PullRequest > 0 && phase == "Blocked" && reason == "authorization"
-		if current.Paused || !current.waiting() && !mergedWhileBlocked && !revoked {
+		unsafeSync := current.Phase == "Blocked" && current.Reason == "merge_conflict" && phase == "Blocked"
+		if current.Paused || !current.waiting() && !mergedWhileBlocked && !revoked && !unsafeSync {
 			return ErrStale
 		}
 		current.Phase, current.Reason = phase, reason

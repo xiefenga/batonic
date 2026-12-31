@@ -67,7 +67,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 22
+const currentSchemaVersion = 23
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -77,37 +77,36 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return 0, err
 	}
-	// Parallel previews reused version numbers. Read only the common
-	// layout and let the idempotent migrations install missing tables
-	// without replacing populated message, review or ownership records.
-	if version >= 17 && version <= 19 {
-		var revision, messages, requests, preview bool
+	// Preview databases shared version numbers. Read only installed fields
+	// and replay idempotent migrations from the first missing feature.
+	if version >= 17 && version <= currentSchemaVersion {
+		var revision, messages, requests, deadlines, inputs, syncs, owners bool
 		if err := tx.QueryRowContext(ctx, `SELECT
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status'),
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages'),
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='retry_requests'),
- EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('review_inputs','review_submissions','run_owners'))
- OR EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')`).Scan(&revision, &messages, &requests, &preview); err != nil {
+ EXISTS(SELECT 1 FROM pragma_table_info('read_retries') WHERE name='provider_until') AND
+ EXISTS(SELECT 1 FROM pragma_table_info('fetch_failures') WHERE name='provider_until'),
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_inputs'),
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='target_syncs'),
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='run_owners')`).Scan(&revision, &messages, &requests, &deadlines, &inputs, &syncs, &owners); err != nil {
 			return 0, err
 		}
 		switch {
-		case !revision && (preview || messages || requests):
+		case !revision:
 			return 16, nil
-		case version >= 18 && !messages && (preview || requests):
+		case version >= 18 && !messages:
 			return 17, nil
-		case version == 19 && !requests && preview:
+		case version >= 19 && !requests:
 			return 18, nil
-		}
-	}
-	// Ownership, target sync and CI detail previews also used 21 on top of v20.
-	// Keep their evidence and install review inputs on the next writer open.
-	if version == 21 {
-		var installed bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_inputs')`).Scan(&installed); err != nil {
-			return 0, err
-		}
-		if !installed {
+		case version >= 20 && !deadlines:
+			return 19, nil
+		case version >= 21 && !inputs:
 			return 20, nil
+		case version >= 22 && !syncs:
+			return 21, nil
+		case version >= 23 && !owners:
+			return 22, nil
 		}
 	}
 	if version == 14 || version == 15 {
@@ -301,6 +300,11 @@ PRAGMA user_version=11;`); err != nil {
 		}
 		fallthrough
 	case 21:
+		if _, err := tx.ExecContext(ctx, syncSchema); err != nil {
+			return fmt.Errorf("migrate target syncs: %w", err)
+		}
+		fallthrough
+	case 22:
 		if _, err := tx.ExecContext(ctx, ownershipSchema); err != nil {
 			return fmt.Errorf("migrate run ownership: %w", err)
 		}

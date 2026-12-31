@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS daemon_starts (
  started INTEGER NOT NULL DEFAULT (unixepoch()),
  stopped INTEGER
 ) STRICT;
-PRAGMA user_version=22;`
+PRAGMA user_version=23;`
 
 // RecordTree binds one supervisor's group or job to the reservation before
 // initialization. Losing the process before this commit leaves no exit proof.

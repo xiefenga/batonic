@@ -133,12 +133,12 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 		fetch = `coalesce(f.category,''),CASE WHEN f.version=t.version THEN f.due ELSE 0 END,coalesce(f.attempt,0),` + deadline
 	}
 	activity := "coalesce(r.started_at,0),0"
-	if version >= 22 {
+	if version >= 23 {
 		activity = `coalesce(o.activity,r.started_at,0),coalesce(t.reason='interrupted' AND r.purpose IN ('repair','retry_repair','resume_repair') AND (r.turns>0 OR r.purpose='resume_repair') AND r.session_id<>'' AND r.baseline_sha=t.head_sha AND o.run_id IS NOT NULL AND NOT o.write_access AND NOT o.revoked AND EXISTS(SELECT 1 FROM run_recovery x WHERE x.run_id=r.id AND x.writer=r.writer AND x.exited),0)`
 		fetchJoin += " LEFT JOIN run_owners o ON o.run_id=r.id AND o.writer=r.writer"
 	}
 	rows, err := db.QueryContext(ctx, `
- SELECT `+freshness+`,`+activity+`,`+fetch+`,t.id,t.project_id,coalesce(r.ended_at,0),p.host,p.repository,b.project_id IS NOT NULL,t.issue,t.phase,t.pull_request,
+ SELECT `+freshness+`,`+activity+`,`+fetch+`,t.id,t.project_id,coalesce(r.ended_at,0),p.host,p.repository,b.project_id IS NOT NULL,t.issue,CASE WHEN r.purpose='sync' AND t.phase='Repairing' THEN 'Syncing' ELSE t.phase END,t.pull_request,
  `+fields+`,t.repair_rounds,t.reason,t.paused,t.cancelled,
  `+recoveryFlags+`, coalesce(r.purpose IN ('retry_coding','retry_review','retry_fresh_review','retry_repair'),0),
  t.head_sha,CASE WHEN (r.status='running' OR r.status='blocked') AND r.reason!='authorization' THEN r.writer ELSE '' END,t.version,coalesce(r.baseline_sha,''),coalesce(r.id,0),coalesce(r.role,''),coalesce(r.agent,''),coalesce(r.status,''),coalesce(r.started_at,0),

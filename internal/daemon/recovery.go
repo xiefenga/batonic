@@ -20,7 +20,8 @@ func (d dispatcher) closeRun(ctx context.Context, t store.Task, server coder, re
 	err := server.Close()
 	// Do not publish a standalone exit proof before persisting a permission
 	// block. A crash in that gap would let recovery advance a stopped turn.
-	if workflow.WriteStopped(reason) && (err == nil || errors.Is(err, errEnvironmentCleanup)) {
+	refresh := t.SyncTarget != "" && t.Turns == 0 && reason == "merge_conflict"
+	if workflow.WriteStopped(reason) && !refresh && (err == nil || errors.Is(err, errEnvironmentCleanup)) {
 		// Seal authorization loss before certifying exit, including during
 		// a pause. The helper may already have recorded the same denial.
 		if reason == "authorization" && err == nil {
@@ -165,8 +166,8 @@ func (d dispatcher) inspectRun(ctx context.Context, t store.Task, r store.Recove
 	if t.Workspace != t.RunWorkspace || local.Branch == "" || local.Branch == t.Target || t.Branch != "" && t.Branch != local.Branch {
 		return local, false
 	}
-	if r.IsRepair() {
-		return local, (t.HeadSHA == r.Baseline || t.HeadSHA == local.SHA) && tree.Advances(ctx, r.Baseline, local.SHA)
+	if r.UpdatesBranch() {
+		return local, (t.HeadSHA == r.Baseline || t.HeadSHA == local.SHA) && tree.Advances(ctx, r.Baseline, local.SHA) && (t.SyncTarget == "" || tree.Advances(ctx, t.SyncTarget, local.SHA))
 	}
 	if interruptedPublication(t, r) {
 		return local, d.validContinuation(ctx, t, local) && tree.Advances(ctx, t.BaselineSHA, local.SHA)
@@ -191,6 +192,8 @@ func (d dispatcher) exactBinding(ctx context.Context, t store.Task, r store.Reco
 	switch r.Purpose {
 	case "implementation", "retry_coding", "resume_coding":
 		return r.Role == "Coder" && t.Agent == d.cfg.Coding.Agent && r.Baseline == t.BaselineSHA
+	case "sync":
+		return r.Role == "Coder" && t.Agent == d.cfg.Coding.Agent && t.SyncTarget != "" && t.PullRequest > 0
 	case "repair", "retry_repair", "resume_repair":
 		return r.Role == "Coder" && t.Agent == d.cfg.Coding.Agent && t.RepairRounds > 0 && t.PullRequest > 0
 	case "review", "fresh_review", "resume_review", "retry_review", "retry_fresh_review":
@@ -203,7 +206,7 @@ func (d dispatcher) exactBinding(ctx context.Context, t store.Task, r store.Reco
 // to repeat the prompt or create a pull request.
 func (d dispatcher) recoverHead(ctx context.Context, t store.Task, r store.Recovery, local workspace.Revision, clean bool) (store.Task, error) {
 	if t.PullRequest > 0 {
-		if clean && r.IsRepair() {
+		if clean && r.UpdatesBranch() {
 			t.HeadSHA = local.SHA
 		}
 		return t, nil
@@ -268,7 +271,7 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 		// A local repair may never have reached the platform. GitHub can
 		// return the saved head and GitLab rejects the mismatched candidate.
 		// Only a confirmed merge can settle the run at the saved head.
-		if !matched && run.IsRepair() && expected.HeadSHA != t.HeadSHA {
+		if !matched && run.UpdatesBranch() && expected.HeadSHA != t.HeadSHA {
 			saved := t
 			saved.Phase = "Reviewing"
 			prior, e := d.revision(ctx, saved)
