@@ -104,6 +104,7 @@ type RunScope struct {
 	PullRequest int64
 	Review      *ReviewSession
 	Authorize   func(context.Context) bool
+	Submission  func(context.Context) func(context.Context) bool
 }
 
 func (run RunScope) valid(b Binding, token string) bool {

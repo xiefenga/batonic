@@ -230,3 +230,15 @@ func (g *turnGuard) revision(ctx context.Context, t store.Task) (platform.Revisi
 	}
 	return r, err
 }
+
+// beginSubmission pins both phases of credential release to the same turn.
+// A slow request cannot borrow the authority of the following prompt.
+func (g *turnGuard) beginSubmission(ctx context.Context) func(context.Context) bool {
+	t := g.turn.Load()
+	if t == nil || g.revoked.Load() || t.Phase != "RunningReview" || g.d.db.RecordSubmission(ctx, *t, g.d.p.ReviewerID, false) != nil {
+		return nil
+	}
+	return func(request context.Context) bool {
+		return g.turn.Load() == t && !g.revoked.Load() && g.d.db.RecordSubmission(request, *t, g.d.p.ReviewerID, true) == nil && g.turn.Load() == t && !g.revoked.Load()
+	}
+}

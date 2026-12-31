@@ -216,6 +216,11 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 		if err != nil {
 			return nil, errReviewPreparation
 		}
+		if expected != 0 && !session.PreparedReadOnly() {
+			if err := d.db.ConfirmWithdrawal(ctx, t, b.Bot.ID); err != nil {
+				return nil, errReviewPreparation
+			}
+		}
 		d.lab.review, d.lab.run = session, t.RunID
 	}
 	// The proxy starts before session initialization. Permit writes only
@@ -228,6 +233,9 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 		return guard.allowToken(request)
 	}
 	scope := gitlab.RunScope{Purpose: purpose, PullRequest: t.PullRequest, Review: session, Authorize: authorize}
+	if session != nil {
+		scope.Submission = guard.beginSubmission
+	}
 	env, err := b.ManagedProcess(ctx, token, p.AuthorName, p.AuthorEmail, environment(d.cfg.Agents[t.Agent].Env), scope)
 	// Reviewer setup may already have changed remote approval state.
 	if err != nil && (role == "Coder" || session.PreparedReadOnly()) {

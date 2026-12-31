@@ -80,8 +80,13 @@ func (p *ProcessEnv) configureProxy(ctx context.Context, origin *url.URL, b Bind
 				prefix = fmt.Sprintf("%s/%d", prefix, p.run.PullRequest)
 			}
 			if s := p.run.Review; s != nil {
+				if r.Method == http.MethodPost && r.RequestURI == prefix+"/approve" && p.run.Submission != nil {
+					p.run.Submission(r.Context())
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
 				if r.Method == http.MethodPost && r.RequestURI == prefix+"/approve?sha="+s.round.HeadSHA {
-					if s.Approve(r.Context()) != nil {
+					if s.approve(r.Context(), p.run.Submission) != nil {
 						w.WriteHeader(http.StatusConflict)
 						return
 					}
@@ -92,6 +97,12 @@ func (p *ProcessEnv) configureProxy(ctx context.Context, origin *url.URL, b Bind
 			}
 			if !allowedWrite(r, prefix, p.run.Purpose) {
 				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+		}
+		if apiWrite && p.run != nil && p.run.Review != nil && r.Method == http.MethodPost && p.run.Submission != nil {
+			if release := p.run.Submission(r.Context()); release == nil || !release(r.Context()) {
+				w.WriteHeader(http.StatusConflict)
 				return
 			}
 		}

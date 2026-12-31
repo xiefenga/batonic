@@ -254,7 +254,7 @@ func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace 
 func safeReason(reason string) bool {
 	switch reason {
 	case StartupFetch, StartupLaunch, StartupSession, StartupResumeLaunch, StartupResumeSession, "authorization", "workspace", "ambiguous", "agent", "turn_limit", "uncertain", "interrupted", "termination_unconfirmed", "configuration",
-		"review_missing", "review_dismissed", "review_conflict", "ci_timeout", "ci_infrastructure", "repair_limit",
+		"review_submission_limit", "review_submission_uncertain", "review_missing", "review_dismissed", "review_conflict", "ci_timeout", "ci_infrastructure", "repair_limit",
 		"rate_limit", "retry_exhausted", "merge_conflict", "head_changed", "closed_unmerged", "session", "permission", "base_changed", "repair_unverified", "authentication", "issue_closed":
 		return true
 	}
@@ -279,7 +279,14 @@ func (s *Store) EndRun(ctx context.Context, t Task, newHead, reason string) (Tas
 			}
 			status, phase = "blocked", "Blocked"
 		case current.Turns == 0:
-			return ErrStale
+			// A late native verdict can settle a resumed review before dispatch.
+			var resumed bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND purpose='resume_review' AND session_id<>'' AND baseline_sha=?)`, current.RunID, newHead).Scan(&resumed); err != nil {
+				return err
+			}
+			if !resumed || newHead != current.HeadSHA || !current.Reviewed {
+				return ErrStale
+			}
 		case current.Phase == "RunningReview":
 			if newHead != "" && newHead != current.HeadSHA {
 				return ErrStale

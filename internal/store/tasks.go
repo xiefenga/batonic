@@ -336,7 +336,24 @@ func (s *Store) RevokeRun(ctx context.Context, t Task) error {
 
 // StartTurn counts a single authorized prompt before dispatch.
 func (s *Store) StartTurn(ctx context.Context, t Task) (Task, error) {
+	return s.startTurn(ctx, t, nil)
+}
+
+func (s *Store) startTurn(ctx context.Context, t Task, reserve func(*sql.Tx, Task) error) (Task, error) {
 	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
+		if reserve != nil {
+			if err := reserve(tx, *current); err != nil {
+				return err
+			}
+		} else if current.Phase == "RunningReview" {
+			var pending bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_submissions s JOIN runs r ON r.id=s.run_id WHERE r.task_id=? AND r.baseline_sha=? AND r.pull_request=? AND NOT s.withdrawn)`, current.ID, current.HeadSHA, current.PullRequest).Scan(&pending); err != nil {
+				return err
+			}
+			if pending {
+				return ErrStale
+			}
+		}
 		if !s.owns(current) || current.Revoked || current.SessionID == "" {
 			return ErrStale
 		}

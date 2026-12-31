@@ -23,6 +23,7 @@ type followup struct {
 	messages            prompt.Coding
 	prepared            bool
 	findings            workflow.RepairContext
+	singleTurn          bool
 }
 
 func (d dispatcher) plan(ctx context.Context, t store.Task, action workflow.Action, failed bool) (followup, string) {
@@ -109,6 +110,10 @@ func (d dispatcher) resumeReview(ctx context.Context, number, run int64, head st
 	if err != nil || t.RunID != run || t.Phase != "Blocked" || t.Paused || t.Cancelled || t.HeadSHA != head || !t.Reviewed || t.PullRequest <= 0 {
 		return Result{}, store.ErrStale
 	}
+	sub, e := d.db.ReviewSubmission(ctx, t, d.p.ReviewerID)
+	if e != nil || sub.Attempted && t.Reason == "interrupted" && (sub.Possible || sub.Retries >= min(2, d.cfg.Execution.MaxRetries) || sub.Turns >= d.cfg.Execution.MaxTurns) {
+		return Result{}, store.ErrStale
+	}
 	fresh := d.lab != nil && t.Reason == "uncertain" && d.cfg.Review.Session == "fresh"
 	if !fresh && (t.Reason != "interrupted" || d.cfg.Review.Session != "resume") {
 		return Result{}, store.ErrStale
@@ -150,7 +155,7 @@ func (d dispatcher) resumeReview(ctx context.Context, number, run int64, head st
 	if err != nil {
 		return Result{}, err
 	}
-	d.cfg.Execution.MaxTurns = 1
+	f.singleTurn = true
 	f.messages.Initial = f.messages.Continue
 	next, err := d.finishFollowup(ctx, active, f)
 	return result(next), err
@@ -174,6 +179,11 @@ func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f fol
 	launchReason := reason
 	if interrupted(ctx, reason) {
 		reason = "interrupted"
+	}
+	if f.purpose == "review" && (reason == "interrupted" || reason == "agent") {
+		if sub, e := d.db.ReviewSubmission(finish, active, d.p.ReviewerID); e != nil || sub.Possible {
+			reason = "review_submission_uncertain"
+		}
 	}
 	final, err := d.db.EndRun(finish, active, head, reason)
 	if errors.Is(err, store.ErrStale) && active.RunID > 0 {
@@ -288,9 +298,23 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 		}
 	}
 	defer d.clearActivity(t.ActivityID())
-	for t.Turns < d.cfg.Execution.MaxTurns {
+	var sub store.Submission
+	if f.purpose == "review" && t.Reviewed && t.Turns == 0 && (d.lab == nil || d.lab.freshRun != t.RunID) {
+		sub, err = d.db.ReviewSubmission(ctx, *t, d.p.ReviewerID)
+		if err != nil || sub.Possible {
+			return "", "review_submission_uncertain"
+		}
+		if sub.Attempted {
+			if received, why := d.reconcileSubmission(ctx, *t, f, sub); received {
+				return t.HeadSHA, ""
+			} else if why != "" {
+				return "", why
+			}
+		}
+	}
+	for t.Turns < d.cfg.Execution.MaxTurns && (!f.singleTurn || t.Turns == 0) {
 		d.waitForTurn(ctx, *t)
-		if received, why := d.beforeTurn(ctx, *t, &f); received {
+		if received, why := d.checkTurn(ctx, *t, &f, sub.Attempted); received {
 			return t.HeadSHA, ""
 		} else if why != "" {
 			return "", why
@@ -305,7 +329,20 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 		if actions := f.findings.Actions(); len(actions) > 0 {
 			text += "\nCurrent revision findings\n" + strings.Join(actions, "\n")
 		}
-		started, err := d.db.StartTurn(ctx, *t)
+		var started store.Task
+		if sub.Attempted {
+			if !sameSession(ref, agent.Reference{ID: t.SessionID, Agent: t.Agent, Workspace: t.RunWorkspace, Options: t.Options, Role: agent.Reviewer}) {
+				return "", "session"
+			}
+			r := prompt.Revision{Repository: d.p.Repository, PullRequest: t.PullRequest, HeadSHA: t.HeadSHA, Branch: t.Branch, Target: t.Target}
+			if d.lab != nil {
+				r.ProjectID = d.p.RepositoryID
+			}
+			text = prompt.Submission(r)
+			started, err = d.db.StartSubmissionRetry(ctx, *t, d.p.ReviewerID, d.cfg.Execution.MaxRetries, d.cfg.Execution.MaxTurns)
+		} else {
+			started, err = d.db.StartTurn(ctx, *t)
+		}
 		if err != nil {
 			return "", "interrupted"
 		}
@@ -320,34 +357,20 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 		if f.purpose == "repair" {
 			return d.verifyRepair(ctx, *t)
 		}
-		r, err := d.revision(ctx, *t)
-		if triggerRevoked(r, err) {
-			return "", "authorization"
+		sub, err = d.db.ReviewSubmission(ctx, *t, d.p.ReviewerID)
+		if err != nil {
+			return "", "review_submission_uncertain"
 		}
-		if err != nil || r.Closed || r.Merged {
-			return "", "uncertain"
-		}
-		if r.Conflict {
-			return "", "merge_conflict"
-		}
-		if r.HeadSHA != t.HeadSHA {
-			return "", "head_changed"
-		}
-		if r.BaseSHA != t.BaselineSHA {
-			return "", "base_changed"
-		}
-		if !d.authorized(ctx, *t) {
-			return "", "authorization"
-		}
-		if !f.clean(ctx, *t) {
-			return "", "workspace"
-		}
-		switch r.Verdict {
-		case "APPROVED", "CHANGES_REQUESTED":
+		if sub.Attempted {
+			if received, why := d.reconcileSubmission(ctx, *t, f, sub); received {
+				return t.HeadSHA, ""
+			} else if why != "" {
+				return "", why
+			}
+		} else if received, why := d.beforeTurn(ctx, *t, &f); received {
 			return t.HeadSHA, ""
-		case "": // The next turn is allowed only after another observation.
-		default:
-			return "", "review_conflict"
+		} else if why != "" {
+			return "", why
 		}
 	}
 	return "", "review_missing"
@@ -364,6 +387,10 @@ func (f followup) clean(ctx context.Context, t store.Task) bool {
 // Revalidate external facts after session initialization, before any prompt
 // can publish a review or spend a repair round.
 func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f *followup) (bool, string) {
+	return d.checkTurn(ctx, t, f, false)
+}
+
+func (d dispatcher) checkTurn(ctx context.Context, t store.Task, f *followup, submission bool) (bool, string) {
 	if ok, err := d.authority(ctx, t); !ok {
 		if err != nil && ctx.Err() != nil {
 			return false, "interrupted"
@@ -387,12 +414,19 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f *followup) (
 		return false, "base_changed"
 	}
 	if f.purpose == "review" {
-		if t.Turns > 0 && (r.Verdict == "APPROVED" || r.Verdict == "CHANGES_REQUESTED") && f.clean(ctx, t) {
+		if !f.clean(ctx, t) {
+			return false, "workspace"
+		}
+		if submission && !r.ReviewObserved {
+			return false, "uncertain"
+		}
+		if (t.Turns > 0 || t.Reviewed && f.singleTurn) && (r.Verdict == "APPROVED" || r.Verdict == "CHANGES_REQUESTED") {
 			return true, ""
 		}
 		if r.Verdict != "" {
 			return false, "review_conflict"
 		}
+		return false, ""
 	} else {
 		if r.Verdict != "APPROVED" && r.Verdict != "CHANGES_REQUESTED" {
 			return false, "review_missing"

@@ -318,6 +318,14 @@ batonic project poll ./checkout --issue 42 --retry-repair 31.16@89abcdef01234567
 
 Batonic checks registration, issue triggers, target, revision and native evidence again. A retry reserves a new run once, preserves the failed record and starts a new process with the initial prompt for that revision. Poll normally afterward. Stop on stale arguments, an existing verdict for a review retry, uncertain writes, unconfirmed exit or missing required sessions. Runs with a saved session or reserved prompt cannot use startup retry. See the separate recovery commands below.
 
+## Reconcile a missing review submission
+
+A completed turn or a recommendation cannot establish a verdict. Batonic checks the registered Reviewer’s native evidence on the exact revision. A late verdict ends reconciliation without another submission. On GitLab, approval still requires a matching receipt and active bot approval. Blocking discussions and change requests remain independent signals.
+
+When the managed helper rejects a submission before handing off a write, Batonic checks two complete snapshots for absence. It then asks the same verified Reviewer session to check prior submissions, identity, base and head and finish only the outstanding decision. Each revision allows at most two such retries, subject to `execution.max_retries` and the remaining `execution.max_turns`. Restarting does not reset the count. Review retries consume no repair rounds.
+
+If GitHub released a write token or the GitLab proxy may have forwarded a submission, empty reads cannot prove failure. Batonic performs bounded read-only checks. For **Needs input** with `review_submission_uncertain`, inspect the exact-head verdict and poll again. Never repeat an uncertain write. For `review_submission_limit`, check the managed tools, bot identity and native evidence before intervening. Ordinary turns without a submission attempt follow the normal review policy.
+
 ## Recover an uncertain GitLab review
 
 A successful approval or withdrawal can return an approvals object without an MR ID. Batonic checks the authenticated Reviewer’s action and numeric membership, then independently reads the approval list and verifies the same open MR and head. Aggregate approval alone cannot prove who approved a revision. Batonic never automatically retries an uncertain POST.

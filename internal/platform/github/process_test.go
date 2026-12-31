@@ -409,3 +409,38 @@ func TestRunCredentialScope(t *testing.T) {
 		t.Fatal("unexpected write token")
 	}
 }
+
+func TestReviewerSubmissionScope(t *testing.T) {
+	id := testIdentity()
+	id.Binding = testBinding(Reviewer)
+	var attempts, releases atomic.Int32
+	id.Submission = func(context.Context) func(context.Context) bool {
+		attempts.Add(1)
+		return func(context.Context) bool { return releases.Add(1) == 1 }
+	}
+	env, source := startProcess(t, t.Context(), id)
+	dir := t.TempDir()
+	for _, args := range [][]string{{"pr", "view"}, {"api", "repos/sample/fixture/pulls", "-X", "GET", "-F", "per_page=50"}, {"api", "graphql", "-f", "query={viewer{login}}"}, {"api", "repos/sample/fixture/pulls/7/reviews"}} {
+		if out, err := tool(t, env, dir, "", "gh", args...); err != nil || !strings.HasSuffix(out, "synthetic-read-only") {
+			t.Fatal(out, err)
+		}
+	}
+	if attempts.Load() != 0 {
+		t.Fatal("reads counted as submissions")
+	}
+	endpoint := "repos/sample/fixture/pulls/7/reviews"
+	if _, err := tool(t, env, dir, "", "gh", "api", "-X", "POST", endpoint); err == nil || attempts.Load() != 1 || releases.Load() != 0 {
+		t.Fatal("missed local rejection")
+	}
+	source.fail.Store(true)
+	if _, err := tool(t, env, dir, "", "gh", "api", endpoint, "-f", "event=APPROVE"); err == nil || attempts.Load() != 2 || releases.Load() != 0 {
+		t.Fatal("failed token issue")
+	}
+	source.fail.Store(false)
+	for i := 0; i < 2; i++ {
+		_, err := tool(t, env, dir, "", "gh", "api", endpoint, "-f", "event=APPROVE")
+		if (err == nil) != (i == 0) {
+			t.Fatal("incorrect write release", i, err)
+		}
+	}
+}

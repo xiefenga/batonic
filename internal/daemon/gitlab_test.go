@@ -388,6 +388,12 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 			}
 			return agent.Turn{StopReason: "end_turn"}, nil
 		}
+		if f.revocation == "submission" && !strings.Contains(text, "outstanding submission") {
+			if p.post(ctx, "/7/approve") == nil {
+				t.Fatal("accepted unpinned approval")
+			}
+			return agent.Turn{StopReason: "end_turn"}, nil
+		}
 		if p.post(ctx, "/7/approve?sha="+strings.Repeat("a", 40)) == nil {
 			t.Fatal("accepted stale approval")
 		}
@@ -422,7 +428,7 @@ func TestGitLabForeground(t *testing.T) {
 	seed := mainSeed(t)
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"conflict_read_error", "conflict_receipt_error", "moved_target", "target_guard", "blocked_review_refresh", "conflict_during_ci", "fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
+	for _, mode := range []string{"conflict_read_error", "conflict_receipt_error", "moved_target", "target_guard", "blocked_review_refresh", "conflict_during_ci", "fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "submission", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			f := &labFixture{t: t, approved: true, recoverReview: mode == "recover", revoke: mode == "revoke" || mode == "close-reopen" || mode == "label-503" || strings.HasPrefix(mode, "nested-"), revocation: mode}
@@ -477,7 +483,7 @@ func TestGitLabForeground(t *testing.T) {
 				t.Fatal(err)
 			}
 			cfg.GitLab.Trigger.Labels = []string{"implement"}
-			if mode == "missing" || mode == "startup" || mode == "disabled" {
+			if mode == "missing" || mode == "startup" || mode == "disabled" || mode == "submission" {
 				cfg.CI.Mode = "disabled"
 			}
 			if mode == "missing" || mode == "startup" {
@@ -500,7 +506,7 @@ func TestGitLabForeground(t *testing.T) {
 			starts := 0
 			var resume Resume
 			var reviewPath string
-			seedImplementation := mode == "conflict_read_error" || mode == "moved_target" || mode == "target_guard" || mode == "blocked_review_refresh" || control || f.revoke || mode == "disabled" || mode == "missing" ||
+			seedImplementation := mode == "conflict_read_error" || mode == "moved_target" || mode == "target_guard" || mode == "blocked_review_refresh" || control || f.revoke || mode == "disabled" || mode == "submission" || mode == "missing" ||
 				mode == "startup" || mode == "retry_limit" || mode == "unpushed"
 			pass := func(phase string) Result {
 				t.Helper()
@@ -581,7 +587,7 @@ func TestGitLabForeground(t *testing.T) {
 						reviewPath = path
 						id = fmt.Sprintf("review-%d", task.RunID)
 					}
-					return &labPeer{env, f, agent.Reference{Role: role, Agent: task.Agent, Workspace: path, ID: id}, task, purpose, mode == "disabled"}, nil
+					return &labPeer{env, f, agent.Reference{Role: role, Agent: task.Agent, Workspace: path, ID: id}, task, purpose, mode == "disabled" || mode == "submission"}, nil
 				}
 				if phase == "lost MR" {
 					task, created, err := db.Claim(ctx, p.ID, 42)
@@ -830,6 +836,13 @@ func TestGitLabForeground(t *testing.T) {
 						t.Fatal(r, starts, f.approvals)
 					}
 				}
+				return
+			}
+			if mode == "submission" {
+				if r := pass("Reviewing"); r.Verdict != "APPROVED" || r.Rounds != 0 || f.approvals != 1 || starts != 1 {
+					t.Fatal(r, starts, f.approvals)
+				}
+				pass("AwaitingMerge")
 				return
 			}
 			if mode == "disabled" {
