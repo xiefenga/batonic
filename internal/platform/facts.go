@@ -1,7 +1,21 @@
 // Package platform defines the repository facts consumed by foreground polling.
 package platform
 
-import "time"
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"time"
+)
+
+// EvidenceDigest binds a decision to JSON-compatible provider facts without retaining their content.
+func EvidenceDigest(facts ...any) string {
+	b, err := json.Marshal(facts)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
 
 // Issue contains observed platform facts.
 type Issue struct {
@@ -22,6 +36,7 @@ type PullRequest struct {
 
 // CI contains observed platform facts.
 type CI struct {
+	Evidence string
 	// Progress counts successful and eligible units only on complete pending snapshots.
 	Passed, Total int
 	HasFailure    bool
@@ -32,6 +47,7 @@ type CI struct {
 
 // Revision contains observed platform facts.
 type Revision struct {
+	Evidence            string
 	IssueTitle          string
 	ReviewObserved      bool
 	HeadSHA, BaseSHA    string

@@ -89,3 +89,9 @@ func (t terminal) read(timeoutMS int) (rune, error) {
 	// An escape prefix (including Alt-Y) must never become a confirmation.
 	return 27, err
 }
+
+// Escape declines immediately, even when it prefixes an Alt key sequence.
+func (t terminal) readGrant(timeoutMS int) (rune, error) {
+	b, err := t.readByte(timeoutMS)
+	return rune(b), err
+}

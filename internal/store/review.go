@@ -300,6 +300,9 @@ func (s *Store) EndRun(ctx context.Context, t Task, newHead, reason string) (Tas
 		}
 		current.Reason, current.Phase = reason, phase
 		_, err := tx.ExecContext(ctx, `UPDATE runs SET ended_at=unixepoch(),status=?,reason=?,head_sha=? WHERE id=?`, status, reason, current.HeadSHA, current.RunID)
+		if err == nil && reason == "repair_limit" && current.Grant != "" && current.Turns == 0 {
+			return retireReservation(ctx, tx, *current)
+		}
 		return err
 	})
 }

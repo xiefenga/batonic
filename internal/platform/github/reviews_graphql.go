@@ -19,7 +19,7 @@ const reviewQuery = `query Revision($owner: String!, $name: String!, $issue: Int
       author { __typename ... on Bot { databaseId } }
       reviews(first: 100, after: $reviewCursor) @include(if: $readReviews) {
         nodes {
-          id state submittedAt commit { oid }
+          id state body submittedAt commit { oid }
           author { __typename ... on Bot { databaseId } }
         }
         pageInfo { hasNextPage endCursor }

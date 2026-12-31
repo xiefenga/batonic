@@ -124,7 +124,7 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 	go func() {
 		defer close(done)
 		if d.cfg.CI.Mode != "disabled" {
-			if d.lab != nil {
+			if d.lab != nil && t.Phase != "Repairing" {
 				ci, ciErr = d.lab.PollCI(ctx, labPull(t))
 			} else {
 				ci, ciErr = d.ci(ctx, t)
@@ -249,7 +249,26 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	if t.Paused || t.Cancelled {
 		return result(t), nil
 	}
-	r, ci, err := d.observe(ctx, t, attempt)
+	observed := t
+	refresh := t.Phase == "Blocked" && (t.Reason == "repair_limit" || t.Grant != "")
+	if refresh {
+		observed.Phase = "Repairing"
+	}
+	r, ci, err := d.observe(ctx, observed, attempt)
+	if refresh && !r.Merged {
+		if err != nil && t.Grant != "" && !triggerRevoked(r, err) {
+			return result(t), nil
+		}
+		digest := ""
+		if err == nil && d.authorized(ctx, t) && d.compatible(ctx, t) {
+			digest = d.repairSnapshot(t, r, ci)
+		}
+		if t.Grant != "" && digest == t.Grant {
+			return result(t), nil
+		}
+		next, e := d.offerRepair(ctx, t, digest, ci.State)
+		return result(next), e
+	}
 	// A complete terminal observation can settle the PR. An uncertain
 	// block must also survive a later reopening of both issue and PR.
 	if triggerRevoked(r, err) && (err != nil || !r.Merged && (!r.Closed || t.Phase == "Blocked" || ctx.Err() != nil)) {
@@ -322,6 +341,14 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	}
 	step := d.evaluate(t, r, ci.HeadSHA, first, allowed)
 	var next store.Task
+	if t.Grant != "" || step.Reason == "repair_limit" {
+		digest := d.repairSnapshot(t, r, ci)
+		if digest == "" || digest != t.Grant {
+			next, err = d.offerRepair(ctx, t, digest, ci.State)
+			return result(next), err
+		}
+		step.Action = workflow.Repair
+	}
 	switch step.Action {
 	case workflow.Review, workflow.Repair:
 		if t.Phase == "AwaitingMerge" {

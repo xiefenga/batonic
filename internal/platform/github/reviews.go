@@ -145,7 +145,7 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 	if err != nil {
 		return partial, err
 	}
-	result := Revision{IssueTitle: title, ReviewObserved: true,
+	result := Revision{Evidence: platform.EvidenceDigest(reviews, threads, snapshot.UpdatedAt), IssueTitle: title, ReviewObserved: true,
 		HeadSHA: snapshot.HeadRefOID, BaseSHA: snapshot.BaseRefOID, TargetSHA: snapshot.BaseRef.Target.OID, Verdict: verdict, IssueState: issueState,
 		Conflict: snapshot.Mergeable == "CONFLICTING",
 		Merged:   snapshot.State == "MERGED", Closed: snapshot.State == "CLOSED", MergedByType: snapshot.MergedBy.Kind,
@@ -194,9 +194,9 @@ func reviewOID(sha string) bool {
 }
 
 type formalReview struct {
-	ID, State   string
-	SubmittedAt time.Time
-	Author      struct {
+	ID, State, Body string
+	SubmittedAt     time.Time
+	Author          struct {
 		Kind       string `json:"__typename"`
 		DatabaseID int64
 	}

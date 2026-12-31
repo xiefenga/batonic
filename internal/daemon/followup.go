@@ -184,6 +184,11 @@ func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f fol
 	if interrupted(ctx, reason) {
 		reason = "interrupted"
 	}
+	if beforeLaunch && reason == "repair_limit" && active.Grant != "" {
+		if err := d.db.ConfirmExit(finish, active); err != nil {
+			reason = terminationUnconfirmed
+		}
+	}
 	final, err := d.db.EndRun(finish, active, head, reason)
 	if errors.Is(err, store.ErrStale) && active.RunID > 0 {
 		final, err = d.db.FinishStopped(finish, active, controlledReason(reason, launchReason, beforeLaunch), beforeLaunch)
@@ -406,22 +411,26 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f *followup) (
 		if r.Verdict != "APPROVED" && r.Verdict != "CHANGES_REQUESTED" {
 			return false, "review_missing"
 		}
-		var ciHead string
+		var ci platform.CI
 		if d.cfg.CI.Mode != "disabled" {
-			ci, err := d.ci(ctx, t)
-			ciHead = ci.HeadSHA
+			ci, err = d.ci(ctx, t)
 			if err != nil || ci.HeadSHA != t.HeadSHA {
 				return false, "uncertain"
 			}
 			// A changed result blocks admission.
 			d.recordStatus(ctx, t, r, nil, &ci)
-			if ci.State != t.CIState {
+			if t.Grant == "" && ci.State != t.CIState {
 				return false, "uncertain"
 			}
 		}
 		f.findings = workflow.RepairContext{ChangesRequested: r.Verdict == "CHANGES_REQUESTED", Failed: d.cfg.CI.Mode != "disabled" && t.CIState == "failed"}
-		step := d.evaluate(t, r, ciHead, t.CIStarted == 0, true)
-		if step.Action != workflow.Repair {
+		step := d.evaluate(t, r, ci.HeadSHA, t.CIStarted == 0, true)
+		if t.Grant != "" {
+			digest := d.repairSnapshot(t, r, ci)
+			if digest != t.Grant {
+				return false, "repair_limit"
+			}
+		} else if step.Action != workflow.Repair {
 			if step.Reason != "" {
 				return false, step.Reason
 			}

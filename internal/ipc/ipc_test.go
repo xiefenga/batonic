@@ -182,6 +182,10 @@ func TestControlProtocol(t *testing.T) {
 	if s.control(t.Context(), c.command("other")) == nil || s.control(t.Context(), c.command("home")) != nil || calls != 1 {
 		t.Fatal("home binding")
 	}
+	c, err = ParseControl("grant-repair", "1.2.3.4")
+	if err != nil || s.control(t.Context(), c.command("other")) == nil || s.control(t.Context(), c.command("home")) != nil || calls != 2 {
+		t.Fatal("grant home binding", err)
+	}
 }
 
 func TestStatusActivity(t *testing.T) {

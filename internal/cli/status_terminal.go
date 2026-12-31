@@ -148,7 +148,13 @@ func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.
 		if pending == nil && !d.frozen {
 			wait = min(wait, time.Until(next))
 		}
-		key, err := t.read(max(1, int((wait+time.Millisecond-1)/time.Millisecond)))
+		read := t.read
+		if d.confirm != nil && d.confirm.control.Action == "grant-repair" {
+			if term, ok := t.(terminal); ok {
+				read = term.readGrant
+			}
+		}
+		key, err := read(max(1, int((wait+time.Millisecond-1)/time.Millisecond)))
 		if err != nil {
 			return err
 		}

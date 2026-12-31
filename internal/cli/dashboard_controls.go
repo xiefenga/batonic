@@ -98,6 +98,15 @@ func (u update) controlsFor(t store.TaskStatus) []taskAction {
 		if a.reason == "-" {
 			a.reason = statusValue(t.Phase)
 		}
+		if p.Enabled && t.CanGrant && t.Phase == "Blocked" && t.Reason == "repair_limit" && !t.Paused && t.PullRequest > 0 && !t.GrantPending {
+			label := "PR"
+			if t.GitLab {
+				label = "MR"
+			}
+			a.key, a.label, a.control.Action = 'g', "Grant repair", "grant-repair"
+			a.effect = fmt.Sprintf("%s %s · %d repairs used. Allow round %d only.", label, change(t), t.RepairRounds, t.RepairRounds+1)
+			actions = append(actions, a)
+		}
 		if !t.Paused {
 			a.key, a.label, a.control.Action, a.effect = 'p', "Pause", "pause", "Stop dispatch and request shutdown. Preserve work."
 			actions = append(actions, a)
