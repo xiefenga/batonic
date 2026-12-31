@@ -82,9 +82,24 @@ func labPull(t store.Task) platform.PullRequest {
 	return platform.PullRequest{Number: t.PullRequest, Branch: t.Branch, Target: t.Target, HeadSHA: t.HeadSHA}
 }
 
+// Pin linked MRs to the last target verified before publication.
+func (s *gitLabSource) pinnedRevision(ctx context.Context, t store.Task, p platform.PullRequest, reviewer int64) (platform.Revision, int64, error) {
+	r, id, err := s.Revision(ctx, p, t.Issue, reviewer)
+	if err == nil && !r.Closed && !r.Merged {
+		var tip string
+		tip, err = s.db.GitHubTarget(ctx, t)
+		if err == nil && r.BaseSHA == tip {
+			r.TargetSHA, r.BaseSHA = tip, t.BaselineSHA
+		} else if err == nil && r.BaseSHA == t.BaselineSHA {
+			err = platform.ErrTargetChanged
+		}
+	}
+	return r, id, err
+}
+
 func (s *gitLabSource) revision(ctx context.Context, t store.Task) (platform.Revision, error) {
 	p := labPull(t)
-	r, id, err := s.Revision(ctx, p, t.Issue, s.project.Reviewer.ID)
+	r, id, err := s.pinnedRevision(ctx, t, p, s.project.Reviewer.ID)
 	if err != nil || r.Conflict || r.Closed || r.Merged || t.Phase == "Blocked" && t.Reason != "interrupted" && t.Reason != store.ReviewStalled && t.Reason != store.MissingReview {
 		return r, err
 	}
@@ -239,7 +254,7 @@ func (s *gitLabSource) retryRevision(ctx context.Context, t store.Task) (int64, 
 func (s *gitLabSource) checkRevision(ctx context.Context, t store.Task, allowRetained bool) (int64, error) {
 	p := labPull(t)
 	reviewer := s.project.Reviewer.ID
-	r, id, err := s.Revision(ctx, p, t.Issue, reviewer)
+	r, id, err := s.pinnedRevision(ctx, t, p, reviewer)
 	if err != nil || strings.EqualFold(r.IssueState, "closed") || r.Merged || r.Closed || r.Conflict || r.BaseSHA != t.BaselineSHA || r.HeadSHA != t.HeadSHA {
 		return 0, gitlab.ErrPullRequestUncertain
 	}

@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -100,4 +101,118 @@ func TestRestartControlledExit(t *testing.T) {
 			checkTask(t, openStore(t, home), saved)
 		})
 	}
+}
+
+func TestLegacyPublicationProof(t *testing.T) {
+	for _, mode := range []string{"legacy", "no exit", "revoked"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, ok := t.Context(), mustTask(t)
+			db := openStore(t, t.TempDir())
+			task := claim(t, db, register(t, db), 42)
+			digest := strings.Repeat("a", 64)
+			if mode == "revoked" {
+				task.IssueDigest = digest
+			}
+			run := ok(db.Begin(ctx, task, "agent", t.TempDir(), baseline, "main"))
+			run = ok(db.SaveSession(ctx, run, "exact", map[string]string{"mode": "native"}))
+			run = ok(db.StartTurn(ctx, run))
+			if err := db.RevokeRun(ctx, run); err != nil {
+				t.Fatal(err)
+			}
+			if mode != "no exit" {
+				if err := db.ConfirmExit(ctx, run); err != nil {
+					t.Fatal(err)
+				}
+			}
+			blocked := ok(db.Finish(ctx, run, Outcome{Reason: "authorization"}))
+			if _, err := db.RecoverPublication(ctx, blocked, "topic", head, digest, baseline, 0); !errors.Is(err, ErrStale) {
+				t.Fatal(err)
+			}
+			tip := strings.Repeat("c", 40)
+			if err := db.AdvanceGitHubTarget(ctx, blocked, baseline, tip); err != nil {
+				t.Fatal(err)
+			}
+			resumed, err := db.RecoverPublication(ctx, blocked, "topic", head, digest, tip, 0)
+			if mode != "legacy" {
+				if !errors.Is(err, ErrStale) {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err != nil || resumed.SessionID != "exact" || resumed.HeadSHA != head || resumed.BaselineSHA != baseline || resumed.RunID == run.RunID || resumed.IssueDigest != digest {
+				t.Fatal(resumed, err)
+			}
+			checkTask(t, db, resumed)
+			if _, err := db.RecoverPublication(ctx, blocked, "topic", head, digest, tip, 0); !errors.Is(err, ErrStale) {
+				t.Fatal("duplicate", err)
+			}
+		})
+	}
+}
+
+func TestLatePublicationRequiresBothExits(t *testing.T) {
+	t.Run("running", func(t *testing.T) { checkLatePublication(t, false) })
+	t.Run("blocked", func(t *testing.T) { checkLatePublication(t, true) })
+}
+
+func checkLatePublication(t *testing.T, delayed bool) {
+	ctx, ok := t.Context(), mustTask(t)
+	db := openStore(t, t.TempDir())
+	task := claim(t, db, register(t, db), 42)
+	task.IssueDigest = strings.Repeat("a", 64)
+	run := ok(db.Begin(ctx, task, "agent", t.TempDir(), baseline, "main"))
+	run = ok(db.SaveSession(ctx, run, "exact", nil))
+	run = ok(db.StartTurn(ctx, run))
+	if err := db.ConfirmExit(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	blocked := ok(db.Finish(ctx, run, Outcome{Reason: "uncertain", Branch: "topic", HeadSHA: head}))
+	active := ok(db.RecoverPublication(ctx, blocked, "topic", head, task.IssueDigest, baseline, 0))
+	late := Outcome{PullRequest: 7, Branch: "topic", HeadSHA: head}
+	adopt := func() (Task, error) {
+		if delayed {
+			return db.Confirm(ctx, active, late.PullRequest, late.Branch, late.HeadSHA)
+		}
+		return db.Finish(ctx, active, late)
+	}
+	reject := func() {
+		t.Helper()
+		if _, err := adopt(); !errors.Is(err, ErrStale) {
+			t.Fatal("accepted unverified run", err)
+		}
+	}
+	if !delayed {
+		reject()
+	}
+	if err := db.ConfirmExit(ctx, active); err != nil {
+		t.Fatal(err)
+	}
+	if delayed {
+		active = ok(db.Finish(ctx, active, Outcome{Reason: "ambiguous", Branch: "topic", HeadSHA: head}))
+		for _, exited := range []int{0, 1} {
+			if _, err := db.db.ExecContext(ctx, "UPDATE run_recovery SET exited=? WHERE run_id=?", exited, active.RunID); err != nil {
+				t.Fatal(err)
+			}
+			if exited == 0 {
+				reject()
+			}
+		}
+	}
+	mutate := func(query string) {
+		t.Helper()
+		if _, err := db.db.ExecContext(ctx, query, run.RunID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mutate("UPDATE run_recovery SET exited=0 WHERE run_id=?")
+	reject()
+	mutate("UPDATE run_recovery SET exited=1 WHERE run_id=?")
+	mutate("UPDATE runs SET session_id='different' WHERE id=?")
+	reject()
+	mutate("UPDATE runs SET session_id='exact' WHERE id=?")
+	saved := ok(adopt())
+	if saved.Phase != "Reviewing" || saved.Turns != 0 || saved.PullRequest != 7 {
+		t.Fatal(saved)
+	}
+	reject()
 }

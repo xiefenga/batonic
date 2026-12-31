@@ -41,6 +41,9 @@ func (d dispatcher) closeRun(ctx context.Context, t store.Task, server coder, re
 // Start owns cleanup until it hands off a live server. Only a positive
 // supervisor result can replace the normal closeRun path.
 func (d dispatcher) launchFailure(ctx context.Context, t store.Task, err error, restoring bool) store.Outcome {
+	if errors.Is(err, errFetchVerification) {
+		return store.Outcome{Reason: codingFailure(err), BeforeLaunch: true}
+	}
 	stopped := errors.Is(err, agent.ErrInitializationStopped) && !errors.Is(err, agent.ErrTerminationUnconfirmed)
 	reason := startupReason(err, false, restoring)
 	if t.Phase == "Coding" && restoring || t.Phase == "RunningReview" && t.Reviewed || t.Phase == "Repairing" && !stopped {
@@ -85,11 +88,18 @@ func (d dispatcher) pollTask(ctx context.Context, t store.Task, attempt int) (Re
 		if err != nil {
 			return Result{}, err
 		}
+		if t.Phase == "Blocked" && t.Turns == 0 && r.Purpose == "resume_coding" && t.PullRequest == 0 && t.CanConfirmPublication() {
+			return d.recheck(ctx, nil, t)
+		}
 		if t.Phase != "Blocked" || r.Observed || r.Uncertain || t.Reason == terminationUnconfirmed {
 			return d.reconcile(ctx, t, r)
 		}
 	}
 	return d.track(ctx, t, attempt)
+}
+
+func interruptedPublication(t store.Task, run store.Recovery) bool {
+	return run.Purpose == "resume_coding" && t.Reason == "interrupted" && t.PullRequest == 0 && t.HeadSHA != ""
 }
 
 // Inspect both role bindings independently of the network. Repeat the local
@@ -115,12 +125,20 @@ func (d dispatcher) inspectRun(ctx context.Context, t store.Task, r store.Recove
 	if r.IsRepair() {
 		return local, (t.HeadSHA == r.Baseline || t.HeadSHA == local.SHA) && tree.Advances(ctx, r.Baseline, local.SHA)
 	}
+	if interruptedPublication(t, r) {
+		return local, d.validContinuation(ctx, t, local) && tree.Advances(ctx, t.BaselineSHA, local.SHA)
+	}
 	return local, (t.HeadSHA == "" || t.HeadSHA == local.SHA) && tree.Advances(ctx, t.BaselineSHA, local.SHA)
 }
 
 func (d dispatcher) exactRun(ctx context.Context, t store.Task, r store.Recovery) bool {
+	return t.Turns > 0 && d.exactBinding(ctx, t, r)
+}
+
+// Observation may confirm a previous prompt even if the continuation never ran a turn.
+func (d dispatcher) exactBinding(ctx context.Context, t store.Task, r store.Recovery) bool {
 	saved, err := d.db.Session(ctx, t, r.Role)
-	if err != nil || t.Turns == 0 || t.SessionID == "" || saved.ID != t.SessionID || saved.Agent != t.Agent || saved.Workspace != t.RunWorkspace || !maps.Equal(saved.Options, t.Options) || r.PullRequest != t.PullRequest {
+	if err != nil || t.SessionID == "" || saved.ID != t.SessionID || saved.Agent != t.Agent || saved.Workspace != t.RunWorkspace || !maps.Equal(saved.Options, t.Options) || r.PullRequest != t.PullRequest {
 		return false
 	}
 	switch r.Purpose {
@@ -152,8 +170,11 @@ func (d dispatcher) recoverHead(ctx context.Context, t store.Task, r store.Recov
 	}
 	if err == nil && pr != nil && pr.Number > 0 && pr.Branch == local.Branch && pr.HeadSHA == local.SHA && pr.Target == t.Target {
 		t.PullRequest, t.Branch, t.HeadSHA = pr.Number, local.Branch, local.SHA
-	} else if remote, e := d.source.BranchSHA(ctx, d.p.Repository, local.Branch); e == nil && remote == local.SHA {
-		t.Branch, t.HeadSHA = local.Branch, local.SHA
+	} else if remote, e := d.source.BranchSHA(ctx, d.p.Repository, local.Branch); e == nil {
+		if remote == local.SHA {
+			t.Branch, t.HeadSHA = local.Branch, local.SHA
+		}
+		return t, errors.Join(err, d.db.RecordPublicationEffect(ctx, t))
 	}
 	return t, err
 }
@@ -166,7 +187,18 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 	}
 	local, clean := d.inspectRun(ctx, t, run)
 	exact := d.exactRun(ctx, t, run)
-	authorized, authErr := d.authority(ctx, t)
+	var authorized bool
+	var authErr error
+	if t.PullRequest == 0 {
+		_, authErr = d.publication(ctx, t, nil)
+		if errors.Is(authErr, platform.ErrTriggerRevoked) {
+			authErr = nil
+		} else {
+			authorized = authErr == nil
+		}
+	} else {
+		authorized, authErr = d.authority(ctx, t)
+	}
 	expected, discoveryErr := d.recoverHead(ctx, t, run, local, clean)
 	o := store.Observation{Outcome: blocked("uncertain")}
 	var rev platform.Revision
@@ -228,7 +260,13 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 	case !clean:
 		o.Reason = "workspace"
 	case authErr != nil:
-		o.Reason = failureReason(authErr)
+		o.Reason = codingFailure(authErr)
+		// Both inspections verified the same descendant of the reserved commit.
+		// Keep that local head when a transient read replaces the interruption
+		// diagnostic. Only a subsequent observation can confirm publication.
+		if platform.Retryable(authErr) && run.Exited && interruptedPublication(t, run) && local.SHA != t.HeadSHA {
+			o.Branch, o.HeadSHA = local.Branch, local.SHA
+		}
 	case expected.PullRequest == 0:
 		o.Branch, o.HeadSHA = expected.Branch, expected.HeadSHA
 	case matched && rev.Closed:
@@ -247,7 +285,9 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 	}
 	// With no verified effect, keep the exact interrupted session eligible
 	// for explicit resume. Resume rechecks authorization, trees and platform.
-	if (t.Reason == "interrupted" || t.Reason == store.ReviewStalled || t.Reason == store.MissingReview) && (o.Reason == "uncertain" || o.Reason == "workspace") && o.HeadSHA == "" && !o.Merged {
+	resumable := t.Reason == "interrupted" || t.Reason == store.ReviewStalled || t.Reason == store.MissingReview
+	unconfirmed := o.HeadSHA == "" || interruptedPublication(t, run) && expected.PullRequest == 0
+	if resumable && unconfirmed && !o.Merged && (o.Reason == "uncertain" || o.Reason == "workspace") {
 		o.Reason = t.Reason
 	}
 	policy := d.observations

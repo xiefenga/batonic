@@ -45,7 +45,7 @@ func pollCommand() *cobra.Command {
 	})
 	cmd.Flags().Int64Var(&number, "issue", 0, "Limit polling to one issue and verify all triggers")
 	cmd.Flags().StringVar(&value, "resume-review", "", "Resume a stalled review with new owner evidence, resume an interrupted review or start a fresh uncertain GitLab review at this exact head")
-	cmd.Flags().StringVar(&value, "resume-coding", "", "Resume an interrupted implementation at a clean detached baseline")
+	cmd.Flags().StringVar(&value, "resume-coding", "", "Resume a detached baseline (RUN_ID@SHA) or unpublished commit (RUN_ID.VERSION@SHA:BRANCH)")
 	cmd.Flags().StringVar(&value, "retry-coding", "", "Retry initial Coder startup with RUN_ID.VERSION@BASE_SHA")
 	cmd.Flags().StringVar(&value, "retry-review", "", "Retry Reviewer startup with RUN_ID.VERSION@HEAD_SHA")
 	cmd.Flags().StringVar(&value, "retry-repair", "", "Retry opening the original repair session with RUN_ID.VERSION@HEAD_SHA")
@@ -61,7 +61,13 @@ func parseRecovery(flag, value string, issue int64) (daemon.Resume, error) {
 	id, sha, _ := strings.Cut(value, "@")
 	format := "RUN_ID@FULL_SHA"
 	r.Session = flag == "resume-session"
-	if r.Session || strings.HasPrefix(flag, "retry-") {
+	if flag == "resume-coding" && strings.Contains(id, ".") {
+		sha, r.Branch, _ = strings.Cut(sha, ":")
+		if r.Branch == "" {
+			return r, registrationFailure("Specify --resume-coding RUN_ID.VERSION@FULL_SHA:BRANCH.")
+		}
+	}
+	if r.Branch != "" || r.Session || strings.HasPrefix(flag, "retry-") {
 		format = "RUN_ID.VERSION@FULL_SHA"
 		run, version, _ := strings.Cut(id, ".")
 		n, err := strconv.ParseInt(version, 10, 64)
@@ -138,9 +144,6 @@ func taskDetail(r daemon.Result, gitLab bool) string {
 	}
 	if r.Reason != "" {
 		parts = append(parts, r.Reason)
-		if r.Reason == "review_baseline_recorded" {
-			parts = append(parts, "Have the owner post batonic-evidence FULL_SHA RESULT, then repeat this command.")
-		}
 	}
 	if r.Verdict != "" {
 		parts = append(parts, "review="+r.Verdict)
@@ -159,6 +162,9 @@ func taskDetail(r daemon.Result, gitLab bool) string {
 	}
 	if r.Cleanup != "" {
 		parts = append(parts, r.Cleanup)
+	}
+	if r.Phase == "Blocked" {
+		parts = append(parts, "["+blockedPhase(r.Reason, gitLab).label+"]", nextStep(r.Reason, false, false, gitLab))
 	}
 	return strings.Join(parts, " ")
 }

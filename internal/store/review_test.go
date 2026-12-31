@@ -363,7 +363,7 @@ func TestUpgradeMissingReview(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := ok(s.EndRun(ctx, active, "", MissingReview))
-	if _, err := s.db.ExecContext(ctx, "DROP TABLE review_inputs; PRAGMA user_version=13"); err != nil {
+	if _, err := s.db.ExecContext(ctx, "DROP TABLE review_inputs; DROP TABLE coding_issues; DROP TABLE publication_effects; PRAGMA user_version=13"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {
@@ -388,5 +388,58 @@ func TestUpgradeMissingReview(t *testing.T) {
 	ok(s.EndRun(ctx, next, head, ""))
 	if _, err := s.ResumeStalledReview(ctx, old); !errors.Is(err, ErrStale) {
 		t.Fatal(err)
+	}
+}
+
+func TestUpgradeReviewAndCodingSchemas(t *testing.T) {
+	for _, layout := range []string{"coding", "review"} {
+		t.Run(layout, func(t *testing.T) {
+			ctx, ok := t.Context(), mustTask(t)
+			home := t.TempDir()
+			s := openStore(t, home)
+			task := trackedPR(t, s)
+			active := ok(s.BeginRun(ctx, task, "review", "codex", t.TempDir()))
+			active = ok(s.SaveSession(ctx, active, "review-A", nil))
+			active = ok(s.StartTurn(ctx, active))
+			if err := s.ConfirmExit(ctx, active); err != nil {
+				t.Fatal(err)
+			}
+			if layout == "review" {
+				ok(s.StallReview(ctx, active, "existing"))
+				if _, err := s.db.ExecContext(ctx, "DROP TABLE coding_issues; DROP TABLE publication_effects; PRAGMA user_version=14"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				ok(s.EndRun(ctx, active, "", MissingReview))
+				if _, err := s.db.ExecContext(ctx, "INSERT INTO coding_issues VALUES(?,?)", task.ID, strings.Repeat("a", 64)); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.RecordPublicationEffect(ctx, task); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.db.ExecContext(ctx, "DROP TABLE review_inputs; PRAGMA user_version=14"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			s = openStore(t, home)
+			got := ok(s.Task(ctx, task.ProjectID, task.Issue))
+			prior, first, err := s.StalledInputs(ctx, got, "baseline")
+			if err != nil || first != (layout == "coding") {
+				t.Fatal(prior, first, err)
+			}
+			if layout == "review" && prior != "existing" {
+				t.Fatal(prior)
+			}
+			var recorded bool
+			if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM publication_effects WHERE run_id=?)", task.RunID).Scan(&recorded); err != nil {
+				t.Fatal(err)
+			}
+			if layout == "coding" && (!recorded || got.IssueDigest != strings.Repeat("a", 64)) {
+				t.Fatal("lost coding records")
+			}
+		})
 	}
 }

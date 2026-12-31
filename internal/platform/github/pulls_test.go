@@ -38,8 +38,8 @@ func pullSource(t *testing.T, responses ...string) *TokenSource {
 		var req struct {
 			Query     string
 			Variables struct {
-				Owner, Name, Cursor, After string
-				Number                     int
+				Owner, Name, Cursor, After, Branch string
+				Number                             int
 			}
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -50,7 +50,10 @@ func pullSource(t *testing.T, responses ...string) *TokenSource {
 			t.Fatal("wrong repository")
 		}
 		switch req.Query {
-		case listPulls, listMerged:
+		case listPulls, listHistory:
+			if req.Query == listHistory && (v.Branch != "work" || !strings.Contains(req.Query, "[MERGED, CLOSED]")) {
+				t.Fatal("missing closed branch history")
+			}
 			if v.After != "" && v.After != "next-pulls" {
 				t.Fatal("wrong PR cursor")
 			}
@@ -191,5 +194,79 @@ func TestRecoverMergedPull(t *testing.T) {
 	pr, err := s.RecoverPullRequest(t.Context(), "test/project", 42, "main", "work", workspaceSHA)
 	if err != nil || pr == nil || pr.Number != 7 {
 		t.Fatal(pr, err)
+	}
+}
+
+func TestDefaultTargetMentions(t *testing.T) {
+	// Model #172 and #175. The native links point to the issues they
+	// close, while the bodies also describe work tracked elsewhere.
+	other := func(number, closes int, body string) string {
+		return strings.NewReplacer(
+			`"number":7`, fmt.Sprintf(`"number":%d`, number),
+			`"work"`, fmt.Sprintf(`"other-%d"`, number),
+			`"number":42`, fmt.Sprintf(`"number":%d`, closes),
+			`"Closes #42"`, fmt.Sprintf("%q", body),
+		).Replace(pullFixture)
+	}
+	mentions := other(172, 169, "Closes #169\n\nLive retry remains in #157. Scheduling remains in #158.") + "," + other(175, 163, "Closes #163\n\nNo live handler for retry or continuation (#157).")
+	for _, issue := range []int64{157, 158} {
+		s := pullSource(t, pullPage(mentions, ""), pullPage(mentions, ""), pullPage("", ""))
+		if pr, err := s.DiscoverPullRequest(t.Context(), "test/project", issue, "main", "", ""); err != nil || pr != nil {
+			t.Fatal("preflight", issue, pr, err)
+		}
+		if pr, err := s.RecoverPullRequest(t.Context(), "test/project", issue, "main", "work", workspaceSHA); err != nil || pr != nil {
+			t.Fatal("recovery", issue, pr, err)
+		}
+	}
+	matched := strings.ReplaceAll(pullFixture, "42", "157")
+	s := pullSource(t, pullPage(mentions, "next-pulls"), pullPage(matched, ""))
+	if pr, err := s.RecoverPullRequest(t.Context(), "test/project", 157, "main", "work", workspaceSHA); err != nil || pr == nil || pr.Number != 7 {
+		t.Fatal(pr, err)
+	}
+}
+
+func TestDefaultTargetUncertainReferences(t *testing.T) {
+	other := strings.NewReplacer(`"work"`, `"other"`, `"number":42`, `"number":169`, `Closes #42`, `See #42`).Replace(pullFixture)
+	for _, tc := range []struct{ name, node, target string }{
+		{"same branch", strings.Replace(other, `"other"`, `"work"`, 1), "main"},
+		{"native closing link", strings.Replace(other, `"number":169`, `"number":42`, 1), "main"},
+		{"missing native data", strings.Replace(other, "closingIssuesReferences", "missing", 1), "main"},
+		{"non-default candidate", strings.Replace(other, `"main"`, `"release"`, 1), "main"},
+		{"non-default task", other, "release"},
+		{"closing shorthand", strings.Replace(other, "See", "Closes", 1), "main"},
+		{"qualified directive", strings.Replace(other, "See #42", "FIXED: test/project#42.", 1), "main"},
+		{"URL directive", strings.Replace(other, "See #42", "Resolves https://github.com/test/project/issues/42", 1), "main"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := pullSource(t, pullPage(tc.node, ""))
+			if pr, err := s.DiscoverPullRequest(t.Context(), "test/project", 42, tc.target, "work", workspaceSHA); pr != nil || !errors.Is(err, ErrPullRequestUncertain) {
+				t.Fatal(pr, err)
+			}
+		})
+	}
+}
+
+func TestClosingDirective(t *testing.T) {
+	re := closingDirective("test/project", 42)
+	for _, keyword := range []string{"close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved"} {
+		if !re.MatchString("Closes #169, " + keyword + " #42.") {
+			t.Errorf("missed %s", keyword)
+		}
+	}
+	for _, body := range []string{"See #42", "Closes #420", "Closes #169\n\nTracked in #42", "fixes another/project#42", "Resolves https://github.com/other/project/issues/42", "prefix #42", "unresolved #42"} {
+		if re.MatchString(body) {
+			t.Errorf("unexpected directive %q", body)
+		}
+	}
+}
+
+func TestRecoverClosedPull(t *testing.T) {
+	for _, node := range []string{pullFixture, strings.Replace(pullFixture, `"headRef"`, `"deleted"`, 1)} {
+		closed := strings.Replace(node, "OPEN", "CLOSED", 1)
+		fork := strings.NewReplacer(`"number":7`, `"number":8`, `"headRepository":{"databaseId":5}`, `"headRepository":{"databaseId":9}`, "42", "99").Replace(closed)
+		s := pullSource(t, pullPage("", ""), pullPage(fork, "next-pulls"), pullPage(closed, ""))
+		if pr, err := s.RecoverPullRequest(t.Context(), "test/project", 42, "main", "work", workspaceSHA); pr != nil || !errors.Is(err, ErrPullRequestUncertain) {
+			t.Fatal(pr, err)
+		}
 	}
 }
