@@ -25,8 +25,18 @@ var errPipeline = errors.New("cannot verify GitLab pipeline evidence for this MR
 // ObserveCI checks both branch and MR pipelines. Only disabled project CI
 // establishes absence. Skips and empty listings cannot establish success.
 func (r *Reader) ObserveCI(ctx context.Context, p PullRequest) (CI, error) {
+	return r.observeCI(ctx, p, false)
+}
+
+// PollCI includes findings on conflicted MRs. Admission must recheck both
+// MR reads with ObserveCI before a repair can spend a round.
+func (r *Reader) PollCI(ctx context.Context, p PullRequest) (CI, error) {
+	return r.observeCI(ctx, p, true)
+}
+
+func (r *Reader) observeCI(ctx context.Context, p PullRequest, allowConflict bool) (CI, error) {
 	blocked := CI{HeadSHA: p.HeadSHA, State: "infrastructure"}
-	id, err := r.openRevision(ctx, p)
+	id, err := r.readOpen(ctx, p, allowConflict)
 	if err != nil {
 		return blocked, err
 	}
@@ -82,7 +92,7 @@ func (r *Reader) ObserveCI(ctx context.Context, p PullRequest) (CI, error) {
 	if !maps.Equal(list, again) {
 		return blocked, errPipeline
 	}
-	if current, err := r.openRevision(ctx, p); err != nil || current != id {
+	if current, err := r.readOpen(ctx, p, allowConflict); err != nil || current != id {
 		return blocked, ErrPullRequestUncertain
 	}
 	result := CI{HeadSHA: p.HeadSHA, State: state}

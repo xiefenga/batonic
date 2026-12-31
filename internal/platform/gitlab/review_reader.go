@@ -38,11 +38,17 @@ var ErrPreparationCancelled = errors.New("GitLab read-only review preparation ca
 var errReview = errors.New("cannot verify GitLab review evidence for this MR revision")
 
 func (r *Reader) openRevision(ctx context.Context, p PullRequest) (int64, error) {
+	return r.readOpen(ctx, p, false)
+}
+
+// readOpen permits independent evidence reads on a conflicted MR. Preparation
+// and approval writes always go through openRevision.
+func (r *Reader) readOpen(ctx context.Context, p PullRequest, allowConflict bool) (int64, error) {
 	m, err := r.pull(ctx, p)
 	if err != nil {
 		return 0, err
 	}
-	if m.State != "opened" || m.HasConflicts || m.DetailedStatus == "conflict" {
+	if m.State != "opened" || !allowConflict && m.conflict() {
 		return 0, ErrPullRequestUncertain
 	}
 	return m.ID, nil
@@ -359,12 +365,16 @@ func (s *ReviewSession) signals(ctx context.Context, e *ReviewEvidence) error {
 // Observe reads active review facts between matching MR and approval reads.
 // A missing proof leaves a retained approval in conflict in Verdict.
 func (s *ReviewSession) Observe(ctx context.Context) (ReviewEvidence, error) {
+	return s.observe(ctx, false)
+}
+
+func (s *ReviewSession) observe(ctx context.Context, allowConflict bool) (ReviewEvidence, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.attempted && s.proof.ActorID == 0 {
 		return ReviewEvidence{}, errReview
 	}
-	id, err := s.reader.openRevision(ctx, s.pull)
+	id, err := s.reader.readOpen(ctx, s.pull, allowConflict)
 	if err != nil {
 		return ReviewEvidence{}, err
 	}
@@ -392,7 +402,7 @@ func (s *ReviewSession) Observe(ctx context.Context) (ReviewEvidence, error) {
 	if !slices.Equal(ids, after) {
 		return ReviewEvidence{}, errReview
 	}
-	if current, err := s.reader.openRevision(ctx, s.pull); err != nil || current != s.mrID {
+	if current, err := s.reader.readOpen(ctx, s.pull, allowConflict); err != nil || current != s.mrID {
 		return ReviewEvidence{}, ErrPullRequestUncertain
 	}
 	e.Approval = s.proof

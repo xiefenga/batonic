@@ -63,7 +63,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 16
+const currentSchemaVersion = 17
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -72,6 +72,18 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	var version int
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return 0, err
+	}
+	// The optional-CI preview also used 17. Read its v16-compatible fields
+	// until a writer installs revision_status, retaining the extra CI column.
+	if version == 17 {
+		var preview bool
+		if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status')
+ AND EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')`).Scan(&preview); err != nil {
+			return 0, err
+		}
+		if preview {
+			return 16, nil
+		}
 	}
 	if version == 14 || version == 15 {
 		expected := "publication_effects"
@@ -231,6 +243,11 @@ PRAGMA user_version=11;`); err != nil {
 	case 15:
 		if _, err := tx.ExecContext(ctx, retrySchema); err != nil {
 			return fmt.Errorf("migrate read retries: %w", err)
+		}
+		fallthrough
+	case 16:
+		if _, err := tx.ExecContext(ctx, revisionSchema); err != nil {
+			return fmt.Errorf("migrate revision evidence: %w", err)
 		}
 	case currentSchemaVersion:
 	default:

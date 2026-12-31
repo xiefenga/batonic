@@ -26,8 +26,12 @@ type mergeRequest struct {
 	Author         account
 	MergeUser      account `json:"merge_user"`
 	SHA, State     string
-	HasConflicts   bool   `json:"has_conflicts"`
+	HasConflicts   *bool  `json:"has_conflicts"`
 	DetailedStatus string `json:"detailed_merge_status"`
+}
+
+func (m mergeRequest) conflict() bool {
+	return m.HasConflicts != nil && *m.HasConflicts || m.DetailedStatus == "conflict"
 }
 
 func (r *Reader) matches(m mergeRequest, p PullRequest) bool {
@@ -161,6 +165,11 @@ func (r *Reader) pull(ctx context.Context, p PullRequest) (mergeRequest, error) 
 		return mergeRequest{}, err
 	}
 	if !r.matches(m, p) {
+		// Preserve a changed head only when every other MR binding matches.
+		p.HeadSHA = m.SHA
+		if validCommit(m.SHA) && r.matches(m, p) {
+			return m, ErrPullRequestUncertain
+		}
 		return mergeRequest{}, ErrPullRequestUncertain
 	}
 	return m, nil

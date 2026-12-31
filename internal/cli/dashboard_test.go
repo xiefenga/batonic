@@ -627,3 +627,27 @@ func TestExpiredActivityResponse(t *testing.T) {
 		}
 	})
 }
+
+func TestCombinedRevisionActions(t *testing.T) {
+	u := overview()
+	u.data.Tasks = u.data.Tasks[:1]
+	task := &u.data.Tasks[0]
+	task.Phase, task.Status, task.Reason = "Blocked", "blocked", "merge_conflict"
+	task.Review, task.CIState, task.Mergeability = "changes requested", "failed", "conflict"
+	d := dashboard{}
+	d.apply(u)
+	views := []string{d.frame(120, 32), d.frame(70, 24), formatStatus(u.data.Tasks, false, 0), formatStatus(u.data.Tasks, false, task.Issue)}
+	d.key('\r')
+	views = append(views, d.frame(120, 42))
+	for _, view := range views {
+		for _, want := range []string{"Merge conflict - inspect target", "Changes requested - address review", "CI failed - inspect failed checks"} {
+			if !strings.Contains(view, want) {
+				t.Fatalf("missing %q in %s", want, view)
+			}
+		}
+	}
+	task.CIState = "infrastructure"
+	if got := formatStatus(u.data.Tasks, false, 0); strings.Contains(got, "failed checks") || !strings.Contains(got, "check service") {
+		t.Fatal(got)
+	}
+}

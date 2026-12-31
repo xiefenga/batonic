@@ -298,7 +298,6 @@ func (d *dashboard) details(width, n int) []string {
 		content = r.details
 		if r.task != nil {
 			t := *r.task
-			t.CIState = d.ui(ci(t))
 			t.Agent = d.taskClient(t)
 			if t.Title != "" {
 				content = store.DisplayTitle(t.Title) + "\n"

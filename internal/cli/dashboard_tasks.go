@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/xiefenga/batonic/internal/store"
+	"github.com/xiefenga/batonic/internal/workflow"
 )
 
 type phase struct {
@@ -45,7 +46,7 @@ func (d *dashboard) phase(t store.TaskStatus) phase {
 		return blockedPhase(t.Reason, t.GitLab)
 	case t.Phase == "Done":
 		return phase{"✓", "Done", "done", "Finished", muted}
-	case t.Phase == "AwaitingMerge" && review(t) == "Approved" && (ci(t) == "Pass" || ci(t) == "Absent") && !t.HasFailure:
+	case t.Phase == "AwaitingMerge" && !t.MergeUnknown && !t.ReviewUnknown && !t.CIUnknown && t.Mergeability != "conflict" && review(t) == "Approved" && (ci(t) == "Pass" || ci(t) == "Absent") && !t.HasFailure:
 		return phase{"✓", "Ready", "ready", "Ready for human merge", mint}
 	case d.eligible(t) && slices.Contains(d.Verifying, t.Activity):
 		return phase{"◷", "Verifying", "running", "Verifying platform evidence", cyan}
@@ -130,6 +131,8 @@ func review(t store.TaskStatus) string {
 			return "Approved"
 		case "changes requested":
 			return "Changes"
+		case "conflict":
+			return "Conflict"
 		case "dismissed", "pending":
 			return "Pending"
 		}
@@ -404,6 +407,23 @@ func (d *dashboard) summary(r dashboardRow, w int, stack bool) []string {
 	}
 	left := []string{d.paint(muted, "SELECTED TASK"), d.bold(fmt.Sprintf("#%d %s", t.Issue, d.issueTitle(t))), d.paint(muted, meta), d.paint(r.state.color, d.ui("→ ")+r.state.next)}
 	right := d.events(t)
+	if actions := revisionActions(t); len(actions) > 0 {
+		right = actions
+		if len(actions) < 4 {
+			right = append([]string{"REVISION FINDINGS"}, actions...)
+		}
+		if w < 90 {
+			if len(actions) < 4 {
+				left = append(left[:1], actions...)
+			} else {
+				left = actions
+			}
+			if !stack {
+				return left
+			}
+			right = d.events(t)
+		}
+	}
 	if w >= 90 && w < 108 {
 		left[0] += d.paint(muted, d.ui(" · Review ")+d.ui(review(t)))
 	}
@@ -424,4 +444,32 @@ func (d *dashboard) summary(r dashboardRow, w int, stack bool) []string {
 		}
 	}
 	return left
+}
+
+func revisionActions(t store.TaskStatus) []string {
+	if t.HeadSHA == "" || t.Reason == "head_changed" || t.Phase == "Done" {
+		return nil
+	}
+	findings := workflow.RepairContext{Conflict: t.Mergeability == "conflict", ChangesRequested: t.Review == "changes requested", Failed: t.CIState == "failed", Infrastructure: t.CIState == "infrastructure"}
+	actions := findings.Actions()
+	if t.HasFailure && t.CIState == "pending" {
+		actions = append(actions, "CI failure pending - wait for checks")
+	}
+	if t.Review == "conflict" || t.Review == "dismissed" {
+		actions = append(actions, "Review "+t.Review+" - verify verdict")
+	}
+	var unknown []string
+	if t.ReviewUnknown {
+		unknown = append(unknown, "review")
+	}
+	if t.CIUnknown {
+		unknown = append(unknown, "CI")
+	}
+	if t.MergeUnknown {
+		unknown = append(unknown, "merge")
+	}
+	if len(unknown) > 0 {
+		actions = append(actions, "Unverified - check "+strings.Join(unknown, ", "))
+	}
+	return actions
 }

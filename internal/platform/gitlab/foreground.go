@@ -69,6 +69,7 @@ func (r *Reader) Revision(ctx context.Context, p PullRequest, issue, reviewer in
 	var v platform.Revision
 	m, err := r.pull(ctx, p)
 	if err != nil {
+		v.HeadSHA = m.SHA
 		return v, 0, err
 	}
 	row, err := r.issue(ctx, issue)
@@ -94,7 +95,13 @@ func (r *Reader) Revision(ctx context.Context, p PullRequest, issue, reviewer in
 	case "closed":
 		v.Closed = true
 	case "opened":
-		v.Conflict = m.HasConflicts || m.DetailedStatus == "conflict"
+		v.Conflict = m.conflict()
+		switch m.DetailedStatus {
+		case "":
+			v.MergeUnknown = m.HasConflicts == nil
+		case "unchecked", "checking", "preparing", "approvals_syncing":
+			v.MergeUnknown = !v.Conflict
+		}
 		found, err := r.DiscoverPullRequest(ctx, issue, p.Target, p.Branch, p.HeadSHA)
 		// Discovery rechecks the issue for reciprocal links. Neither read
 		// can restore authority lost on the other.
@@ -122,12 +129,12 @@ func (r *Reader) Revision(ctx context.Context, p PullRequest, issue, reviewer in
 
 // ReadReview rechecks a completed review without acquiring a Reviewer token.
 // Only a verified write receipt for this MR and head can supply approval proof.
-func (r *Reader) ReadReview(ctx context.Context, p PullRequest, mrID, reviewer int64, round ReviewRound, approved bool) (ReviewEvidence, error) {
+func (r *Reader) ReadReview(ctx context.Context, p PullRequest, mrID, reviewer int64, round ReviewRound, approved, conflicted bool) (ReviewEvidence, error) {
 	s := ReviewSession{reader: r, pull: p, mrID: mrID, reviewer: reviewer, requests: true, round: round}
 	if approved {
 		s.proof = ApprovalProof{reviewer, s.round}
 	}
-	return s.Observe(ctx)
+	return s.observe(ctx, conflicted)
 }
 
 // VerifyFetchAdvance checks a strict advance in the registered repository.
