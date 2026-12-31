@@ -105,3 +105,36 @@ func TestArchitectureExamples(t *testing.T) {
 		}
 	}
 }
+
+func TestMergeMode(t *testing.T) {
+	home := t.TempDir()
+	t.Chdir(t.TempDir())
+	write(t, ".", ".batonic", "merge: {mode: confirm}")
+	check := func(id int64, mode, source string) Settings {
+		t.Helper()
+		s, err := Load(home, id)
+		if err != nil || s.Merge.Mode != mode || s.Sources["merge.mode"] != source {
+			t.Fatalf("project %d: mode %q source %q error %v", id, s.Merge.Mode, s.Sources["merge.mode"], err)
+		}
+		return s
+	}
+	check(1, "manual", "")
+	local := write(t, home, "projects/1", "merge: {mode: confirm}")
+	check(1, "confirm", local)
+	check(2, "manual", "")
+	global := write(t, home, "", "merge: {mode: confirm}")
+	check(0, "confirm", global)
+	check(2, "confirm", global)
+	before := check(1, "confirm", local)
+	write(t, home, "projects/1", "merge: {mode: manual}")
+	check(1, "manual", local)
+	if before.Current(home, 1) {
+		t.Fatal("revoked confirmation policy remained current")
+	}
+	for _, path := range []string{"projects/1", ""} {
+		write(t, home, path, "merge: {mode: auto}")
+		if _, err := Load(home, 1); err == nil || !strings.Contains(err.Error(), filepath.Join(home, path, "config.yaml")) {
+			t.Fatalf("expected invalid merge mode in %q, got %v", path, err)
+		}
+	}
+}

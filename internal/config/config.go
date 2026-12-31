@@ -65,7 +65,8 @@ type Settings struct {
 	Repair struct {
 		MaxRounds int `yaml:"max_rounds"`
 	}
-	CI struct {
+	Merge struct{ Mode string }
+	CI    struct {
 		Mode    string
 		Timeout time.Duration
 	}
@@ -88,6 +89,7 @@ func defaults() Settings {
 	s.Agents = map[string]Agent{"codex": {Command: "codex-acp"}}
 	s.Coding.Agent, s.Review.Agent, s.Review.Session = "codex", "codex", "resume"
 	s.Repair.MaxRounds = 3
+	s.Merge.Mode = "manual"
 	s.CI.Mode, s.CI.Timeout = "auto", 30*time.Minute
 	s.Execution.Timeout, s.Execution.MaxTurns = time.Hour, 10
 	s.Execution.MaxRetries, s.Execution.RetryInterval = 3, 30*time.Second
@@ -143,7 +145,7 @@ func (s Settings) ForProject(home string, project int64) (Settings, error) {
 	}
 	// Remember the file policy separately from per-run limits (for example
 	// one-turn recovery). Scheduling and diagnostics can change independently.
-	data, err := json.Marshal([]any{s.Agents, s.Workspace, s.GitHub, s.GitLab, s.Coding, s.Review, s.Repair, s.CI, s.Execution})
+	data, err := json.Marshal([]any{s.Agents, s.Workspace, s.GitHub, s.GitLab, s.Coding, s.Review, s.Repair, s.Merge, s.CI, s.Execution})
 	if err != nil {
 		return Settings{}, err
 	}
@@ -193,7 +195,7 @@ func projectField(path string) bool {
 	switch path {
 	case "scheduler.max_concurrent_runs_per_project", "scheduler.poll_interval", "workspace.cleanup",
 		"github.trigger.labels", "gitlab.trigger.labels", "coding.agent", "coding.model",
-		"review.agent", "review.model", "review.session", "repair.max_rounds", "ci.mode", "ci.timeout",
+		"review.agent", "review.model", "review.session", "repair.max_rounds", "merge.mode", "ci.mode", "ci.timeout",
 		"execution.timeout", "execution.max_turns", "execution.max_retries", "execution.retry_interval":
 		return true
 	}
@@ -256,6 +258,9 @@ func (s Settings) invalid() string {
 	}
 	if s.Repair.MaxRounds < 0 {
 		return "repair.max_rounds"
+	}
+	if s.Merge.Mode != "manual" && s.Merge.Mode != "confirm" {
+		return "merge.mode"
 	}
 	if s.CI.Timeout <= 0 || (s.CI.Mode != "auto" && s.CI.Mode != "required" && s.CI.Mode != "disabled") {
 		return "ci"
