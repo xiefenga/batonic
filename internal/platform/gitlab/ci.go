@@ -26,7 +26,7 @@ var errPipeline = errors.New("cannot verify GitLab pipeline evidence for this MR
 // establishes absence. Skips and empty listings cannot establish success.
 func (r *Reader) ObserveCI(ctx context.Context, p PullRequest) (CI, error) {
 	blocked := CI{HeadSHA: p.HeadSHA, State: "infrastructure"}
-	id, err := r.openRevision(ctx, p)
+	id, err := r.readOpen(ctx, p, true)
 	if err != nil {
 		return blocked, err
 	}
@@ -82,7 +82,7 @@ func (r *Reader) ObserveCI(ctx context.Context, p PullRequest) (CI, error) {
 	if !maps.Equal(list, again) {
 		return blocked, errPipeline
 	}
-	if current, err := r.openRevision(ctx, p); err != nil || current != id {
+	if current, err := r.readOpen(ctx, p, true); err != nil || current != id {
 		return blocked, ErrPullRequestUncertain
 	}
 	result := CI{HeadSHA: p.HeadSHA, State: state}

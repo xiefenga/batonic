@@ -94,7 +94,16 @@ func (d dispatcher) ci(ctx context.Context, t store.Task) (platform.CI, error) {
 // Status is best effort. Projection failures must never affect dispatch.
 func (d dispatcher) recordStatus(ctx context.Context, t store.Task, r platform.Revision, err error, ci *platform.CI) {
 	if err != nil {
-		r = platform.Revision{}
+		// Only independently pinned findings may survive an incomplete read.
+		if evidence, ok := github.IncompleteEvidence(err); ok {
+			r = evidence
+		} else if d.lab != nil && r.HeadSHA != "" && r.HeadSHA != t.HeadSHA {
+			r = platform.Revision{HeadSHA: r.HeadSHA}
+		} else if d.lab == nil || r.TargetSHA == "" {
+			r = platform.Revision{}
+		} else {
+			r.Verdict, r.ReviewObserved = "", false
+		}
 	}
 	if r.IssueTitle != "" {
 		_ = d.db.SaveTitle(ctx, t.ProjectID, t.Issue, r.IssueTitle)
@@ -114,7 +123,7 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if d.cfg.CI.Mode != "disabled" && t.Phase != "Blocked" {
+		if d.cfg.CI.Mode != "disabled" {
 			ci, ciErr = d.ci(ctx, t)
 		}
 	}()
@@ -122,8 +131,8 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 	<-done
 	if ciErr != nil {
 		d.recordStatus(ctx, t, r, err, &platform.CI{})
-	} else if t.Phase == "Blocked" {
-		d.recordStatus(ctx, t, r, err, nil)
+	} else if d.cfg.CI.Mode == "disabled" {
+		d.recordStatus(ctx, t, r, err, &platform.CI{HeadSHA: t.HeadSHA, State: "disabled"})
 	} else {
 		d.recordStatus(ctx, t, r, err, &ci)
 	}

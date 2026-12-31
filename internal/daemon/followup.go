@@ -22,6 +22,7 @@ type followup struct {
 	prior               *agent.Reference
 	messages            prompt.Coding
 	prepared            bool
+	findings            workflow.RepairContext
 }
 
 func (d dispatcher) plan(ctx context.Context, t store.Task, action workflow.Action, failed bool) (followup, string) {
@@ -228,7 +229,7 @@ func (d dispatcher) prepareFollowup(ctx context.Context, t store.Task, f followu
 	// A fresh GitLab review checks retained approval and the exact MR
 	// in gitLabEnv before authorizing withdrawal.
 	if d.lab == nil || d.lab.freshRun != t.RunID {
-		if _, why := d.beforeTurn(ctx, t, f); why != "" {
+		if _, why := d.beforeTurn(ctx, t, &f); why != "" {
 			return why
 		}
 	}
@@ -289,7 +290,7 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 	defer d.clearActivity(t.ActivityID())
 	for t.Turns < d.cfg.Execution.MaxTurns {
 		d.waitForTurn(ctx, *t)
-		if received, why := d.beforeTurn(ctx, *t, f); received {
+		if received, why := d.beforeTurn(ctx, *t, &f); received {
 			return t.HeadSHA, ""
 		} else if why != "" {
 			return "", why
@@ -300,6 +301,9 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 		text := f.messages.Initial
 		if t.Turns > 0 {
 			text = f.messages.Continue
+		}
+		if actions := f.findings.Actions(); len(actions) > 0 {
+			text += "\nCurrent revision findings\n" + strings.Join(actions, "\n")
 		}
 		started, err := d.db.StartTurn(ctx, *t)
 		if err != nil {
@@ -359,7 +363,7 @@ func (f followup) clean(ctx context.Context, t store.Task) bool {
 
 // Revalidate external facts after session initialization, before any prompt
 // can publish a review or spend a repair round.
-func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f followup) (bool, string) {
+func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f *followup) (bool, string) {
 	if ok, err := d.authority(ctx, t); !ok {
 		if err != nil && ctx.Err() != nil {
 			return false, "interrupted"
@@ -400,12 +404,13 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f followup) (b
 			if err != nil || ci.HeadSHA != t.HeadSHA {
 				return false, "uncertain"
 			}
-			// A changed result blocks admission. Subsequent blocked polls skip CI.
+			// A changed result blocks admission.
 			d.recordStatus(ctx, t, r, nil, &ci)
 			if ci.State != t.CIState {
 				return false, "uncertain"
 			}
 		}
+		f.findings = workflow.RepairContext{ChangesRequested: r.Verdict == "CHANGES_REQUESTED", Failed: d.cfg.CI.Mode != "disabled" && t.CIState == "failed"}
 		step := d.evaluate(t, r, ciHead, t.CIStarted == 0, true)
 		if step.Action != workflow.Repair {
 			if step.Reason != "" {

@@ -40,4 +40,5 @@ type Revision struct {
 	Merged, Closed      bool
 	OpenThreads         int
 	Conflict            bool
+	MergeUnknown        bool // Provider has not established whether the revision conflicts.
 }

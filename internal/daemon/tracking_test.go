@@ -117,3 +117,33 @@ func TestPollDashboardEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestBlockedPollRetainsIndependentFindings(t *testing.T) {
+	d, g, task := pollingTask(t)
+	ctx := t.Context()
+	g.r.Verdict = "CHANGES_REQUESTED"
+	g.r.Conflict = true
+	g.ci.State = "failed"
+	d.queueRun = func(store.Task) { t.Fatal("conflict queued writer") }
+	for i := range 3 {
+		if i == 2 {
+			g.ci.State = "infrastructure"
+		}
+		out, err := d.track(ctx, task, 0)
+		if err != nil || out.Reason != "merge_conflict" {
+			t.Fatal(out, err)
+		}
+		rows, err := store.ReadStatus(ctx, d.home, false, task.Issue)
+		if err != nil || len(rows) != 1 {
+			t.Fatal(rows, err)
+		}
+		got := rows[0]
+		if got.Mergeability != "conflict" || got.CIState != g.ci.State || got.Review != "changes requested" || got.RepairRounds != 0 || got.RunID != task.RunID || i > 0 && got.Version != task.Version {
+			t.Fatal(got)
+		}
+		task, err = d.db.Task(ctx, task.ProjectID, task.Issue)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}

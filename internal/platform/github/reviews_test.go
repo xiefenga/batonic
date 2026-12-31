@@ -356,3 +356,21 @@ func TestGraphQLRateLimitReset(t *testing.T) {
 		}
 	}
 }
+
+func TestIndependentReviewAndMergeEvidence(t *testing.T) {
+	for _, state := range []string{"CONFLICTING", "UNKNOWN"} {
+		page := strings.Replace(revisionJSON(reviewJSON("request", "CHANGES_REQUESTED", 1), ""), "MERGEABLE", state, 1)
+		r, err := observe(t, reviewStep{response: page})
+		if state == "UNKNOWN" {
+			if !errors.Is(err, ErrMergeabilityPending) || r.Verdict != "" {
+				t.Fatal(r, err)
+			}
+			r, _ = IncompleteEvidence(err)
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if r.Verdict != "CHANGES_REQUESTED" || r.HeadSHA != workspaceSHA || r.TargetSHA != reviewBaseSHA || r.Conflict != (state == "CONFLICTING") || r.MergeUnknown != (state == "UNKNOWN") {
+			t.Fatal(r)
+		}
+	}
+}

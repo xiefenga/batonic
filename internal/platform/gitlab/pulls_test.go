@@ -142,3 +142,42 @@ func TestRevokedTriggerDuringDiscovery(t *testing.T) {
 		})
 	}
 }
+
+func TestConflictedMRStillReportsReviewAndPipeline(t *testing.T) {
+	f := responses()
+	f["merge_requests/3"] = `{"has_conflicts":true,` + fixtureMR[1:]
+	f["merge_requests/3/approvals"] = `{"approved_by":[]}`
+	f["merge_requests/3/discussions"] = "[]"
+	f["merge_requests/3/reviewers"] = `[{"user":{"id":8},"state":"requested_changes"}]`
+	f["merge_requests/3/pipelines"] = "[]"
+	f["pipelines"] = `[{"id":2,"project_id":1,"ref":"fix/2","sha":"` + fixtureSHA + `","status":"failed"}]`
+	f["pipelines/2/jobs"] = `[{"id":2,"pipeline":{"id":2,"sha":"` + fixtureSHA + `"},"status":"failed","allow_failure":false,"failure_reason":"script_failure"}]`
+	r := f.reader(t)
+	round := ReviewRound{HeadSHA: fixtureSHA, Number: 1}
+	e, err := r.ReadReview(t.Context(), revision(), 43, 8, round, false, true)
+	if err != nil || e.Verdict(round, 8) != "CHANGES_REQUESTED" {
+		t.Fatal(e, err)
+	}
+	if ci, err := r.ObserveCI(t.Context(), revision()); err != nil || ci.State != "failed" {
+		t.Fatal(ci, err)
+	}
+	if _, err := r.openRevision(t.Context(), revision()); err == nil {
+		t.Fatal("conflict permitted write preparation")
+	}
+}
+
+func TestChangedHeadIsDistinctFromUnknownMR(t *testing.T) {
+	next := strings.Repeat("c", 40)
+	for _, tc := range []struct{ body, head string }{
+		{strings.ReplaceAll(fixtureMR, fixtureSHA, next), next},
+		{strings.ReplaceAll(fixtureMR, "release", "other"), ""},
+		{"limit", ""},
+	} {
+		f := responses()
+		f["merge_requests/3"] = tc.body
+		v, _, err := f.reader(t).Revision(t.Context(), revision(), 2, 8)
+		if err == nil || v.HeadSHA != tc.head {
+			t.Fatal(v, err)
+		}
+	}
+}

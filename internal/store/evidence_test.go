@@ -236,3 +236,49 @@ func TestRecoverySupersedesDisplayedCI(t *testing.T) {
 		})
 	}
 }
+
+func TestRevisionEvidenceReplayAndReadErrors(t *testing.T) {
+	ctx, home := t.Context(), t.TempDir()
+	db := openStore(t, home)
+	task := trackedPR(t, db)
+	r := platform.Revision{HeadSHA: task.HeadSHA, TargetSHA: "tip", ReviewObserved: true, Verdict: "CHANGES_REQUESTED", Conflict: true}
+	ci := platform.CI{HeadSHA: task.HeadSHA, State: "failed"}
+	save := func(rev platform.Revision, checks platform.CI) TaskStatus {
+		t.Helper()
+		if err := db.ObserveStatus(ctx, task, 16, rev, &checks); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := ReadStatus(ctx, home, false, task.Issue)
+		if err != nil || len(rows) != 1 || rows[0].Version != task.Version || rows[0].RepairRounds != 0 {
+			t.Fatal(rows, err)
+		}
+		return rows[0]
+	}
+	first := save(r, ci)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = openStore(t, home)
+	if got := save(r, ci); !reflect.DeepEqual(first, got) {
+		t.Fatal(first, got)
+	}
+	unknown := save(platform.Revision{}, platform.CI{})
+	if unknown.Review != "changes requested" || unknown.CIState != "failed" || unknown.Mergeability != "conflict" || !unknown.CIUnknown || !unknown.ReviewUnknown || !unknown.MergeUnknown {
+		t.Fatal(unknown)
+	}
+	clear := r
+	clear.Verdict, clear.Conflict = "APPROVED", false
+	passed := platform.CI{HeadSHA: task.HeadSHA, State: "passed"}
+	if got := save(clear, passed); got.Review != "approved" || got.Mergeability != "clear" || got.CIState != "passed" {
+		t.Fatal(got)
+	}
+	if got := save(platform.Revision{}, platform.CI{}); got.Review != "" || got.CIState != "" || got.Mergeability != "" {
+		t.Fatal(got)
+	}
+	if got := save(r, ci); got.Review != first.Review || got.CIState != first.CIState || got.Mergeability != first.Mergeability || got.MergeUnknown {
+		t.Fatal(got)
+	}
+	if got := save(platform.Revision{HeadSHA: task.HeadSHA, TargetSHA: "next", MergeUnknown: true}, platform.CI{}); got.Review != "" || got.CIState != "" || got.Mergeability != "" {
+		t.Fatal(got)
+	}
+}
