@@ -128,10 +128,18 @@ func (d dispatcher) beginCoding(ctx context.Context, i platform.Issue, t *store.
 }
 
 func (d dispatcher) resumeCoding(ctx context.Context, number, run int64, baseline string) (Result, error) {
+	t, err := d.db.Task(ctx, d.p.ID, number)
+	if err != nil || t.RunID != run || t.BaselineSHA != baseline {
+		return Result{}, store.ErrStale
+	}
+	return d.resumeCodingTask(ctx, t)
+}
+
+func (d dispatcher) resumeCodingTask(ctx context.Context, t store.Task) (Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
 	defer cancel()
-	t, err := d.db.Task(ctx, d.p.ID, number)
-	if err != nil || t.RunID != run || t.BaselineSHA != baseline || t.CoderID != d.p.CoderID || t.Agent != d.cfg.Coding.Agent || t.Phase != "Blocked" || t.Reason != "interrupted" || t.PullRequest != 0 || t.Paused || t.Cancelled {
+	number, baseline := t.Issue, t.BaselineSHA
+	if t.CoderID != d.p.CoderID || t.Agent != d.cfg.Coding.Agent || t.Phase != "Blocked" || t.Reason != "interrupted" || t.PullRequest != 0 || t.Paused || t.Cancelled {
 		return Result{}, store.ErrStale
 	}
 	tree := d.tree(number)

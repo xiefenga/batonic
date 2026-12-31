@@ -82,3 +82,26 @@ func TestMigrateReadRetries(t *testing.T) {
 		})
 	}
 }
+
+func TestMigrateWorkerSchedule(t *testing.T) {
+	ctx, home := t.Context(), t.TempDir()
+	db := openStore(t, home)
+	task := claim(t, db, register(t, db), 42)
+	_, err := db.db.ExecContext(ctx, `DROP TRIGGER retire_request; DROP TABLE retry_requests;
+ DROP TRIGGER invalidate_read_retry; DROP TABLE read_retries;`+retrySchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.db.ExecContext(ctx, `INSERT INTO read_retries VALUES(?,?,?,?,'','baseline','temporary',1,9000)`, task.ProjectID, task.Issue, task.ID, task.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = openStore(t, home)
+	r, err := db.ReadRetry(ctx, Retry{ProjectID: task.ProjectID, Issue: 42, TaskID: task.ID, Version: task.Version})
+	if err != nil || r.Attempt != 1 || !r.Worker || r.Advanced || r.Due.UnixNano() != 9000 {
+		t.Fatal(r, err)
+	}
+}

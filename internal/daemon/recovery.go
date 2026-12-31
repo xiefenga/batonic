@@ -91,7 +91,7 @@ func (d dispatcher) pollTask(ctx context.Context, t store.Task, attempt int) (Re
 		return result(t), nil
 	}
 	if t.Phase == "Blocked" && t.Reason == store.StartupFetch {
-		if t.FetchDue == 0 || d.fetchTime().UnixMilli() < t.FetchDue {
+		if t.FetchDue == 0 || t.RetryStep != "fetch" && d.fetchTime().UnixMilli() < t.FetchDue {
 			return result(t), nil
 		}
 		if t.FetchAttempt >= d.cfg.Execution.MaxRetries {

@@ -31,15 +31,16 @@ PRAGMA user_version=16;`
 type Retry struct {
 	ProjectID, Issue, TaskID, Version int64
 	Head, Stage, Reason               string
-	Attempt                           int
+	Attempt, Limit                    int
+	Worker, Advanced                  bool
 	Due                               time.Time
 }
 
 // ReadRetry returns a zero schedule when there is no matching observation.
 func (s *Store) ReadRetry(ctx context.Context, key Retry) (Retry, error) {
 	var due int64
-	err := s.db.QueryRowContext(ctx, `SELECT stage,reason,attempt,due FROM read_retries WHERE
- project_id=? AND issue=? AND task_id=? AND version=? AND head=?`, key.ProjectID, key.Issue, key.TaskID, key.Version, key.Head).Scan(&key.Stage, &key.Reason, &key.Attempt, &due)
+	err := s.db.QueryRowContext(ctx, `SELECT stage,reason,attempt,due,budget,worker,advanced FROM read_retries WHERE
+ project_id=? AND issue=? AND task_id=? AND version=? AND head=?`, key.ProjectID, key.Issue, key.TaskID, key.Version, key.Head).Scan(&key.Stage, &key.Reason, &key.Attempt, &due, &key.Limit, &key.Worker, &key.Advanced)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Retry{}, nil
 	}
@@ -50,11 +51,11 @@ func (s *Store) ReadRetry(ctx context.Context, key Retry) (Retry, error) {
 // SaveRetry atomically rejects a stale observation, including a concurrent pause.
 func (s *Store) SaveRetry(ctx context.Context, r Retry) error {
 	res, err := s.db.ExecContext(ctx, `INSERT INTO read_retries
- SELECT ?,?,?,?,?,?,?,?,? WHERE ?=0 OR EXISTS(
+ SELECT ?,?,?,?,?,?,?,?,?,?,?,0 WHERE ?=0 OR EXISTS(
  SELECT 1 FROM tasks WHERE id=? AND project_id=? AND issue=? AND version=? AND head_sha=? AND paused=0 AND cancelled=0)
  ON CONFLICT(project_id,issue,task_id) DO UPDATE SET
- stage=excluded.stage,reason=excluded.reason,attempt=excluded.attempt,due=excluded.due
- WHERE read_retries.attempt<=excluded.attempt`, r.ProjectID, r.Issue, r.TaskID, r.Version, r.Head, r.Stage, r.Reason, r.Attempt, r.Due.UnixNano(),
+ stage=excluded.stage,reason=excluded.reason,attempt=excluded.attempt,due=excluded.due,worker=excluded.worker,budget=excluded.budget
+ WHERE read_retries.attempt<=excluded.attempt`, r.ProjectID, r.Issue, r.TaskID, r.Version, r.Head, r.Stage, r.Reason, r.Attempt, r.Due.UnixNano(), r.Limit, r.Worker,
 		r.TaskID, r.TaskID, r.ProjectID, r.Issue, r.Version, r.Head)
 	if err != nil {
 		return err

@@ -15,6 +15,7 @@ import (
 // Share one scheduler across concurrent project passes. Only admitted tasks
 // get goroutines. The mutex serializes admission with short control updates.
 type scheduler struct {
+	inboxes                    map[int64]*retryInbox
 	reloadMu                   sync.Mutex
 	settings                   map[int64]projectSettings
 	changed                    chan struct{}
@@ -28,6 +29,7 @@ type scheduler struct {
 }
 
 type projectQueue struct {
+	wake                       map[int64]chan struct{}
 	limit, active, quarantined int
 	pending                    []*job
 	stops                      map[int64]context.CancelFunc
@@ -43,6 +45,7 @@ type candidate struct {
 }
 
 type job struct {
+	wake  chan struct{}
 	saved store.Retry
 	candidate
 	delay      time.Duration
@@ -108,6 +111,11 @@ func (s *scheduler) submit(ctx context.Context, d dispatcher, items []candidate)
 			close(j.done)
 			continue
 		}
+		if q.wake == nil {
+			q.wake = make(map[int64]chan struct{})
+		}
+		j.wake = make(chan struct{}, 1)
+		q.wake[item.issue.Number] = j.wake
 		j.ctx, q.stops[item.issue.Number] = context.WithCancel(ctx)
 		q.seen[item.issue.Number] = false
 		s.enqueue(q, j)
@@ -218,6 +226,7 @@ func (s *scheduler) retry(q *projectQueue, j *job) {
 	case <-j.ctx.Done():
 	case <-j.d.observations.done():
 		j.err = errors.Join(store.ErrStale, j.d.db.ClearRetry(j.ctx, j.saved))
+	case <-j.wake:
 	case <-s.after(delay):
 	}
 	s.mu.Lock()
@@ -242,6 +251,7 @@ func (s *scheduler) retry(q *projectQueue, j *job) {
 func (s *scheduler) quarantine(q *projectQueue, j *job) {
 	q.stops[j.issue.Number]()
 	delete(q.stops, j.issue.Number)
+	delete(q.wake, j.issue.Number)
 	q.seen[j.issue.Number] = true
 	q.quarantined++
 	s.quarantined++
@@ -266,6 +276,7 @@ func (s *scheduler) drainQuarantined() {
 func (s *scheduler) finish(q *projectQueue, j *job) {
 	q.stops[j.issue.Number]()
 	delete(q.stops, j.issue.Number)
+	delete(q.wake, j.issue.Number)
 	delete(q.seen, j.issue.Number)
 	if len(q.seen) == 0 {
 		delete(s.projects, j.d.p.ID)

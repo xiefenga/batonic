@@ -279,7 +279,7 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	if retryCI && (err == nil || platform.Retryable(err) && platform.RetryAt(read.cause).After(platform.RetryAt(err))) {
 		return Result{}, read
 	}
-	if t.Phase != "Blocked" && platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
+	if (t.Phase != "Blocked" || d.queueRun != nil) && platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
 		return Result{}, retryRead{stage, err}
 	}
 	if ctx.Err() != nil {

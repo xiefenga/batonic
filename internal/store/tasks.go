@@ -61,6 +61,8 @@ PRAGMA user_version=2;`
 // Task is one durable task snapshot, including its most recent run.
 // Use the newly returned version after each successful operation.
 type Task struct {
+	RetryStep                                    string
+	RetryLimit                                   int
 	InitialSHA                                   string // Original implementation baseline, even after fetch retries.
 	FetchCategory                                string
 	FetchAttempt                                 int
@@ -164,7 +166,8 @@ const taskQuery = `SELECT t.id,t.project_id,t.issue,t.coder_id,t.version,t.phase
  CASE WHEN f.version=t.version THEN f.due ELSE 0 END,
  coalesce((SELECT baseline_sha FROM runs WHERE task_id=t.id AND purpose='implementation' ORDER BY id LIMIT 1),'')
 , coalesce((SELECT digest FROM coding_issues WHERE task_id=t.id),'')
- FROM tasks t LEFT JOIN pending_actions a ON a.task_id=t.id
+,coalesce(q.step,''),coalesce(q.budget,0)
+ FROM tasks t LEFT JOIN retry_requests q ON q.task_id=t.id AND q.version=t.version LEFT JOIN pending_actions a ON a.task_id=t.id
  LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE task_id=t.id)
  LEFT JOIN fetch_failures f ON f.run_id=r.id
 `
@@ -180,7 +183,7 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 		&task.ID, &task.ProjectID, &task.Issue, &task.CoderID, &task.Version, &task.Phase, &task.Paused, &task.Cancelled,
 		&task.Workspace, &task.Target, &task.Branch, &task.HeadSHA, &task.PullRequest, &task.Reason, &task.Pending,
 		&task.RepairRounds, &task.CIStarted, &task.CIState, &task.ReviewSHA, &task.IssueState, &task.RunWorkspace,
-		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest, &task.FetchCategory, &task.FetchAttempt, &task.FetchDue, &task.InitialSHA, &task.IssueDigest)
+		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest, &task.FetchCategory, &task.FetchAttempt, &task.FetchDue, &task.InitialSHA, &task.IssueDigest, &task.RetryStep, &task.RetryLimit)
 	if err != nil {
 		return Task{}, err
 	}
@@ -224,6 +227,8 @@ func (s *Store) change(ctx context.Context, expected Task, apply func(*sql.Tx, *
 	if err != nil {
 		return Task{}, err
 	}
+	task.RetryStep = ""
+	task.RetryLimit = 0
 	if task.PullRequest > 0 {
 		if err := track(ctx, tx, task); err != nil {
 			return Task{}, err
