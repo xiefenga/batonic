@@ -50,16 +50,16 @@ func (w rejectedWriter) Submit(ctx context.Context, op platform.MergeWrite) (pla
 
 type receiptWriter struct {
 	testMergeWriter
-	cancel context.CancelFunc
+	beforeReturn func()
 }
 
 func (w receiptWriter) Submit(context.Context, platform.MergeWrite) (platform.MergeReceipt, error) {
-	w.cancel()
+	w.beforeReturn()
 	return platform.MergeReceipt{ID: "entry", Queued: true}, nil
 }
 
 func TestConditionalMerge(t *testing.T) {
-	for _, scenario := range []string{"cancel refresh", "direct rejection", "rotation", "receipt lost", "permission lost", "observation failed", "changed method", "changed head", "stale review", "revoked", "writer", "unknown checks", "mandatory queue unavailable", "paused", "timeout after success"} {
+	for _, scenario := range []string{"cancel refresh", "direct rejection", "rotation", "cancel rejection", "cancel receipt", "stale receipt", "permission lost", "observation failed", "changed method", "changed head", "stale review", "revoked", "writer", "unknown checks", "mandatory queue unavailable", "paused", "timeout after success"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			d, _ := reviewFixture(t)
@@ -89,13 +89,18 @@ func TestConditionalMerge(t *testing.T) {
 				}
 				return context.DeadlineExceeded
 			})}
-			if scenario == "direct rejection" {
+			submitCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			if scenario == "direct rejection" || scenario == "cancel rejection" {
 				e.ConditionalQueue = false
 				s.Writer = rejectedWriter{func(_ context.Context, op platform.MergeWrite) error {
 					if op.Queue {
 						t.Fatal("unexpected queue")
 					}
 					writes++
+					if scenario == "cancel rejection" {
+						cancel()
+					}
 					return nil
 				}}
 			}
@@ -106,8 +111,6 @@ func TestConditionalMerge(t *testing.T) {
 			if preview := confirmation.Preview(); preview.Method != "squash" || preview.Queue != e.ConditionalQueue || preview.Checks == "" {
 				t.Fatal(preview)
 			}
-			submitCtx, cancel := context.WithCancel(ctx)
-			defer cancel()
 			switch scenario {
 			case "rotation":
 				s.generation = "replacement"
@@ -128,8 +131,18 @@ func TestConditionalMerge(t *testing.T) {
 					t.Fatal(reason)
 				}
 
-			case "receipt lost":
-				s.Writer = receiptWriter{cancel: cancel}
+			case "cancel receipt":
+				s.Writer = receiptWriter{beforeReturn: cancel}
+			case "stale receipt":
+				s.Writer = receiptWriter{beforeReturn: func() {
+					m, err := d.db.MergeIntent(ctx, task.ID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := d.db.ObserveMerge(ctx, m, platform.MergeReceipt{ID: "existing", Queued: true}); err != nil {
+						t.Fatal(err)
+					}
+				}}
 			case "changed method":
 				e.Method = "merge"
 			case "changed head":
@@ -146,10 +159,24 @@ func TestConditionalMerge(t *testing.T) {
 				e.QueueRequired = true
 				e.ConditionalQueue = false
 			}
-			if err = s.Submit(submitCtx, confirmation); err == nil {
+			err = s.Submit(submitCtx, confirmation)
+			if scenario == "cancel receipt" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				m, err := d.db.MergeIntent(ctx, task.ID)
+				if err != nil || m.State != "queued" || m.RequestID != "entry" {
+					t.Fatal(m, err)
+				}
+				if err := s.Submit(ctx, confirmation); err == nil {
+					t.Fatal("accepted replay")
+				}
+				return
+			}
+			if err == nil {
 				t.Fatal("unexpected success")
 			}
-			uncertain := scenario == "timeout after success" || scenario == "receipt lost"
+			uncertain := scenario == "timeout after success" || scenario == "stale receipt"
 			if errors.Is(err, ErrMergeUncertain) != uncertain {
 				t.Fatal("incorrect uncertain classification", err)
 			}
@@ -160,7 +187,7 @@ func TestConditionalMerge(t *testing.T) {
 			if err = s.Submit(ctx, confirmation); err == nil {
 				t.Fatal("accepted replay")
 			}
-			if scenario == "direct rejection" {
+			if scenario == "direct rejection" || scenario == "cancel rejection" {
 				m, err := d.db.MergeIntent(ctx, task.ID)
 				if err != nil || m.State != "rejected" || writes != 1 {
 					t.Fatal(m, err, writes)
@@ -174,9 +201,9 @@ func TestConditionalMerge(t *testing.T) {
 				}
 				return
 			}
-			if scenario == "receipt lost" {
+			if scenario == "stale receipt" {
 				m, err := d.db.MergeIntent(ctx, task.ID)
-				if err != nil || m.State != "pending" {
+				if err != nil || m.State != "queued" || m.RequestID != "existing" {
 					t.Fatal(m, err)
 				}
 				return

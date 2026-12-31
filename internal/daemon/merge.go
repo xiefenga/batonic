@@ -186,7 +186,10 @@ func (s MergeService) submitReserved(ctx context.Context, reserved store.Task, c
 		return ErrMergeUncertain
 	}
 	if receipt != (platform.MergeReceipt{}) {
-		if err := s.Store.ObserveMerge(ctx, m, receipt); err != nil {
+		// Once the provider responds, preserve the result even if the caller left.
+		persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := s.Store.ObserveMerge(persist, m, receipt); err != nil {
 			return ErrMergeUncertain
 		}
 		if receipt.Rejected {
