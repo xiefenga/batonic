@@ -306,7 +306,7 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		b, e := d.transition(ctx, t, "Blocked", failureReason(err), "")
 		return result(b), e
 	}
-	if r.HeadSHA != t.HeadSHA && t.Phase != "Blocked" {
+	if r.HeadSHA != t.HeadSHA && (t.Phase != "Blocked" || d.recheckCI(t) && !r.Closed && r.HeadSHA != "") {
 		b, e := d.transition(ctx, t, "Blocked", "head_changed", r.IssueState)
 		return result(b), e
 	}

@@ -47,6 +47,9 @@ func ciHandler(t *testing.T, results map[string]string) http.HandlerFunc {
 		if r.URL.Path == runsPath && r.URL.Query().Get("head_sha") != ciSHA {
 			t.Error("missing requested Actions head")
 		}
+		if r.URL.Path == runsPath+"/8/jobs" && r.URL.Query().Get("filter") != "all" {
+			t.Error("missing history filter")
+		}
 		if r.URL.Path == checkPath && r.URL.Query().Get("filter") != "latest" {
 			t.Error("missing latest filter")
 		}
@@ -121,7 +124,7 @@ func TestCIOutcomes(t *testing.T) {
 			checkPath:  ciList("check_runs", matched, strings.NewReplacer("success", "skipped", `"id":17`, `"id":42`).Replace(ciCheck)),
 		}},
 		{"independent triggers", "pending", map[string]string{runsPath: ciList("workflow_runs", ciRun, strings.NewReplacer(`"id":8`, `"id":7`, "pull_request", "push", `"check_suite_id":9`, `"check_suite_id":6`).Replace(queued))}},
-		{"code failure", "failed", map[string]string{runsPath: ciList("workflow_runs", failed), jobsPath: ciList("jobs", ciJob), checkPath: ciList("check_runs", matched)}},
+		{"code failure", "failed", map[string]string{runsPath: ciList("workflow_runs", failed), jobsPath: ciList("jobs", strings.Replace(ciJob, `"id":44`, `"id":16,"name":"unit tests"`, 1)), checkPath: ciList("check_runs", matched)}},
 		{"setup failure", "infrastructure", map[string]string{runsPath: ciList("workflow_runs", failed), jobsPath: ciList("jobs", strings.Replace(ciJob, "Run go test ./...", "Set up test environment", 1))}},
 		{"unknown step", "infrastructure", map[string]string{runsPath: ciList("workflow_runs", failed), jobsPath: ciList("jobs", strings.Replace(ciJob, "Run go test ./...", "Run script", 1))}},
 		{"no failing jobs", "infrastructure", map[string]string{runsPath: ciList("workflow_runs", failed), jobsPath: ciList("jobs")}},
@@ -325,4 +328,45 @@ func TestRequiredStatusCase(t *testing.T) {
 	if err != nil || got.State != "infrastructure" || !strings.Contains(got.Detail, "required, missing") {
 		t.Fatal(got, err)
 	}
+}
+
+func TestPartialRerunRetainsFailure(t *testing.T) {
+	const rules = "/repos/org/repo/rules/branches/main"
+	const history = runsPath + "/8/jobs"
+	check := func(id int, name, conclusion string) string {
+		return fmt.Sprintf(`{"id":%d,"name":%q,"head_sha":%q,"app":{"id":7,"slug":"github-actions"},"check_suite":{"id":9},"status":"completed","conclusion":%q}`, id, name, ciSHA, conclusion)
+	}
+	a := strings.NewReplacer(`"id":44`, `"id":41,"name":"A"`, `"run_attempt":2`, `"run_attempt":1`).Replace(ciJob)
+	b := strings.Replace(ciJob, `"id":44`, `"id":44,"name":"B"`, 1)
+	results := map[string]string{
+		rules:     `[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"A","integration_id":7},{"context":"B","integration_id":7}]}}]`,
+		runsPath:  ciList("workflow_runs", strings.Replace(ciRun, "success", "failure", 1)),
+		checkPath: ciList("check_runs", check(41, "A", "failure"), check(44, "B", "failure")),
+		jobsPath:  ciList("jobs", b),
+		history:   ciList("jobs", a, b),
+	}
+	src := pollSource(t, ciHandler(t, results))
+	verify := func(want string) {
+		t.Helper()
+		got, err := src.ObserveCI(t.Context(), "org/repo", ciSHA, "main")
+		if err != nil || got.State != want || len(got.Checks) != 2 || want == "failed" && got.Detail != "" {
+			t.Fatalf("want %s, got %+v %v", want, got, err)
+		}
+	}
+	verify("failed")
+	results[history] = ciList("jobs", strings.Replace(a, "Run go test ./...", "Set up runner", 1), b)
+	verify("infrastructure")
+	results[history] = ciList("jobs", b)
+	verify("infrastructure")
+	newA := strings.NewReplacer(`"id":41`, `"id":45`, `"run_attempt":1`, `"run_attempt":2`, "failure", "success").Replace(a)
+	results[history] = ciList("jobs", newA, a, b)
+	verify("infrastructure")
+	results[history] = ciList("jobs", a, b)
+	results[jobsPath] = ciList("jobs", strings.ReplaceAll(b, "failure", "success"))
+	results[checkPath] = ciList("check_runs", check(41, "A", "failure"), check(44, "B", "success"))
+	verify("failed")
+	results[jobsPath] = ciList("jobs", b, newA)
+	results[checkPath] = ciList("check_runs", check(41, "A", "failure"), check(44, "B", "failure"), check(45, "A", "success"))
+	delete(results, history)
+	verify("failed")
 }

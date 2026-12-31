@@ -158,11 +158,15 @@ func (s *TokenSource) ciResult(ctx context.Context, base, sha string, checks []c
 	if err != nil {
 		return ciInfrastructure, err
 	}
-	actions, suites, err := s.actionOutcomes(ctx, base, sha, runs, counts)
+	latest, err := latestChecks(checks, sha)
 	if err != nil {
 		return ciInfrastructure, err
 	}
-	checksOutcome, err := checkOutcomes(checks, sha, suites, counts)
+	actions, suites, err := s.actionOutcomes(ctx, base, sha, runs, latest, counts)
+	if err != nil {
+		return ciInfrastructure, err
+	}
+	checksOutcome, err := checkOutcomes(latest, suites, counts)
 	return max(outcome, actions, checksOutcome), err
 }
 
@@ -198,7 +202,7 @@ func statusOutcome(statuses []commitStatus, counts *progress) (ciOutcome, error)
 	return outcome, nil
 }
 
-func (s *TokenSource) actionOutcomes(ctx context.Context, base, sha string, runs []actionRun, counts *progress) (ciOutcome, map[int64]actionRun, error) {
+func (s *TokenSource) actionOutcomes(ctx context.Context, base, sha string, runs []actionRun, checks []checkRun, counts *progress) (ciOutcome, map[int64]actionRun, error) {
 	outcome := ciEmpty
 	// Reruns retain the run ID and advance run_attempt. Independent triggers
 	// (for example push and pull_request) can share a workflow and head.
@@ -230,7 +234,7 @@ func (s *TokenSource) actionOutcomes(ctx context.Context, base, sha string, runs
 		state := checkOutcome(run.Status, run.Conclusion)
 		if state == ciFailed || run.Status == "completed" && run.Conclusion == "cancelled" {
 			var err error
-			state, err = s.inspectAttempt(ctx, base, run, counts)
+			state, err = s.inspectAttempt(ctx, base, run, checks, counts)
 			if err != nil {
 				return ciInfrastructure, nil, err
 			}
@@ -241,10 +245,7 @@ func (s *TokenSource) actionOutcomes(ctx context.Context, base, sha string, runs
 	return outcome, suites, nil
 }
 
-func checkOutcomes(checks []checkRun, sha string, suites map[int64]actionRun, counts *progress) (ciOutcome, error) {
-	outcome := ciEmpty
-	// A workflow run covers the associated job checks, including superseded
-	// attempts. Do not count those checks a second time as independent CI.
+func latestChecks(checks []checkRun, sha string) ([]checkRun, error) {
 	type checkKey struct {
 		app, suite int64
 		name       string
@@ -252,14 +253,23 @@ func checkOutcomes(checks []checkRun, sha string, suites map[int64]actionRun, co
 	latestCheck := make(map[checkKey]checkRun)
 	for _, check := range checks {
 		if check.HeadSHA != sha || check.ID <= 0 || check.Name == "" || check.App.ID <= 0 {
-			return ciInfrastructure, errors.New("incomplete or stale GitHub check")
+			return nil, errors.New("incomplete or stale GitHub check")
 		}
 		key := checkKey{check.App.ID, check.Suite.ID, check.Name}
 		if check.ID > latestCheck[key].ID {
 			latestCheck[key] = check
 		}
 	}
+	latest := make([]checkRun, 0, len(latestCheck))
 	for _, check := range latestCheck {
+		latest = append(latest, check)
+	}
+	return latest, nil
+}
+
+func checkOutcomes(checks []checkRun, suites map[int64]actionRun, counts *progress) (ciOutcome, error) {
+	outcome := ciEmpty
+	for _, check := range checks {
 		state := checkOutcome(check.Status, check.Conclusion)
 		if run, ok := suites[check.Suite.ID]; ok {
 			if run.ID == 0 {

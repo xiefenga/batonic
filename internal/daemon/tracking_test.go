@@ -208,3 +208,21 @@ func TestCIBlockSurvivesReopenedPull(t *testing.T) {
 		}
 	}
 }
+
+func TestCIBlockSurvivesRestoredHead(t *testing.T) {
+	d, g, task := pollingTask(t)
+	d.cfg.Execution.MaxRetries = 0
+	d.queueRun = func(store.Task) { t.Fatal("queued repair after unexpected head") }
+	g.ci.State = "infrastructure"
+	if got := reviewPass(t, d, "Blocked"); got.Reason != "ci_infrastructure" {
+		t.Fatal(got)
+	}
+	g.ci.State = "passed"
+	g.r.Verdict = "CHANGES_REQUESTED"
+	for _, head := range []string{strings.Repeat("c", 40), task.HeadSHA, task.HeadSHA} {
+		g.r.HeadSHA = head
+		if got := reviewPass(t, d, "Blocked"); got.Reason != "head_changed" || got.Rounds != 0 {
+			t.Fatal(got)
+		}
+	}
+}
