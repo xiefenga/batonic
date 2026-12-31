@@ -57,7 +57,7 @@ func validCommand(cmd string) bool {
 }
 
 func (r Response) valid(cmd string) bool {
-	if r.Reloaded && !isReload(cmd) || !validCommand(cmd) || r.Command != cmd || r.Enabled < 0 || cmd != "status" && r.Enabled != 0 ||
+	if r.Reloaded && !isReload(cmd) || (cmd != "message" && !validCommand(cmd)) || r.Command != cmd || r.Enabled < 0 || cmd != "status" && r.Enabled != 0 ||
 		cmd != "projects" && r.Projects != nil || cmd != "tasks" && r.Tasks != nil ||
 		len(r.Projects)+len(r.Tasks) > maxRows || r.More && len(r.Projects)+len(r.Tasks) != maxRows {
 		return false
@@ -110,6 +110,10 @@ func (e Endpoint) Call(ctx context.Context, cmd string) (Response, error) {
 	if !validCommand(cmd) {
 		return Response{}, errProtocol
 	}
+	return e.exchange(ctx, cmd, cmd)
+}
+
+func (e Endpoint) exchange(ctx context.Context, request, cmd string) (Response, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	c, err := e.dial(ctx)
@@ -120,7 +124,7 @@ func (e Endpoint) Call(ctx context.Context, cmd string) (Response, error) {
 	if err := ctx.Err(); err != nil {
 		return Response{}, err
 	}
-	if _, err := io.WriteString(c, "v1 "+cmd+"\n"); err != nil {
+	if _, err := io.WriteString(c, "v1 "+request+"\n"); err != nil {
 		return Response{}, err
 	}
 	line, err := readLine(c, maxResponse)
@@ -141,6 +145,7 @@ func (e Endpoint) Call(ctx context.Context, cmd string) (Response, error) {
 
 // Server owns the listener and all accepted connections.
 type Server struct {
+	message       func(context.Context, []byte) bool
 	reloadCommand string
 	reload        func(context.Context) bool
 	listener      *listener
@@ -194,13 +199,22 @@ func (s *Server) Serve(ctx context.Context, stop context.CancelFunc, db *store.S
 }
 
 func (s *Server) handle(ctx context.Context, c io.ReadWriter, stop context.CancelFunc, db *store.Store, enabled int) {
-	line, err := readLine(c, 160)
+	line, err := readLine(c, 32<<10)
 	if err != nil || !bytes.HasPrefix(line, []byte("v1 ")) || ctx.Err() != nil {
 		return
 	}
 	cmd := string(line[3:])
+	if data, ok := bytes.CutPrefix(line, []byte("v1 message ")); ok {
+		if s.message == nil || !s.message(ctx, data) {
+			return
+		}
+		cmd = "message"
+	} else if len(line) >= 160 || cmd == "message" {
+		return
+	}
 	r := Response{Command: cmd}
 	switch cmd {
+	case "message": // Acknowledge without echoing any payload.
 	case "status":
 		r.Enabled = enabled
 		if s.Activity != nil {

@@ -132,6 +132,22 @@ Resume requires an enabled project and network access to check registration, iss
 
 Once coding starts, the coding baseline stays fixed. Before first publication, GitHub and GitLab require the same target at its last verified commit or a proven fast-forward from it. Linked GitHub PRs can continue to follow verified advances. GitLab MRs remain pinned to the target verified at publication.
 
+### Send context to a live agent
+
+From the enabled checkout root, check `batonic status --once --issue 148` and the recipient. With the foreground daemon running, choose one input form. Replace `RECEIPT_ID` with the returned ID.
+
+```sh
+batonic task message 148 "Check the new host verification comment on PR #149 and continue the review."
+batonic task message 148 --stdin < private-context.txt
+batonic task message 148 --status RECEIPT_ID
+```
+
+One message fits each active initial-coding or review prompt with turns remaining. Batonic pins the project, task version, run, role, session and revision. The current prompt continues unchanged. Only an independently authorized next turn can receive context, for example after a missing native review verdict. Repairs, completed runs and safety blocks cannot accept messages. Pause holds delivery. Cancellation, run exit (including pause shutdown), a changed head or role, and daemon restart invalidate pending delivery. Check the new target before issuing fresh instructions.
+
+A receipt starts as `queued`. It becomes `delivered` after a successful ACP response or `expired` if discarded. Delivery says nothing about review or CI outcomes. For a lost reply, check the receipt. An `uncertain` handoff may already have reached ACP. Inspect the session and platform before taking further action. Batonic never automatically resends it.
+
+Use nonblank UTF-8 up to 4096 bytes without NUL. Prefer stdin to avoid shell history and process arguments. Never include secrets. The private local SQLite database stores queued text in plaintext and clears it on handoff or expiry, retaining receipt metadata. Deletion does not scrub backups, SQLite journals or agent transcripts. Batonic omits the body from diagnostics, history and public updates. Context grants no new permissions and cannot change prompts globally, identities, credentials, targets, merge policy or repair limits.
+
 ### Daemon diagnostics
 
 `batonic daemon` writes readable events to stderr and private JSON Lines files under `$BATONIC_HOME/logs/` (default `~/.batonic/logs/`). Stdout stays available for command results. Only the daemon writes log files. The global `config.yaml` settings apply to both outputs on startup and reload.

@@ -20,6 +20,7 @@ import (
 type Store struct {
 	db     *sql.DB
 	writer string
+	path   string
 }
 
 // Open creates or migrates the database inside an absolute Batonic home.
@@ -38,7 +39,7 @@ func Open(ctx context.Context, home string) (*Store, error) {
 	if err = f.Close(); err != nil {
 		return nil, err
 	}
-	u := databaseURL(path, "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_txlock=immediate")
+	u := databaseURL(path, "_pragma=foreign_keys(1)&_pragma=secure_delete(1)&_pragma=busy_timeout(5000)&_txlock=immediate")
 	db, err := sql.Open("sqlite", u)
 	if err != nil {
 		return nil, errors.New("cannot initialize SQLite")
@@ -48,7 +49,7 @@ func Open(ctx context.Context, home string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Store{db: db, writer: rand.Text()}, nil
+	return &Store{db: db, writer: rand.Text(), path: path}, nil
 }
 
 func databaseURL(path, options string) string {
@@ -63,7 +64,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 15
+const currentSchemaVersion = 16
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
@@ -201,6 +202,11 @@ PRAGMA user_version=11;`); err != nil {
  ) STRICT;
  PRAGMA user_version=15;`); err != nil {
 			return fmt.Errorf("migrate fetch failures: %w", err)
+		}
+		fallthrough
+	case 15:
+		if _, err := tx.ExecContext(ctx, messageSchema); err != nil {
+			return fmt.Errorf("migrate task instructions: %w", err)
 		}
 	case currentSchemaVersion:
 	default:

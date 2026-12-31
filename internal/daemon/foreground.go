@@ -37,6 +37,9 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 	if err != nil {
 		return err
 	}
+	if err := db.ExpireMessages(ctx); err != nil {
+		return err
+	}
 	server, err := endpoint.Listen(ctx)
 	if err != nil {
 		return err
@@ -51,6 +54,13 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 		return ok
 	})
 	var active sync.Map
+	server.SetMessage(home, func(ctx context.Context, target store.MessageTarget, id, body string) error {
+		value, ok := active.Load(target.Activity)
+		if !ok || value.(livePrompt).queue == nil {
+			return store.ErrStale
+		}
+		return value.(livePrompt).queue(ctx, target, id, body)
+	})
 	server.Activity = func(limit int) ipc.Activity { return sampleActivity(&active, limit) }
 	done := make(chan error, 1)
 
@@ -102,7 +112,7 @@ func sampleActivity(activities *sync.Map, limit int) ipc.Activity {
 	var sample ipc.Activity
 	activities.Range(func(key, value any) bool {
 		id := key.(string)
-		switch value.(func() runActivity)() {
+		switch value.(livePrompt).sample() {
 		case prompting:
 			sample.Active = append(sample.Active, id)
 		case verifying:
@@ -130,12 +140,12 @@ func (d dispatcher) waitForTurn(ctx context.Context, t store.Task) {
 		return
 	}
 	if id := t.ActivityID(); id != "" {
-		d.activities.Store(id, func() runActivity {
+		d.activities.Store(id, livePrompt{sample: func() runActivity {
 			if ctx.Err() != nil {
 				return inactive
 			}
 			return waiting
-		})
+		}})
 	}
 }
 
