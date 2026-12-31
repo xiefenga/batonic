@@ -400,7 +400,7 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f *followup) (
 		return false, "uncertain"
 	}
 	if t.SyncTarget != "" && f.purpose == "repair" {
-		e, why := d.syncEvidence(ctx, t, r)
+		e, why := d.refreshSyncEvidence(ctx, t, r)
 		if why != "" {
 			return false, why
 		}

@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/platform"
@@ -17,9 +18,22 @@ type syncEvidence struct {
 
 func (e syncEvidence) combined() bool { return e.verdict == "CHANGES_REQUESTED" || e.ci == "failed" }
 
-// Read CI independently even for a previously blocked change. A partial
-// observation must never turn a combined fix into an uncharged sync.
-func (d dispatcher) syncEvidence(ctx context.Context, t store.Task, r platform.Revision) (syncEvidence, string) {
+// Admission uses the scheduler's observation. Execution and publication
+// must each verify that the evidence still matches the reserved attempt.
+func (d dispatcher) refreshSyncEvidence(ctx context.Context, t store.Task, r platform.Revision) (syncEvidence, string) {
+	var ci platform.CI
+	if d.cfg.CI.Mode != "disabled" {
+		var err error
+		ci, err = d.ci(ctx, t)
+		if err != nil {
+			return syncEvidence{}, "merge_conflict"
+		}
+		d.recordStatus(ctx, t, r, nil, &ci)
+	}
+	return d.syncEvidence(ctx, t, r, ci)
+}
+
+func (d dispatcher) syncEvidence(ctx context.Context, t store.Task, r platform.Revision, ci platform.CI) (syncEvidence, string) {
 	e := syncEvidence{target: r.TargetSHA, verdict: r.Verdict}
 	if r.HeadSHA != t.HeadSHA {
 		return e, "head_changed"
@@ -27,7 +41,7 @@ func (d dispatcher) syncEvidence(ctx context.Context, t store.Task, r platform.R
 	if r.BaseSHA != t.BaselineSHA || !r.Conflict || e.target == "" || e.target == t.BaselineSHA || e.target == t.HeadSHA {
 		return e, "merge_conflict"
 	}
-	if t.Branch == "" || t.Branch == t.Target || r.IssueState != "open" || !d.authorized(ctx, t) {
+	if t.Branch == "" || t.Branch == t.Target || !strings.EqualFold(r.IssueState, "open") || !d.authorized(ctx, t) {
 		return e, "authorization"
 	}
 	if t.Reviewed && e.verdict == "" {
@@ -40,11 +54,9 @@ func (d dispatcher) syncEvidence(ctx context.Context, t store.Task, r platform.R
 		return e, "repair_limit"
 	}
 	if d.cfg.CI.Mode != "disabled" {
-		ci, err := d.ci(ctx, t)
-		if err != nil || ci.HeadSHA != t.HeadSHA {
+		if ci.HeadSHA != t.HeadSHA {
 			return e, "merge_conflict"
 		}
-		d.recordStatus(ctx, t, r, nil, &ci)
 		e.ci = ci.State
 		switch ci.State {
 		case "passed", "failed", "absent", "empty", "pending":
@@ -58,7 +70,7 @@ func (d dispatcher) syncEvidence(ctx context.Context, t store.Task, r platform.R
 	return e, ""
 }
 
-func (d dispatcher) syncConflict(ctx context.Context, t store.Task, r platform.Revision) (Result, error) {
+func (d dispatcher) syncConflict(ctx context.Context, t store.Task, r platform.Revision, ci platform.CI) (Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
 	defer cancel()
 	block := func(reason string) (Result, error) {
@@ -68,7 +80,7 @@ func (d dispatcher) syncConflict(ctx context.Context, t store.Task, r platform.R
 		b, err := d.transition(ctx, t, "Blocked", reason, r.IssueState)
 		return result(b), err
 	}
-	e, why := d.syncEvidence(ctx, t, r)
+	e, why := d.syncEvidence(ctx, t, r, ci)
 	if why != "" {
 		return block(why)
 	}
@@ -124,7 +136,7 @@ func (d dispatcher) publishSync(ctx context.Context, t store.Task, e syncEvidenc
 		if err != nil || r.Merged || r.Closed {
 			return false
 		}
-		current, why := d.syncEvidence(ctx, t, r)
+		current, why := d.refreshSyncEvidence(ctx, t, r)
 		return why == "" && current == e && tree.Verify(ctx, t.Workspace, rev) == nil && d.compatible(ctx, t) && d.active(ctx, t)
 	}
 	if !allow(ctx) {
