@@ -89,6 +89,8 @@ func nextStep(reason string, paused, cancelled, lab bool) string {
 		return "Check the registered Reviewer's formal verdict on the exact PR head."
 	case reason == "repair_limit" || reason == "turn_limit":
 		return "Inspect outstanding findings and failed jobs manually. The execution limit was reached."
+	case reason == "sync_unverified":
+		return "Check the previous writer exit, Coder session and sync history. Do not repeat an attempted source and target pair."
 	case reason == "workspace" || reason == "head_changed" || reason == "base_changed" || reason == "merge_conflict":
 		return "Preserve local edits and compare the worktree, source and target revisions before recovery."
 	case reason == "configuration":

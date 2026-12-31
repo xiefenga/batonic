@@ -95,6 +95,12 @@ func (s *gitLabSource) pinnedRevision(ctx context.Context, t store.Task, p platf
 		r.TargetSHA = r.BaseSHA
 		var tip string
 		tip, err = s.db.GitHubTarget(ctx, t)
+		if err == nil && r.BaseSHA != tip && r.Conflict && !t.Paused && !t.Cancelled {
+			if err = s.VerifyAdvance(ctx, tip, r.BaseSHA); err == nil {
+				err = s.db.AdvanceGitHubTarget(ctx, t, tip, r.BaseSHA)
+				tip = r.BaseSHA
+			}
+		}
 		if err == nil && r.BaseSHA == tip {
 			r.BaseSHA = t.BaselineSHA
 		} else if err == nil && r.BaseSHA == t.BaselineSHA {
@@ -238,7 +244,7 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 		if ctx.Err() != nil {
 			return false
 		}
-		return guard.allowToken(request)
+		return t.SyncTarget == "" && guard.allowToken(request)
 	}
 	scope := gitlab.RunScope{Purpose: purpose, PullRequest: t.PullRequest, Review: session, Authorize: authorize}
 	env, err := b.ManagedProcess(ctx, token, p.AuthorName, p.AuthorEmail, environment(d.cfg.Agents[t.Agent].Env), scope)
