@@ -399,10 +399,11 @@ func blockedReviewer(t *testing.T, reason string) (dispatcher, *offlineTracking,
 	}
 	tree := d.tree(42)
 	tree.Role = workspace.Review
-	path, err := tree.Prepare(ctx, workspace.Revision{SHA: task.HeadSHA})
+	path, err := tree.ReviewPath(ctx, task.HeadSHA)
 	if err != nil {
 		t.Fatal(err)
 	}
+	fixtureWorktree(ctx, t, tree.Repository, path, task.HeadSHA, "--detach")
 	active, err := d.db.BeginRun(ctx, task, "review", d.cfg.Review.Agent, path)
 	if err != nil {
 		t.Fatal(err)
@@ -645,12 +646,29 @@ func TestReviewProgress(t *testing.T) {
 			if got := reviewPass(t, d, "Blocked"); got.Reason != store.ReviewStalled || turns != tc.want || got.Rounds != 0 {
 				t.Fatal(got, turns)
 			}
+			// Exercise each recovery path once. The configured cap only needs
+			// the initial run, while the other cases reopen the persisted block.
+			if tc.limit == 1 {
+				return
+			}
 			d = reopenPoll(t, d)
 			blocked := recoveryTask(t, d)
+			resume := func() error { _, err := d.resumeReview(t.Context(), 42, blocked.RunID, blocked.HeadSHA); return err }
+			if tc.name == "unchanged" {
+				r.revision.ReviewInputs = "d"
+				r.revision.Verdict = "APPROVED"
+				if resume() == nil {
+					t.Fatal("late verdict ignored")
+				}
+				reviewPass(t, d, "Reviewing")
+				if starts != 1 {
+					t.Fatal("duplicated review")
+				}
+				return
+			}
 			if got := reviewPass(t, d, "Blocked"); got.Reason != store.ReviewStalled {
 				t.Fatal(got)
 			}
-			resume := func() error { _, err := d.resumeReview(t.Context(), 42, blocked.RunID, blocked.HeadSHA); return err }
 			if resume() == nil {
 				t.Fatal("replayed inputs")
 			}
@@ -660,18 +678,6 @@ func TestReviewProgress(t *testing.T) {
 				t.Fatal("stale revision")
 			}
 			r.revision.HeadSHA = blocked.HeadSHA
-			r.revision.Verdict = "APPROVED"
-			if resume() == nil {
-				t.Fatal("late verdict ignored")
-			}
-			if tc.name == "unchanged" {
-				reviewPass(t, d, "Reviewing")
-				if starts != 1 {
-					t.Fatal("duplicated review")
-				}
-				return
-			}
-			r.revision.Verdict = ""
 			if err := resume(); err != nil {
 				t.Fatal(err)
 			}
