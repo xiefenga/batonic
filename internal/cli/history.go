@@ -71,7 +71,9 @@ func nextStep(reason string, paused, cancelled, lab bool) string {
 		return "Submission retries exhausted. Check the managed tools, Reviewer identity and exact-head verdict before any further action."
 	case reason == "uncertain" || reason == "ambiguous" || reason == "repair_unverified":
 		return "Write outcome unknown. Compare the branch, linked change and exact head on the platform. Do not repeat the write."
-	case reason == "authorization" || reason == "permission" || reason == "authentication":
+	case reason == "authorization":
+		return "Check the owner, trigger labels and registered bot permissions. For legacy blocks with an existing open change only, inspect project poll --help for --reauthorize-change."
+	case reason == "permission" || reason == "authentication":
 		return "Check the owner, trigger labels and registered bot permissions. Keep the original role and credentials isolated."
 	case reason == "session" || reason == "interrupted":
 		return "Check the exact role, saved session and worktree. Use only a confirmed recovery option from 'batonic status --once --issue N'. Never substitute a session."

@@ -20,7 +20,7 @@ type Control struct {
 func ParseControl(action, key string) (Control, error) {
 	c := Control{Action: action}
 	switch action {
-	case "pause", "resume", "cancel":
+	case "pause", "resume", "cancel", "retry":
 	default:
 		return Control{}, errProtocol
 	}
@@ -108,4 +108,48 @@ func (e Endpoint) Reload(ctx context.Context, home string) (bool, error) {
 func (s *Server) SetReload(home string, apply func(context.Context) bool) {
 	s.reloadCommand = reloadCommand(home)
 	s.reload = apply
+}
+
+// RetryResult describes admission, never the eventual outcome of the run.
+type RetryResult struct {
+	Step   string
+	Queued bool
+}
+
+func (r RetryResult) valid() bool {
+	switch r.Step {
+	case "retry-coding", "retry-review", "retry-repair", "resume-session", "resume-coding", "resume-review", "resume-publication", "verify", "check", "fetch":
+		return true
+	}
+	return false
+}
+
+// Retry requests an exact snapshot through the authenticated daemon only.
+func (e Endpoint) Retry(ctx context.Context, home string, c Control) (RetryResult, error) {
+	if c.Action != "retry" {
+		return RetryResult{}, errProtocol
+	}
+	r, err := e.Call(ctx, c.command(home))
+	if err != nil {
+		return RetryResult{}, err
+	}
+	if r.Refused {
+		return RetryResult{}, ErrRefused
+	}
+	return *r.Retry, nil
+}
+
+// SetRetry binds the online scheduler to this home before Serve.
+func (s *Server) SetRetry(home string, apply func(context.Context, Control) (RetryResult, error)) {
+	s.retry = func(ctx context.Context, cmd string) (*RetryResult, error) {
+		c, ok := parseCommand(cmd)
+		if !ok || c.Action != "retry" || c.command(home) != cmd {
+			return nil, ErrRefused
+		}
+		result, err := apply(ctx, c)
+		if err != nil {
+			return nil, ErrRefused
+		}
+		return &result, nil
+	}
 }

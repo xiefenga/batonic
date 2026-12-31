@@ -23,6 +23,19 @@ func taskRetry(t store.Task) store.Retry {
 	return store.Retry{ProjectID: t.ProjectID, Issue: t.Issue, TaskID: t.ID, Version: t.Version, Head: t.HeadSHA}
 }
 
+func workerRetry(t store.Task) store.Retry {
+	key := taskRetry(t)
+	key.Worker = true
+	return key
+}
+
+func providerUntil(cause error) int64 {
+	if hint := platform.RetryAt(cause); !hint.IsZero() {
+		return hint.UnixNano()
+	}
+	return 0
+}
+
 func (d dispatcher) readDelay(now time.Time, attempt int, cause error) time.Duration {
 	return max(retryDelay(d.cfg.Execution.RetryInterval, attempt), platform.RetryAt(cause).Sub(now))
 }
@@ -30,8 +43,10 @@ func (d dispatcher) readDelay(now time.Time, attempt int, cause error) time.Dura
 func (s *scheduler) plan(ctx context.Context, d dispatcher, key store.Retry, attempt int, read retryRead) (store.Retry, time.Duration, error) {
 	now := s.now()
 	delay := d.readDelay(now, attempt, read.cause)
+	key.Limit = d.cfg.Execution.MaxRetries
 	key.Attempt = attempt + 1
 	key.Due = now.Add(delay)
+	key.ProviderUntil = providerUntil(read.cause)
 	key.Stage = read.stage
 	key.Reason = "temporary"
 	switch {
@@ -63,6 +78,9 @@ func (s *scheduler) runJob(j *job) {
 			return
 		}
 		j.saved = saved
+		if saved.Limit > 0 {
+			j.d.cfg.Execution.MaxRetries = min(j.d.cfg.Execution.MaxRetries, saved.Limit)
+		}
 		j.attempt = saved.Attempt
 		if delay := saved.Due.Sub(s.now()); delay > 0 {
 			j.delay = delay
@@ -76,19 +94,19 @@ func (s *scheduler) runJob(j *job) {
 	j.result, j.err = j.d.process(j.ctx, &j.candidate, j.attempt)
 	var read retryRead
 	if errors.As(j.err, &read) {
-		j.saved, j.delay, j.err = s.plan(j.ctx, j.d, taskRetry(*j.tracked), j.attempt, read)
+		j.saved, j.delay, j.err = s.plan(j.ctx, j.d, workerRetry(*j.tracked), j.attempt, read)
 		j.attempt++
 	} else if j.err == nil {
-		j.err = j.d.finishObservation(j.ctx, j.saved, j.tracked, j.result)
+		j.err = j.d.finishObservation(j.ctx, j.saved)
 	}
 }
 
 // An unchanged dependency wait or pending mergeability can complete a poll
 // without a version change. Only retire the timer consumed by this read.
 // A queued run still needs the same budget for its dispatch checks.
-func (d dispatcher) finishObservation(ctx context.Context, saved store.Retry, t *store.Task, out Result) error {
-	if saved.Attempt > 0 && (saved.Stage == "mergeability" || t != nil && t.Pending && out.Phase == "Waiting") {
-		return d.db.ClearRetry(ctx, saved)
+func (d dispatcher) finishObservation(ctx context.Context, saved store.Retry) error {
+	if saved.Attempt > 0 {
+		return d.db.FinishRead(ctx, saved)
 	}
 	return nil
 }

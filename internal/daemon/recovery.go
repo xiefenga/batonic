@@ -60,6 +60,7 @@ func (d dispatcher) launchFailure(ctx context.Context, t store.Task, err error, 
 		outcome := blocked(reason)
 		outcome.FetchCategory = category
 		if category == "transport" && ctx.Err() == nil {
+			outcome.FetchProviderUntil = providerUntil(err)
 			outcome.FetchDue = d.fetchDeadline(t.FetchAttempt, err)
 		}
 		return outcome
@@ -91,11 +92,11 @@ func (d dispatcher) pollTask(ctx context.Context, t store.Task, attempt int) (Re
 		return result(t), nil
 	}
 	if t.Phase == "Blocked" && t.Reason == store.StartupFetch {
-		if t.FetchDue == 0 || d.fetchTime().UnixMilli() < t.FetchDue {
+		if t.FetchDue == 0 || d.fetchTime().UnixNano() < t.FetchProviderUntil || t.RetryStep != "fetch" && d.fetchTime().UnixMilli() < t.FetchDue {
 			return result(t), nil
 		}
 		if t.FetchAttempt >= d.cfg.Execution.MaxRetries {
-			stopped, err := d.db.UpdateFetchRetry(ctx, t, t.FetchAttempt, 0)
+			stopped, err := d.db.UpdateFetchRetry(ctx, t, t.FetchAttempt, 0, t.FetchProviderUntil)
 			return result(stopped), err
 		}
 		if d.queueRun != nil {
@@ -108,11 +109,11 @@ func (d dispatcher) pollTask(ctx context.Context, t store.Task, attempt int) (Re
 		next, err := d.retryStartup(ctx, t.Issue, r, attempt)
 		if platform.Retryable(err) && ctx.Err() == nil {
 			attempt := t.FetchAttempt + 1
-			saved, err := d.db.UpdateFetchRetry(ctx, t, attempt, d.fetchDeadline(attempt, err))
+			saved, err := d.db.UpdateFetchRetry(ctx, t, attempt, d.fetchDeadline(attempt, err), providerUntil(err))
 			return result(saved), err
 		}
 		if errors.Is(err, store.ErrStale) && ctx.Err() == nil {
-			stopped, err := d.db.UpdateFetchRetry(ctx, t, t.FetchAttempt, 0)
+			stopped, err := d.db.UpdateFetchRetry(ctx, t, t.FetchAttempt, 0, t.FetchProviderUntil)
 			return result(stopped), err
 		}
 		return next, err
@@ -385,12 +386,15 @@ func (d dispatcher) recoverFirstReview(ctx context.Context, t store.Task, tip st
 
 // Refresh the same authorization at admission and after queueing.
 func (d dispatcher) pendingIssue(ctx context.Context, t store.Task) (platform.Issue, error) {
-	if t.RunID != 0 || t.Phase != "Pending" || !d.registered(ctx) {
+	if !t.Pending || t.Phase != "Pending" || !d.registered(ctx) {
 		return platform.Issue{}, store.ErrStale
 	}
 	i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
 	if err != nil {
 		return platform.Issue{}, err
+	}
+	if i.Incomplete {
+		return platform.Issue{}, platform.ErrTransient
 	}
 	if i.Number == t.Issue {
 		_ = d.db.SaveTitle(ctx, t.ProjectID, t.Issue, i.Title)

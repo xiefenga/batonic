@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"strconv"
 	"testing"
 )
 
@@ -21,11 +22,22 @@ func TestSubmissionReservation(t *testing.T) {
 	if _, err := db.StartTurn(ctx, task); !errors.Is(err, ErrStale) {
 		t.Fatal("ordinary turn bypassed submission guard", err)
 	}
-	if _, err := db.StartSubmissionRetry(ctx, task, 24, 3, 10); !errors.Is(err, ErrStale) {
+	secureMessageHome(t, home)
+	if _, err := db.db.ExecContext(ctx, "INSERT INTO enabled_projects(project_id) VALUES(?)", task.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	message := Instruction{"12345678901234567890123456789012", "check previous review"}
+	if err := db.QueueMessage(ctx, task.Recipient(), message); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.StartSubmissionRetry(ctx, task, 24, 3, 10); !errors.Is(err, ErrStale) {
 		t.Fatal("different actor", err)
 	}
-	retry := ok(db.StartSubmissionRetry(ctx, task, 23, 3, 10))
-	if _, err := db.StartSubmissionRetry(ctx, task, 23, 3, 10); !errors.Is(err, ErrStale) {
+	retry, instruction, err := db.StartSubmissionRetry(ctx, task, 23, 3, 10)
+	if err != nil || instruction != message || retry.Turns != 2 {
+		t.Fatal("expected private context with exactly one retry", err)
+	}
+	if _, _, err := db.StartSubmissionRetry(ctx, task, 23, 3, 10); !errors.Is(err, ErrStale) {
 		t.Fatal("duplicate dispatch", err)
 	}
 	if err := db.RecordSubmission(ctx, task, 23, true); !errors.Is(err, ErrStale) {
@@ -41,8 +53,11 @@ func TestSubmissionReservation(t *testing.T) {
 	db = openStore(t, home)
 	resumed := ok(db.ResumeReview(ctx, blocked))
 	resumed = ok(db.SaveSession(ctx, resumed, "review-A", nil))
-	resumed = ok(db.StartSubmissionRetry(ctx, resumed, 23, 4, 10))
-	if _, err := db.StartSubmissionRetry(ctx, resumed, 23, 4, 10); !errors.Is(err, ErrStale) {
+	resumed, instruction, err = db.StartSubmissionRetry(ctx, resumed, 23, 4, 10)
+	if err != nil || instruction != (Instruction{}) {
+		t.Fatal("replayed instruction", err)
+	}
+	if _, _, err := db.StartSubmissionRetry(ctx, resumed, 23, 4, 10); !errors.Is(err, ErrStale) {
 		t.Fatal("restart reset budget", err)
 	}
 	sub, err := db.ReviewSubmission(ctx, resumed, 23)
@@ -77,7 +92,7 @@ func TestDiscussionFence(t *testing.T) {
 	if err := db.BeginDiscussion(ctx, task); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.StartSubmissionRetry(ctx, task, 23, 2, 10); !errors.Is(err, ErrStale) {
+	if _, _, err := db.StartSubmissionRetry(ctx, task, 23, 2, 10); !errors.Is(err, ErrStale) {
 		t.Fatal("retried pending note", err)
 	}
 	if err := db.Close(); err != nil {
@@ -93,20 +108,28 @@ func TestDiscussionFence(t *testing.T) {
 func TestSubmissionPreviewUpgrade(t *testing.T) {
 	const (
 		noRevision = "DROP TRIGGER reset_revision_status; DROP TABLE revision_status;"
-		noLedger   = "DROP TABLE review_submissions;"
+		noMessages = "DROP TRIGGER expire_run_messages; DROP TRIGGER expire_task_messages; DROP TABLE task_messages;"
+		noRequests = "DROP TRIGGER retire_request; DROP TABLE retry_requests;"
 		inputs     = `CREATE TABLE review_inputs (run_id INTEGER NOT NULL REFERENCES runs(id), digest TEXT NOT NULL, PRIMARY KEY(run_id,digest)) STRICT;
  INSERT INTO review_inputs SELECT id,'saved' FROM runs WHERE purpose='review';`
 	)
 	for _, tc := range []struct {
-		name, layout  string
-		ledger, input bool
+		name                                                 string
+		version                                              int
+		revision, messages, requests, input, ledger, pending bool
 	}{
-		{"revision", noLedger + "PRAGMA user_version=17", false, false},
-		{"pending", noRevision + "PRAGMA user_version=17", true, false},
-		{"submission", noRevision + "PRAGMA user_version=17", true, false},
-		{"input", noRevision + noLedger + inputs + "PRAGMA user_version=17", false, true},
-		{"revision-input", noLedger + inputs + "PRAGMA user_version=18", false, true},
-		{"combined", inputs + "PRAGMA user_version=18", true, true},
+		{name: "revision", version: 17, revision: true},
+		{name: "pending", version: 17, ledger: true, pending: true},
+		{name: "discussion-only", version: 17, pending: true},
+		{name: "submission", version: 17, ledger: true},
+		{name: "input", version: 17, input: true},
+		{name: "revision-input", version: 18, revision: true, input: true},
+		{name: "revision-pending", version: 18, revision: true, pending: true},
+		{name: "combined", version: 18, revision: true, input: true, ledger: true},
+		{name: "message-input", version: 19, revision: true, messages: true, input: true},
+		{name: "requests", version: 20, revision: true, messages: true, requests: true},
+		{name: "inputs-and-submissions-only", version: 21, revision: true, messages: true, requests: true, input: true, ledger: true},
+		{name: "requests-input", version: 21, revision: true, messages: true, requests: true, input: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
@@ -119,17 +142,44 @@ func TestSubmissionPreviewUpgrade(t *testing.T) {
 				if err := db.RecordSubmission(ctx, task, 23, false); err != nil {
 					t.Fatal(err)
 				}
-				task = ok(db.StartSubmissionRetry(ctx, task, 23, 2, 10))
+				var err error
+				task, _, err = db.StartSubmissionRetry(ctx, task, 23, 2, 10)
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
-			pending := tc.name == "pending"
-			layout := tc.layout
-			if pending {
+			layout := ""
+			if !tc.revision {
+				layout += noRevision
+			}
+			if !tc.messages {
+				layout += noMessages
+			} else {
+				if _, err := db.db.ExecContext(ctx, `INSERT INTO task_messages(id,run_id,version,binding,state) VALUES('saved',?,?, 'binding','delivered')`, task.RunID, task.Version); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !tc.requests {
+				layout += noRequests
+			} else {
+				if _, err := db.db.ExecContext(ctx, "INSERT INTO retry_requests VALUES(?,?,'review',2)", task.ID, task.Version); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.input {
+				layout += inputs
+			}
+			if tc.pending {
 				if err := db.BeginDiscussion(ctx, task); err != nil {
 					t.Fatal(err)
 				}
 			} else {
-				layout = "DROP TABLE pending_gitlab_discussions;" + layout
+				layout += "DROP TABLE pending_gitlab_discussions;"
 			}
+			if !tc.ledger && !tc.pending {
+				layout += "DROP TABLE review_submissions;"
+			}
+			layout += "PRAGMA user_version=" + strconv.Itoa(tc.version)
 			if _, err := db.db.ExecContext(ctx, layout); err != nil {
 				t.Fatal(err)
 			}
@@ -147,8 +197,26 @@ func TestSubmissionPreviewUpgrade(t *testing.T) {
 				}
 				db = openStore(t, home)
 				sub, err := db.ReviewSubmission(ctx, task, 23)
-				if err != nil || sub.Discussion != pending || sub.Attempted != tc.ledger || tc.ledger && sub.Retries != 1 {
+				if err != nil || sub.Discussion != tc.pending || sub.Attempted != (tc.ledger || tc.pending) || tc.ledger && sub.Retries != 1 {
 					t.Fatal(sub, err)
+				}
+				var schema, count int
+				if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&schema); err != nil || schema != currentSchemaVersion {
+					t.Fatal(schema, err)
+				}
+				if err := db.db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('revision_status','task_messages','retry_requests','review_submissions','pending_gitlab_discussions')").Scan(&count); err != nil || count != 5 {
+					t.Fatal(count, err)
+				}
+				if tc.messages {
+					if state, err := MessageState(ctx, home, "saved"); err != nil || state != "delivered" {
+						t.Fatal(state, err)
+					}
+				}
+				if tc.requests {
+					var budget int
+					if err := db.db.QueryRowContext(ctx, "SELECT budget FROM retry_requests WHERE task_id=?", task.ID).Scan(&budget); err != nil || budget != 2 {
+						t.Fatal(budget, err)
+					}
 				}
 				if tc.input {
 					var digest string

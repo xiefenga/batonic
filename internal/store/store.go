@@ -18,8 +18,10 @@ import (
 
 // Store owns the user's SQLite connection.
 type Store struct {
-	db     *sql.DB
-	writer string
+	db         *sql.DB
+	writer     string
+	home       string
+	messageKey [32]byte
 }
 
 // Open creates or migrates the database inside an absolute Batonic home.
@@ -48,7 +50,9 @@ func Open(ctx context.Context, home string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Store{db: db, writer: rand.Text()}, nil
+	s := &Store{db: db, writer: rand.Text(), home: home}
+	rand.Read(s.messageKey[:])
+	return s, nil
 }
 
 func databaseURL(path, options string) string {
@@ -63,7 +67,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 18
+const currentSchemaVersion = 21
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -73,22 +77,45 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return 0, err
 	}
-	// Review and optional-CI previews shared version numbers. Read only
-	// the common layout until a writer installs the missing tables.
+	// Optional CI, message and online retry previews used overlapping version numbers.
+	// Read the common v16 fields until a writer installs revision_status.
 	if version == 17 || version == 18 {
-		var revision, submissions, preview bool
-		if err := tx.QueryRowContext(ctx, `SELECT
- EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status'),
- (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('review_submissions','pending_gitlab_discussions'))=2,
- EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('review_inputs','review_submissions'))
- OR EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')`).Scan(&revision, &submissions, &preview); err != nil {
+		var preview bool
+		if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status')
+ AND (EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')
+ OR EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('task_messages','retry_requests','review_inputs','review_submissions','pending_gitlab_discussions')))`).Scan(&preview); err != nil {
 			return 0, err
 		}
-		if !revision && preview {
+		if preview {
 			return 16, nil
 		}
-		if revision && !submissions {
+	}
+	// Retry and review previews with revision evidence predate private task messages.
+	if version == 18 || version == 19 {
+		var preview bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('retry_requests','review_inputs','review_submissions','pending_gitlab_discussions'))
+ AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages')`).Scan(&preview); err != nil {
+			return 0, err
+		}
+		if preview {
 			return 17, nil
+		}
+	}
+	// Review inputs were previewed before retry requests and again
+	// after provider deadlines, independently of submission recovery.
+	if version == 19 || version == 21 {
+		var inputs, requests, submissions bool
+		if err := tx.QueryRowContext(ctx, `SELECT
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_inputs'),
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='retry_requests'),
+ (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('review_submissions','pending_gitlab_discussions'))=2`).Scan(&inputs, &requests, &submissions); err != nil {
+			return 0, err
+		}
+		if inputs && version == 19 && !requests {
+			return 18, nil
+		}
+		if inputs && version == 21 && !submissions {
+			return 20, nil
 		}
 	}
 	if version == 14 || version == 15 {
@@ -257,6 +284,21 @@ PRAGMA user_version=11;`); err != nil {
 		}
 		fallthrough
 	case 17:
+		if _, err := tx.ExecContext(ctx, messageSchema); err != nil {
+			return fmt.Errorf("migrate task messages: %w", err)
+		}
+		fallthrough
+	case 18:
+		if err := migrateRequests(ctx, tx); err != nil {
+			return fmt.Errorf("migrate online retry: %w", err)
+		}
+		fallthrough
+	case 19:
+		if err := migrateProviderDeadlines(ctx, tx); err != nil {
+			return fmt.Errorf("migrate provider deadlines: %w", err)
+		}
+		fallthrough
+	case 20:
 		if _, err := tx.ExecContext(ctx, submissionSchema); err != nil {
 			return fmt.Errorf("migrate review submissions: %w", err)
 		}

@@ -118,6 +118,17 @@ batonic task resume 1.42.7.13
 batonic task cancel 1.42.7.14 --live
 ```
 
+To retry one task while the daemon is running, use the same account and home. Copy the current key from status.
+
+```sh
+batonic status --once --issue 42
+batonic task retry 1.42.7.15
+```
+
+`retry` always uses live IPC. The optional `--live` flag has the same effect. The reply names the step, for example `retry-coding accepted` or `resume-session already queued`. Acceptance records a request. The daemon checks eligibility again under normal capacity before dispatch. Check status for the outcome. After a timeout, replay the same key. A stale key requires fresh status. During backoff, a refreshed key can advance one safe read without restoring spent attempts. Provider rate limits still apply.
+
+Use `resume` to clear a pause first. Retry can repeat safe startup, restore a saved interrupted session, check a scheduled fetch or reopen verification of a verified revision. An interrupted publication requires the recorded clean branch, commit and original session. Unconfirmed exit, uncertain writes and a completed review without a verdict require separate investigation. For offline recovery, the explicit commands below remain available.
+
 Pause and cancel persist across restarts and work even for disabled projects. Batonic removes queued work and requests shutdown of running work. The writer remains reserved until the process tree exits. Success acknowledges the recorded request. Recheck status, especially after a timeout. For `termination_unconfirmed`, inspect the original processes and worktrees manually. Cancellation is permanent and preserves branches and uncommitted edits. Completed and cancelled tasks reject further controls.
 
 If you pause after Batonic reserves an initial coding run but before it starts the Coder, the dispatcher can close the unused reservation. After resuming, check `batonic status --issue 42` for the explicit `--retry-coding` command. This includes a pause during identity checks, before the fetch starts, or after a successful fetch while Batonic verifies the baseline and coding directories or hands off to ACP. A mismatched baseline still blocks coding. If the fetch process tree might still be running, the writer stays reserved. Zero turns alone cannot prove that no process started.
@@ -131,6 +142,23 @@ Batonic saves the startup stage and exit proof together so a crash before the ru
 Resume requires an enabled project and network access to check registration, issue authorization and any existing target, base, head and session bindings. It only clears the pause. Polling still checks native evidence and verifies sessions and permissions before prompting. Safety blocks remain in effect. For interrupted runs inspect remote writes and local edits before using the specific recovery steps below.
 
 Once coding starts, the coding baseline stays fixed. Before first publication, GitHub and GitLab require the same target at its last verified commit or a proven fast-forward from it. Linked GitHub PRs can continue to follow verified advances. GitLab MRs remain pinned to the target verified at publication.
+
+### Send context to the current agent
+
+From the exact enabled checkout root, use the same account and Batonic home as the running daemon. Check the role and revision first. For shell-history-sensitive context, use stdin from a private source. Never include credentials.
+
+```sh
+batonic status --once --issue 148
+batonic task message 148 "Check the new host verification comment on PR #149."
+batonic task message 148 --stdin < private-note.txt
+batonic task message --status MESSAGE_ID
+```
+
+Use one nonblank UTF-8 message (up to 4096 bytes, no NUL) per continuation. The receipt identifies the project, issue, role, run, version and revision. Replace MESSAGE_ID with the returned ID. Only an active implementation Coder or Reviewer with a saved session and another turn available can receive it. For example, a review without a native verdict can use the next normal turn to check a comment. An ended review, repair or one-turn recovery cannot be extended.
+
+`queued` means accepted for the next safe continuation in that same session. Pause holds delivery. Cancellation, run exit (including shutdown on pause), daemon restart or a changed revision invalidates pending context (`expired`). Check the new recipient before authorizing another message. `delivered` means ACP returned successfully. Only native evidence determines progress. During dispatch or after an ambiguous send the receipt reads `uncertain`. Check the agent session and platform activity before sending anything again. Batonic never retries that instruction.
+
+Queued text is encrypted with a daemon-only in-memory key and removed on reservation or expiry. Text-free receipts remain in SQLite. Keep the home and database including journal, WAL and SHM private (Unix owner only, Windows current account owner with access limited to that account, SYSTEM and Administrators, and inheritable account access on the directory). Batonic excludes text from diagnostics, status and public updates. The agent receives quoted private context and may retain session history. Context grants no changes to prompts, permissions, identity, target, merge policy or repair limits.
 
 ### Daemon diagnostics
 
@@ -352,7 +380,17 @@ For a committed local branch, stop foreground polling and run `batonic status --
 batonic project poll ./checkout --issue 42 --resume-coding 31.18@89abcdef0123456789abcdef0123456789abcdef:fix/topic
 ```
 
-Batonic requires recorded process exit and checks the original session, task, workspace, triggers and registered Coder. Legacy `authorization` records lack an issue digest and require a verified target advance. Check the original issue manually first. An exact late PR or MR resumes tracking at its published head. A remote branch alone, unresolved write or different writer prevents republication. Only confirmed branch absence permits one continuation of the original Coder without spending a repair round. Keep compatible commits intact. For conflicts, merge the verified target into the unpublished branch, resolve conflicts and retest. Never reset or force push.
+Batonic requires recorded process exit and checks the original session, task, workspace, triggers and registered Coder. An exact late PR or MR resumes tracking at its published head. A remote branch alone, unresolved write or different writer prevents republication. Only confirmed branch absence permits one continuation of the original Coder without spending a repair round. Keep compatible commits intact. For conflicts, merge the verified target into the unpublished branch, resolve conflicts and retest. Never reset or force push.
+
+Title, description, priority and unrelated label edits do not revoke permission. Batonic checks the current owner, labels, trigger actors and target again before coding. Independent review uses the latest issue requirements. A missing provider response denies the write until the evidence can be checked.
+
+For an older `authorization` block with no saved PR or MR, verify the original issue and confirm that you authorize tracking its existing change. Stop polling and obtain the run, version, full SHA and branch as above. Use the following command only if the original writer has exited and the managed tree is clean.
+
+```sh
+batonic project poll ./checkout --issue 42 --reauthorize-change 31.18@89abcdef0123456789abcdef0123456789abcdef:fix/topic
+```
+
+This checks the original session, exit certificate, current permissions, target history and exactly one open Coder change twice before linking it. It never starts a writer or republishes. Resume ordinary polling for review. If proof is missing or conflicting, preserve the tree and check the platform before retrying. Confirmed revocations on new runs remain blocked even if access returns. Do not use `--resume-coding` for authorization blocks.
 
 A changed target or rollback reports `base_changed`. Trigger loss reports `authorization`. Transient reads deny writes and can report `retry_exhausted` or `rate_limit`. After a possible write, `ambiguous` means the remote outcome needs verification.
 
