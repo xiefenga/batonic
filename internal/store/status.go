@@ -243,3 +243,39 @@ func ReadDashboard(ctx context.Context, home string, issue int64) (Dashboard, er
 	})
 	return d, err
 }
+
+// ReadCheckoutTask resolves one issue within a registered checkout in a single snapshot.
+func ReadCheckoutTask(ctx context.Context, home, root string, issue int64) (TaskStatus, ProjectStatus, error) {
+	var task TaskStatus
+	var p ProjectStatus
+	if issue <= 0 || !filepath.IsAbs(root) {
+		return task, p, ErrNotFound
+	}
+	err := readSnapshot(ctx, home, func(tx *sql.Tx, version int) error {
+		// The registered path is unique. Never fall back to another checkout.
+		query := `SELECT id,host,repository,0 FROM projects WHERE path=?`
+		if version >= 9 {
+			query = `SELECT id,host,repository,EXISTS(SELECT 1 FROM enabled_projects WHERE project_id=projects.id) FROM projects WHERE path=?`
+		}
+		if err := tx.QueryRowContext(ctx, query, root).Scan(&p.ID, &p.Host, &p.Repository, &p.Enabled); err != nil {
+			return err
+		}
+		tasks, err := taskStatuses(ctx, tx, version, true, issue, false)
+		if err != nil {
+			return err
+		}
+		for _, t := range tasks {
+			if t.ProjectID == p.ID {
+				if task.ID != 0 || t.ID <= 0 || t.Version <= 0 || p.ID <= 0 || t.Host != p.Host || t.Repository != p.Repository {
+					return ErrStale
+				}
+				task = t
+			}
+		}
+		return nil
+	})
+	if err == nil && task.ID == 0 {
+		err = ErrNotFound
+	}
+	return task, p, err
+}

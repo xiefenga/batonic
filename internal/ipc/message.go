@@ -3,7 +3,9 @@ package ipc
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 
 	"github.com/xiefenga/batonic/internal/store"
 )
@@ -49,8 +51,19 @@ func (e Endpoint) SendMessage(ctx context.Context, home string, m Message) error
 
 func messagePrefix(home string) string { return "message " + controlsCommand(home) + " " }
 
+func messagesCommand(home string) string {
+	return fmt.Sprintf("messages %x", sha256.Sum256([]byte(home)))
+}
+
+// SupportsMessages checks for a home-bound queue without transmitting context.
+func (e Endpoint) SupportsMessages(ctx context.Context, home string) bool {
+	_, err := e.Call(ctx, messagesCommand(home))
+	return err == nil
+}
+
 // SetMessage binds the daemon's private queue to its authenticated endpoint.
 func (s *Server) SetMessage(home string, apply func(context.Context, Message) error) {
+	s.messagesCommand = messagesCommand(home)
 	s.message = func(ctx context.Context, line []byte) string {
 		payload, ok := bytes.CutPrefix(line, []byte(messagePrefix(home)))
 		var m Message

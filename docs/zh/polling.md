@@ -109,6 +109,23 @@ batonic daemon stop
 
 在仪表盘的任务列表中按 Enter，或运行 `batonic status --once --issue 42` 查看快照。两处都会显示当前可用的控制命令。也可在另一终端执行这些命令。
 
+在已注册的工作树或其子目录中按需执行以下示例。在其他位置请指定 `--project PATH`。Batonic 不会仅凭议题编号选择项目。
+
+```sh
+batonic task show 42
+batonic task open 42 --project /path/to/checkout
+batonic task pause 42
+batonic task resume 42
+batonic task retry 42
+batonic task cancel 42
+```
+
+`show` 列出当前阶段、原因、下一步和可用操作。`open` 根据已注册的仓库和记录的 PR/MR 编号打开页面，尚无编号时打开议题。永久取消需要在终端按 `y` 确认，或显式传入 `--yes`。
+
+按议题编号操作时，离线写入需要取得账户锁，在线操作通过已验证的同一系统账户和同一 Batonic 主目录的 IPC 执行。快照变化、处理程序缺失或超时均不会触发再次尝试。结果不明时请检查状态。仅符合条件的启动失败可离线执行 `retry`，使用记录的运行编号、版本和修订。暂不支持在线重试。发送消息需要运行中的 Daemon 和符合条件的执行记录。
+
+自动化脚本使用精确键时行为不变，取消无需确认。
+
 核对仓库并复制最新的 `Control key`（项目 ID、议题编号、任务 ID、版本）。每次操作前都要重新读取，以下数字仅为示例。停止轮询后直接执行命令。前台 Daemon 运行时，在同一系统账户和同一 `BATONIC_HOME` 下加上 `--live`，也可从 `batonic daemon tasks` 获取键。
 
 ```sh
@@ -145,7 +162,7 @@ GitHub 和 GitLab 在首次发布前都会核对目标分支。开始编码后�
 
 ### 向当前代理发送上下文
 
-在已启用的注册仓库根目录下，使用与运行中 Daemon 相同的系统账户和 Batonic 主目录。先核对角色和版本。如需避免将内容写入 shell 历史记录，请从私有来源通过标准输入读取。切勿包含凭据。
+在已启用的注册仓库或其子目录下运行，或通过 `--project PATH` 指定仓库。使用与运行中 Daemon 相同的系统账户和 Batonic 主目录。先核对角色和版本。如需避免将内容写入 shell 历史记录，请从私有来源通过标准输入读取。切勿包含凭据。
 
 ```sh
 batonic status --once --issue 148

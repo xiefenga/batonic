@@ -109,6 +109,23 @@ At claim time Batonic saves a digest covering the registration, workspace root, 
 
 Press Enter on a task in the dashboard or run `batonic status --once --issue 42` for a snapshot. Both show the applicable control commands. You can also run these commands in a separate terminal.
 
+Run any of these examples from the registered checkout or a subdirectory. From elsewhere, pass `--project PATH`. Batonic never picks a project by issue number alone.
+
+```sh
+batonic task show 42
+batonic task open 42 --project /path/to/checkout
+batonic task pause 42
+batonic task resume 42
+batonic task retry 42
+batonic task cancel 42
+```
+
+`show` lists the current phase, reason, next action and available controls. `open` uses the registered repository and recorded PR/MR number, falling back to the issue. Permanent cancellation requires pressing `y` in a terminal or passing `--yes` explicitly.
+
+Issue-number controls use the account lock for offline writes or verified same-user IPC for the same Batonic home. A changed snapshot, missing handler or timeout never triggers a second attempt. Check status after an unknown outcome. Only eligible startup failures can use `retry` offline, with the recorded run, version and revision. Online retry is unavailable. Messaging requires the live daemon and an eligible active run.
+
+For automation, exact keys keep their existing behavior, including cancellation without a prompt.
+
 Check the repository and copy the current `Control key` (project ID, issue number, task ID and version). Refresh it before each operation. The numbers below are examples. With polling stopped, run the command directly. With the foreground daemon running, add `--live` from the same OS account and `BATONIC_HOME`. You can also copy the key from `batonic daemon tasks`.
 
 ```sh
@@ -145,7 +162,7 @@ Once coding starts, the coding baseline stays fixed. Before first publication, G
 
 ### Send context to the current agent
 
-From the exact enabled checkout root, use the same account and Batonic home as the running daemon. Check the role and revision first. For shell-history-sensitive context, use stdin from a private source. Never include credentials.
+From an enabled checkout or a subdirectory, or with `--project PATH`, use the same account and Batonic home as the running daemon. Check the role and revision first. For shell-history-sensitive context, use stdin from a private source. Never include credentials.
 
 ```sh
 batonic status --once --issue 148

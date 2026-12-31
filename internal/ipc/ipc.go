@@ -55,7 +55,7 @@ func validCommand(cmd string) bool {
 		return true
 	}
 	_, ok := parseCommand(cmd)
-	return ok || isReload(cmd) || hasDigest(cmd, "controls ")
+	return ok || isReload(cmd) || hasDigest(cmd, "controls ") || hasDigest(cmd, "messages ")
 }
 
 func (r Response) valid(cmd string) bool {
@@ -150,6 +150,7 @@ func (e Endpoint) Call(ctx context.Context, cmd string) (Response, error) {
 
 // Server owns the listener and all accepted connections.
 type Server struct {
+	messagesCommand string
 	message         func(context.Context, []byte) string
 	retry           func(context.Context, string) (*RetryResult, error)
 	controlsCommand string
@@ -236,6 +237,10 @@ func (s *Server) handle(ctx context.Context, c io.ReadWriter, stop context.Cance
 		}
 	case "stop":
 		defer stop()
+	case s.messagesCommand:
+		if s.message == nil {
+			return
+		}
 	case s.controlsCommand:
 		if s.control == nil {
 			return

@@ -1,0 +1,193 @@
+package cli
+
+import (
+	"context"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/xiefenga/batonic/internal/ipc"
+	"github.com/xiefenga/batonic/internal/store"
+)
+
+type taskPeer struct {
+	probe func() bool
+	sent  []ipc.Control
+	err   error
+}
+
+func (p *taskPeer) SupportsMessages(context.Context, string) bool { return false }
+func (p *taskPeer) SupportsControls(context.Context, string) bool { return p.probe() }
+func (p *taskPeer) Apply(_ context.Context, _ string, c ipc.Control) error {
+	p.sent = append(p.sent, c)
+	return p.err
+}
+
+func TestIssueCommands(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("BATONIC_HOME", home)
+	db, err := store.Open(t.Context(), home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	register := func(repo string, id int64) string {
+		t.Helper()
+		root, _, e := checkoutRoot(t.Context(), testCheckout(t))
+		if e != nil {
+			t.Fatal(e)
+		}
+		p := offlineProject(root)
+		p.Repository, p.RepositoryID = repo, id
+		pid, e := db.Register(t.Context(), p)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if _, _, e = db.Claim(t.Context(), pid, 148); e != nil {
+			t.Fatal(e)
+		}
+		return root
+	}
+	first := register("alex/one", 1)
+	second := register("alex/two", 2)
+	sub := filepath.Join(first, "sub")
+	if err = os.Mkdir(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(sub)
+	peer := &taskPeer{}
+	var opened string
+	run := func(ok bool, args ...string) string {
+		t.Helper()
+		var out strings.Builder
+		cmd := taskCommands(peer, func(_ context.Context, url string) error { opened = url; return nil })
+		cmd.SetIn(strings.NewReader("y\n"))
+		cmd.SetOut(&out)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs(args)
+		e := cmd.ExecuteContext(t.Context())
+		if (e == nil) != ok {
+			t.Fatalf("%v: %v %s", args, e, out.String())
+		}
+		if e != nil {
+			return e.Error()
+		}
+		return out.String()
+	}
+	got := run(true, "show", "148")
+	for _, want := range []string{"alex/one #148", "Phase:", "Next:", "Reason:", "open, pause, cancel"} {
+		if !strings.Contains(got, want) || strings.Contains(got, "alex/two") {
+			t.Fatal(got)
+		}
+	}
+	run(true, "open", "148", "--project", second)
+	if opened != "https://github.com/alex/two/issues/148" {
+		t.Fatal(opened)
+	}
+	run(false, "pause", "148", "--project", testCheckout(t))
+	run(false, "pause", "148", "--project", "")
+	run(false, "pause", "149")
+	run(false, "cancel", "148")
+	run(false, "retry", "148")
+	run(true, "pause", "148")
+	run(false, "resume", "148")
+	if got := run(true, "show", "148"); !strings.Contains(got, "Controls: open, cancel") {
+		t.Fatal(got)
+	}
+	lock, err := acquirePollingLock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	peer.probe = func() bool { return false }
+	run(false, "cancel", "148", "--yes")
+	if got := run(true, "show", "148"); !strings.Contains(got, "Controls: open\n") {
+		t.Fatal(got)
+	}
+	peer.probe = func() bool {
+		task, e := db.Task(t.Context(), 2, 148)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if _, e = db.SetControls(t.Context(), task, true, false); e != nil {
+			t.Fatal(e)
+		}
+		return true
+	}
+	if got := run(false, "pause", "148", "--project", second); !strings.Contains(got, "Stale") {
+		t.Fatal(got)
+	}
+	if len(peer.sent) != 0 {
+		t.Fatal(peer.sent)
+	}
+	peer.probe = func() bool { return true }
+	peer.err = context.DeadlineExceeded
+	if got := run(false, "cancel", "148", "--yes"); !strings.Contains(got, "Unknown outcome") {
+		t.Fatal(got)
+	}
+	if len(peer.sent) != 1 || peer.sent[0] != (ipc.Control{Project: 1, Task: 1, Issue: 148, Version: 2, Action: "cancel"}) {
+		t.Fatal(peer.sent)
+	}
+	if err = lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	run(true, "cancel", "148", "--yes")
+	for id := int64(1); id <= 2; id++ {
+		task, e := db.Task(t.Context(), id, 148)
+		if e != nil || task.Cancelled != (id == 1) {
+			t.Fatal(id, e)
+		}
+	}
+}
+
+func TestTaskRetryEvidence(t *testing.T) {
+	task := store.TaskStatus{Issue: 148, Version: 4, RunID: 7, Revision: strings.Repeat("a", 40), Role: "Coder", Status: "blocked", Phase: "Blocked", Reason: store.StartupLaunch}
+	for _, role := range []string{"Coder", "Reviewer", "Repair"} {
+		task.PullRequest = 0
+		task.Role = role
+		if role != "Coder" {
+			task.PullRequest = 3
+			task.HeadSHA = task.Revision
+		}
+		if role == "Repair" {
+			task.Role = "Coder"
+			task.RetryRepair = true
+		}
+		r, ok := taskRetry(task, true)
+		if !ok || r.Run != 7 || r.Version != 4 || r.SHA != task.Revision || r.Coding != (role == "Coder") || r.Repair != (role == "Repair") {
+			t.Fatalf("%s %+v", role, r)
+		}
+	}
+	if _, ok := taskRetry(task, false); ok {
+		t.Fatal("disabled project")
+	}
+	task.HeadSHA = strings.Repeat("b", 40)
+	if _, ok := taskRetry(task, true); ok {
+		t.Fatal("changed head")
+	}
+	task.HeadSHA = "short"
+	task.Revision = "short"
+	if _, ok := taskRetry(task, true); ok {
+		t.Fatal("invalid revision")
+	}
+}
+
+func TestPermanentCancellation(t *testing.T) {
+	u := controlSnapshot()
+	actions := u.controlsFor(u.data.Tasks[0])
+	a := actions[len(actions)-1]
+	for _, key := range []rune{'y', 'n', 3, 27, 0} {
+		s := &testScreen{key: key, fail: key == 0}
+		if confirmCancellation(t.Context(), s, a) != (key == 'y') || !s.restored || !strings.Contains(s.String(), "Permanently cancel") || !strings.Contains(s.String(), "#148") {
+			t.Fatalf("key %d: %s", key, s.String())
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	s := &testScreen{key: 'y'}
+	if confirmCancellation(ctx, s, a) || !s.restored {
+		t.Fatal("cancelled prompt accepted or terminal not restored")
+	}
+}
