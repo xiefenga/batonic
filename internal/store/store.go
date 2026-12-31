@@ -77,29 +77,26 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return 0, err
 	}
-	// The ownership preview used 18 before task messages landed. Keep
-	// the recorded owners while installing the missing message tables.
-	if version == 18 {
-		var preview bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='run_owners')
- AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages')`).Scan(&preview); err != nil {
+	// Parallel previews reused version numbers. Read only the common
+	// layout and let the idempotent migrations install missing tables
+	// without replacing populated message, review or ownership records.
+	if version >= 17 && version <= 19 {
+		var revision, messages, owners, preview bool
+		if err := tx.QueryRowContext(ctx, `SELECT
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status'),
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages'),
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='run_owners'),
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('review_inputs','review_submissions'))
+ OR EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')`).Scan(&revision, &messages, &owners, &preview); err != nil {
 			return 0, err
 		}
-		if preview {
-			return 17, nil
-		}
-	}
-	// CI, task message and ownership previews also used 17. Read v16 fields
-	// until a writer installs revision_status, retaining the preview data.
-	if version == 17 {
-		var preview bool
-		if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status')
- AND (EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')
- OR EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('task_messages','run_owners')))`).Scan(&preview); err != nil {
-			return 0, err
-		}
-		if preview {
+		switch {
+		case !revision && (preview || messages || owners):
 			return 16, nil
+		case version >= 18 && !messages && (preview || owners):
+			return 17, nil
+		case version == 19 && !owners && preview:
+			return 18, nil
 		}
 	}
 	if version == 14 || version == 15 {

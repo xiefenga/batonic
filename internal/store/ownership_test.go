@@ -86,9 +86,16 @@ func TestDaemonRestartBudget(t *testing.T) {
 }
 
 func TestOwnershipUpgrade(t *testing.T) {
-	for name, drop := range map[string]string{
-		"revision":  "DROP TABLE run_owners; DROP TABLE daemon_starts;",
-		"ownership": "DROP TRIGGER reset_revision_status; DROP TABLE revision_status;",
+	const noMessages = "DROP TRIGGER expire_run_messages; DROP TRIGGER expire_task_messages; DROP TABLE task_messages;"
+	const noOwners = "DROP TABLE run_owners; DROP TABLE daemon_starts;"
+	const review = "CREATE TABLE review_inputs(run_id INTEGER, digest TEXT); INSERT INTO review_inputs VALUES(1,'fixture');"
+	for name, setup := range map[string]string{
+		"revision":    noMessages + noOwners + "PRAGMA user_version=17;",
+		"ownership17": noMessages + "DROP TRIGGER reset_revision_status; DROP TABLE revision_status; PRAGMA user_version=17;",
+		"ownership18": noMessages + "PRAGMA user_version=18;",
+		"messages18":  noOwners + "PRAGMA user_version=18;",
+		"review18":    noMessages + noOwners + review + "PRAGMA user_version=18;",
+		"review19":    noOwners + review + "PRAGMA user_version=19;",
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
@@ -97,13 +104,20 @@ func TestOwnershipUpgrade(t *testing.T) {
 			if err := db.RecordTree(ctx, task, "group"); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := db.db.ExecContext(ctx, drop+" PRAGMA user_version=17;"); err != nil {
+			withMessages := name == "messages18" || name == "review19"
+			if withMessages {
+				if _, err := db.db.ExecContext(ctx, `INSERT INTO task_messages VALUES
+ ('first',?,1,'binding',NULL,'delivered'),('second',?,2,'binding',x'010203','queued')`, task.RunID, task.RunID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := db.db.ExecContext(ctx, setup); err != nil {
 				t.Fatal(err)
 			}
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
-			for range 2 {
+			for pass := range 2 {
 				if rows, err := ReadStatus(ctx, home, true, 42); err != nil || len(rows) != 1 || rows[0].RunID != task.RunID {
 					t.Fatal(rows, err)
 				}
@@ -111,12 +125,31 @@ func TestOwnershipUpgrade(t *testing.T) {
 					t.Fatal(history, err)
 				}
 				db = openStore(t, home)
+				var count int
+				if err := db.db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('revision_status','task_messages','run_owners','daemon_starts')").Scan(&count); err != nil || count != 4 {
+					t.Fatal(count, err)
+				}
+				if strings.HasPrefix(name, "review") {
+					var digest string
+					if err := db.db.QueryRowContext(ctx, "SELECT digest FROM review_inputs WHERE run_id=1").Scan(&digest); err != nil || digest != "fixture" {
+						t.Fatal("review data lost", err)
+					}
+				}
+				if withMessages {
+					if state, err := MessageState(ctx, home, "first"); err != nil || state != "delivered" {
+						t.Fatal(state, err)
+					}
+					var preserved bool
+					if err := db.db.QueryRowContext(ctx, `SELECT CASE WHEN ?=0 THEN state='queued' AND body=x'010203' ELSE state='expired' AND body IS NULL END FROM task_messages WHERE id='second'`, pass).Scan(&preserved); err != nil || !preserved {
+						t.Fatal("message retention", err)
+					}
+				}
 				if err := db.RecoverOwners(ctx, func(key string) bool { return key == "group" }); err != nil {
 					t.Fatal(err)
 				}
 				got := ok(db.Task(ctx, task.ProjectID, 42))
 				want := "termination_unconfirmed"
-				if name == "ownership" {
+				if strings.HasPrefix(name, "ownership") {
 					want = "interrupted"
 				}
 				if got.Reason != want {
