@@ -145,6 +145,7 @@ func (e Endpoint) Call(ctx context.Context, cmd string) (Response, error) {
 
 // Server owns the listener and all accepted connections.
 type Server struct {
+	message         func(context.Context, []byte) string
 	controlsCommand string
 	reloadCommand   string
 	reload          func(context.Context) bool
@@ -199,8 +200,12 @@ func (s *Server) Serve(ctx context.Context, stop context.CancelFunc, db *store.S
 }
 
 func (s *Server) handle(ctx context.Context, c io.ReadWriter, stop context.CancelFunc, db *store.Store, enabled int) {
-	line, err := readLine(c, 160)
-	if err != nil || !bytes.HasPrefix(line, []byte("v1 ")) || ctx.Err() != nil {
+	line, err := readLine(c, 6*store.MessageLimit+1024)
+	if err == nil && ctx.Err() == nil && s.message != nil && bytes.HasPrefix(line, []byte("message ")) {
+		_, _ = io.WriteString(c, s.message(ctx, line)+"\n")
+		return
+	}
+	if err != nil || len(line) >= 160 || !bytes.HasPrefix(line, []byte("v1 ")) || ctx.Err() != nil {
 		return
 	}
 	cmd := string(line[3:])

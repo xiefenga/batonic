@@ -18,8 +18,10 @@ import (
 
 // Store owns the user's SQLite connection.
 type Store struct {
-	db     *sql.DB
-	writer string
+	db         *sql.DB
+	writer     string
+	home       string
+	messageKey [32]byte
 }
 
 // Open creates or migrates the database inside an absolute Batonic home.
@@ -48,7 +50,9 @@ func Open(ctx context.Context, home string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Store{db: db, writer: rand.Text()}, nil
+	s := &Store{db: db, writer: rand.Text(), home: home}
+	rand.Read(s.messageKey[:])
+	return s, nil
 }
 
 func databaseURL(path, options string) string {
@@ -63,7 +67,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 18
+const currentSchemaVersion = 19
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -79,11 +83,22 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 		var preview bool
 		if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status')
  AND (EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')
- OR EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('review_inputs','review_submissions')))`).Scan(&preview); err != nil {
+ OR EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('review_inputs','review_submissions','task_messages')))`).Scan(&preview); err != nil {
 			return 0, err
 		}
 		if preview {
 			return 16, nil
+		}
+	}
+	// Review previews based on revision_status used 18 before task messages landed.
+	if version == 18 {
+		var preview bool
+		if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages')
+ AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('review_inputs','review_submissions'))`).Scan(&preview); err != nil {
+			return 0, err
+		}
+		if preview {
+			return 17, nil
 		}
 	}
 	if version == 14 || version == 15 {
@@ -252,12 +267,17 @@ PRAGMA user_version=11;`); err != nil {
 		}
 		fallthrough
 	case 17:
+		if _, err := tx.ExecContext(ctx, messageSchema); err != nil {
+			return fmt.Errorf("migrate task messages: %w", err)
+		}
+		fallthrough
+	case 18:
 		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS review_inputs (
  run_id INTEGER NOT NULL REFERENCES runs(id),
  digest TEXT NOT NULL,
  PRIMARY KEY(run_id,digest)
  ) STRICT;
- PRAGMA user_version=18;`); err != nil {
+ PRAGMA user_version=19;`); err != nil {
 			return fmt.Errorf("migrate review inputs: %w", err)
 		}
 	case currentSchemaVersion:

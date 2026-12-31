@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -290,7 +291,7 @@ func TestOptionalCIPreviewUpgrade(t *testing.T) {
 	if err := db.ObserveStatus(ctx, task, 16, platform.Revision{HeadSHA: task.HeadSHA, Verdict: "CHANGES_REQUESTED"}, &platform.CI{HeadSHA: task.HeadSHA, State: "failed"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.db.ExecContext(ctx, `DROP TABLE review_inputs; DROP TRIGGER reset_revision_status; DROP TABLE revision_status;
+	if _, err := db.db.ExecContext(ctx, `DROP TABLE review_inputs; DROP TRIGGER expire_run_messages; DROP TRIGGER expire_task_messages; DROP TABLE task_messages; DROP TRIGGER reset_revision_status; DROP TABLE revision_status;
  ALTER TABLE task_display ADD COLUMN ci_detail TEXT NOT NULL DEFAULT '';
  UPDATE task_display SET ci_detail='check'; PRAGMA user_version=17;`); err != nil {
 		t.Fatal(err)
@@ -320,13 +321,26 @@ func TestOptionalCIPreviewUpgrade(t *testing.T) {
 }
 
 func TestReviewInputUpgrade(t *testing.T) {
-	for _, layout := range []string{"revision_status", "review_inputs", "review_submissions"} {
-		t.Run(layout, func(t *testing.T) {
+	for _, tc := range []struct {
+		version int
+		layout  string
+	}{
+		{17, "revision_status"}, {17, "review_inputs"}, {17, "review_submissions"}, {17, "pending_gitlab_discussions"},
+		{18, "task_messages"}, {18, "review_inputs"}, {18, "pending_gitlab_discussions"},
+	} {
+		t.Run(strconv.Itoa(tc.version)+"/"+tc.layout, func(t *testing.T) {
+			layout := tc.layout
+			revision := tc.version == 18 || layout == "revision_status"
+			pending := layout == "pending_gitlab_discussions"
+			submissions := layout == "review_submissions" || pending
 			ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
 			db := openStore(t, home)
 			task := ok(db.BeginRun(ctx, trackedPR(t, db), "review", "codex", t.TempDir()))
 			task = ok(db.SaveSession(ctx, task, "reviewer", nil))
-			task = ok(db.StartReviewTurn(ctx, task, "original"))
+			task, _, err := db.ReserveReviewTurn(ctx, task, "original")
+			if err != nil {
+				t.Fatal(err)
+			}
 			if err := db.ConfirmExit(ctx, task); err != nil {
 				t.Fatal(err)
 			}
@@ -340,28 +354,62 @@ func TestReviewInputUpgrade(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if layout != "revision_status" {
+			if layout != "task_messages" {
+				exec("DROP TRIGGER expire_run_messages; DROP TRIGGER expire_task_messages; DROP TABLE task_messages")
+			} else {
+				exec("INSERT INTO task_messages VALUES('receipt',?,?,'binding',NULL,'delivered')", task.RunID, task.Version)
+			}
+			if !revision {
 				exec("DROP TRIGGER reset_revision_status; DROP TABLE revision_status")
 			}
 			if layout != "review_inputs" {
 				exec("DROP TABLE review_inputs")
 			}
-			if layout == "review_submissions" {
+			if submissions {
 				exec(`CREATE TABLE review_submissions (
- run_id INTEGER PRIMARY KEY REFERENCES runs(id), reviewer INTEGER NOT NULL,
- attempt_turn INTEGER NOT NULL, withdrawn INTEGER NOT NULL,
- possible INTEGER NOT NULL, retries INTEGER NOT NULL
+ run_id INTEGER PRIMARY KEY REFERENCES runs(id),
+ reviewer INTEGER NOT NULL CHECK(reviewer>0),
+ attempt_turn INTEGER NOT NULL DEFAULT 0 CHECK(attempt_turn>=0),
+ withdrawn INTEGER NOT NULL DEFAULT 0 CHECK(withdrawn IN (0,1)),
+ possible INTEGER NOT NULL CHECK(possible IN (0,1)),
+ retries INTEGER NOT NULL DEFAULT 0 CHECK(retries BETWEEN 0 AND 2)
  ) STRICT`)
 				exec("INSERT INTO review_submissions VALUES(?,16,1,0,1,1)", task.RunID)
 			}
-			exec("PRAGMA user_version=17")
+			if pending {
+				exec("CREATE TABLE pending_gitlab_discussions (run_id INTEGER PRIMARY KEY REFERENCES runs(id)) STRICT")
+				exec("INSERT INTO pending_gitlab_discussions VALUES(?)", task.RunID)
+			}
+			exec("PRAGMA user_version=" + strconv.Itoa(tc.version))
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
-			for range 2 {
+			for i := range 3 {
 				rows, err := ReadStatus(ctx, home, false, 42)
-				if err != nil || len(rows) != 1 || rows[0].Version != task.Version || (rows[0].Mergeability == "conflict") != (layout == "revision_status") {
+				if err != nil || len(rows) != 1 || rows[0].Version != task.Version || (rows[0].Mergeability == "conflict") != revision {
 					t.Fatal(rows, err)
+				}
+				if submissions {
+					err = readSnapshot(ctx, home, func(tx *sql.Tx, _ int) error {
+						var count int
+						query := "SELECT count(*) FROM review_submissions WHERE run_id=? AND reviewer=16 AND attempt_turn=1 AND possible=1 AND retries=1"
+						if pending {
+							query += " AND run_id IN (SELECT run_id FROM pending_gitlab_discussions)"
+						}
+						if err := tx.QueryRowContext(ctx, query, task.RunID).Scan(&count); err != nil {
+							return err
+						}
+						if count != 1 {
+							t.Error("lost submission or pending discussion")
+						}
+						return nil
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if i == 2 {
+					break
 				}
 				db = openStore(t, home)
 				var version int
@@ -372,11 +420,9 @@ func TestReviewInputUpgrade(t *testing.T) {
 				if err != nil || seen["original"] != (layout == "review_inputs") {
 					t.Fatal(seen, err)
 				}
-				if layout == "review_submissions" {
-					var retries int
-					if err := db.db.QueryRowContext(ctx, "SELECT retries FROM review_submissions WHERE run_id=? AND possible=1", task.RunID).Scan(&retries); err != nil || retries != 1 {
-						t.Fatal(retries, err)
-					}
+				var receipts int
+				if err := db.db.QueryRowContext(ctx, "SELECT count(*) FROM task_messages WHERE run_id=? AND state='delivered'", task.RunID).Scan(&receipts); err != nil || (receipts == 1) != (layout == "task_messages") {
+					t.Fatal(receipts, err)
 				}
 				if err := db.Close(); err != nil {
 					t.Fatal(err)

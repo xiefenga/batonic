@@ -374,7 +374,10 @@ func TestLegacyMissingReview(t *testing.T) {
 	if err != nil || seen.New("c") {
 		t.Fatal("reservation evidence lost", err)
 	}
-	next = ok(s.StartReviewTurn(ctx, next, "b"))
+	next, _, err = s.ReserveReviewTurn(ctx, next, "b")
+	if err != nil {
+		t.Fatal(err)
+	}
 	next = ok(s.EndRun(ctx, next, "", "review_missing"))
 	if _, err := s.ContinueMissingReview(ctx, next, "d"); !errors.Is(err, ErrStale) {
 		t.Fatal("missing exit proof", err)
