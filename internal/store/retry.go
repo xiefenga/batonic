@@ -25,7 +25,7 @@ WHEN NEW.version != OLD.version OR NEW.head_sha != OLD.head_sha OR NEW.paused OR
 BEGIN
  DELETE FROM read_retries WHERE project_id=OLD.project_id AND issue=OLD.issue AND task_id=OLD.id;
 END;
-PRAGMA user_version=15;`
+PRAGMA user_version=16;`
 
 // Retry binds a pending read to a task snapshot. Task ID zero denotes discovery.
 type Retry struct {

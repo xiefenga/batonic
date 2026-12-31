@@ -23,9 +23,13 @@ func taskRetry(t store.Task) store.Retry {
 	return store.Retry{ProjectID: t.ProjectID, Issue: t.Issue, TaskID: t.ID, Version: t.Version, Head: t.HeadSHA}
 }
 
+func (d dispatcher) readDelay(now time.Time, attempt int, cause error) time.Duration {
+	return max(retryDelay(d.cfg.Execution.RetryInterval, attempt), platform.RetryAt(cause).Sub(now))
+}
+
 func (s *scheduler) plan(ctx context.Context, d dispatcher, key store.Retry, attempt int, read retryRead) (store.Retry, time.Duration, error) {
 	now := s.now()
-	delay := max(retryDelay(d.cfg.Execution.RetryInterval, attempt), platform.RetryAt(read.cause).Sub(now))
+	delay := d.readDelay(now, attempt, read.cause)
 	key.Attempt = attempt + 1
 	key.Due = now.Add(delay)
 	key.Stage = read.stage

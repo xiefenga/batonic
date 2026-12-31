@@ -6,8 +6,8 @@ import (
 	"time"
 )
 
-func TestMigrateVersion14Retries(t *testing.T) {
-	for _, layout := range []string{"publication", "retries"} {
+func TestMigrateReadRetries(t *testing.T) {
+	for _, layout := range []string{"14", "14-preview", "15", "15-preview"} {
 		t.Run(layout, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			db := openStore(t, home)
@@ -22,20 +22,39 @@ func TestMigrateVersion14Retries(t *testing.T) {
 			coding = ok(db.Finish(ctx, coding, Outcome{Reason: "ambiguous"}))
 			retry := Retry{ProjectID: projectID, Issue: pending.Issue, TaskID: pending.ID, Version: pending.Version, Stage: "dependencies", Reason: "temporary", Attempt: 1, Due: time.Unix(1700000000, 123)}
 			drop := "DROP TRIGGER invalidate_read_retry; DROP TABLE read_retries;"
-			if layout == "retries" {
-				drop = "DROP TABLE coding_issues; DROP TABLE publication_effects;"
-				coding.IssueDigest = ""
+			preview := strings.HasSuffix(layout, "-preview")
+			if preview {
+				drop = ""
+				if layout == "14-preview" {
+					drop = "DROP TABLE coding_issues; DROP TABLE publication_effects;"
+					coding.IssueDigest = ""
+				}
 				if err := db.SaveRetry(ctx, retry); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if _, err := db.db.ExecContext(ctx, drop+"PRAGMA user_version=14"); err != nil {
+			if layout == "15" {
+				fetch := ok(db.Begin(ctx, claim(t, db, projectID, 44), "codex", t.TempDir(), baseline, "main"))
+				ok(db.Finish(ctx, fetch, Outcome{Reason: StartupFetch, FetchCategory: "transport", FetchDue: 9000}))
+			} else {
+				drop += "DROP TABLE fetch_failures;"
+			}
+			if _, err := db.db.ExecContext(ctx, drop+"PRAGMA user_version="+strings.TrimSuffix(layout, "-preview")); err != nil {
 				t.Fatal(err)
 			}
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
+			status, err := ReadStatus(ctx, home, true, 43)
+			if err != nil || len(status) != 1 {
+				t.Fatal(status, err)
+			}
 			db = openStore(t, home)
+			if layout == "15" {
+				if fetch := ok(db.Task(ctx, projectID, 44)); fetch.FetchDue != 9000 {
+					t.Fatal(fetch)
+				}
+			}
 			var version int
 			if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != currentSchemaVersion {
 				t.Fatal(version, err)
@@ -48,7 +67,7 @@ func TestMigrateVersion14Retries(t *testing.T) {
 			if err := db.db.QueryRowContext(ctx, "SELECT count(*) FROM publication_effects WHERE run_id=?", coding.RunID).Scan(&effects); err != nil || effects != 1 {
 				t.Fatal(effects, err)
 			}
-			if layout == "publication" {
+			if !preview {
 				if err := db.SaveRetry(ctx, retry); err != nil {
 					t.Fatal(err)
 				}

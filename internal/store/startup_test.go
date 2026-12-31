@@ -156,3 +156,112 @@ func TestRepairRetryProof(t *testing.T) {
 		})
 	}
 }
+
+func TestFetchReservation(t *testing.T) {
+	ctx, home := t.Context(), t.TempDir()
+	a, b := openStore(t, home), openStore(t, home)
+	run, err := a.Begin(ctx, claim(t, a, register(t, a), 42), "agent", t.TempDir(), baseline, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed, err := a.Finish(ctx, run, Outcome{Reason: StartupFetch, FetchCategory: "transport", FetchDue: 9000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tip := strings.Repeat("d", 40)
+	var ended int64
+	if err := a.db.QueryRowContext(ctx, "SELECT ended_at FROM runs WHERE id=?", run.RunID).Scan(&ended); err != nil {
+		t.Fatal(err)
+	}
+	for _, exit := range []int{0, 1} {
+		if _, err := a.db.ExecContext(ctx, "UPDATE run_recovery SET exited=? WHERE run_id=?", exit, run.RunID); err != nil {
+			t.Fatal(err)
+		}
+		if exit == 0 {
+			if _, err := a.RetryFetch(ctx, failed, tip); !errors.Is(err, ErrStale) {
+				t.Fatal("missing exit proof", err)
+			}
+		}
+	}
+	results := make(chan error, 2)
+	for _, db := range []*Store{a, b} {
+		go func() { _, err := db.RetryFetch(ctx, failed, tip); results <- err }()
+	}
+	var wins int
+	for range 2 {
+		if err := <-results; err == nil {
+			wins++
+		} else if !errors.Is(err, ErrStale) {
+			t.Fatal(err)
+		}
+	}
+	current, err := openStore(t, home).Task(ctx, failed.ProjectID, 42)
+	if err != nil || wins != 1 || current.BaselineSHA != tip || current.FetchAttempt != 1 || current.FetchDue != 0 || current.Phase != "Coding" {
+		t.Fatal(current, wins, err)
+	}
+	var intact bool
+	err = a.db.QueryRowContext(ctx, `SELECT baseline_sha=? AND ended_at=? AND status='blocked' AND reason='startup_fetch' FROM runs WHERE id=?`, baseline, ended, run.RunID).Scan(&intact)
+	if err != nil || !intact {
+		t.Fatal("failed run changed", err)
+	}
+}
+
+func TestBetaRecoveryMigrations(t *testing.T) {
+	for _, version := range []string{"13", "14"} {
+		t.Run(version, func(t *testing.T) {
+			ctx, home := t.Context(), t.TempDir()
+			db := openStore(t, home)
+			must := mustTask(t)
+			project := register(t, db)
+			task := claim(t, db, project, 42)
+			if version == "14" {
+				task.IssueDigest = strings.Repeat("a", 64)
+			}
+			run := must(db.Begin(ctx, task, "agent", t.TempDir(), baseline, "main"))
+			run = must(db.SaveSession(ctx, run, "original", nil))
+			run = must(db.StartTurn(ctx, run))
+			if err := db.ConfirmExit(ctx, run); err != nil {
+				t.Fatal(err)
+			}
+			blocked := must(db.Finish(ctx, run, Outcome{Reason: "ambiguous"}))
+			fetch := must(db.Begin(ctx, claim(t, db, project, 43), "agent", t.TempDir(), baseline, "main"))
+			fetch = must(db.Finish(ctx, fetch, Outcome{Reason: StartupFetch, FetchCategory: "transport", FetchDue: 9000}))
+			// Recreate beta.2 (13) and beta.3 (14) without fetch exit evidence.
+			setup := "DROP TRIGGER invalidate_read_retry; DROP TABLE read_retries; DROP TABLE fetch_failures; DELETE FROM run_recovery WHERE run_id IN (SELECT id FROM runs WHERE reason='startup_fetch');"
+			if version == "13" {
+				setup += "DROP TABLE coding_issues; DROP TABLE publication_effects;"
+			}
+			if _, err := db.db.ExecContext(ctx, setup+"PRAGMA user_version="+version); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			status, err := ReadStatus(ctx, home, true, 43)
+			if err != nil || len(status) != 1 || status[0].FetchCategory != "" || status[0].FetchDue != 0 {
+				t.Fatal(status, err)
+			}
+			for range 2 {
+				db = openStore(t, home)
+				var schema, effects int
+				if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&schema); err != nil || schema != currentSchemaVersion {
+					t.Fatal(schema, err)
+				}
+				if err := db.db.QueryRowContext(ctx, "SELECT count(*) FROM publication_effects WHERE run_id=?", run.RunID).Scan(&effects); err != nil || effects != 1 {
+					t.Fatal(effects, err)
+				}
+				checkTask(t, db, blocked)
+				legacy := must(db.Task(ctx, project, 43))
+				if legacy.RunID != fetch.RunID || legacy.FetchDue != 0 || legacy.FetchCategory != "" {
+					t.Fatal(legacy)
+				}
+				if _, err := db.RetryFetch(ctx, legacy, baseline); !errors.Is(err, ErrStale) {
+					t.Fatal("legacy fetch became retryable", err)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}

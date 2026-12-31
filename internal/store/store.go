@@ -63,7 +63,32 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 15
+const currentSchemaVersion = 16
+
+// Retry previews numbered their schemas one ahead of the corresponding
+// release. Use the same layout for read-only status and migration so a
+// version 15 preview never tries to join the missing fetch failure table.
+func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
+	var version int
+	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return 0, err
+	}
+	if version == 14 || version == 15 {
+		expected := "publication_effects"
+		if version == 15 {
+			expected = "fetch_failures"
+		}
+		var preview bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='read_retries')
+ AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)`, expected).Scan(&preview); err != nil {
+			return 0, err
+		}
+		if preview {
+			version--
+		}
+	}
+	return version, nil
+}
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
@@ -71,22 +96,9 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("open registration database: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	var version int
-	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+	version, err := schemaVersion(ctx, tx)
+	if err != nil {
 		return err
-	}
-	// The retry preview also used version 14, before coding issue bindings
-	// landed. Apply the missing publication migration to those databases
-	// without repeating its backfill on installations already upgraded.
-	if version == 14 {
-		var preview bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='read_retries')
- AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='publication_effects')`).Scan(&preview); err != nil {
-			return err
-		}
-		if preview {
-			version = 13
-		}
 	}
 	switch version {
 	case 0:
@@ -205,6 +217,18 @@ PRAGMA user_version=11;`); err != nil {
 		}
 		fallthrough
 	case 14:
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS fetch_failures (
+ run_id INTEGER PRIMARY KEY REFERENCES runs(id),
+ version INTEGER NOT NULL,
+ category TEXT NOT NULL CHECK(category IN ('transport','authentication','permission','missing','local','unknown')),
+ attempt INTEGER NOT NULL CHECK(attempt>=0),
+ due INTEGER NOT NULL CHECK(due=0 OR category='transport')
+ ) STRICT;
+ PRAGMA user_version=15;`); err != nil {
+			return fmt.Errorf("migrate fetch failures: %w", err)
+		}
+		fallthrough
+	case 15:
 		if _, err := tx.ExecContext(ctx, retrySchema); err != nil {
 			return fmt.Errorf("migrate read retries: %w", err)
 		}
