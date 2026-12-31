@@ -3,10 +3,10 @@ package daemon
 import (
 	"context"
 	"errors"
-	"strings"
 
 	"github.com/xiefenga/batonic/internal/ipc"
 	"github.com/xiefenga/batonic/internal/platform"
+	"github.com/xiefenga/batonic/internal/platform/github"
 	"github.com/xiefenga/batonic/internal/store"
 )
 
@@ -172,11 +172,20 @@ func (d dispatcher) dispatchRequest(ctx context.Context, t store.Task, attempt i
 	r := Resume{Version: t.Version, Run: t.RunID, SHA: t.HeadSHA}
 	switch t.RetryStep {
 	case "verify":
-		rev, err := d.revision(ctx, t)
-		if !triggerRevoked(rev, err) && platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
-			return Result{}, retryRead{"revision", err}
+		rev, err := d.readRevision(ctx, t)
+		d.recordStatus(ctx, t, rev, err, nil)
+		if triggerRevoked(rev, err) {
+			return Result{}, store.ErrStale
 		}
-		if err != nil || rev.Merged || rev.Closed || rev.Conflict || strings.EqualFold(rev.IssueState, "closed") || rev.HeadSHA != t.HeadSHA || rev.BaseSHA != t.BaselineSHA {
+		if attempt < d.cfg.Execution.MaxRetries {
+			if errors.Is(err, github.ErrMergeabilityPending) {
+				return Result{}, retryRead{"mergeability", err}
+			}
+			if platform.Retryable(err) {
+				return Result{}, retryRead{"revision", err}
+			}
+		}
+		if err != nil || rev.Merged || rev.Closed || rev.Conflict || rev.HeadSHA != t.HeadSHA || rev.BaseSHA != t.BaselineSHA {
 			return Result{}, store.ErrStale
 		}
 		allowed, err := d.authority(ctx, t)

@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 func TestMigrateReadRetries(t *testing.T) {
@@ -112,6 +114,9 @@ func TestRetryRevisionUpgrade(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			db := openStore(t, home)
 			task := trackedPR(t, db)
+			if err := db.ObserveStatus(ctx, task, 16, platform.Revision{HeadSHA: task.HeadSHA, ReviewObserved: true, Verdict: "CHANGES_REQUESTED"}, &platform.CI{HeadSHA: task.HeadSHA, State: "failed"}); err != nil {
+				t.Fatal(err)
+			}
 			setup := "DROP TRIGGER reset_revision_status; DROP TABLE revision_status;"
 			if layout == "main" {
 				setup = `DROP TRIGGER retire_request; DROP TABLE retry_requests;
@@ -119,12 +124,13 @@ func TestRetryRevisionUpgrade(t *testing.T) {
  ALTER TABLE read_retries DROP COLUMN worker;
  ALTER TABLE read_retries DROP COLUMN advanced;`
 			} else {
-				if _, err := db.db.ExecContext(ctx, "INSERT INTO retry_requests VALUES(?,?, 'verify', 2)", task.ID, task.Version); err != nil {
+				if _, err := db.db.ExecContext(ctx, "INSERT INTO retry_requests VALUES(?,?, 'baseline', 3)", task.ID, task.Version); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if layout == "retry18" {
-				setup += "PRAGMA user_version=18;"
+				setup += `INSERT INTO read_retries SELECT project_id,issue,id,version,head_sha,'baseline','temporary',2,500,3,1,1,450 FROM tasks;
+ PRAGMA user_version=18;`
 			} else {
 				setup += `ALTER TABLE read_retries DROP COLUMN provider_until;
  ALTER TABLE fetch_failures DROP COLUMN provider_until;
@@ -138,16 +144,17 @@ func TestRetryRevisionUpgrade(t *testing.T) {
 			}
 			for range 2 {
 				rows, err := ReadStatus(ctx, home, false, 42)
-				if err != nil || len(rows) != 1 || rows[0].Version != task.Version {
+				if err != nil || len(rows) != 1 || rows[0].Version != task.Version || rows[0].Review != "changes requested" || rows[0].CIState != "failed" {
 					t.Fatal(rows, err)
 				}
 				db = openStore(t, home)
 				got, err := db.Task(ctx, task.ProjectID, 42)
-				if err != nil || got.Version != task.Version || layout != "main" && (got.RetryStep != "verify" || got.RetryLimit != 2) {
+				if err != nil || got.Version != task.Version || layout != "main" && (got.RetryStep != "baseline" || got.RetryLimit != 3) {
 					t.Fatal(got, err)
 				}
-				if _, err := db.ReadRetry(ctx, Retry{ProjectID: task.ProjectID, Issue: 42, TaskID: task.ID, Version: task.Version}); err != nil {
-					t.Fatal(err)
+				saved, err := db.ReadRetry(ctx, Retry{ProjectID: task.ProjectID, Issue: 42, TaskID: task.ID, Version: task.Version, Head: task.HeadSHA})
+				if err != nil || layout == "retry18" && (saved.Stage != "baseline" || saved.Attempt != 2 || saved.Limit != 3 || !saved.Worker || !saved.Advanced || saved.Due.UnixNano() != 500 || saved.ProviderUntil != 450) {
+					t.Fatal(saved, err)
 				}
 				if err := db.Close(); err != nil {
 					t.Fatal(err)

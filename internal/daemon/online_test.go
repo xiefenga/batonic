@@ -13,6 +13,7 @@ import (
 
 	"github.com/xiefenga/batonic/internal/ipc"
 	"github.com/xiefenga/batonic/internal/platform"
+	"github.com/xiefenga/batonic/internal/platform/github"
 	"github.com/xiefenga/batonic/internal/store"
 )
 
@@ -413,5 +414,66 @@ func TestOnlineVerificationDenied(t *testing.T) {
 	}
 	if got := recoveryTask(t, d); got.Phase != "Blocked" || got.RetryStep != "" || got.RunID != task.RunID {
 		t.Fatal(got)
+	}
+}
+
+func TestOnlineVerificationPolicyReload(t *testing.T) {
+	ctx := t.Context()
+	d, g, task := pollingTask(t)
+	if _, err := d.db.Transition(ctx, task, "Blocked", "retry_exhausted", ""); err != nil {
+		t.Fatal(err)
+	}
+	d.cfg.Execution.MaxRetries = 2
+	d.observations = &observationPolicy{expired: make(chan struct{})}
+	now := time.Unix(1800000000, 0)
+	s := newScheduler(1)
+	s.now = func() time.Time { return now }
+	onlineRequest(t, s, d, enableRetry(t, d), "verify", false)
+	limited := platform.WithRetryHint(platform.ErrRateLimit, http.Header{"Retry-After": {"120"}}, now)
+	remote := &flakyRevision{gates: g, failures: []error{limited, github.ErrMergeabilityPending, github.ErrMergeabilityPending}}
+	d.remote = remote
+	s.after = func(time.Duration) <-chan time.Time { close(d.observations.expired); return nil }
+	if _, err := s.pass(ctx, d, 42, Resume{}); !errors.Is(err, store.ErrStale) {
+		t.Fatal(err)
+	}
+	saved, err := d.db.ReadRetry(ctx, taskRetry(recoveryTask(t, d)))
+	if err != nil || saved.Attempt != 1 || saved.ProviderUntil != now.Add(120*time.Second).UnixNano() {
+		t.Fatal(saved, err)
+	}
+	d.cfg.CI.Timeout += time.Minute
+	d.observations = &observationPolicy{expired: make(chan struct{})}
+	var delays []time.Duration
+	s.after = func(delay time.Duration) <-chan time.Time {
+		s.mu.Lock()
+		if s.active != 0 || remote.calls != len(delays)+1 {
+			t.Errorf("active=%d reads=%d waits=%d", s.active, remote.calls, len(delays))
+		}
+		s.mu.Unlock()
+		delays = append(delays, delay)
+		now = now.Add(delay)
+		ch := make(chan time.Time)
+		close(ch)
+		return ch
+	}
+	_, err = s.pass(ctx, d, 42, Resume{})
+	if !errors.Is(err, store.ErrStale) || remote.calls != 3 || !slices.Equal(delays, []time.Duration{120 * time.Second, 2 * d.cfg.Execution.RetryInterval}) {
+		t.Fatal(err, remote.calls, delays)
+	}
+	if got := recoveryTask(t, d); got.Phase != "Blocked" || got.RetryStep != "" {
+		t.Fatal(got)
+	}
+}
+
+func TestOnlineVerificationClosedWhilePending(t *testing.T) {
+	d, g, task := pollingTask(t)
+	if _, err := d.db.Transition(t.Context(), task, "Blocked", "retry_exhausted", ""); err != nil {
+		t.Fatal(err)
+	}
+	s := newScheduler(1)
+	onlineRequest(t, s, d, enableRetry(t, d), "verify", false)
+	remote := &reopeningPull{gates: g}
+	d.remote = remote
+	if _, err := s.pass(t.Context(), d, 42, Resume{}); !errors.Is(err, store.ErrStale) || remote.reads != 1 {
+		t.Fatal(err, remote.reads)
 	}
 }

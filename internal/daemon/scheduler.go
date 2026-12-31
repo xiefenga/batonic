@@ -225,7 +225,12 @@ func (s *scheduler) retry(q *projectQueue, j *job) {
 	select {
 	case <-j.ctx.Done():
 	case <-j.d.observations.done():
-		j.err = errors.Join(store.ErrStale, j.d.db.ClearRetry(j.ctx, j.saved))
+		// A queued online request survives policy replacement. Its next
+		// worker must inherit the same provider deadline and spent attempts.
+		j.err = store.ErrStale
+		if j.tracked == nil || j.tracked.RetryStep == "" {
+			j.err = errors.Join(j.err, j.d.db.ClearRetry(j.ctx, j.saved))
+		}
 	case <-j.wake:
 	case <-s.after(delay):
 	}
