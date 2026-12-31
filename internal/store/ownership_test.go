@@ -129,3 +129,50 @@ func TestOwnershipUpgrade(t *testing.T) {
 		})
 	}
 }
+
+func TestPausedQuarantineExit(t *testing.T) {
+	for _, want := range []string{"interrupted", "uncertain", "authorization"} {
+		t.Run(want, func(t *testing.T) {
+			ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
+			db := openStore(t, home)
+			run := ok(db.Begin(ctx, claim(t, db, register(t, db), 42), "agent", t.TempDir(), baseline, "main"))
+			if err := db.RecordTree(ctx, run, "group"); err != nil {
+				t.Fatal(err)
+			}
+			run = ok(db.SaveSession(ctx, run, "session", nil))
+			run = ok(db.StartTurn(ctx, run))
+			if want != "interrupted" {
+				if err := db.RecordWriteAccess(ctx, run); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if want == "authorization" {
+				if err := db.RevokeRun(ctx, run); err != nil {
+					t.Fatal(err)
+				}
+			}
+			db = openStore(t, home)
+			if err := db.RecoverOwners(ctx, func(string) bool { return false }); err != nil {
+				t.Fatal(err)
+			}
+			blocked := ok(db.Task(ctx, run.ProjectID, 42))
+			if blocked.Reason != "termination_unconfirmed" {
+				t.Fatal(blocked)
+			}
+			paused := ok(db.SetControls(ctx, blocked, true, false))
+			db = openStore(t, home)
+			if err := db.RecoverOwners(ctx, func(string) bool { return true }); err != nil {
+				t.Fatal(err)
+			}
+			got := ok(db.Task(ctx, run.ProjectID, 42))
+			history, err := ReadHistory(ctx, home, 42, 1)
+			if err != nil || len(history) != 1 || history[0].Reason != want || !got.Paused || got.Reason != want || got.Version != paused.Version+1 {
+				t.Fatal(got, history, err)
+			}
+			if err := db.RecoverOwners(ctx, func(string) bool { return true }); err != nil {
+				t.Fatal(err)
+			}
+			checkTask(t, db, got)
+		})
+	}
+}

@@ -13,6 +13,11 @@ import (
 )
 
 func TestInterruptedRepair(t *testing.T) {
+	t.Run("immediate exit", func(t *testing.T) { interruptedRepair(t, false) })
+	t.Run("surviving child", func(t *testing.T) { interruptedRepair(t, true) })
+}
+
+func interruptedRepair(t *testing.T, survivor bool) {
 	ctx := t.Context()
 	d, r := reviewFixture(t)
 	d.cfg.Repair.MaxRounds = 1
@@ -64,8 +69,40 @@ func TestInterruptedRepair(t *testing.T) {
 		t.Fatal(err)
 	}
 	d = reopenPoll(t, d)
+	d.source = pushedSource{r.source, task.HeadSHA}
+	r.revision.Conflict, r.revision.TargetSHA = true, task.BaselineSHA
+	if survivor {
+		if err := d.db.RecoverOwners(ctx, func(string) bool { return false }); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := d.pollTask(ctx, recoveryTask(t, d), 0); err != nil || res.Reason != terminationUnconfirmed {
+			t.Fatal("surviving child", res, err)
+		}
+		d = reopenPoll(t, d)
+	}
 	if err := d.db.RecoverOwners(ctx, func(key string) bool { return key == "second" }); err != nil {
 		t.Fatal(err)
+	}
+	if survivor {
+		if res, err := d.pollTask(ctx, recoveryTask(t, d), 0); err != nil || res.Reason != "interrupted" {
+			t.Fatal("confirmed exit", res, err)
+		}
+	}
+	if err := d.db.SetEnabled(ctx, d.p.Path, true); err != nil {
+		t.Fatal(err)
+	}
+	scheduler := newScheduler(1)
+	load := func(context.Context, int64, string) (dispatcher, error) { return d, nil }
+	if err := scheduler.control(ctx, d.db, controlKey(t, d, 42, "pause"), load); err != nil {
+		t.Fatal(err)
+	}
+	wrong := recoveryTask(t, d)
+	wrong.SessionID = "another-session"
+	if d.canResume(ctx, wrong) {
+		t.Fatal("accepted wrong binding")
+	}
+	if err := scheduler.control(ctx, d.db, controlKey(t, d, 42, "resume"), load); err != nil {
+		t.Fatal("unpause", err)
 	}
 	task = recoveryTask(t, d)
 	rows, err := store.ReadStatus(ctx, d.home, true, 42)

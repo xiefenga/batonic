@@ -174,7 +174,11 @@ func (d dispatcher) inspectRun(ctx context.Context, t store.Task, r store.Recove
 }
 
 func (d dispatcher) exactRun(ctx context.Context, t store.Task, r store.Recovery) bool {
-	return t.Turns > 0 && d.exactBinding(ctx, t, r)
+	// A reserved continuation inherits the already charged repair even if
+	// its supervisor exited before the first prompt. Never extend this to
+	// an unstarted original repair or an uncertified writer.
+	continued := r.Exited && r.Purpose == "resume_repair" && r.Baseline == t.HeadSHA
+	return (t.Turns > 0 || continued) && d.exactBinding(ctx, t, r)
 }
 
 // Observation may confirm a previous prompt even if the continuation never ran a turn.

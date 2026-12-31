@@ -104,8 +104,9 @@ func (s *Store) sealOrphan(ctx context.Context, task, version, run int64, writer
 	res, err := tx.ExecContext(ctx, `UPDATE tasks SET phase='Blocked',version=version+1,
  reason=CASE WHEN ? AND EXISTS(SELECT 1 FROM run_owners WHERE run_id=? AND revoked) THEN 'authorization'
  WHEN ? AND EXISTS(SELECT 1 FROM run_owners WHERE run_id=? AND write_access) THEN 'uncertain' ELSE ? END
- WHERE id=? AND version=? AND NOT paused AND NOT cancelled
- AND (phase IN ('Coding','Repairing','RunningReview') OR (? AND reason='termination_unconfirmed'))
+ WHERE id=? AND version=? AND NOT cancelled
+ AND ((NOT paused AND phase IN ('Coding','Repairing','RunningReview'))
+ OR (? AND phase='Blocked' AND reason='termination_unconfirmed'))
  AND ?=(SELECT max(id) FROM runs WHERE task_id=tasks.id)`, exited, run, exited, run, reason, task, version, exited, run)
 	if err != nil {
 		return err
