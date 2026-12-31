@@ -132,6 +132,23 @@ Batonic 同时保存启动阶段和退出凭证，即使在结束运行前崩溃
 
 GitHub 和 GitLab 在首次发布前都会核对目标分支。开始编码后，编码基线保持不变。目标分支必须停留在上次验证的提交或从该提交快进。关联后，GitHub PR 仍可沿同一分支经验证后快进，GitLab MR 则固定在发布时验证的目标提交。
 
+### 向当前代理发送上下文
+
+在已启用的注册仓库根目录下，使用与运行中 Daemon 相同的系统账户和 Batonic 主目录。先核对角色和版本。如需避免将内容写入 shell 历史记录，请从私有来源通过标准输入读取。切勿包含凭据。
+
+```sh
+batonic status --once --issue 148
+batonic task message 148 "Check the new host verification comment on PR #149."
+batonic task message 148 --stdin < private-note.txt
+batonic task message --status MESSAGE_ID
+```
+
+每次续轮最多接收一条非空白 UTF-8 消息（最多 4096 字节，不含 NUL）。回执列出项目、议题、角色、运行、任务版本和提交。请将 MESSAGE_ID 替换为返回的 ID。仅限正在实施的 Coder 或正在评审的 Reviewer，且必须已保存会话并有剩余轮次。例如，尚无平台原生结论时，Reviewer 可在正常续轮时检查评论。已结束的评审、修复或单轮恢复均不能延长。
+
+`queued` 表示已排队，等待同一会话的下一次安全续轮。暂停时停止投递。取消、运行退出（包括暂停导致的退出）、Daemon 重启或提交变化都会使待发消息失效（`expired`）。再次授权前请核对新的接收者。`delivered` 表示 ACP 成功返回。进度仍由平台原生证据决定。发送中或发送结果不明时回执为 `uncertain`。再次发送前请检查代理会话和平台活动。Batonic 不会重试该条消息。
+
+排队文本使用仅存于 Daemon 内存的密钥加密，在预留轮次或失效时删除。SQLite 保留不含正文的回执。请确保主目录、数据库及其 journal、WAL 和 SHM 文件私有（Unix 仅限所有者，Windows 要求当前账户为所有者，仅允许该账户、SYSTEM 和管理员访问，且目录对当前账户的授权可由文件继承）。Batonic 不会将正文写入诊断、状态或公开更新。代理收到引用格式的私有上下文，可能保留会话历史。上下文无权更改提示词、权限、身份、目标、合并策略或修复上限。
+
 ### Daemon 诊断
 
 `batonic daemon` 将可读事件写入标准错误，并将私有 JSON Lines 文件写入 `$BATONIC_HOME/logs/`（默认 `~/.batonic/logs/`）。标准输出保留给命令结果。仅 Daemon 写日志文件。启动或重载后，全局 `config.yaml` 中的配置对两种输出同时生效。
