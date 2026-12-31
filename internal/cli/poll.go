@@ -45,7 +45,7 @@ func pollCommand() *cobra.Command {
 	})
 	cmd.Flags().Int64Var(&number, "issue", 0, "Limit polling to one issue and verify all triggers")
 	cmd.Flags().StringVar(&value, "resume-review", "", "Resume an interrupted review or start a fresh uncertain GitLab review at this exact head")
-	cmd.Flags().StringVar(&value, "resume-coding", "", "Resume an interrupted implementation at a clean detached baseline")
+	cmd.Flags().StringVar(&value, "resume-coding", "", "Resume a detached baseline (RUN_ID@SHA) or unpublished commit (RUN_ID.VERSION@SHA:BRANCH)")
 	cmd.Flags().StringVar(&value, "retry-coding", "", "Retry initial Coder startup with RUN_ID.VERSION@BASE_SHA")
 	cmd.Flags().StringVar(&value, "retry-review", "", "Retry Reviewer startup with RUN_ID.VERSION@HEAD_SHA")
 	cmd.Flags().StringVar(&value, "retry-repair", "", "Retry opening the original repair session with RUN_ID.VERSION@HEAD_SHA")
@@ -63,7 +63,13 @@ func parseRecovery(flag, value string, issue int64) (daemon.Resume, error) {
 	format := "RUN_ID@FULL_SHA"
 	r.Session = flag == "resume-session"
 	r.Reauthorize = flag == "reauthorize"
-	if r.Session || r.Reauthorize || strings.HasPrefix(flag, "retry-") {
+	if flag == "resume-coding" && strings.Contains(id, ".") {
+		sha, r.Branch, _ = strings.Cut(sha, ":")
+		if r.Branch == "" {
+			return r, registrationFailure("Specify --resume-coding RUN_ID.VERSION@FULL_SHA:BRANCH.")
+		}
+	}
+	if r.Branch != "" || r.Reauthorize || r.Session || strings.HasPrefix(flag, "retry-") {
 		format = "RUN_ID.VERSION@FULL_SHA"
 		run, version, _ := strings.Cut(id, ".")
 		n, err := strconv.ParseInt(version, 10, 64)
@@ -120,6 +126,9 @@ func pollProject(cmd *cobra.Command, path string, number int64, resume daemon.Re
 			if resume.Reauthorize {
 				return registrationFailure("Could not verify the legacy block. Check the status key, exit proof, session, clean tree, trigger, unique open Coder change and target history before retrying.")
 			}
+			if resume.Coding && resume.Branch == "" && resume.Version > 0 && errors.Is(err, store.ErrStale) {
+				return registrationFailure("Coding retry is stale or unsafe. Refresh 'batonic status --once --issue N' and keep the recorded SHA. Check target ancestry, bot access, worktree, linked changes and confirmed exit.")
+			}
 			return registrationFailure("Polling failed. Check the registration, keychain, network and task state.")
 		}
 		if failed {
@@ -161,6 +170,9 @@ func taskDetail(r daemon.Result, gitLab bool) string {
 	}
 	if r.Cleanup != "" {
 		parts = append(parts, r.Cleanup)
+	}
+	if r.Phase == "Blocked" {
+		parts = append(parts, "["+blockedPhase(r.Reason, gitLab).label+"]", nextStep(r.Reason, false, false, gitLab))
 	}
 	return strings.Join(parts, " ")
 }

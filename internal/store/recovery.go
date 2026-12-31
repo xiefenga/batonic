@@ -79,7 +79,8 @@ func (s *Store) Recovery(ctx context.Context, t Task) (Recovery, error) {
 // Keep poll discovery and run inspection in sync. An interrupted prompt
 // can have completed a remote write before the execution deadline.
 const uncertainRun = `r.status='blocked' AND r.turns>0 AND coalesce(x.exited,0)
- AND r.reason IN ('agent','uncertain','ambiguous','repair_unverified','interrupted')`
+ AND (r.reason IN ('agent','uncertain','ambiguous','repair_unverified','interrupted')
+ OR (r.pull_request=0 AND r.reason IN ('retry_exhausted','rate_limit')))`
 
 func readRecovery(ctx context.Context, db reader, t Task) (Recovery, error) {
 	var r Recovery
@@ -278,20 +279,18 @@ func (s *Store) Reauthorize(ctx context.Context, t Task, issueID int64, linked O
 		if !valid {
 			return ErrStale
 		}
-		if tip != "" {
-			if !fullSHA(tip) || !fullSHA(previous) {
-				return ErrStale
-			}
-			var id int64
-			err := tx.QueryRowContext(ctx, `INSERT INTO github_targets(task_id,tip)
- SELECT id,? FROM tasks WHERE id=? AND gitlab=0 AND coalesce((SELECT tip FROM github_targets WHERE task_id=tasks.id),?)=?
+		if !fullSHA(tip) || !fullSHA(previous) {
+			return ErrStale
+		}
+		var id int64
+		err := tx.QueryRowContext(ctx, `INSERT INTO github_targets(task_id,tip)
+ SELECT id,? FROM tasks WHERE id=? AND coalesce((SELECT tip FROM github_targets WHERE task_id=tasks.id),?)=?
  ON CONFLICT(task_id) DO UPDATE SET tip=excluded.tip RETURNING task_id`, tip, c.ID, c.BaselineSHA, previous).Scan(&id)
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrStale
-			}
-			if err != nil {
-				return err
-			}
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrStale
+		}
+		if err != nil {
+			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO task_issues(task_id,issue_id) VALUES(?,?)`, c.ID, issueID); err != nil {
 			return err

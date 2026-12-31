@@ -9,14 +9,15 @@ import (
 	"unicode/utf8"
 
 	"github.com/rivo/uniseg"
+	"github.com/xiefenga/batonic/internal/ipc"
 	"github.com/xiefenga/batonic/internal/store"
 )
 
 type update struct {
 	data           store.Dashboard
 	online, failed bool
-	active         []string
-	at             time.Time
+	ipc.Activity
+	at time.Time
 }
 
 type cursor struct {
@@ -63,7 +64,7 @@ func (d *dashboard) apply(u update) {
 	// Anchor the sequence to a surviving task, even when new rows precede it.
 	offset, preceding := 0, 0
 	for _, t := range u.data.Tasks {
-		if !d.live(t) {
+		if !d.prompting(t) {
 			continue
 		}
 		if old, ok := d.offsets[t.ID]; ok {
@@ -73,7 +74,7 @@ func (d *dashboard) apply(u update) {
 		preceding++
 	}
 	for _, t := range u.data.Tasks {
-		if d.live(t) {
+		if d.prompting(t) {
 			next[t.ID] = offset
 			offset = (offset + 4) % 10
 		}
@@ -161,9 +162,10 @@ Enter   Details     Esc   Back / clear filter
 a   Include or hide finished tasks
 Space   Freeze or resume display
 ?   Toggle help     q   Quit
-● Active daemon prompt   ? Unverified record   ! Blocked
+● Active daemon prompt   ◷ Verifying platform evidence
+? Unverified record   ! Needs input or attention
 Run time uses the latest run's start and end or snapshot time.
-Only confirmed prompts advance between reads.
+Only confirmed runs advance between reads.
 Polling shows saved preferences. Events use UTC.
 Set BATONIC_REDUCED_MOTION=1 for static markers.`
 
@@ -249,16 +251,17 @@ func (d *dashboard) details(width, n int) []string {
 			if t.Title != "" {
 				content = store.DisplayTitle(t.Title) + "\n"
 			}
-			if t.Status == "running" && !d.live(t) {
+			if r.state.group == "running" {
+				if slices.Contains(d.Waiting, t.Activity) {
+					t.Status = "running (waiting for next turn)"
+				}
+			} else if t.Status == "running" {
 				t.Status = "running (unverified)"
 			}
 			var b strings.Builder
-			writeTask(&b, t, true)
-			verdict := d.ui(review(t))
-			if verdict == "Changes" {
-				verdict = "Changes requested"
-			}
-			content += strings.TrimSpace(b.String()) + "\n  Review: " + verdict + "\n  Head: " + statusValue(t.HeadSHA)
+			r.task = &t
+			d.writeTask(&b, r, true)
+			content += strings.TrimSpace(b.String())
 		}
 	}
 	var body []string

@@ -153,7 +153,7 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 
 func failureReason(err error) string {
 	switch {
-	case errors.Is(err, errTarget), errors.Is(err, errBaseMoved):
+	case errors.Is(err, errTarget), errors.Is(err, platform.ErrTargetChanged), errors.Is(err, platform.ErrBranchMissing):
 		return "base_changed"
 	case errors.Is(err, errIssueIdentity):
 		return "issue_changed"

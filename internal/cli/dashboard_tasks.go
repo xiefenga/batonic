@@ -14,15 +14,21 @@ type phase struct {
 	color                     int
 }
 
-func (d *dashboard) live(t store.TaskStatus) bool {
-	if !d.online || d.failed || d.resuming || t.Paused || t.Cancelled || t.Status != "running" || t.EndedAt != 0 || t.Activity == "" || !slices.Contains(d.active, t.Activity) {
+func (d *dashboard) eligible(t store.TaskStatus) bool {
+	if !d.online || d.failed || d.resuming || t.Paused || t.Cancelled || t.Status != "running" || t.EndedAt != 0 || t.RunID <= 0 || t.Activity == "" {
 		return false
 	}
 	return t.Role == "Coder" && (t.Phase == "Coding" || t.Phase == "Repairing") || t.Role == "Reviewer" && t.Phase == "RunningReview"
 }
 
+func (d *dashboard) prompting(t store.TaskStatus) bool {
+	return d.eligible(t) && slices.Contains(d.Active, t.Activity)
+}
+
 func (d *dashboard) phase(t store.TaskStatus) phase {
 	switch {
+	case t.Reason == "termination_unconfirmed":
+		return blockedPhase(t.Reason, t.GitLab)
 	case t.Cancelled:
 		return phase{"×", "Cancelled", "cancelled", "Cancelled", muted}
 	case t.Paused:
@@ -33,16 +39,28 @@ func (d *dashboard) phase(t store.TaskStatus) phase {
 		return phase{"Ⅱ", "Paused", "paused", next, amber}
 	case t.Phase == "Waiting":
 		return phase{"◷", "Waiting", "waiting", statusValue(t.Reason), amber}
+	case t.Phase == "Blocked" && t.Reason == store.StartupFetch && t.FetchDue > 0:
+		return phase{"◷", "Waiting", "waiting", "Waiting for the next eligible fetch retry", amber}
 	case t.Phase == "Blocked":
-		return phase{"!", "Blocked", "blocked", statusValue(t.Reason), rose}
+		return blockedPhase(t.Reason, t.GitLab)
 	case t.Phase == "Done":
 		return phase{"✓", "Done", "done", "Finished", muted}
-	case t.Phase == "AwaitingMerge":
+	case t.Phase == "AwaitingMerge" && review(t) == "Approved" && (ci(t) == "Pass" || ci(t) == "Absent") && !t.HasFailure:
 		return phase{"✓", "Ready", "ready", "Ready for human merge", mint}
-	case d.live(t):
+	case d.eligible(t) && slices.Contains(d.Verifying, t.Activity):
+		return phase{"◷", "Verifying", "running", "Verifying platform evidence", cyan}
+	case d.prompting(t) || d.eligible(t) && slices.Contains(d.Waiting, t.Activity):
 		p := phase{"●", t.Phase, "running", "Waiting for the Coder", cyan}
 		if t.Role == "Reviewer" {
 			p.label, p.color, p.next = "Reviewing", lavender, "Waiting for the Reviewer verdict"
+		}
+		if !d.prompting(t) {
+			p.glyph, p.next = "◷", "Waiting for the next "+t.Role+" turn"
+			return p
+		}
+		if t.RetryRun {
+			p.next = "Retrying " + p.label + " with " + t.Role
+			p.label = "Retrying"
 		}
 		if !d.frozen && !d.reduced && !d.ascii {
 			p.glyph = string([]rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")[(d.tick+d.offsets[t.ID])%10])
@@ -50,17 +68,32 @@ func (d *dashboard) phase(t store.TaskStatus) phase {
 		return p
 	case t.Status == "running" || t.Phase == "RunningReview" || t.Phase == "Coding" || t.Phase == "Repairing":
 		return phase{"?", "Unverified", "unverified", "Recorded " + statusValue(t.Phase) + d.ui(" · liveness unknown"), muted}
-	case t.Phase == "Reviewing":
-		if t.CIState == "pending" && t.HeadSHA != "" {
-			return phase{"◷", "Waiting CI", "waiting", "Waiting for checks", amber}
+	case t.Phase == "Pending":
+		return phase{"◷", "Queued", "waiting", "Waiting for dispatch", amber}
+	case t.Phase == "Reviewing" || t.Phase == "AwaitingMerge":
+		if t.HeadSHA != "" && t.CIState == "pending" {
+			return phase{"◷", "Waiting CI", "waiting", "Waiting for current-head checks", amber}
 		}
-		if t.Review == "changes requested" {
-			return phase{"◷", "Changes", "waiting", "Reviewer requested changes", amber}
+		next := "Waiting for current-head review evidence"
+		switch review(t) {
+		case "Changes":
+			next = "Reviewer requested changes - checking repair eligibility"
+		case "Approved":
+			next = "Checking CI and merge requirements for this head"
 		}
-		return phase{"◷", "Wait review", "waiting", "Waiting for review evidence", amber}
+		return phase{"◷", "Verifying", "waiting", next, amber}
 	default:
-		return phase{"◷", "Pending", "waiting", "Waiting for dispatch", amber}
+		return phase{"?", "Unverified", "unverified", "Unknown recorded phase", muted}
 	}
+}
+
+func blockedPhase(reason string, lab bool) phase {
+	next := statusValue(reason) + " - " + nextStep(reason, false, false, lab)
+	switch reason {
+	case "review_missing", "review_dismissed", "review_conflict", "repair_limit", "turn_limit", "merge_conflict", "closed_unmerged", "issue_closed":
+		return phase{"!", "Needs input", "input", next, amber}
+	}
+	return phase{"!", "Needs attention", "attention", next, rose}
 }
 
 func ci(t store.TaskStatus) string {
@@ -164,8 +197,15 @@ func (d *dashboard) table() string {
 			if state == "running" {
 				state = "? Unverified"
 				for _, t := range d.data.Tasks {
-					if t.RunID == r.ID && d.live(t) {
-						state = d.ui("● Active")
+					if t.RunID == r.ID && t.ID == r.TaskID && r.Role == t.Role && r.EndedAt == 0 {
+						p := d.phase(t)
+						if p.group != "running" {
+							break
+						}
+						state = d.ui(p.glyph + " " + p.label)
+						if d.prompting(t) {
+							state = d.ui("● Active")
+						}
 						now = d.now
 						d.ticking = true
 						break
@@ -180,7 +220,7 @@ func (d *dashboard) table() string {
 	counts := map[string]int{}
 	for i := range d.data.Tasks {
 		t := &d.data.Tasks[i]
-		if !d.all && (t.Cancelled || t.Phase == "Done") {
+		if !d.all && t.Reason != "termination_unconfirmed" && (t.Cancelled || t.Phase == "Done") {
 			continue
 		}
 		p := d.phase(*t)
@@ -190,12 +230,19 @@ func (d *dashboard) table() string {
 		}
 	}
 	var totals []string
-	colors := [...]int{cyan, rose, amber, mint, muted, amber, muted, muted}
-	for i, g := range []string{"running", "blocked", "waiting", "ready", "unverified", "paused", "cancelled", "done"} {
-		if counts[g] == 0 && len(totals) >= 4 {
+	groups := []string{"input", "attention", "running", "waiting", "unverified", "paused", "ready", "done", "cancelled"}
+	colors := [...]int{amber, rose, cyan, amber, muted, amber, mint, muted, muted}
+	slices.SortStableFunc(d.rows, func(a, b dashboardRow) int {
+		return slices.Index(groups, a.state.group) - slices.Index(groups, b.state.group)
+	})
+	for i, g := range groups {
+		if counts[g] == 0 {
 			continue
 		}
 		totals = append(totals, d.paint(colors[i], fmt.Sprintf("%d %s", counts[g], g)))
+	}
+	if len(totals) == 0 {
+		return "0 tasks"
 	}
 	return strings.Join(totals, "  ")
 }
@@ -275,7 +322,7 @@ func (d *dashboard) taskLine(r dashboardRow, w int, selected bool) string {
 		if r.state.group == "running" {
 			now = d.now
 			d.ticking = true
-			d.moving = !d.frozen && !d.reduced && !d.ascii
+			d.moving = d.moving || d.prompting(t) && !d.frozen && !d.reduced && !d.ascii
 		}
 		age = d.ui(elapsed(t.StartedAt, t.EndedAt, now))
 	}
@@ -283,9 +330,13 @@ func (d *dashboard) taskLine(r dashboardRow, w int, selected bool) string {
 		if r.task == nil {
 			return d.ui("ID / ISSUE   PHASE · RUN TIME")
 		}
+		_, cells := fit(label, w)
+		if w < 8+cells+1+len(age) {
+			return pad(id, min(8, max(0, w-cells-1))) + label
+		}
 		return align(pad(id, 8)+label, age, w)
 	}
-	tail := pad(label, 16)
+	tail := pad(label, 18)
 	if w >= 68 {
 		tail += pad(client, 11) + "  "
 	}

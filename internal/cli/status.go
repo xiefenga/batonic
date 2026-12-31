@@ -52,9 +52,10 @@ func statusCommand() *cobra.Command {
 			}
 			if term, ok := statusTerminal(cmd.InOrStdin(), cmd.OutOrStdout(), once); ok {
 				return runDashboard(cmd.Context(), term, dashboard{theme: terminalTheme(), all: all || issue > 0, issue: issue}, func(ctx context.Context) update {
+					at := time.Now()
 					data, err := store.ReadDashboard(ctx, home, issue)
 					reply, ipcErr := controlEndpoint.Call(ctx, "status")
-					return update{data: data, online: ipcErr == nil, active: reply.Active, failed: err != nil, at: time.Now()}
+					return update{data: data, online: ipcErr == nil, Activity: reply.Activity, failed: err != nil, at: at}
 				})
 			}
 			tasks, err := store.ReadStatus(cmd.Context(), home, all, issue)
@@ -109,14 +110,19 @@ func formatStatus(tasks []store.TaskStatus, all bool, issue int64) string {
 	}
 	var out strings.Builder
 	out.WriteString("Local snapshot. Process liveness has not been verified.\n")
-	for _, t := range tasks {
-		writeTask(&out, t, issue > 0)
+	d := dashboard{all: all || issue > 0, theme: theme{ascii: true}}
+	d.data.Tasks = tasks
+	fmt.Fprintln(&out, d.table())
+	for _, r := range d.rows {
+		d.writeTask(&out, r, issue > 0)
 	}
 	return out.String()
 }
 
-func writeTask(out *strings.Builder, t store.TaskStatus, details bool) {
+func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool) {
+	t := *r.task
 	fmt.Fprintf(out, "\n%s/%s#%d  %s", statusValue(t.Host), statusValue(t.Repository), t.Issue, statusValue(t.Phase))
+	fmt.Fprintf(out, "  [%s]", r.state.label)
 	if t.Cancelled {
 		out.WriteString(" (cancelled)")
 	} else if t.Paused {
@@ -130,6 +136,7 @@ func writeTask(out *strings.Builder, t store.TaskStatus, details bool) {
 		fmt.Fprintf(out, "  %s%d", label, t.PullRequest)
 	}
 	fmt.Fprintf(out, "  CI %s  repairs %d", statusValue(t.CIState), t.RepairRounds)
+	fmt.Fprintf(out, "  Review %s", d.ui(review(t)))
 	if t.Reason != "" {
 		fmt.Fprintf(out, "  reason %s", statusValue(t.Reason))
 	}
@@ -138,11 +145,30 @@ func writeTask(out *strings.Builder, t store.TaskStatus, details bool) {
 	} else {
 		fmt.Fprintf(out, "\n  Run %d  %s  %s  %s  started %s\n", t.RunID, statusValue(t.Role), statusValue(t.Agent), statusValue(t.Status), time.Unix(t.StartedAt, 0).UTC().Format(time.RFC3339))
 	}
-	if t.Reason != "" || t.Paused || t.Cancelled {
-		fmt.Fprintf(out, "  %s\n", nextStep(t.Reason, t.Paused, t.Cancelled, t.GitLab))
+	next := r.state.next
+	scheduledFetch := t.Reason == store.StartupFetch && t.FetchDue > 0
+	if t.Paused || t.Cancelled || (t.Reason != "" && !scheduledFetch) {
+		next = nextStep(t.Reason, t.Paused, t.Cancelled, t.GitLab)
 	}
+	fmt.Fprintf(out, "  %s\n", next)
 	if details {
+		fmt.Fprintf(out, "  Head: %s\n", statusValue(t.HeadSHA))
+		if events := d.events(t); len(events) > 1 {
+			fmt.Fprintln(out, strings.Join(events, "\n"))
+		}
 		retry := store.StartupFailure(t.Reason)
+		if t.Reason == store.StartupFetch {
+			fmt.Fprintf(out, "  %s\n", fetchAdvice(t.FetchCategory))
+			if t.FetchDue > 0 {
+				fmt.Fprintf(out, "  Automatic fetch retry %d on the first eligible poll at or after %s.\n", t.FetchAttempt+1, time.UnixMilli(t.FetchDue).UTC().Format(time.RFC3339Nano))
+			} else if t.FetchCategory == "transport" {
+				out.WriteString("  No automatic retries scheduled. Check the retry limit and current eligibility.\n")
+			}
+			retry = t.FetchCategory != ""
+			if retry && !t.Paused && !t.Cancelled {
+				out.WriteString("  Unverified local hint. Keep the recorded SHA. Batonic checks the live target and ancestry before retrying.\n")
+			}
+		}
 		if t.Role == "Coder" && t.PullRequest > 0 {
 			retry = t.RetryRepair
 		}
@@ -174,5 +200,24 @@ func writeTask(out *strings.Builder, t store.TaskStatus, details bool) {
 			fmt.Fprintf(out, "  Startup retry: --issue %d %s %d.%d@%s\n", t.Issue, flag, t.RunID, t.Version, statusValue(t.Revision))
 		}
 		fmt.Fprintf(out, "  Workspace: %s\n  Coder session: %s\n  Reviewer session: %s\n", statusValue(t.Workspace), statusValue(t.CoderSession), statusValue(t.ReviewerSession))
+	}
+}
+
+func fetchAdvice(category string) string {
+	switch category {
+	case "transport":
+		return "Temporary fetch transport failure. Check connectivity and provider availability."
+	case "authentication":
+		return "Fetch authentication failed. Check the registered Coder credential."
+	case "permission":
+		return "Fetch access denied. Check the Coder's repository access."
+	case "missing":
+		return "Repository or target ref unavailable. Verify the branch, repository and visibility."
+	case "local":
+		return "Local Git setup failed. Check Git installation, disk space and repository permissions."
+	case "unknown":
+		return "Unknown fetch failure. Inspect local Git setup and remote availability before retrying."
+	default:
+		return "Fetch exit evidence unavailable. Preserve the workspace for manual inspection."
 	}
 }

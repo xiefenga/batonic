@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 
 	"github.com/xiefenga/batonic/internal/platform"
@@ -29,12 +30,37 @@ func (r *Reader) BranchSHA(ctx context.Context, _, name string) (string, error) 
 		Commit struct{ ID string }
 	}
 	if _, err := r.get(ctx, "repository/branches/"+url.PathEscape(name), &v); err != nil {
+		if errors.Is(err, readStatus(http.StatusNotFound)) {
+			return "", platform.ErrBranchMissing
+		}
 		return "", err
 	}
 	if v.Name != name || !validCommit(v.Commit.ID) {
 		return "", ErrPullRequestUncertain
 	}
 	return v.Commit.ID, nil
+}
+
+// VerifyAdvance requires the previous tip to be the merge base of both exact commits.
+func (r *Reader) VerifyAdvance(ctx context.Context, previous, tip string) error {
+	if !validCommit(previous) || !validCommit(tip) {
+		return ErrPullRequestUncertain
+	}
+	if previous == tip {
+		return nil
+	}
+	var base struct{ ID string }
+	refs := url.Values{"refs[]": {previous, tip}}
+	if _, err := r.get(ctx, "repository/merge_base?"+refs.Encode(), &base); err != nil {
+		return err
+	}
+	if !validCommit(base.ID) {
+		return ErrPullRequestUncertain
+	}
+	if base.ID != previous {
+		return platform.ErrTargetChanged
+	}
+	return nil
 }
 
 // Revision checks a tracked MR, including reciprocal links while open.
@@ -102,4 +128,36 @@ func (r *Reader) ReadReview(ctx context.Context, p PullRequest, mrID, reviewer i
 		s.proof = ApprovalProof{reviewer, s.round}
 	}
 	return s.Observe(ctx)
+}
+
+// VerifyFetchAdvance checks a strict advance in the registered repository.
+func (r *Reader) VerifyFetchAdvance(ctx context.Context, repo, from, to string) error {
+	if repo != r.binding.Repository || from == to {
+		return ErrPullRequestUncertain
+	}
+	return r.VerifyAdvance(ctx, from, to)
+}
+
+// VerifyCoder checks the registered project bot and branch protections again.
+func (r *Reader) VerifyCoder(ctx context.Context) error {
+	if r.binding.Role != "Coder" {
+		return ErrPullRequestUncertain
+	}
+	// Registration provides operator guidance, but recovery also needs the
+	// original read category, including failures to read branch protection.
+	var readErr error
+	current, warnings, err := r.binding.verifyBinding("Coder", r.token, func(path string, out any) bool {
+		_, readErr = r.request(ctx, "GET", r.binding.Host+"/api/v4/"+path, r.token, out)
+		return readErr == nil
+	})
+	if readErr != nil {
+		return readErr
+	}
+	if err != nil {
+		return err
+	}
+	if current != r.binding || len(warnings) > 0 {
+		return ErrPullRequestUncertain
+	}
+	return nil
 }

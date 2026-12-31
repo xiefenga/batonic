@@ -292,3 +292,38 @@ func TestRejectedPollingToken(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifyCoderInstallationPermissions(t *testing.T) {
+	s, err := NewTokenSource(testBinding(Coder), testKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name        string
+		permissions map[string]string
+		allowed     bool
+	}{
+		{"approved", Coder.permissions(false), true},
+		{"missing", nil, false},
+		{"read only", Coder.permissions(true), false},
+		{"no content writes", Reviewer.permissions(false), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s.api = mockAPI(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/app":
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": 2, "slug": "test", "owner": map[string]int{"id": 1}, "permissions": Coder.permissions(false)})
+				case "/users/test[bot]":
+					_, _ = fmt.Fprint(w, `{"id":3,"login":"test[bot]","type":"Bot"}`)
+				case "/app/installations/4":
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": 4, "app_id": 2, "repository_selection": "selected", "permissions": tc.permissions})
+				default:
+					t.Errorf("unexpected request %s", r.URL.Path)
+				}
+			})
+			if err := s.VerifyCoder(t.Context()); (err == nil) != tc.allowed {
+				t.Fatal("unexpected Coder authorization", err)
+			}
+		})
+	}
+}

@@ -29,7 +29,7 @@ func TestReadStatus(t *testing.T) {
  (?1,'private','Coder','implementation','codex','a','old','verified',2,1),
  (?1,'private','Reviewer','review','pi','b','review-id','verified',3,2),
  (?1,'private','Coder','repair','codex','b','code-id','verified',4,3),
- (?1,'private','Coder','repair','codex','c','','running',NULL,4)`, active.ID); err != nil {
+ (?1,'private','Coder','retry_repair','codex','c','','running',NULL,4)`, active.ID); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(home, "batonic.db")
@@ -47,7 +47,7 @@ func TestReadStatus(t *testing.T) {
 	}
 	r := tasks[0]
 	if r.Repository != p.Repository || r.RunID != 5 || r.Role != "Coder" || r.Agent != "codex" ||
-		r.Status != "running" || r.StartedAt != 4 || r.PullRequest != 8 ||
+		!r.RetryRun || r.Status != "running" || r.StartedAt != 4 || r.PullRequest != 8 ||
 		r.CIState != "failed" || r.RepairRounds != 2 || r.CoderSession != "" || r.Workspace != "" {
 		t.Fatalf("running: %+v", r)
 	}
@@ -132,5 +132,12 @@ func TestHistoryProjection(t *testing.T) {
 	rows, err := ReadHistory(ctx, home, 42, 2)
 	if err != nil || len(rows) != 2 || rows[0].ID != 2 || rows[0].Purpose != "retry_repair" || rows[0].Rounds != 1 || rows[0].Turns != 1 || rows[0].Block != "uncertain" || rows[1].Purpose != "unknown" || rows[1].Role != "unknown" || rows[1].Reason != "unknown" {
 		t.Fatalf("unexpected history %+v %v", rows, err)
+	}
+}
+
+func TestActivityIDScope(t *testing.T) {
+	id := activityID("writer-a", 183)
+	if id == "" || id == activityID("writer-b", 183) || id == activityID("writer-a", 184) || activityID("", 183) != "" || activityID("writer-a", 0) != "" {
+		t.Fatal("activity must identify one run and writer generation")
 	}
 }

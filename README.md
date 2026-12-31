@@ -31,7 +31,7 @@ For local snapshots, see [distribution and upgrades](docs/distribution.md).
 
 ## Local checks
 
-Pull requests and pushes to `main` use Linux, Windows and Intel macOS runners. Run CI manually in GitHub Actions to test Apple silicon while the hosted arm64 pool has limited capacity.
+Pull requests and pushes to `main` run CI on Linux and Intel macOS. To test Windows and Apple silicon alongside Linux, select **Actions → CI → Run workflow** on GitHub.
 
 Install the tools with the current stable Go release and put the Go binary directory on your `PATH`.
 
@@ -81,7 +81,7 @@ One Go binary provides a CLI and a per-user daemon for macOS, Windows and Linux.
 
 Settings live under `~/.batonic/` by default. Managed repositories need no Batonic files. Only user-wide overrides can replace built-in prompts.
 
-Enable only trusted projects. Authorized teammates can trigger work on your machine. A worktree isolates file changes but provides no command sandbox. Agents inherit native permissions by default. Additional permission requests or human input pause the task. Check branch protections separately to enforce human-only merges.
+Enable only trusted projects. Authorized teammates can trigger work on your machine. A worktree isolates file changes but provides no command sandbox. The default [Codex setup](docs/polling.md#codex-acp) gives the Coder full access outside the worktree without approval. The Reviewer gets read-only filesystem access and networking. Other adapters inherit native permissions by default. Additional permission requests or human input pause the task. Check branch protections separately to enforce human-only merges.
 
 ## Design documents
 

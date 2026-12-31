@@ -207,6 +207,12 @@ func (t Tree) validateStoreOnce(ctx context.Context, check func(string) (bool, e
 // FetchBaseline pins the fetched target in a task-specific ref. Checking for
 // object existence alone could accept a stale commit from an earlier fetch.
 func (t Tree) FetchBaseline(ctx context.Context, sha string, fetch func(dir, ref string) error) (string, error) {
+	return t.FetchCodingBaseline(ctx, sha, fetch, nil)
+}
+
+// FetchCodingBaseline accepts an advanced fetch only with both local ancestry
+// and independent provider confirmation of the exact fetched commit.
+func (t Tree) FetchCodingBaseline(ctx context.Context, sha string, fetch func(dir, ref string) error, verified func(string) error) (string, error) {
 	path, err := t.CodingPath(ctx, sha)
 	if err != nil {
 		return "", err
@@ -238,7 +244,15 @@ func (t Tree) FetchBaseline(ctx context.Context, sha string, fetch func(dir, ref
 		return "", err
 	}
 	if got != sha {
-		return "", errors.New("fetched target differs from observed baseline")
+		if verified == nil {
+			return "", errors.New("fetched target differs from observed baseline")
+		}
+		if err := verified(got); err != nil {
+			return "", err
+		}
+		if !t.Advances(ctx, sha, got) {
+			return "", errors.New("cannot verify local baseline ancestry")
+		}
 	}
 	return t.Prepare(ctx, Revision{SHA: sha})
 }
@@ -253,4 +267,32 @@ func (t Tree) CoderDirectories(ctx context.Context, path string, rev Revision) (
 	}
 	admin, err := t.adminDir(ctx, path)
 	return t.Repository, admin, err
+}
+
+// CodingAbsent also checks Git's registrations. A removed directory can
+// still have a linked worktree with its own HEAD and index.
+func (t Tree) CodingAbsent(ctx context.Context, sha string) bool {
+	path, err := t.path(ctx, Revision{SHA: sha})
+	if err != nil || t.binding == nil || t.Role != Coding {
+		return false
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	// Git records canonical paths, including macOS /private/var aliases.
+	project, err := filepath.EvalSymlinks(filepath.Dir(t.Repository))
+	if err != nil {
+		return false
+	}
+	canonical := filepath.Join(project, strconv.FormatInt(t.Issue, 10), string(t.Role))
+	list, err := git(ctx, t.Repository, "worktree", "list", "--porcelain", "-z")
+	if err != nil || !strings.HasPrefix(list, "worktree ") {
+		return false
+	}
+	for field := range strings.SplitSeq(list, "\x00") {
+		if dir, ok := strings.CutPrefix(field, "worktree "); ok && (strings.EqualFold(filepath.Clean(dir), path) || strings.EqualFold(filepath.Clean(dir), canonical)) {
+			return false
+		}
+	}
+	return true
 }

@@ -260,6 +260,9 @@ func (s *TokenSource) BranchSHA(ctx context.Context, repo, branch string) (strin
 	}
 	path := "/repos/" + repo + "/branches/" + url.PathEscape(branch)
 	if err := s.read(ctx, http.MethodGet, path, nil, &result, nil); err != nil {
+		if errors.Is(err, statusError(http.StatusNotFound)) {
+			return "", platform.ErrBranchMissing
+		}
 		return "", fmt.Errorf("read GitHub target branch: %w", err)
 	}
 	valid, _ := regexp.MatchString(`^[0-9a-f]{40}$`, result.Commit.SHA)
