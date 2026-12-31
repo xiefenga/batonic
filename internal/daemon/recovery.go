@@ -382,12 +382,15 @@ func (d dispatcher) recoverFirstReview(ctx context.Context, t store.Task, tip st
 
 // Refresh the same authorization at admission and after queueing.
 func (d dispatcher) pendingIssue(ctx context.Context, t store.Task) (platform.Issue, error) {
-	if t.RunID != 0 || t.Phase != "Pending" || !d.registered(ctx) {
+	if !t.Pending || t.Phase != "Pending" || !d.registered(ctx) {
 		return platform.Issue{}, store.ErrStale
 	}
 	i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
 	if err != nil {
 		return platform.Issue{}, err
+	}
+	if i.Incomplete {
+		return platform.Issue{}, platform.ErrTransient
 	}
 	if i.Number == t.Issue {
 		_ = d.db.SaveTitle(ctx, t.ProjectID, t.Issue, i.Title)

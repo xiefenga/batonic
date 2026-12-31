@@ -209,7 +209,11 @@ func (d dispatcher) retryImplementation(ctx context.Context, t store.Task, r Res
 	if reason != "" {
 		return Result{Issue: t.Issue, Phase: "Waiting", Reason: reason}, nil
 	}
-	if !d.current(ctx, i, t) {
+	if _, err := d.publication(ctx, t, &i); err != nil {
+		var wait dependencyHold
+		if errors.As(err, &wait) {
+			return Result{Issue: t.Issue, Phase: "Waiting", Reason: string(wait)}, nil
+		}
 		return Result{}, store.ErrStale
 	}
 	pr, err := d.source.DiscoverPullRequest(ctx, d.p.Repository, t.Issue, t.Target, "", "")
@@ -224,6 +228,7 @@ func (d dispatcher) retryImplementation(ctx context.Context, t store.Task, r Res
 	if r.Session {
 		prior = savedReference(t, agent.Coder)
 	}
+	t.IssueDigest = issueDigest(i)
 	active, err := d.reserveStartup(ctx, t, r, prior)
 	if err != nil {
 		return Result{}, err
@@ -232,9 +237,9 @@ func (d dispatcher) retryImplementation(ctx context.Context, t store.Task, r Res
 	return d.finishCoding(ctx, active, outcome)
 }
 
-type fetchDependencyWait string
+type dependencyHold string
 
-func (w fetchDependencyWait) Error() string { return string(w) }
+func (w dependencyHold) Error() string { return string(w) }
 
 type fetchVerifier interface {
 	VerifyCoder(context.Context) error
@@ -271,19 +276,20 @@ func (d dispatcher) retryFetch(ctx context.Context, t store.Task) (Result, error
 	candidate := t
 	candidate.BaselineSHA = tip
 	if err := d.fetchReady(ctx, candidate, i, t.BaselineSHA); err != nil {
-		var wait fetchDependencyWait
+		var wait dependencyHold
 		if errors.As(err, &wait) {
 			return Result{Issue: t.Issue, Phase: "Waiting", Reason: string(wait)}, nil
 		}
 		return Result{}, err
 	}
+	t.IssueDigest = issueDigest(i)
 	active, err := d.observations.commit(func() (store.Task, error) { return d.db.RetryFetch(ctx, t, tip) })
 	if err != nil {
 		return Result{}, err
 	}
 	if err := d.fetchReady(ctx, active, i, t.BaselineSHA); err != nil {
 		// No fetch or ACP process started on this reservation.
-		var wait fetchDependencyWait
+		var wait dependencyHold
 		if errors.As(err, &wait) {
 			saved, err := d.finishCoding(ctx, active, store.Outcome{Reason: store.StartupFetch, BeforeLaunch: true, FetchDeferred: true})
 			if err == nil && saved.Reason == store.StartupFetch {
@@ -301,7 +307,8 @@ func (d dispatcher) retryFetch(ctx context.Context, t store.Task) (Result, error
 }
 
 func fetchReadError(err error) error {
-	if platform.Retryable(err) {
+	var wait dependencyHold
+	if platform.Retryable(err) || errors.As(err, &wait) {
 		return err
 	}
 	return store.ErrStale
@@ -327,7 +334,7 @@ func (d dispatcher) fetchReady(ctx context.Context, t store.Task, i platform.Iss
 		return fetchReadError(lookupErr)
 	}
 	if reason != "" {
-		return fetchDependencyWait(reason)
+		return dependencyHold(reason)
 	}
 	// A transient read after reservation can leave the effective baseline
 	// advanced even though no Coder started. Cover the entire interval again.

@@ -9,6 +9,7 @@ type Issue struct {
 	BlockedBy   int // Provider-reported lower bound when available.
 	UpdatedAt   time.Time
 	Eligible    bool
+	Incomplete  bool // Missing evidence cannot prove trigger revocation.
 	SkipReason  string
 	Title, Body string
 }

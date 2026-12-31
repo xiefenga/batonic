@@ -9,6 +9,8 @@ import (
 	"maps"
 	"path/filepath"
 	"strings"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 // A project already uniquely identifies a host and repository. Keep the
@@ -259,6 +261,24 @@ func branchName(s string) bool {
 	return s != "" && !strings.ContainsAny(s, " :\\~^?*[\t\r\n\x00") && !strings.Contains(s, "..")
 }
 
+// The dispatcher verifies the old content hash before requesting an upgrade.
+// Commit the identity with the reservation, never with a later ACP callback.
+// An existing identity cannot be replaced by a new identity or a legacy hash.
+func bindCodingIssue(ctx context.Context, tx *sql.Tx, c *Task, digest string) error {
+	if c.IssueDigest == digest {
+		return nil
+	}
+	if c.IssueDigest != "" && (!fullSHA(c.IssueDigest) || !strings.HasPrefix(digest, "id:")) {
+		return ErrStale
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO coding_issues(task_id,digest) VALUES(?,?)
+ ON CONFLICT(task_id) DO UPDATE SET digest=excluded.digest`, c.ID, digest); err != nil {
+		return err
+	}
+	c.IssueDigest = digest
+	return nil
+}
+
 // Begin consumes the pending action and reserves the writer before preparing
 // the workspace. Opening the database again never transfers a running writer.
 func (s *Store) Begin(ctx context.Context, t Task, agent, workspace, baselineSHA, target string) (Task, error) {
@@ -279,17 +299,14 @@ func (s *Store) Begin(ctx context.Context, t Task, agent, workspace, baselineSHA
 		if current.SettingsDigest != t.SettingsDigest {
 			return ErrStale
 		}
-		if current.Paused {
+		if current.Paused || current.Target != "" && current.Target != target {
 			return ErrStale
 		}
 		if err := consume(ctx, tx, current); err != nil {
 			return err
 		}
-		if t.IssueDigest != "" {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO coding_issues(task_id,digest) VALUES(?,?)`, t.ID, t.IssueDigest); err != nil {
-				return err
-			}
-			current.IssueDigest = t.IssueDigest
+		if err := bindCodingIssue(ctx, tx, current, t.IssueDigest); err != nil {
+			return err
 		}
 		current.Phase, current.Agent, current.Workspace, current.RunWorkspace = "Coding", agent, workspace, workspace
 		current.InitialSHA, current.BaselineSHA, current.Target, current.writer = baselineSHA, baselineSHA, target, s.writer
@@ -395,6 +412,9 @@ func (s *Store) SetControls(ctx context.Context, t Task, paused, cancelled bool)
 func (s *Store) Finish(ctx context.Context, t Task, result Outcome) (Task, error) {
 	if result.Branch != "" && !branchName(result.Branch) {
 		return Task{}, errors.New("invalid branch name")
+	}
+	if result.BeforeLaunch && dependencyReason.MatchString(result.Reason) {
+		return s.deferImplementation(ctx, t, result.Reason)
 	}
 	switch result.Reason {
 	case "":
@@ -567,6 +587,9 @@ func (s *Store) ResumeCoding(ctx context.Context, t Task) (Task, error) {
 		if err != nil {
 			return err
 		}
+		if err := bindCodingIssue(ctx, tx, c, t.IssueDigest); err != nil {
+			return err
+		}
 		c.Phase, c.Reason, c.Turns, c.writer = "Coding", "", 0, s.writer
 		return nil
 	})
@@ -663,11 +686,6 @@ func (s *Store) RecoverPublication(ctx context.Context, t Task, branch, head, di
 		}
 		switch c.Reason {
 		case "interrupted", "uncertain":
-		case "authorization":
-			// Only pre-migration blocks can conflate trigger loss with tip movement.
-			if c.IssueDigest != "" || tip == c.BaselineSHA {
-				return ErrStale
-			}
 		case "agent", "ambiguous", "retry_exhausted", "rate_limit":
 			if pr == 0 {
 				return ErrStale
@@ -703,14 +721,11 @@ func (s *Store) RecoverPublication(ctx context.Context, t Task, branch, head, di
 		if err != nil || !ok {
 			return ErrStale
 		}
-		if c.IssueDigest == "" {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO coding_issues(task_id,digest) VALUES(?,?)`, c.ID, digest); err != nil {
-				return err
-			}
-			c.IssueDigest = digest
-		}
-		if c.IssueDigest != digest {
+		if c.IssueDigest != t.IssueDigest {
 			return ErrStale
+		}
+		if err := bindCodingIssue(ctx, tx, c, digest); err != nil {
+			return err
 		}
 		c.Branch, c.HeadSHA, c.Reason = branch, head, ""
 		if pr > 0 {
@@ -721,5 +736,40 @@ func (s *Store) RecoverPublication(ctx context.Context, t Task, branch, head, di
 		c.Phase, c.Turns, c.writer = "Coding", 0, s.writer
 		return tx.QueryRowContext(ctx, `INSERT INTO runs(task_id,writer,role,purpose,agent,baseline_sha,workspace,session_id,options)
  SELECT task_id,?,role,'resume_coding',agent,baseline_sha,workspace,session_id,options FROM runs WHERE id=? RETURNING id`, s.writer, c.RunID).Scan(&c.RunID)
+	})
+}
+
+// ReauthorizeChange binds an already published change without rewriting the
+// original authorization block. change queues observation in this transaction.
+func (s *Store) ReauthorizeChange(ctx context.Context, t Task, pr platform.PullRequest, previous, tip, identity string) (Task, error) {
+	return s.change(ctx, t, func(tx *sql.Tx, c *Task) error {
+		if c.Phase != "Blocked" || c.Reason != "authorization" || c.Pending || c.Paused || c.PullRequest != 0 || c.ReviewSHA != "" ||
+			c.Turns <= 0 || c.SessionID == "" || c.Workspace == "" || c.RunWorkspace != c.Workspace || c.SessionID != t.SessionID ||
+			c.Agent != t.Agent || !maps.Equal(c.Options, t.Options) || c.Workspace != t.Workspace || c.CoderID != t.CoderID ||
+			c.IssueDigest != t.IssueDigest || strings.HasPrefix(c.IssueDigest, "id:") || !strings.HasPrefix(identity, "id:") ||
+			pr.Number <= 0 || !branchName(pr.Branch) || pr.Target != c.Target || pr.Branch == c.Target || c.Branch != "" && c.Branch != pr.Branch ||
+			!fullSHA(pr.HeadSHA) || pr.HeadSHA == c.BaselineSHA || c.HeadSHA != "" && c.HeadSHA != pr.HeadSHA || !fullSHA(previous) || !fullSHA(tip) {
+			return ErrStale
+		}
+		var ok bool
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs r
+ JOIN run_recovery x ON x.run_id=r.id AND x.writer=r.writer AND x.exited
+ WHERE r.id=? AND r.task_id=? AND r.role='Coder' AND r.status='blocked' AND r.reason='authorization'
+ AND r.purpose IN ('implementation','retry_coding','resume_coding') AND r.ended_at IS NOT NULL
+ AND r.pull_request=0 AND r.head_sha=? AND r.baseline_sha=?
+ AND coalesce((SELECT tip FROM github_targets WHERE task_id=r.task_id),?)=?
+ AND NOT EXISTS(SELECT 1 FROM runs WHERE task_id=r.task_id AND (role='Reviewer' OR ended_at IS NULL)))`, c.RunID, c.ID, c.HeadSHA, c.BaselineSHA, c.BaselineSHA, previous).Scan(&ok)
+		if err != nil || !ok {
+			return ErrStale
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO github_targets(task_id,tip) VALUES(?,?) ON CONFLICT(task_id) DO UPDATE SET tip=excluded.tip`, c.ID, tip); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO coding_issues(task_id,digest) VALUES(?,?) ON CONFLICT(task_id) DO UPDATE SET digest=excluded.digest`, c.ID, identity); err != nil {
+			return err
+		}
+		c.IssueDigest, c.Branch, c.HeadSHA, c.PullRequest = identity, pr.Branch, pr.HeadSHA, pr.Number
+		c.Phase, c.Reason = "Reviewing", ""
+		return nil
 	})
 }

@@ -100,10 +100,12 @@ func (r *Reader) RecheckIssue(ctx context.Context, number int64, labels []string
 func (r *Reader) check(ctx context.Context, row issueRow, labels []string) (Issue, error) {
 	out := Issue{BlockedBy: row.BlockedBy, Number: row.IID, ID: row.ID, UpdatedAt: row.UpdatedAt}
 	skip := func(reason string) (Issue, error) { out.SkipReason = reason; return out, nil }
-	if row.State != "opened" || row.UpdatedAt.IsZero() {
-		return skip("Expected an open issue with an update time.")
+	if row.State != "opened" {
+		out.Incomplete = row.State == ""
+		return skip("Expected an open issue.")
 	}
-	if !r.soleOwner(row) {
+	// Missing fields cannot mask a removal in a present trigger array.
+	if row.Assignees != nil && !r.soleOwner(row) {
 		return skip("The registered owner must be the sole assignee.")
 	}
 	if len(labels) == 0 {
@@ -112,9 +114,18 @@ func (r *Reader) check(ctx context.Context, row issueRow, labels []string) (Issu
 	required := map[string]event{}
 	for _, label := range labels {
 		if strings.TrimSpace(label) == "" || !slices.Contains(row.Labels, label) {
+			out.Incomplete = row.Labels == nil
 			return skip("Missing a required trigger label.")
 		}
 		required[label] = event{}
+	}
+	if row.Assignees == nil {
+		out.Incomplete = true
+		return skip("Cannot verify the sole assignee.")
+	}
+	if row.UpdatedAt.IsZero() {
+		out.Incomplete = true
+		return skip("Missing issue update time.")
 	}
 	path := fmt.Sprintf("issues/%d/", row.IID)
 	notes, err := pages[systemNote](ctx, r, path+"notes")
@@ -123,13 +134,15 @@ func (r *Reader) check(ctx context.Context, row issueRow, labels []string) (Issu
 	}
 	assignment, ok := assigned(notes, r.binding.Owner)
 	if !ok {
+		out.Incomplete = assignment.id == 0
 		return skip("Cannot verify the current assignment.")
 	}
 	events, err := pages[labelEvent](ctx, r, path+"resource_label_events")
 	if err != nil {
 		return Issue{}, err
 	}
-	if !applied(events, row.ID, required) {
+	if ok, incomplete := applied(events, row.ID, required); !ok {
+		out.Incomplete = incomplete
 		return skip("Cannot verify trigger label history.")
 	}
 	actors := map[int64]bool{assignment.actor: true}
@@ -227,34 +240,38 @@ type labelEvent struct {
 	Action       string
 }
 
-func applied(events []labelEvent, issueID int64, required map[string]event) bool {
+// Only a complete scan can prove removal. Earlier events must not turn
+// a malformed page or conflicting replay into a permanent denial.
+func applied(events []labelEvent, issueID int64, required map[string]event) (ok, incomplete bool) {
 	seen := map[int64]event{}
 	for _, v := range events {
 		name := v.Label.Name
 		if v.ResourceID != issueID || v.ResourceType != "Issue" || name == "" || (v.Action != "add" && v.Action != "remove") {
-			return false
+			return false, true
 		}
 		// A replay can change the label name, so record every event ID.
 		current := event{id: v.ID, actor: v.User.ID, at: v.Created, added: v.Action == "add", label: name}
 		if prev, ok := seen[v.ID]; ok {
 			if prev != current {
-				return false
+				return false, true
 			}
 			continue
 		}
 		seen[v.ID] = current
 		e, ok := required[name]
 		if !e.observe(current) {
-			return false
+			return false, true
 		}
 		if ok {
 			required[name] = e
 		}
 	}
 	for _, e := range required {
-		if !e.added {
-			return false
+		if e.id == 0 {
+			incomplete = true
+		} else if !e.added {
+			return false, false
 		}
 	}
-	return true
+	return !incomplete, incomplete
 }

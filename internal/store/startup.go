@@ -107,8 +107,8 @@ func (s *Store) retryStartup(ctx context.Context, t Task, coding, repair bool, p
 			}
 			var unsafe bool
 			err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE task_id=? AND
- (role!='Coder' OR purpose NOT IN ('implementation','retry_coding') OR turns!=0 OR session_id!='' OR head_sha!='' OR pull_request!=0
- OR status!='blocked' OR ended_at IS NULL OR reason NOT IN ('startup_fetch','startup_launch','startup_session')))`, c.ID).Scan(&unsafe)
+ (role!='Coder' OR purpose NOT IN ('implementation','retry_coding','unstarted_implementation') OR turns!=0 OR session_id!='' OR head_sha!='' OR pull_request!=0
+ OR status!='blocked' OR ended_at IS NULL OR (reason NOT IN ('startup_fetch','startup_launch','startup_session') AND NOT (purpose='unstarted_implementation' AND reason='not_launched'))))`, c.ID).Scan(&unsafe)
 			if err != nil {
 				return err
 			}
@@ -132,6 +132,9 @@ func (s *Store) retryStartup(ctx context.Context, t Task, coding, repair bool, p
 			return err
 		}
 		if coding {
+			if err := bindCodingIssue(ctx, tx, c, t.IssueDigest); err != nil {
+				return err
+			}
 			c.BaselineSHA = tip
 			if c.FetchCategory == "transport" {
 				c.FetchAttempt++
@@ -157,6 +160,9 @@ func (s *Store) ResumeSession(ctx context.Context, t Task) (Task, error) {
 		phase, purpose := "", ""
 		switch {
 		case proof.Role == "Coder" && c.PullRequest == 0 && proof.Baseline == c.BaselineSHA && c.Workspace == c.RunWorkspace && (proof.Purpose == "implementation" || proof.Purpose == "retry_coding"):
+			if err := bindCodingIssue(ctx, tx, c, t.IssueDigest); err != nil {
+				return err
+			}
 			phase, purpose = "Coding", "retry_coding"
 		case proof.Role == "Coder" && c.PullRequest > 0 && proof.Baseline == c.HeadSHA && c.Workspace == c.RunWorkspace && proof.IsRepair():
 			phase, purpose = "Repairing", "retry_repair"

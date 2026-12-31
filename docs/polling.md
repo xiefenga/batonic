@@ -359,7 +359,17 @@ For a committed local branch, stop foreground polling and run `batonic status --
 batonic project poll ./checkout --issue 42 --resume-coding 31.18@89abcdef0123456789abcdef0123456789abcdef:fix/topic
 ```
 
-Batonic requires recorded process exit and checks the original session, task, workspace, triggers and registered Coder. Legacy `authorization` records lack an issue digest and require a verified target advance. Check the original issue manually first. An exact late PR or MR resumes tracking at its published head. A remote branch alone, unresolved write or different writer prevents republication. Only confirmed branch absence permits one continuation of the original Coder without spending a repair round. Keep compatible commits intact. For conflicts, merge the verified target into the unpublished branch, resolve conflicts and retest. Never reset or force push.
+Batonic requires recorded process exit and checks the original session, task, workspace, triggers and registered Coder. An exact late PR or MR resumes tracking at its published head. A remote branch alone, unresolved write or different writer prevents republication. Only confirmed branch absence permits one continuation of the original Coder without spending a repair round. Keep compatible commits intact. For conflicts, merge the verified target into the unpublished branch, resolve conflicts and retest. Never reset or force push.
+
+Title, description, priority and unrelated label edits do not revoke permission. Batonic checks the current owner, labels, trigger actors and target again before coding. Independent review uses the latest issue requirements. A missing provider response denies the write until the evidence can be checked.
+
+For an older `authorization` block with no saved PR or MR, verify the original issue and confirm that you authorize tracking its existing change. Stop polling and obtain the run, version, full SHA and branch as above. Use the following command only if the original writer has exited and the managed tree is clean.
+
+```sh
+batonic project poll ./checkout --issue 42 --reauthorize-change 31.18@89abcdef0123456789abcdef0123456789abcdef:fix/topic
+```
+
+This checks the original session, exit certificate, current permissions, target history and exactly one open Coder change twice before linking it. It never starts a writer or republishes. Resume ordinary polling for review. If proof is missing or conflicting, preserve the tree and check the platform before retrying. Confirmed revocations on new runs remain blocked even if access returns. Do not use `--resume-coding` for authorization blocks.
 
 A changed target or rollback reports `base_changed`. Trigger loss reports `authorization`. Transient reads deny writes and can report `retry_exhausted` or `rate_limit`. After a possible write, `ambiguous` means the remote outcome needs verification.
 
