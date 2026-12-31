@@ -108,3 +108,16 @@ func TestPublicationArguments(t *testing.T) {
 		t.Fatal("missing branch")
 	}
 }
+
+func TestReauthorizationArguments(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	r, err := parseRecovery("reauthorize-change", "4.8@"+sha+":fix/topic", 42)
+	if err != nil || r != (daemon.Resume{Run: 4, Version: 8, Reauthorize: true, SHA: sha, Branch: "fix/topic"}) {
+		t.Fatal(r, err)
+	}
+	for _, value := range []string{"4@" + sha + ":fix/topic", "4.8@" + sha, "4.8@short:topic"} {
+		if _, err := parseRecovery("reauthorize-change", value, 42); err == nil {
+			t.Fatal(value)
+		}
+	}
+}

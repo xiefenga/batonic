@@ -8,6 +8,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xiefenga/batonic/internal/ipc"
+	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
 )
 
@@ -61,6 +63,9 @@ func (r *liveRead) run(ctx context.Context, d dispatcher) {
 		r.err = errors.Join(ctx.Err(), store.ErrStale)
 		return
 	}
+	if r.saved.Limit > 0 {
+		d.cfg.Execution.MaxRetries = min(d.cfg.Execution.MaxRetries, r.saved.Limit)
+	}
 	d.queueRun = func(t store.Task) { r.next = &t }
 	r.result, r.err = d.process(ctx, &r.item, r.saved.Attempt)
 }
@@ -110,6 +115,14 @@ func (p *liveProjectPoll) observe(ctx context.Context, s *scheduler, d dispatche
 			}
 		}
 		queued := p.jobs[number]
+		if item.tracked != nil && (item.tracked.RetryStep != "" || saved.Worker) {
+			if queued == nil {
+				for _, j := range s.submit(ctx, d, []candidate{item}) {
+					p.jobs[number] = j
+				}
+			}
+			continue
+		}
 		if queued != nil {
 			if item.tracked == nil || item.tracked.Pending || !s.beginRefresh(queued) {
 				continue
@@ -172,9 +185,12 @@ func (p *liveProjectPoll) finishRead(ctx context.Context, s *scheduler, d dispat
 	var failure retryRead
 	if !errors.As(read.err, &failure) {
 		if read.err == nil && read.next == nil {
-			read.err = d.finishObservation(ctx, read.saved, item.tracked, read.result)
+			read.err = d.finishObservation(ctx, read.saved)
 		}
 		return read.result, read.err
+	}
+	if read.saved.Limit > 0 {
+		d.cfg.Execution.MaxRetries = min(d.cfg.Execution.MaxRetries, read.saved.Limit)
 	}
 	saved, _, err := s.plan(ctx, d, taskRetry(*item.tracked), read.saved.Attempt, failure)
 	if err != nil {
@@ -187,7 +203,11 @@ func (p *liveProjectPoll) finishRead(ctx context.Context, s *scheduler, d dispat
 // Service earlier retry deadlines between regular passes without waking
 // discovery or allocating a timer or goroutine for each tracked task.
 func (p *liveProjectPoll) wait(ctx context.Context, s *scheduler, d dispatcher, changed <-chan struct{}, wait time.Duration) {
-	poll := s.now().Add(wait)
+	s.mu.Lock()
+	box := s.inbox(d.p.ID)
+	s.mu.Unlock()
+	now := s.now()
+	poll := now.Add(wait)
 	for {
 		next := poll
 		for number, retry := range p.retries {
@@ -202,12 +222,31 @@ func (p *liveProjectPoll) wait(ctx context.Context, s *scheduler, d dispatcher, 
 			return
 		case <-changed:
 			return
-		case <-s.after(next.Sub(s.now())):
+		case <-box.ready:
+			s.mu.Lock()
+			issues := box.issues
+			box.issues = make(map[int64]ipc.Control)
+			s.mu.Unlock()
+			p.collect()
+			var due []candidate
+			for issue, key := range issues {
+				task, err := d.db.Task(ctx, d.p.ID, issue)
+				if err == nil && task.Version == key.Version && task.ID == key.Task {
+					due = append(due, candidate{issue: platform.Issue{Number: issue}, tracked: &task})
+				}
+			}
+			_, err := p.observe(ctx, s, d, due)
+			if err != nil {
+				p.log.Error("daemon.poll_failed", "project_id", uint64(d.p.ID))
+			}
+			now = s.now()
+			continue
+		case <-s.after(next.Sub(now)):
 		}
 		if next.Equal(poll) {
 			return
 		}
-		now := s.now()
+		now = s.now()
 		if !now.Before(poll) {
 			return
 		}
@@ -222,6 +261,7 @@ func (p *liveProjectPoll) wait(ctx context.Context, s *scheduler, d dispatcher, 
 		if err != nil {
 			p.log.Error("daemon.poll_failed", "project_id", uint64(d.p.ID))
 		}
+		now = s.now()
 		for _, r := range results {
 			if r.Phase == "Blocked" {
 				p.log.Warn("daemon.task_blocked", "project_id", uint64(d.p.ID))

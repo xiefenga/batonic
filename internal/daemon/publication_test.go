@@ -90,12 +90,17 @@ func (s *publicationSource) BranchSHA(ctx context.Context, repo, branch string) 
 // initial fetch and coding turn. The compatible case exercises both turns.
 func seedUnpublished(t *testing.T, d dispatcher, c *offlineCoder) {
 	t.Helper()
+	seedBoundPublication(t, d, c, issueDigest(c.source.issue))
+}
+
+func seedBoundPublication(t *testing.T, d dispatcher, c *offlineCoder, digest string) {
+	t.Helper()
 	ctx := t.Context()
 	task, created, err := d.claimTask(ctx, 42)
 	if err != nil || !created {
 		t.Fatal(task, err)
 	}
-	task.IssueDigest = issueDigest(c.source.issue)
+	task.IssueDigest = digest
 	seed := fixtureSeed(t, c.source.target)
 	task = publishedRun(ctx, t, d, c, task, seed.codingTree(ctx, t, d))
 	if _, err = d.db.Finish(ctx, task, store.Outcome{Reason: "uncertain", Branch: "topic", HeadSHA: seed.head}); err != nil {
@@ -104,7 +109,7 @@ func seedUnpublished(t *testing.T, d dispatcher, c *offlineCoder) {
 }
 
 func TestResumeUnpublished(t *testing.T) {
-	for _, mode := range []string{"compatible", "after fetch retry", "conflict", "late", "during open", "delayed", "rate_limit", "retry_exhausted", "foreign push", "deleted push"} {
+	for _, mode := range []string{"legacy edit", "legacy revoke", "compatible", "after fetch retry", "conflict", "late", "during open", "delayed", "rate_limit", "retry_exhausted", "foreign push", "deleted push"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
@@ -112,6 +117,8 @@ func TestResumeUnpublished(t *testing.T) {
 			s := &publicationSource{offlineSource: c.source, err: platform.ErrBranchMissing}
 			d.source = s
 			switch mode {
+			case "legacy edit", "legacy revoke":
+				seedBoundPublication(t, d, c, legacyDigest(s.issue))
 			case "after fetch retry":
 				start := d.start
 				d.start = transientStart(d)
@@ -210,6 +217,12 @@ func TestResumeUnpublished(t *testing.T) {
 				if mode == "retry_exhausted" {
 					s.targetErr = platform.ErrTransient
 				}
+				if mode == "during open" {
+					// Dependency screening belongs to the original first prompt.
+					// A newly visible PR still needs observation after this edit.
+					s.issue.Body = "new criteria and a blocker"
+					s.issue.BlockedBy = 1
+				}
 				if mode == "during open" || s.targetErr != nil {
 					s.remote, s.err = r.SHA, nil
 					s.pr = &platform.PullRequest{Number: 7, Branch: r.Branch, Target: "main", HeadSHA: r.SHA}
@@ -221,6 +234,14 @@ func TestResumeUnpublished(t *testing.T) {
 				return guard, err
 			}
 			c.after = func(c *offlineCoder) {
+				if strings.HasPrefix(mode, "legacy ") {
+					saved, e := d.db.Task(ctx, d.p.ID, 42)
+					if e != nil || saved.IssueDigest != issueDigest(s.issue) {
+						t.Fatal("legacy writer not upgraded", saved, e)
+					}
+					s.issue.Body = "edited during resume"
+					s.revoked = mode == "legacy revoke"
+				}
 				if mode == "late" || mode == "during open" || lateReason != "" {
 					t.Fatal("replayed a late write")
 				}
@@ -258,6 +279,19 @@ func TestResumeUnpublished(t *testing.T) {
 				s.pr = &platform.PullRequest{Number: 7, Branch: r.Branch, Target: "main", HeadSHA: fixtureGit(ctx, t, path, "rev-parse", "HEAD")}
 			}
 			out, err := d.run(ctx, 42, r)
+			if mode == "legacy revoke" {
+				if err != nil || len(out) != 1 || out[0].Reason != "authorization" {
+					t.Fatal(out, err)
+				}
+				s.revoked = false
+				s.remote, s.err = r.SHA, nil
+				saved := recoveryTask(t, d)
+				key := Resume{Reauthorize: true, Run: saved.RunID, Version: saved.Version, SHA: r.SHA, Branch: r.Branch}
+				if _, e := d.run(ctx, 42, key); !errors.Is(e, store.ErrStale) {
+					t.Fatal("reopened revoked writer", e)
+				}
+				return
+			}
 			if lateReason != "" {
 				s.targetErr = nil
 				if err != nil || len(out) != 1 || out[0].Reason != lateReason {

@@ -88,11 +88,19 @@ func TestDaemonRestartBudget(t *testing.T) {
 func TestOwnershipUpgrade(t *testing.T) {
 	const noMessages = "DROP TRIGGER expire_run_messages; DROP TRIGGER expire_task_messages; DROP TABLE task_messages;"
 	const noOwners = "DROP TABLE run_owners; DROP TABLE daemon_starts;"
+	const noDeadlines = "ALTER TABLE read_retries DROP COLUMN provider_until; ALTER TABLE fetch_failures DROP COLUMN provider_until;"
+	const noRequests = noDeadlines + `DROP TRIGGER retire_request; DROP TABLE retry_requests;
+ ALTER TABLE read_retries DROP COLUMN budget;
+ ALTER TABLE read_retries DROP COLUMN worker;
+ ALTER TABLE read_retries DROP COLUMN advanced;`
 	const review = "CREATE TABLE review_inputs(run_id INTEGER, digest TEXT); INSERT INTO review_inputs VALUES(1,'fixture');"
 	for name, setup := range map[string]string{
 		"revision":    noMessages + noOwners + "PRAGMA user_version=17;",
 		"ownership17": noMessages + "DROP TRIGGER reset_revision_status; DROP TABLE revision_status; PRAGMA user_version=17;",
 		"ownership18": noMessages + "PRAGMA user_version=18;",
+		"ownership19": noRequests + "PRAGMA user_version=19;",
+		"main19":      noOwners + noDeadlines + "PRAGMA user_version=19;",
+		"main20":      noOwners + "PRAGMA user_version=20;",
 		"messages18":  noOwners + "PRAGMA user_version=18;",
 		"review18":    noMessages + noOwners + review + "PRAGMA user_version=18;",
 		"review19":    noOwners + review + "PRAGMA user_version=19;",
@@ -104,7 +112,7 @@ func TestOwnershipUpgrade(t *testing.T) {
 			if err := db.RecordTree(ctx, task, "group"); err != nil {
 				t.Fatal(err)
 			}
-			withMessages := name == "messages18" || name == "review19"
+			withMessages := name == "messages18" || name == "review19" || name == "ownership19" || strings.HasPrefix(name, "main")
 			if withMessages {
 				if _, err := db.db.ExecContext(ctx, `INSERT INTO task_messages VALUES
  ('first',?,1,'binding',NULL,'delivered'),('second',?,2,'binding',x'010203','queued')`, task.RunID, task.RunID); err != nil {
@@ -126,7 +134,7 @@ func TestOwnershipUpgrade(t *testing.T) {
 				}
 				db = openStore(t, home)
 				var count int
-				if err := db.db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('revision_status','task_messages','run_owners','daemon_starts')").Scan(&count); err != nil || count != 4 {
+				if err := db.db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('revision_status','task_messages','run_owners','daemon_starts','retry_requests')").Scan(&count); err != nil || count != 5 {
 					t.Fatal(count, err)
 				}
 				if strings.HasPrefix(name, "review") {

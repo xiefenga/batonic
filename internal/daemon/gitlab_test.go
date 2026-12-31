@@ -83,6 +83,13 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	send := func(body string) { _, _ = io.WriteString(w, body) }
 	issue := `{"id":100,"iid":42,"project_id":41,"state":"opened","title":"task","updated_at":"2026-12-01T12:00:00Z","assignees":[{"id":1,"username":"alex"}],"labels":["implement"]}`
+	if f.revocation == "edit" && path == "projects/41/issues/42" {
+		body := "before launch"
+		if f.previous != "" {
+			body = "new acceptance criteria"
+		}
+		issue = strings.Replace(issue, `"title":"task"`, `"title":"task","description":"`+body+`"`, 1)
+	}
 	if f.revoked && path == "projects/41/issues/42" {
 		f.revokedReads++
 		// The guard reads the issue twice. Recovery first checks authority.
@@ -345,6 +352,11 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 			}
 		}
 		run("commit", "--allow-empty", "-m", p.purpose)
+		if p.purpose == "implement" && f.revocation == "edit" {
+			f.mu.Lock()
+			f.previous = f.base
+			f.mu.Unlock()
+		}
 		if p.purpose == "implement" && f.revocation == "advance" {
 			f.mu.Lock()
 			f.previous, f.base = f.base, strings.Repeat("b", 40)
@@ -422,7 +434,7 @@ func TestGitLabForeground(t *testing.T) {
 	seed := mainSeed(t)
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"conflict_read_error", "conflict_receipt_error", "moved_target", "target_guard", "blocked_review_refresh", "conflict_during_ci", "fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "resolved", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
+	for _, mode := range []string{"conflict_read_error", "conflict_receipt_error", "moved_target", "target_guard", "blocked_review_refresh", "conflict_during_ci", "edit", "legacy", "fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "resolved", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			f := &labFixture{t: t, approved: true, recoverReview: mode == "recover", revoke: mode == "revoke" || mode == "close-reopen" || mode == "label-503" || strings.HasPrefix(mode, "nested-"), revocation: mode}
@@ -583,6 +595,24 @@ func TestGitLabForeground(t *testing.T) {
 					}
 					return &labPeer{env, f, agent.Reference{Role: role, Agent: task.Agent, Workspace: path, ID: id}, task, purpose, mode == "disabled"}, nil
 				}
+				if phase == "legacy" {
+					c := &offlineCoder{t: t, remote: f.remote, source: &offlineSource{baseline: f.base, target: "main"}}
+					task, created, err := d.claimTask(ctx, 42)
+					if err != nil || !created {
+						t.Fatal(err)
+					}
+					task = publishedRun(ctx, t, d, c, task, publishedTree(ctx, t, d, c))
+					task, err = db.Finish(ctx, task, store.Outcome{Reason: "authorization", Branch: "topic", HeadSHA: c.source.pr.HeadSHA})
+					if err != nil {
+						t.Fatal(err)
+					}
+					f.mu.Lock()
+					f.head = task.HeadSHA
+					f.previous, f.base = f.base, strings.Repeat("b", 40)
+					f.mu.Unlock()
+					resume = Resume{Reauthorize: true, Run: task.RunID, Version: task.Version, SHA: task.HeadSHA, Branch: "topic"}
+					return Result{}
+				}
 				if phase == "lost MR" {
 					task, created, err := db.Claim(ctx, p.ID, 42)
 					if err != nil || !created {
@@ -618,6 +648,16 @@ func TestGitLabForeground(t *testing.T) {
 					t.Fatalf("expected %s, got %+v %v", phase, res, err)
 				}
 				return res[0]
+			}
+			if mode == "legacy" {
+				pass("legacy")
+				pass("Reviewing")
+				pass("rejected")
+				resume = Resume{}
+				if got := pass("Reviewing"); got.Verdict != "CHANGES_REQUESTED" || starts != 1 {
+					t.Fatal(got, starts)
+				}
+				return
 			}
 			if mode == "fetch" {
 				pass("fetch failure")

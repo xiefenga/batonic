@@ -2,7 +2,7 @@
 
 [Registration](registration.md) · [Roadmap](roadmap.md) · [简体中文](zh/polling.md)
 
-Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. Schema version 14 adds a digest of the coding issue identity and content. Version 15 records initial fetch failures. Version 16 adds durable platform read retries and preserves schedules from retry previews of versions 14 and 15. Version 17 tracks revision evidence. Version 18 adds private task messages. Version 19 stores process ownership, activity and daemon starts. Migration cannot reconstruct missing exit evidence. Older builds cannot open the upgraded database. Read-only status can still inspect versions 11 through 18 without upgrading them.
+Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. Schema version 14 adds a digest of the coding issue identity and content. Version 15 records initial fetch failures. Version 16 adds durable platform read retries and preserves schedules from retry previews of versions 14 and 15. Version 17 tracks revision evidence. Version 18 adds private task messages. Version 19 adds online retries. Version 20 records provider deadlines. Version 21 stores process ownership, activity and daemon starts. Migration cannot reconstruct missing exit evidence. Older builds cannot open the upgraded database. Read-only status can still inspect versions 11 through 20 without upgrading them.
 
 ```sh
 batonic project poll ./checkout --issue 42
@@ -127,6 +127,17 @@ batonic task pause 1.42.7.12
 batonic task resume 1.42.7.13
 batonic task cancel 1.42.7.14 --live
 ```
+
+To retry one task while the daemon is running, use the same account and home. Copy the current key from status.
+
+```sh
+batonic status --once --issue 42
+batonic task retry 1.42.7.15
+```
+
+`retry` always uses live IPC. The optional `--live` flag has the same effect. The reply names the step, for example `retry-coding accepted` or `resume-session already queued`. Acceptance records a request. The daemon checks eligibility again under normal capacity before dispatch. Check status for the outcome. After a timeout, replay the same key. A stale key requires fresh status. During backoff, a refreshed key can advance one safe read without restoring spent attempts. Provider rate limits still apply.
+
+Use `resume` to clear a pause first. Retry can repeat safe startup, restore a saved interrupted session, check a scheduled fetch or reopen verification of a verified revision. An interrupted publication requires the recorded clean branch, commit and original session. Unconfirmed exit, uncertain writes and a completed review without a verdict require separate investigation. For offline recovery, the explicit commands below remain available.
 
 Pause and cancel persist across restarts and work even for disabled projects. Batonic removes queued work and requests shutdown of running work. The writer remains reserved until the process tree exits. Success acknowledges the recorded request. Recheck status, especially after a timeout. For `termination_unconfirmed`, inspect the original processes and worktrees manually. Cancellation is permanent and preserves branches and uncommitted edits. Completed and cancelled tasks reject further controls.
 
@@ -369,7 +380,17 @@ For a committed local branch, stop foreground polling and run `batonic status --
 batonic project poll ./checkout --issue 42 --resume-coding 31.18@89abcdef0123456789abcdef0123456789abcdef:fix/topic
 ```
 
-Batonic requires recorded process exit and checks the original session, task, workspace, triggers and registered Coder. Legacy `authorization` records lack an issue digest and require a verified target advance. Check the original issue manually first. An exact late PR or MR resumes tracking at its published head. A remote branch alone, unresolved write or different writer prevents republication. Only confirmed branch absence permits one continuation of the original Coder without spending a repair round. Keep compatible commits intact. For conflicts, merge the verified target into the unpublished branch, resolve conflicts and retest. Never reset or force push.
+Batonic requires recorded process exit and checks the original session, task, workspace, triggers and registered Coder. An exact late PR or MR resumes tracking at its published head. A remote branch alone, unresolved write or different writer prevents republication. Only confirmed branch absence permits one continuation of the original Coder without spending a repair round. Keep compatible commits intact. For conflicts, merge the verified target into the unpublished branch, resolve conflicts and retest. Never reset or force push.
+
+Title, description, priority and unrelated label edits do not revoke permission. Batonic checks the current owner, labels, trigger actors and target again before coding. Independent review uses the latest issue requirements. A missing provider response denies the write until the evidence can be checked.
+
+For an older `authorization` block with no saved PR or MR, verify the original issue and confirm that you authorize tracking its existing change. Stop polling and obtain the run, version, full SHA and branch as above. Use the following command only if the original writer has exited and the managed tree is clean.
+
+```sh
+batonic project poll ./checkout --issue 42 --reauthorize-change 31.18@89abcdef0123456789abcdef0123456789abcdef:fix/topic
+```
+
+This checks the original session, exit certificate, current permissions, target history and exactly one open Coder change twice before linking it. It never starts a writer or republishes. Resume ordinary polling for review. If proof is missing or conflicting, preserve the tree and check the platform before retrying. Confirmed revocations on new runs remain blocked even if access returns. Do not use `--resume-coding` for authorization blocks.
 
 A changed target or rollback reports `base_changed`. Trigger loss reports `authorization`. Transient reads deny writes and can report `retry_exhausted` or `rate_limit`. After a possible write, `ambiguous` means the remote outcome needs verification.
 

@@ -105,10 +105,18 @@ func (d dispatcher) executeFollowup(ctx context.Context, t store.Task, action wo
 }
 
 func (d dispatcher) resumeReview(ctx context.Context, number, run int64, head string) (Result, error) {
+	t, err := d.db.Task(ctx, d.p.ID, number)
+	if err != nil || t.RunID != run || t.HeadSHA != head {
+		return Result{}, store.ErrStale
+	}
+	return d.resumeReviewTask(ctx, t)
+}
+
+func (d dispatcher) resumeReviewTask(ctx context.Context, t store.Task) (Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
 	defer cancel()
-	t, err := d.db.Task(ctx, d.p.ID, number)
-	if err != nil || t.RunID != run || t.Phase != "Blocked" || t.Paused || t.Cancelled || t.HeadSHA != head || !t.Reviewed || t.PullRequest <= 0 {
+	head := t.HeadSHA
+	if t.Phase != "Blocked" || t.Paused || t.Cancelled || !t.Reviewed || t.PullRequest <= 0 {
 		return Result{}, store.ErrStale
 	}
 	fresh := d.lab != nil && t.Reason == "uncertain" && d.cfg.Review.Session == "fresh"
@@ -341,8 +349,8 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 		if r.BaseSHA != t.BaselineSHA {
 			return "", "base_changed"
 		}
-		if !d.authorized(ctx, *t) {
-			return "", "authorization"
+		if ok, err := d.authority(ctx, *t); !ok {
+			return "", codingFailure(err)
 		}
 		if !f.clean(ctx, *t) {
 			return "", "workspace"
@@ -377,7 +385,7 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f *followup) (
 		if err != nil && ctx.Err() != nil {
 			return false, "interrupted"
 		}
-		return false, "authorization"
+		return false, codingFailure(err)
 	}
 	r, err := d.revision(ctx, t)
 	if triggerRevoked(r, err) {
@@ -463,8 +471,8 @@ func (d dispatcher) verifyRepair(ctx context.Context, t store.Task) (string, str
 	if err != nil || r.Merged || r.Closed || r.Conflict || r.HeadSHA != rev.SHA || r.BaseSHA != t.BaselineSHA {
 		return "", "repair_unverified"
 	}
-	if !d.authorized(ctx, t) {
-		return "", "authorization"
+	if ok, err := d.authority(ctx, t); !ok {
+		return "", codingFailure(err)
 	}
 	return rev.SHA, ""
 }

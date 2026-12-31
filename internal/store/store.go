@@ -67,7 +67,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 19
+const currentSchemaVersion = 21
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -81,21 +81,21 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	// layout and let the idempotent migrations install missing tables
 	// without replacing populated message, review or ownership records.
 	if version >= 17 && version <= 19 {
-		var revision, messages, owners, preview bool
+		var revision, messages, requests, preview bool
 		if err := tx.QueryRowContext(ctx, `SELECT
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status'),
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages'),
- EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='run_owners'),
- EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('review_inputs','review_submissions'))
- OR EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')`).Scan(&revision, &messages, &owners, &preview); err != nil {
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='retry_requests'),
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('review_inputs','review_submissions','run_owners'))
+ OR EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')`).Scan(&revision, &messages, &requests, &preview); err != nil {
 			return 0, err
 		}
 		switch {
-		case !revision && (preview || messages || owners):
+		case !revision && (preview || messages || requests):
 			return 16, nil
-		case version >= 18 && !messages && (preview || owners):
+		case version >= 18 && !messages && (preview || requests):
 			return 17, nil
-		case version == 19 && !owners && preview:
+		case version == 19 && !requests && preview:
 			return 18, nil
 		}
 	}
@@ -270,6 +270,16 @@ PRAGMA user_version=11;`); err != nil {
 		}
 		fallthrough
 	case 18:
+		if err := migrateRequests(ctx, tx); err != nil {
+			return fmt.Errorf("migrate online retry: %w", err)
+		}
+		fallthrough
+	case 19:
+		if err := migrateProviderDeadlines(ctx, tx); err != nil {
+			return fmt.Errorf("migrate provider deadlines: %w", err)
+		}
+		fallthrough
+	case 20:
 		if _, err := tx.ExecContext(ctx, ownershipSchema); err != nil {
 			return fmt.Errorf("migrate run ownership: %w", err)
 		}

@@ -43,6 +43,7 @@ type Resume struct {
 	Run, Version            int64
 	SHA, Branch             string
 	Coding, Repair, Session bool
+	Reauthorize             bool
 }
 
 // Poll runs one explicit foreground pass. A nonzero number scopes the pass to
@@ -213,6 +214,9 @@ func (d dispatcher) process(ctx context.Context, item *candidate, attempt int) (
 		if err != nil || !d.compatible(ctx, t) {
 			return Result{}, store.ErrStale
 		}
+		if r.Reauthorize {
+			return d.reauthorizeChange(ctx, t, r)
+		}
 		if r.ContinueRepair {
 			return d.resumeRepair(ctx, t, r)
 		}
@@ -237,6 +241,9 @@ func (d dispatcher) process(ctx context.Context, item *candidate, attempt int) (
 		}
 		if item.screenFailure != nil && attempt == 0 {
 			return Result{}, *item.screenFailure
+		}
+		if t.RetryStep != "" {
+			return d.runRequest(ctx, t, attempt)
 		}
 		return d.pollTask(ctx, t, attempt)
 	}

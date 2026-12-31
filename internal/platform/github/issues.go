@@ -106,20 +106,32 @@ func (s *TokenSource) checkIssue(ctx context.Context, repo string, labels []stri
 	out := Issue{BlockedBy: row.Dependencies.BlockedBy, Number: row.Number, ID: row.ID, UpdatedAt: row.UpdatedAt}
 	skip := func(reason string) (Issue, error) { out.SkipReason = reason; return out, nil }
 	if row.PullRequest != nil || row.State != "open" {
+		out.Incomplete = row.State == "" && row.PullRequest == nil
 		return skip("Not an open issue.")
 	}
-	if row.ID <= 0 || row.UpdatedAt.IsZero() {
-		return skip("Missing issue identity or update time.")
+	if row.ID <= 0 {
+		out.Incomplete = true
+		return skip("Missing issue identity.")
 	}
-	if len(row.Assignees) != 1 || row.Assignees[0].ID != s.binding.OwnerID {
+	// Missing fields cannot mask a removal in a present trigger array.
+	if row.Assignees != nil && (len(row.Assignees) != 1 || row.Assignees[0].ID != s.binding.OwnerID) {
 		return skip("The registered owner must be the sole assignee.")
 	}
 	required := make(map[string]actor, len(labels))
 	for _, label := range labels {
 		if !slices.ContainsFunc(row.Labels, func(l struct{ Name string }) bool { return strings.EqualFold(l.Name, label) }) {
+			out.Incomplete = row.Labels == nil
 			return skip("A required trigger label is missing.")
 		}
 		required[strings.ToLower(label)] = actor{}
+	}
+	if row.Assignees == nil {
+		out.Incomplete = true
+		return skip("Cannot verify the sole assignee.")
+	}
+	if row.UpdatedAt.IsZero() {
+		out.Incomplete = true
+		return skip("Missing issue update time.")
 	}
 	evidence := triggerEvidence{ownerID: s.binding.OwnerID, labels: required}
 	path := fmt.Sprintf("/repos/%s/issues/%d/timeline", repo, row.Number)
@@ -127,15 +139,28 @@ func (s *TokenSource) checkIssue(ctx context.Context, repo string, labels []stri
 		if platform.Retryable(err) || errors.Is(err, platform.ErrCredential) || errors.Is(err, platform.ErrPermission) {
 			return Issue{}, err
 		}
+		out.Incomplete = true
 		return skip("Cannot verify the complete issue timeline.")
 	}
-	if evidence.assigner.ID <= 0 {
+	// A confirmed removal takes precedence over missing evidence for
+	// any other trigger, independent of label map iteration order.
+	if evidence.assigner.ID < 0 {
+		return skip("The owner assignment was removed.")
+	}
+	missingLabel := false
+	for _, a := range required {
+		if a.ID < 0 {
+			return skip("A required trigger label was removed.")
+		}
+		missingLabel = missingLabel || a.ID == 0
+	}
+	if evidence.assigner.ID == 0 {
+		out.Incomplete = true
 		return skip("Missing current assignment evidence.")
 	}
-	for _, a := range required {
-		if a.ID <= 0 {
-			return skip("Missing current trigger label evidence.")
-		}
+	if missingLabel {
+		out.Incomplete = true
+		return skip("Missing current trigger label evidence.")
 	}
 	checked := make(map[actor]bool)
 	if ok, err := s.authorized(ctx, repo, evidence.assigner, checked); err != nil {
@@ -191,7 +216,7 @@ func (e *triggerEvidence) observe(events []issueEvent) error {
 				return errors.New("unknown assignment target")
 			}
 			if v.Assignee.ID == e.ownerID {
-				e.assigner = actor{}
+				e.assigner = actor{ID: -1} // Explicit removal, distinct from missing history.
 				if v.Event == "assigned" {
 					e.assigner = v.Actor
 				}
@@ -202,7 +227,7 @@ func (e *triggerEvidence) observe(events []issueEvent) error {
 				return errors.New("unknown label target")
 			}
 			if _, ok := e.labels[label]; ok {
-				e.labels[label] = actor{}
+				e.labels[label] = actor{ID: -1}
 				if v.Event == "labeled" {
 					e.labels[label] = v.Actor
 				}
