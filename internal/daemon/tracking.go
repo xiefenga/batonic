@@ -323,7 +323,7 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		return d.recoverFirstReview(ctx, t, r.TargetSHA)
 	}
 	if !r.Merged && !r.Closed && r.Conflict && (t.Phase != "Blocked" || t.Reason == "merge_conflict") {
-		return d.syncConflict(ctx, t, r, ci)
+		return d.syncConflict(ctx, t, r, ci, attempt)
 	}
 	if r.Merged || r.Closed || t.Phase == "Blocked" {
 		return d.terminal(ctx, t, r)
