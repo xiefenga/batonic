@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xiefenga/batonic/internal/ipc"
 	"github.com/xiefenga/batonic/internal/store"
@@ -212,5 +213,56 @@ func TestPermanentCancellation(t *testing.T) {
 	s := &testScreen{key: 'y'}
 	if confirmCancellation(ctx, s, a) || !s.restored {
 		t.Fatal("cancelled prompt accepted or terminal not restored")
+	}
+}
+
+func TestOfflineFetchRetryDeadline(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	t.Setenv("BATONIC_HOME", home)
+	dir := testCheckout(t)
+	root, _, err := checkoutRoot(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(ctx, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	id, err := db.Register(ctx, offlineProject(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.SetEnabled(ctx, root, true); err != nil {
+		t.Fatal(err)
+	}
+	task, _, err := db.Claim(ctx, id, 148)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err = db.Begin(ctx, task, "codex", t.TempDir(), strings.Repeat("a", 40), "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	due := now.Add(2 * time.Hour).UnixMilli()
+	task, err = db.Finish(ctx, task, store.Outcome{Reason: store.StartupFetch, FetchCategory: "transport", FetchDue: due})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, deadline := range []time.Time{now.Add(time.Hour), now.Add(-time.Hour)} {
+		task, err = db.UpdateFetchRetry(ctx, task, i+1, due, deadline.UnixNano())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out strings.Builder
+		if err := Execute(ctx, []string{"task", "show", "148", "--project", dir}, "dev", &out, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		controls := strings.SplitAfter(out.String(), "Controls: ")
+		if len(controls) != 2 || strings.Contains(controls[1], "retry") != (i == 1) {
+			t.Errorf("provider deadline %v: %s", deadline, out.String())
+		}
 	}
 }

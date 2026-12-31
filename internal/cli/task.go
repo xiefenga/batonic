@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/xiefenga/batonic/internal/config"
@@ -238,6 +239,9 @@ func showTask(cmd *cobra.Command, t store.TaskStatus, p store.ProjectStatus, con
 
 func taskRetry(t store.TaskStatus, enabled bool) (daemon.Resume, bool) {
 	if !enabled || t.Paused || t.Cancelled || t.Phase != "Blocked" || t.Status != "blocked" || !startupRetry(t) || t.ResumeSession {
+		return daemon.Resume{}, false
+	}
+	if t.Reason == store.StartupFetch && time.Now().UnixNano() < t.FetchProviderUntil {
 		return daemon.Resume{}, false
 	}
 	if t.PullRequest > 0 && t.Revision != t.HeadSHA || t.Role == "Reviewer" && t.PullRequest <= 0 {
