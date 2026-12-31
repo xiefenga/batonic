@@ -3,12 +3,16 @@ package daemon
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xiefenga/batonic/internal/agent"
+	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/platform/github"
 	"github.com/xiefenga/batonic/internal/store"
 )
@@ -42,7 +46,7 @@ func TestTargetSync(t *testing.T) {
 			d, r := trackingFixture(t, d, c)
 			d.remote = syncTracking{r}
 			target := advanceRemote(t, c.remote, task.BaselineSHA)
-			r.revision.TargetSHA, r.revision.Conflict, r.revision.Verdict = target, true, "APPROVED"
+			r.revision.TargetSHA, r.revision.Conflict, r.revision.Verdict, r.revision.IssueState = target, true, "APPROVED", "OPEN"
 			r.ci.State = "passed"
 			want := 0
 			d.cfg.Repair.MaxRounds = 1
@@ -140,6 +144,75 @@ func TestTargetSync(t *testing.T) {
 			next, err := d.db.Task(ctx, d.p.ID, 42)
 			if err != nil || next.HeadSHA == task.HeadSHA || next.HeadSHA != r.revision.HeadSHA || next.Reviewed || next.CIState == "passed" || next.RepairRounds != want || pushes != 1 {
 				t.Fatal(next, err, pushes)
+			}
+		})
+	}
+}
+
+func TestBlockedConflictRevocation(t *testing.T) {
+	for _, mode := range []string{"closed", "trigger"} {
+		t.Run(mode, func(t *testing.T) {
+			d, g, task := pollingTask(t)
+			if _, err := d.db.Transition(t.Context(), task, "Blocked", "merge_conflict", "open"); err != nil {
+				t.Fatal(err)
+			}
+			g.r.Conflict = true
+			if mode == "closed" {
+				g.r.IssueState = "CLOSED"
+			} else {
+				d.remote = &flakyRevision{gates: g, failures: []error{platform.ErrTriggerRevoked}}
+			}
+			if got := reviewPass(t, d, "Blocked"); got.Reason != "authorization" {
+				t.Fatal(got)
+			}
+			g.r.IssueState = "OPEN"
+			if got := reviewPass(t, d, "Blocked"); got.Reason != "authorization" || recoveryTask(t, d).RunID != task.RunID {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
+type limitedSyncCI struct {
+	syncTracking
+	reads   int
+	failure error
+}
+
+func (l *limitedSyncCI) ObserveCI(context.Context, string, string) (platform.CI, error) {
+	l.reads++
+	return platform.CI{}, l.failure
+}
+
+func TestSyncCIDeadline(t *testing.T) {
+	for _, phase := range []string{"Reviewing", "Blocked"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx := t.Context()
+			d, r := reviewFixture(t)
+			task := recoveryTask(t, d)
+			if phase == "Blocked" {
+				var err error
+				task, err = d.db.Transition(ctx, task, "Blocked", "merge_conflict", "open")
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.revision.TargetSHA, r.revision.Conflict, r.revision.Verdict = strings.Repeat("a", 40), true, "APPROVED"
+			now := time.Unix(1700000000, 0)
+			remote := &limitedSyncCI{syncTracking: syncTracking{r}, failure: platform.WithRetryHint(platform.ErrRateLimit, http.Header{"Retry-After": {"600"}}, now)}
+			d.remote = remote
+			d.cfg.Execution.MaxRetries = 1
+			d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
+			s := newScheduler(1)
+			s.now = func() time.Time { return now }
+			for range 2 {
+				if _, err := s.pass(ctx, d, 42, Resume{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			saved, err := d.db.ReadRetry(ctx, taskRetry(task))
+			if err != nil || remote.reads != 1 || saved.Stage != "ci" || saved.Attempt != 1 || saved.Reason != "rate_limit" || !saved.Due.Equal(now.Add(10*time.Minute)) {
+				t.Fatal(remote.reads, saved, err)
 			}
 		})
 	}
