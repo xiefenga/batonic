@@ -78,6 +78,8 @@ func (p *liveProjectPoll) observe(ctx context.Context, s *scheduler, d dispatche
 		r, err := p.finishRead(ctx, s, d, read)
 		if err != nil {
 			errs = append(errs, err)
+			// Retain display state, but never dispatch from a failed read.
+			r.observedVersion = 0
 		}
 		results[read.index] = r
 	}

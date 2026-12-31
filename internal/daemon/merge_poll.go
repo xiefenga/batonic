@@ -14,22 +14,27 @@ func (s *scheduler) pollMerges(ctx context.Context, d dispatcher, results []Resu
 	if d.db == nil || ctx.Err() != nil {
 		return ctx.Err()
 	}
-	// A failed live read returns the previous display state while it waits
-	// for a retry. Never use that state for either enqueue or dispatch.
-	if d.live != nil && len(d.live.retries) > 0 {
-		var fresh []Result
-		for _, r := range results {
-			if _, retry := d.live.retries[r.Issue]; !retry {
-				fresh = append(fresh, r)
+	// Only successful, current observations may authorize either path.
+	// A retry can return the previous display state with a matching version.
+	var fresh []Result
+	for _, r := range results {
+		if r.observedVersion == 0 || r.Phase != "AwaitingMerge" || r.PullRequest <= 0 {
+			continue
+		}
+		if d.live != nil {
+			if _, retry := d.live.retries[r.Issue]; retry {
+				continue
 			}
 		}
-		results = fresh
+		fresh = append(fresh, r)
 	}
 	var refreshErr error
-	if s.refreshAutoMerges != nil {
-		refreshErr = s.refreshAutoMerges(ctx, d, results)
+	if d.observations.stale() {
+		fresh = nil
+	} else if s.refreshAutoMerges != nil {
+		refreshErr = s.refreshAutoMerges(ctx, d, fresh)
 		if refreshErr != nil {
-			results = nil
+			fresh = nil
 		}
 	}
 	targets, err := d.db.MergeTargets(ctx, d.p.ID)
@@ -37,10 +42,8 @@ func (s *scheduler) pollMerges(ctx context.Context, d dispatcher, results []Resu
 		return errors.Join(refreshErr, err)
 	}
 	ready := make(map[int64]Result)
-	for _, r := range results {
-		if r.Phase == "AwaitingMerge" && r.PullRequest > 0 {
-			ready[r.Issue] = r
-		}
+	for _, r := range fresh {
+		ready[r.Issue] = r
 	}
 	// Bound provider work independently of agent capacity.
 	jobs := make(chan int, len(targets))

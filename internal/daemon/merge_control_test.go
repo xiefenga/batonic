@@ -262,3 +262,35 @@ func TestMergeFailureKeepsProjectInterval(t *testing.T) {
 		t.Fatal(m, err)
 	}
 }
+
+type failedMergeDiscovery struct{ source }
+
+func (failedMergeDiscovery) PollIssues(context.Context, string, []string) ([]platform.Issue, error) {
+	return nil, errors.New("unrelated timeline unavailable")
+}
+
+func TestMergeRefreshSurvivesDiscoveryFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d, r := reviewFixture(t)
+	r.revision.Verdict, r.ci.State = "APPROVED", "passed"
+	reviewPass(t, d, "AwaitingMerge")
+	task := recoveryTask(t, d)
+	d.source = failedMergeDiscovery{d.source}
+	s := newScheduler(1)
+	var seen []Result
+	s.refreshAutoMerges = func(_ context.Context, _ dispatcher, results []Result) error {
+		seen = results
+		return nil
+	}
+	s.after = func(time.Duration) <-chan time.Time {
+		cancel()
+		return nil
+	}
+	var logs strings.Builder
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	s.pollProject(ctx, d.p.ID, d.p.Path, time.Minute, log, func(context.Context, int64, string) (dispatcher, error) { return d, nil })
+	if len(seen) != 1 || seen[0].Issue != task.Issue || seen[0].Phase != "AwaitingMerge" || seen[0].observedVersion != task.Version || !strings.Contains(logs.String(), "daemon.poll_failed") {
+		t.Fatal(seen, task.Version, logs.String())
+	}
+}

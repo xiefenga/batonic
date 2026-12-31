@@ -501,3 +501,31 @@ func TestWaitingMergeCancellationBoundary(t *testing.T) {
 		})
 	}
 }
+
+func TestMergeRefreshFiltersIndividualReads(t *testing.T) {
+	d, _ := reviewFixture(t)
+	d.live = newLiveProjectPoll(nil)
+	d.live.retries[41] = readRetry{}
+	results := []Result{
+		{Issue: 40, PullRequest: 5, Phase: "AwaitingMerge"}, // failed read
+		{Issue: 41, PullRequest: 6, Phase: "AwaitingMerge", observedVersion: 2},
+		{Issue: 42, PullRequest: 7, Phase: "AwaitingMerge", observedVersion: 3},
+	}
+	s := newScheduler(1)
+	calls := 0
+	s.refreshAutoMerges = func(_ context.Context, _ dispatcher, fresh []Result) error {
+		calls++
+		if !slices.Equal(fresh, results[2:]) {
+			t.Fatal(fresh)
+		}
+		return nil
+	}
+	d.observations = &observationPolicy{expired: make(chan struct{})}
+	if err := s.pollMerges(t.Context(), d, results, NewMergeService); err != nil || calls != 1 {
+		t.Fatal(err, calls)
+	}
+	close(d.observations.expired)
+	if err := s.pollMerges(t.Context(), d, results, NewMergeService); err != nil || calls != 1 {
+		t.Fatal("stale policy reached consent", err, calls)
+	}
+}
