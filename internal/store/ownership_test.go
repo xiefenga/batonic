@@ -330,3 +330,33 @@ func TestRepairAdmissionTarget(t *testing.T) {
 		t.Fatal(saved, err)
 	}
 }
+
+func TestCertifiedOrphanRevocation(t *testing.T) {
+	ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
+	db := openStore(t, home)
+	run := ok(db.Begin(ctx, claim(t, db, register(t, db), 42), "agent", t.TempDir(), baseline, "main"))
+	if err := db.RecordTree(ctx, run, "group"); err != nil {
+		t.Fatal(err)
+	}
+	run = ok(db.SaveSession(ctx, run, "session", nil))
+	run = ok(db.StartTurn(ctx, run))
+	if err := db.RecordWriteAccess(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RevokeRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ConfirmExit(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		db = openStore(t, home)
+		if err := db.RecoverOwners(ctx, func(string) bool { t.Fatal("probed certified writer"); return false }); err != nil {
+			t.Fatal(err)
+		}
+		got := ok(db.Task(ctx, run.ProjectID, 42))
+		if got.Phase != "Blocked" || got.Reason != "authorization" || got.Version != run.Version+1 {
+			t.Fatal(got)
+		}
+	}
+}

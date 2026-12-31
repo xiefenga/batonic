@@ -13,11 +13,12 @@ import (
 )
 
 func TestInterruptedRepair(t *testing.T) {
-	t.Run("immediate exit", func(t *testing.T) { interruptedRepair(t, false) })
-	t.Run("surviving child", func(t *testing.T) { interruptedRepair(t, true) })
+	t.Run("immediate exit", func(t *testing.T) { interruptedRepair(t, false, false) })
+	t.Run("surviving child", func(t *testing.T) { interruptedRepair(t, true, false) })
+	t.Run("certified", func(t *testing.T) { interruptedRepair(t, false, true) })
 }
 
-func interruptedRepair(t *testing.T, survivor bool) {
+func interruptedRepair(t *testing.T, survivor, certified bool) {
 	ctx := t.Context()
 	d, r := reviewFixture(t)
 	d.cfg.Repair.MaxRounds = 1
@@ -63,10 +64,16 @@ func interruptedRepair(t *testing.T, survivor bool) {
 	if task.Reason != "interrupted" || task.RepairRounds != 1 {
 		t.Fatal(task)
 	}
-	// Lose the next supervisor after binding the process but before StartTurn.
+	// Lose the next supervisor before StartTurn or after ConfirmExit but before EndRun.
 	reserved := ok(d.db.ResumeRepair(ctx, task, task.BaselineSHA))
 	if err := d.db.RecordTree(ctx, reserved, "second"); err != nil {
 		t.Fatal(err)
+	}
+	if certified {
+		reserved = ok(d.db.StartTurn(ctx, reserved))
+		if err := d.db.ConfirmExit(ctx, reserved); err != nil {
+			t.Fatal(err)
+		}
 	}
 	d = reopenPoll(t, d)
 	d.source = pushedSource{r.source, task.HeadSHA}
@@ -80,10 +87,15 @@ func interruptedRepair(t *testing.T, survivor bool) {
 		}
 		d = reopenPoll(t, d)
 	}
-	if err := d.db.RecoverOwners(ctx, func(key string) bool { return key == "second" }); err != nil {
+	if err := d.db.RecoverOwners(ctx, func(key string) bool {
+		if certified {
+			t.Fatal("probed certified repair")
+		}
+		return key == "second"
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if survivor {
+	if survivor || certified {
 		if res, err := d.pollTask(ctx, recoveryTask(t, d), 0); err != nil || res.Reason != "interrupted" {
 			t.Fatal("confirmed exit", res, err)
 		}
@@ -106,7 +118,7 @@ func interruptedRepair(t *testing.T, survivor bool) {
 	}
 	task = recoveryTask(t, d)
 	rows, err := store.ReadStatus(ctx, d.home, true, 42)
-	if err != nil || len(rows) != 1 || !rows[0].ResumeRepair || task.Turns != 0 || task.SessionID != active.SessionID || task.RepairRounds != 1 {
+	if err != nil || len(rows) != 1 || !rows[0].ResumeRepair || task.Turns != reserved.Turns || task.SessionID != active.SessionID || task.RepairRounds != 1 {
 		t.Fatal(rows, task, err)
 	}
 	request := Resume{Run: task.RunID, Version: task.Version, SHA: task.HeadSHA, ContinueRepair: true}

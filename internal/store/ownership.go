@@ -45,12 +45,13 @@ func (s *Store) RecordTree(ctx context.Context, t Task, key string) error {
 // A still-populated group, inaccessible job or missing binding never grants
 // permission to replace the writer. Revisit quarantines on the next startup.
 func (s *Store) RecoverOwners(ctx context.Context, empty func(string) bool) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT r.id,r.writer,coalesce(o.tree,''),t.version,t.id
+	rows, err := s.db.QueryContext(ctx, `SELECT r.id,r.writer,coalesce(o.tree,''),t.version,t.id,coalesce(x.exited,0)
  FROM runs r JOIN tasks t ON t.id=r.task_id
  LEFT JOIN run_owners o ON o.run_id=r.id AND o.writer=r.writer
  LEFT JOIN run_recovery x ON x.run_id=r.id AND x.writer=r.writer
- WHERE r.writer<>? AND NOT coalesce(x.exited,0) AND
- (r.status='running' OR (r.reason='termination_unconfirmed' AND t.reason=r.reason AND o.tree IS NOT NULL))
+ WHERE r.writer<>? AND (
+ (r.status='running' AND r.ended_at IS NULL AND (o.run_id IS NOT NULL OR NOT coalesce(x.exited,0)))
+ OR (r.reason='termination_unconfirmed' AND t.reason=r.reason AND o.tree IS NOT NULL AND NOT coalesce(x.exited,0)))
  AND r.id=(SELECT max(id) FROM runs WHERE task_id=t.id)`, s.writer)
 	if err != nil {
 		return err
@@ -60,11 +61,12 @@ func (s *Store) RecoverOwners(ctx context.Context, empty func(string) bool) erro
 		run           int64
 		writer, key   string
 		version, task int64
+		certified     bool
 	}
 	var pending []owner
 	for rows.Next() {
 		var o owner
-		if err := rows.Scan(&o.run, &o.writer, &o.key, &o.version, &o.task); err != nil {
+		if err := rows.Scan(&o.run, &o.writer, &o.key, &o.version, &o.task, &o.certified); err != nil {
 			return err
 		}
 		pending = append(pending, o)
@@ -73,7 +75,9 @@ func (s *Store) RecoverOwners(ctx context.Context, empty func(string) bool) erro
 		return err
 	}
 	for _, o := range pending {
-		exited := o.key != "" && empty(o.key)
+		// ConfirmExit can commit before EndRun or Finish. The matching
+		// certificate proves exit even if the group ID has since been reused.
+		exited := o.certified || o.key != "" && empty(o.key)
 		if err := s.sealOrphan(ctx, o.task, o.version, o.run, o.writer, exited); err != nil {
 			return err
 		}

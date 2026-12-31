@@ -575,6 +575,11 @@ func TestInterruptedMergeAfterTransientRead(t *testing.T) {
 }
 
 func TestOrphanInitialWrite(t *testing.T) {
+	t.Run("probe", func(t *testing.T) { orphanInitialWrite(t, false) })
+	t.Run("certified", func(t *testing.T) { orphanInitialWrite(t, true) })
+}
+
+func orphanInitialWrite(t *testing.T, certified bool) {
 	ctx := t.Context()
 	d, c := acceptanceFixture(t, "main")
 	seed := fixtureSeed(t, c.source.target)
@@ -601,8 +606,18 @@ func TestOrphanInitialWrite(t *testing.T) {
 	if !guard.allowToken(ctx) {
 		t.Fatal("initial credentials denied")
 	}
+	if certified {
+		if err := d.db.ConfirmExit(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+	}
 	d = reopenPoll(t, d)
-	if err := d.db.RecoverOwners(ctx, func(key string) bool { return key == "initial" }); err != nil {
+	if err := d.db.RecoverOwners(ctx, func(key string) bool {
+		if certified {
+			t.Fatal("probed certified writer")
+		}
+		return key == "initial"
+	}); err != nil {
 		t.Fatal(err)
 	}
 	task = recoveryTask(t, d)
