@@ -77,6 +77,8 @@ type Task struct {
 	CIState, ReviewSHA, IssueState, RunWorkspace string
 	Reviewed                                     bool
 	Pending, Paused, Cancelled, Revoked          bool
+	SyncTarget                                   string
+	SyncCombined                                 bool
 	writer                                       string
 }
 
@@ -164,8 +166,10 @@ const taskQuery = `SELECT t.id,t.project_id,t.issue,t.coder_id,t.version,t.phase
  CASE WHEN f.version=t.version THEN f.due ELSE 0 END,
  coalesce((SELECT baseline_sha FROM runs WHERE task_id=t.id AND purpose='implementation' ORDER BY id LIMIT 1),'')
 , coalesce((SELECT digest FROM coding_issues WHERE task_id=t.id),'')
+,coalesce(sy.target,''),coalesce(sy.combined,0)
  FROM tasks t LEFT JOIN pending_actions a ON a.task_id=t.id
  LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE task_id=t.id)
+ LEFT JOIN target_syncs sy ON sy.run_id=r.id
  LEFT JOIN fetch_failures f ON f.run_id=r.id
 `
 
@@ -180,7 +184,7 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 		&task.ID, &task.ProjectID, &task.Issue, &task.CoderID, &task.Version, &task.Phase, &task.Paused, &task.Cancelled,
 		&task.Workspace, &task.Target, &task.Branch, &task.HeadSHA, &task.PullRequest, &task.Reason, &task.Pending,
 		&task.RepairRounds, &task.CIStarted, &task.CIState, &task.ReviewSHA, &task.IssueState, &task.RunWorkspace,
-		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest, &task.FetchCategory, &task.FetchAttempt, &task.FetchDue, &task.InitialSHA, &task.IssueDigest)
+		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest, &task.FetchCategory, &task.FetchAttempt, &task.FetchDue, &task.InitialSHA, &task.IssueDigest, &task.SyncTarget, &task.SyncCombined)
 	if err != nil {
 		return Task{}, err
 	}
@@ -340,10 +344,15 @@ func (s *Store) StartTurn(ctx context.Context, t Task) (Task, error) {
 		if !s.owns(current) || current.Revoked || current.SessionID == "" {
 			return ErrStale
 		}
+		if current.SyncTarget != "" && current.Turns != 0 {
+			return ErrStale
+		}
 		if current.Turns == 0 {
 			switch current.Phase {
 			case "Repairing":
-				current.RepairRounds++
+				if current.SyncTarget == "" || current.SyncCombined {
+					current.RepairRounds++
+				}
 			case "RunningReview":
 				current.ReviewSHA, current.Reviewed = current.HeadSHA, true
 			}

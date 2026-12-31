@@ -104,6 +104,7 @@ type dispatcher struct {
 	// Live observations stop at the execution boundary and return the
 	// persisted snapshot for fresh validation when a slot opens.
 	queueRun     func(store.Task)
+	pushSync     func(context.Context, store.Task, string, func(context.Context) bool) error
 	now          func() time.Time
 	observations *observationPolicy
 	policy       func(context.Context, map[string][32]byte) bool
