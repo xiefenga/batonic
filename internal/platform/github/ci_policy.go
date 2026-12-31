@@ -126,6 +126,14 @@ func (p *ciPolicy) record(name string, app, id int64, conclusion string) string 
 	class := "optional"
 	if p.required == nil || conclusion == "cancelled" && len(p.required) == 0 {
 		class = "unknown"
+	} else if app == 0 {
+		// Commit statuses are case-insensitive and cannot prove an App identity.
+		for key := range p.required {
+			if key.app == 0 && strings.EqualFold(key.name, name) {
+				class = "required"
+				p.required[key] = true
+			}
+		}
 	} else {
 		for _, key := range []requirement{{name, 0}, {name, app}} {
 			if _, ok := p.required[key]; ok {

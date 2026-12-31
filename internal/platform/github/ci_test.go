@@ -262,6 +262,10 @@ func TestTargetCheckPolicy(t *testing.T) {
 			t.Fatal(check)
 		}
 	}
+	// Rerunning only the optional job leaves earlier required successes effective.
+	results[jobsPath] = ciList("jobs", jobs[6])
+	verify("passed", "cancelled, optional, ignored")
+	results[jobsPath] = ciList("jobs", jobs...)
 	results[rules] = policy(contexts)
 	verify("infrastructure", "cancelled, required")
 	results[rules] = "denied"
@@ -303,5 +307,22 @@ func TestClassicProtectionProvider(t *testing.T) {
 		if err != nil || got.State != tc.want || !strings.Contains(got.Detail, tc.detail) {
 			t.Fatal(got, err)
 		}
+	}
+}
+
+func TestRequiredStatusCase(t *testing.T) {
+	const rules = "/repos/org/repo/rules/branches/main"
+	const required = `[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"tests"}]}}]`
+	latest := strings.NewReplacer("tests", "TESTS", `"id":11`, `"id":12`).Replace(ciStatus)
+	results := map[string]string{rules: required, statusPath: ciList("statuses", latest, strings.Replace(ciStatus, "success", "failure", 1))}
+	src := pollSource(t, ciHandler(t, results))
+	got, err := src.ObserveCI(t.Context(), "org/repo", ciSHA, "main")
+	if err != nil || got.State != "passed" || len(got.Checks) != 1 || got.Checks[0].Name != "TESTS" || got.Checks[0].Requirement != "required" {
+		t.Fatal(got, err)
+	}
+	results[rules] = strings.Replace(required, `"context"`, `"integration_id":7,"context"`, 1)
+	got, err = src.ObserveCI(t.Context(), "org/repo", ciSHA, "main")
+	if err != nil || got.State != "infrastructure" || !strings.Contains(got.Detail, "required, missing") {
+		t.Fatal(got, err)
 	}
 }

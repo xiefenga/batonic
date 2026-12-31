@@ -359,7 +359,7 @@ func (d dispatcher) terminal(ctx context.Context, t store.Task, r platform.Revis
 	switch {
 	case r.Merged && r.HeadSHA == t.HeadSHA:
 		t, err = d.db.Transition(ctx, t, "Done", "", r.IssueState)
-	case r.Closed && t.Phase != "Blocked":
+	case r.Closed && (t.Phase != "Blocked" || d.lab == nil && t.Reason == "ci_infrastructure"):
 		t, err = d.db.Transition(ctx, t, "Blocked", "closed_unmerged", r.IssueState)
 	}
 	if err != nil {

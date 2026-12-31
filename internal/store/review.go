@@ -360,7 +360,7 @@ func (s *Store) Transition(ctx context.Context, t Task, phase, reason, issueStat
 		mergedWhileBlocked := current.Phase == "Blocked" && current.PullRequest > 0 && phase == "Done"
 		revoked := current.Phase == "Blocked" && current.Reason == "uncertain" && current.PullRequest > 0 && phase == "Blocked" && reason == "authorization"
 		ciRecheck := current.Phase == "Blocked" && current.Reason == "ci_infrastructure" && current.PullRequest > 0 &&
-			(phase == "Reviewing" || phase == "Blocked" && (reason == "authorization" || reason == "merge_conflict"))
+			(phase == "Reviewing" || phase == "Blocked" && (reason == "authorization" || reason == "merge_conflict" || reason == "closed_unmerged"))
 		if current.Paused || !current.waiting() && !mergedWhileBlocked && !revoked && !ciRecheck {
 			return ErrStale
 		}

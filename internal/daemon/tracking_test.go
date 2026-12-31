@@ -155,3 +155,23 @@ func TestRecheckCIBlock(t *testing.T) {
 		})
 	}
 }
+
+func TestCIBlockSurvivesReopenedPull(t *testing.T) {
+	d, g, _ := pollingTask(t)
+	d.cfg.Execution.MaxRetries = 0
+	d.queueRun = func(store.Task) { t.Fatal("queued repair after closure") }
+	g.ci.State = "infrastructure"
+	if got := reviewPass(t, d, "Blocked"); got.Reason != "ci_infrastructure" {
+		t.Fatal(got)
+	}
+	g.r.Verdict = "CHANGES_REQUESTED"
+	for _, closed := range []bool{true, false, false} {
+		g.r.Closed = closed
+		if !closed {
+			g.ci.State = "passed"
+		}
+		if got := reviewPass(t, d, "Blocked"); got.Reason != "closed_unmerged" || got.Rounds != 0 {
+			t.Fatal(got)
+		}
+	}
+}

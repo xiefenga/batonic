@@ -276,6 +276,11 @@ func checkOutcomes(checks []checkRun, sha string, suites map[int64]actionRun, co
 				continue
 			}
 			state = counts.policy.check(check, state, found)
+			// A partial rerun can include only the cancelled job. Keep successes
+			// from the effective suite without counting those jobs twice.
+			if run.Attempt > 1 && run.Conclusion == "cancelled" && state == ciPassed {
+				outcome = max(outcome, ciPassed)
+			}
 			if state == ciPending {
 				counts.incomplete = true
 				outcome = max(outcome, state)
