@@ -24,12 +24,25 @@ func (s *Store) QueueRetry(ctx context.Context, t Task, step string) (Task, erro
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrStale
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		return carryFetchSchedule(ctx, tx, *c)
 	})
 	if err == nil {
 		next.RetryStep = step
 	}
 	return next, err
+}
+
+// Admission and a dependency wait change the control key without
+// consuming a fetch attempt. Leave the original deadline in place.
+func carryFetchSchedule(ctx context.Context, tx *sql.Tx, t Task) error {
+	if t.Reason != StartupFetch || t.FetchDue == 0 {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE fetch_failures SET version=version+1 WHERE run_id=? AND version=?`, t.RunID, t.Version)
+	return err
 }
 
 // FinishRetry retires a rejected intent or restores observation after verified
@@ -39,13 +52,14 @@ func (s *Store) FinishRetry(ctx context.Context, t Task, verified bool) (Task, e
 		if c.Paused || c.Phase != "Blocked" || c.RetryStep == "" || c.RetryStep != t.RetryStep {
 			return ErrStale
 		}
-		if verified {
-			proof, err := readRecovery(ctx, tx, *c)
-			if err != nil || !proof.Exited || !proof.Verified || !VerificationFailure(c.Reason) || c.RetryStep != "verify" || c.PullRequest <= 0 {
-				return ErrStale
-			}
-			c.Phase, c.Reason = "Reviewing", ""
+		if !verified {
+			return carryFetchSchedule(ctx, tx, *c)
 		}
+		proof, err := readRecovery(ctx, tx, *c)
+		if err != nil || !proof.Exited || !proof.Verified || !VerificationFailure(c.Reason) || c.RetryStep != "verify" || c.PullRequest <= 0 {
+			return ErrStale
+		}
+		c.Phase, c.Reason = "Reviewing", ""
 		return nil
 	})
 }

@@ -63,6 +63,10 @@ PRAGMA user_version=2;`
 type Task struct {
 	Backoff                                      Backoff
 	SettingsDigest, RetryStep                    string
+	InitialSHA                                   string // Original implementation baseline, even after fetch retries.
+	FetchCategory                                string
+	FetchAttempt                                 int
+	FetchDue                                     int64 // Unix milliseconds, zero when no automatic retry is scheduled.
 	IssueDigest                                  string
 	ID, ProjectID, Issue, CoderID                int64
 	Version, RunID, PullRequest                  int64
@@ -80,6 +84,9 @@ type Task struct {
 // Outcome records a verified pull request or a fixed blocking reason.
 // Never pass agent responses, command output or diagnostic text.
 type Outcome struct {
+	FetchDeferred           bool // A dependency stopped a reserved fetch before launch.
+	FetchCategory           string
+	FetchDue                int64
 	BeforeLaunch            bool // The owner confirmed no ACP process or remote mutation started.
 	PullRequest             int64
 	Branch, HeadSHA, Reason string
@@ -151,13 +158,17 @@ func (s *Store) Task(ctx context.Context, projectID, issue int64) (Task, error) 
 const taskQuery = `SELECT t.id,t.project_id,t.issue,t.coder_id,t.version,t.phase,t.paused,t.cancelled,
  t.workspace,t.target,t.branch,t.head_sha,t.pull_request,t.reason,coalesce(a.kind='implement',0),
  t.repair_rounds,t.ci_started,t.ci_state,t.review_sha,t.issue_state,coalesce(r.workspace,''),
- coalesce(r.id,0),coalesce(r.writer,''),coalesce(r.agent,''),coalesce((SELECT baseline_sha FROM runs WHERE task_id=t.id ORDER BY id LIMIT 1),''),
+ coalesce(r.id,0),coalesce(r.writer,''),coalesce(r.agent,''),coalesce((SELECT baseline_sha FROM runs WHERE task_id=t.id AND purpose IN ('implementation','retry_coding') ORDER BY id DESC LIMIT 1),''),
  coalesce(r.session_id,''),coalesce(r.options,'{}'),coalesce(r.turns,0),coalesce(r.status='running' AND r.reason='authorization',0)
 , coalesce((SELECT digest FROM task_settings WHERE task_id=t.id),'')
 , coalesce(retry.step,''),coalesce(b.attempt,0),coalesce(b.max_retries,0),coalesce(b.due_ms,0),coalesce(b.advanced,0),coalesce(b.pending_worker,0)
+ ,coalesce(f.category,''),coalesce(f.attempt,(SELECT coalesce(max(past.attempt+1),0) FROM fetch_failures past JOIN runs old ON old.id=past.run_id WHERE old.task_id=t.id AND past.category='transport')),
+ CASE WHEN f.version=t.version THEN f.due ELSE 0 END,
+ coalesce((SELECT baseline_sha FROM runs WHERE task_id=t.id AND purpose='implementation' ORDER BY id LIMIT 1),'')
 , coalesce((SELECT digest FROM coding_issues WHERE task_id=t.id),'')
  FROM tasks t LEFT JOIN pending_actions a ON a.task_id=t.id
  LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE task_id=t.id)
+ LEFT JOIN fetch_failures f ON f.run_id=r.id
  LEFT JOIN task_retries retry ON retry.task_id=t.id AND retry.version=t.version AND retry.run_id=r.id AND retry.head=t.head_sha
  LEFT JOIN task_backoff b ON b.task_id=t.id AND b.version=t.version AND b.run_id=coalesce(r.id,0) AND b.head=t.head_sha
 `
@@ -173,7 +184,9 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 		&task.ID, &task.ProjectID, &task.Issue, &task.CoderID, &task.Version, &task.Phase, &task.Paused, &task.Cancelled,
 		&task.Workspace, &task.Target, &task.Branch, &task.HeadSHA, &task.PullRequest, &task.Reason, &task.Pending,
 		&task.RepairRounds, &task.CIStarted, &task.CIState, &task.ReviewSHA, &task.IssueState, &task.RunWorkspace,
-		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest, &task.RetryStep, &task.Backoff.Attempt, &task.Backoff.MaxRetries, &task.Backoff.DueMillis, &task.Backoff.Advanced, &task.Backoff.PendingWorker, &task.IssueDigest)
+		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest,
+		&task.RetryStep, &task.Backoff.Attempt, &task.Backoff.MaxRetries, &task.Backoff.DueMillis, &task.Backoff.Advanced, &task.Backoff.PendingWorker,
+		&task.FetchCategory, &task.FetchAttempt, &task.FetchDue, &task.InitialSHA, &task.IssueDigest)
 	if err != nil {
 		return Task{}, err
 	}
@@ -287,7 +300,7 @@ func (s *Store) Begin(ctx context.Context, t Task, agent, workspace, baselineSHA
 			current.IssueDigest = t.IssueDigest
 		}
 		current.Phase, current.Agent, current.Workspace, current.RunWorkspace = "Coding", agent, workspace, workspace
-		current.BaselineSHA, current.Target, current.writer = baselineSHA, target, s.writer
+		current.InitialSHA, current.BaselineSHA, current.Target, current.writer = baselineSHA, baselineSHA, target, s.writer
 		return tx.QueryRowContext(ctx, `INSERT INTO runs(task_id,writer,role,purpose,agent,baseline_sha,workspace)
  VALUES(?,?,'Coder','implementation',?,?,?) RETURNING id`, current.ID, s.writer, agent, baselineSHA, workspace).Scan(&current.RunID)
 	})
@@ -355,6 +368,7 @@ func (s *Store) SetControls(ctx context.Context, t Task, paused, cancelled bool)
 			return ErrStale
 		}
 		current.Paused, current.Cancelled = paused, cancelled
+		current.FetchDue = 0
 		if cancelled && current.Pending {
 			return consume(ctx, tx, current)
 		}
@@ -423,6 +437,31 @@ func (s *Store) Finish(ctx context.Context, t Task, result Outcome) (Task, error
 		}
 		if pending {
 			return nil
+		}
+		if result.Reason == StartupFetch {
+			if result.FetchDeferred {
+				if !result.BeforeLaunch {
+					return ErrStale
+				}
+				// A dependency wait spends no retry. Carry forward the previous
+				// failure, respecting any control that invalidated its deadline.
+				err := tx.QueryRowContext(ctx, `SELECT category,attempt,CASE WHEN version=? THEN due ELSE 0 END
+ FROM fetch_failures WHERE run_id=(SELECT max(id) FROM runs WHERE task_id=? AND id<?)`,
+					current.Version-1, current.ID, current.RunID).Scan(&result.FetchCategory, &current.FetchAttempt, &result.FetchDue)
+				if err != nil {
+					return err
+				}
+			}
+			if current.Turns != 0 || current.SessionID != "" || result.FetchCategory == "" {
+				return ErrStale
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO run_recovery(run_id,writer,exited) VALUES(?,?,1)`, current.RunID, s.writer); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO fetch_failures(run_id,version,category,attempt,due) VALUES(?,?,?,?,?)`, current.RunID, current.Version+1, result.FetchCategory, current.FetchAttempt, result.FetchDue); err != nil {
+				return err
+			}
+			current.FetchCategory, current.FetchDue = result.FetchCategory, result.FetchDue
 		}
 		if current.Turns > 0 && (result.Reason == "agent" || result.Reason == "ambiguous" || result.Reason == "retry_exhausted" || result.Reason == "rate_limit") {
 			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO publication_effects VALUES(?)`, current.RunID); err != nil {

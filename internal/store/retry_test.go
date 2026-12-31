@@ -93,11 +93,14 @@ func TestMigratePendingWorkerBackoff(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := db.db.ExecContext(ctx, "ALTER TABLE task_backoff DROP COLUMN pending_worker; PRAGMA user_version=15"); err != nil {
+	if _, err := db.db.ExecContext(ctx, "DROP TABLE fetch_failures; ALTER TABLE task_backoff DROP COLUMN pending_worker; PRAGMA user_version=15"); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
+	}
+	if rows, err := ReadStatus(ctx, home, true, 42); err != nil || len(rows) != 1 {
+		t.Fatal(rows, err)
 	}
 	db = openStore(t, home)
 	for _, task := range []Task{tracked, pending} {
@@ -133,4 +136,26 @@ func TestMigrateCompletedBlockedCheck(t *testing.T) {
 	db = openStore(t, home)
 	task.Version++
 	checkTask(t, db, task)
+}
+
+func TestMigrateScheduledFetch(t *testing.T) {
+	ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
+	db := openStore(t, home)
+	task := claim(t, db, register(t, db), 42)
+	run := ok(db.Begin(ctx, task, "codex", t.TempDir(), baseline, "main"))
+	failed := ok(db.Finish(ctx, run, Outcome{Reason: StartupFetch, FetchCategory: "transport", FetchDue: 9000}))
+	if _, err := db.db.ExecContext(ctx, "DROP TABLE task_retries; DROP TABLE task_backoff; PRAGMA user_version=15"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := ReadStatus(ctx, home, true, 42); err != nil || len(rows) != 1 || rows[0].FetchDue != 9000 {
+		t.Fatal(rows, err)
+	}
+	db = openStore(t, home)
+	checkTask(t, db, failed)
+	if tasks, err := db.ListPoll(ctx, failed.ProjectID); err != nil || len(tasks) != 1 || tasks[0].FetchDue != 9000 {
+		t.Fatal(tasks, err)
+	}
 }

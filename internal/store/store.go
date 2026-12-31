@@ -63,7 +63,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 17
+const currentSchemaVersion = 18
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
@@ -179,7 +179,7 @@ PRAGMA user_version=11;`); err != nil {
 			return fmt.Errorf("migrate status evidence: %w", err)
 		}
 		fallthrough
-	case 13, 14:
+	case 13, 14, 15:
 		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS task_retries (
  task_id INTEGER PRIMARY KEY REFERENCES tasks(id), version INTEGER NOT NULL,
  run_id INTEGER NOT NULL REFERENCES runs(id), head TEXT NOT NULL, step TEXT NOT NULL
@@ -195,20 +195,27 @@ PRAGMA user_version=11;`); err != nil {
 ) STRICT;`); err != nil {
 			return fmt.Errorf("migrate task backoff: %w", err)
 		}
-	case 15:
-		// Older pending checkpoints cannot distinguish screening from a
-		// worker read. Workers recheck dependencies and retain the budget.
-		if _, err := tx.ExecContext(ctx, `ALTER TABLE task_backoff ADD COLUMN pending_worker INTEGER NOT NULL DEFAULT 0 CHECK(pending_worker IN (0,1));
-UPDATE task_backoff SET pending_worker=1 WHERE run_id=0 AND attempt>0;`); err != nil {
-			return fmt.Errorf("migrate pending worker backoff: %w", err)
+		// Schema 15 may contain fetch failures or an older retry table.
+		// CREATE IF NOT EXISTS leaves existing checkpoints intact.
+		var hasWorker bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_backoff') WHERE name='pending_worker')`).Scan(&hasWorker); err != nil {
+			return err
 		}
-	case 16, currentSchemaVersion:
+		if !hasWorker {
+			// Older pending checkpoints cannot distinguish screening from a
+			// worker read. Workers recheck dependencies and retain the budget.
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE task_backoff ADD COLUMN pending_worker INTEGER NOT NULL DEFAULT 0 CHECK(pending_worker IN (0,1));
+UPDATE task_backoff SET pending_worker=1 WHERE run_id=0 AND attempt>0;`); err != nil {
+				return fmt.Errorf("migrate pending worker backoff: %w", err)
+			}
+		}
+	case 16, 17, currentSchemaVersion:
 	default:
 		return errors.New("unsupported batonic.db version; use a compatible Batonic release")
 	}
 	// Version 14 shipped coding bindings on main and retry intents on
 	// the feature branch. Complete either schema without dropping data.
-	if version < currentSchemaVersion {
+	if version < 17 {
 		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS coding_issues (
  task_id INTEGER PRIMARY KEY REFERENCES tasks(id), digest TEXT NOT NULL CHECK(length(digest)=64)
  ) STRICT;
@@ -222,6 +229,18 @@ UPDATE task_backoff SET pending_worker=1 WHERE run_id=0 AND attempt>0;`); err !=
  AND NOT EXISTS (SELECT 1 FROM task_retries r WHERE r.task_id=tasks.id AND r.version=tasks.version);
  PRAGMA user_version=17;`); err != nil {
 			return fmt.Errorf("migrate coding issue bindings: %w", err)
+		}
+	}
+	if version < currentSchemaVersion {
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS fetch_failures (
+ run_id INTEGER PRIMARY KEY REFERENCES runs(id),
+ version INTEGER NOT NULL,
+ category TEXT NOT NULL CHECK(category IN ('transport','authentication','permission','missing','local','unknown')),
+ attempt INTEGER NOT NULL CHECK(attempt>=0),
+ due INTEGER NOT NULL CHECK(due=0 OR category='transport')
+ ) STRICT;
+ PRAGMA user_version=18;`); err != nil {
+			return fmt.Errorf("migrate fetch failures: %w", err)
 		}
 	}
 	if err := recoverControlled(ctx, tx); err != nil {

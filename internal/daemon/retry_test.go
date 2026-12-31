@@ -495,3 +495,47 @@ func TestLiveVerifyAfterAdvancedCheck(t *testing.T) {
 		t.Fatal(got, recoveryTask(t, d), f.calls)
 	}
 }
+
+func TestOnlineFetchSchedule(t *testing.T) {
+	ctx := t.Context()
+	d, c := acceptanceFixture(t, "main")
+	d.cfg.Execution.MaxRetries = 2
+	d.start = transientStart(d)
+	now := time.Unix(1800000000, 0)
+	d.now = func() time.Time { return now }
+	if _, err := d.run(ctx, 42, Resume{}); err != nil {
+		t.Fatal(err)
+	}
+	failed := recoveryTask(t, d)
+	if failed.FetchDue <= now.UnixMilli() {
+		t.Fatal(failed)
+	}
+	retry := func() store.Task {
+		t.Helper()
+		ctx := t.Context()
+		key := controlKey(t, d, 42, "retry")
+		s := newScheduler(1)
+		load := retryLoader(t, d)
+		got := s.requestRetry(ctx, ctx, d.db, key, load)
+		s.retryWorkers.Wait()
+		if got != (ipc.RetryResult{Step: "retry-coding", Outcome: "accepted"}) {
+			t.Fatal(got)
+		}
+		d = reopenPoll(t, d)
+		if got := s.requestRetry(ctx, ctx, d.db, key, retryLoader(t, d)); got.Outcome != "stale" {
+			t.Fatal(got)
+		}
+		return recoveryTask(t, d)
+	}
+	d.source = &dependencySource{offlineSource: c.source, links: map[int64][]int64{42: {41}}}
+	if got := retry(); got.RunID != failed.RunID || got.FetchDue != failed.FetchDue || got.FetchAttempt != 0 || got.RetryStep != "" {
+		t.Fatal(got)
+	}
+	d.source = &fetchReadFixture{offlineSource: c.source, issueError: platform.ErrTransient}
+	if got := retry(); got.RunID != failed.RunID || got.FetchAttempt != 1 || got.FetchDue != now.Add(2*d.cfg.Execution.RetryInterval).UnixMilli() {
+		t.Fatal(got)
+	}
+	if got := retry(); got.RunID != failed.RunID || got.FetchAttempt != 2 || got.FetchDue != 0 || c.starts != 0 {
+		t.Fatal(got)
+	}
+}

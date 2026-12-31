@@ -49,6 +49,21 @@ func (d dispatcher) launchFailure(ctx context.Context, t store.Task, err error, 
 	if t.Phase == "Coding" && restoring || t.Phase == "RunningReview" && t.Reviewed || t.Phase == "Repairing" && !stopped {
 		reason = stopReason(err)
 	}
+	if reason == store.StartupFetch {
+		var failure agent.FetchFailure
+		category := "local"
+		if errors.As(err, &failure) {
+			category = failure.Category()
+		} else if !errors.Is(err, agent.ErrFetchNotStarted) {
+			return blocked(terminationUnconfirmed)
+		}
+		outcome := blocked(reason)
+		outcome.FetchCategory = category
+		if category == "transport" && ctx.Err() == nil {
+			outcome.FetchDue = d.fetchDeadline(t.FetchAttempt)
+		}
+		return outcome
+	}
 	if stopped && d.confirmExit(ctx, t, reason) != nil {
 		return blocked(terminationUnconfirmed)
 	}
@@ -74,6 +89,22 @@ func (d dispatcher) confirmExit(ctx context.Context, t store.Task, reason string
 func (d dispatcher) pollTask(ctx context.Context, t store.Task, attempt int) (Result, error) {
 	if t.Paused || t.Cancelled {
 		return result(t), nil
+	}
+	if t.Phase == "Blocked" && t.Reason == store.StartupFetch {
+		if t.RetryStep != "" || t.FetchDue == 0 || d.fetchTime().UnixMilli() < t.FetchDue {
+			return result(t), nil
+		}
+		if t.FetchAttempt >= d.cfg.Execution.MaxRetries {
+			stopped, err := d.db.UpdateFetchRetry(ctx, t, t.FetchAttempt, 0)
+			return result(stopped), err
+		}
+		if d.queueRun != nil {
+			// Live polling only queues the due snapshot. The worker reloads
+			// it and verifies eligibility after acquiring execution capacity.
+			d.queueRun(t)
+			return result(t), nil
+		}
+		return d.scheduledFetch(ctx, t, attempt)
 	}
 	if t.Pending {
 		i, err := d.pendingIssue(ctx, t)
@@ -317,7 +348,7 @@ func (d dispatcher) recoverFirstReview(ctx context.Context, t store.Task, tip st
 	if err != nil {
 		return Result{}, err
 	}
-	if !run.Exited || run.Purpose != "implementation" || !d.exactRun(ctx, t, run) || !d.registered(ctx) {
+	if !run.Exited || (run.Purpose != "implementation" && run.Purpose != "retry_coding") || !d.exactRun(ctx, t, run) || !d.registered(ctx) {
 		return result(t), nil
 	}
 	allowed, err := d.authority(ctx, t)
@@ -371,4 +402,35 @@ func (d dispatcher) pendingFailure(ctx context.Context, t store.Task, err error,
 		reason = "authorization"
 	}
 	return d.finishCoding(ctx, t, blocked(reason))
+}
+
+func (d dispatcher) fetchTime() time.Time {
+	if d.now != nil {
+		return d.now()
+	}
+	return time.Now()
+}
+
+func (d dispatcher) fetchDeadline(attempt int) int64 {
+	if attempt >= d.cfg.Execution.MaxRetries {
+		return 0
+	}
+	return d.fetchTime().Add(retryDelay(d.cfg.Execution.RetryInterval, attempt)).UnixMilli()
+}
+
+// An online request may advance a scheduled fetch. Provider reads and
+// transport failures still spend the same automatic retry budget.
+func (d dispatcher) scheduledFetch(ctx context.Context, t store.Task, attempt int) (Result, error) {
+	r := Resume{Run: t.RunID, Version: t.Version, SHA: t.BaselineSHA, Coding: true}
+	next, err := d.retryStartup(ctx, t.Issue, r, attempt)
+	if platform.Retryable(err) && ctx.Err() == nil {
+		attempt := t.FetchAttempt + 1
+		saved, err := d.db.UpdateFetchRetry(ctx, t, attempt, d.fetchDeadline(attempt))
+		return result(saved), err
+	}
+	if errors.Is(err, store.ErrStale) && ctx.Err() == nil {
+		stopped, err := d.db.UpdateFetchRetry(ctx, t, t.FetchAttempt, 0)
+		return result(stopped), err
+	}
+	return next, err
 }

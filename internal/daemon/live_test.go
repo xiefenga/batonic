@@ -464,3 +464,50 @@ func TestLiveDependencyLookupRecovers(t *testing.T) {
 		t.Fatal("claim failed to recover", err)
 	}
 }
+
+func TestLiveFetchRetryAtCapacity(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	d, c := acceptanceFixture(t, "main")
+	start := d.start
+	d.start = transientStart(d)
+	now := time.Unix(1800000000, 0)
+	d.now = func() time.Time { return now }
+	if _, err := d.run(ctx, 42, Resume{}); err != nil {
+		t.Fatal(err)
+	}
+	failed := recoveryTask(t, d)
+	d.start = start
+	c.after = (*offlineCoder).publish
+	d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
+	s := newScheduler(1)
+	s.active = 1 // Another task holds the only execution slot.
+	poll := func() {
+		t.Helper()
+		if _, err := s.pass(ctx, d, 0, Resume{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	poll()
+	if len(d.live.jobs) != 0 {
+		t.Fatal("queued a fetch during backoff")
+	}
+	now = time.UnixMilli(failed.FetchDue)
+	poll()
+	queued := d.live.jobs[42]
+	if queued == nil || c.starts != 0 {
+		t.Fatal("due retry bypassed capacity")
+	}
+	poll()
+	if d.live.jobs[42] != queued || c.starts != 0 || recoveryTask(t, d).RunID != failed.RunID {
+		t.Fatal("due retry bypassed capacity or lost its queue position")
+	}
+	s.mu.Lock()
+	s.active--
+	s.fill()
+	s.mu.Unlock()
+	receive(t, queued.done)
+	if queued.err != nil || queued.result.Phase != "Reviewing" || c.starts != 1 || c.turns != 1 || c.writes != 1 {
+		t.Fatal(queued.result, queued.err, c.starts, c.turns)
+	}
+}

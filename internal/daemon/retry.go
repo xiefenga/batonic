@@ -121,6 +121,9 @@ func (d dispatcher) retryStep(ctx context.Context, t store.Task) string {
 	if err != nil {
 		return ""
 	}
+	if t.Reason == store.StartupFetch && (!r.Exited || r.Uncertain || r.Verdict != "" || t.FetchCategory == "") {
+		return ""
+	}
 	if t.Turns == 0 && t.SessionID == "" && !r.Observed && (store.StartupFailure(t.Reason) || t.Reason == "session" && r.IsRepair()) {
 		switch {
 		case r.IsRepair() && r.Exited && t.RepairRounds < d.cfg.Repair.MaxRounds && t.Agent == d.cfg.Coding.Agent:
@@ -167,6 +170,9 @@ func (d dispatcher) dispatchRetry(ctx context.Context, t store.Task, attempt int
 	paths, loadErr := d.db.Enabled(ctx)
 	if loadErr != nil || paths[t.ProjectID] != d.p.Path || t.RetryStep == "" || !d.compatible(ctx, t) || d.retryStep(ctx, t) != t.RetryStep {
 		return Result{}, store.ErrStale
+	}
+	if t.Reason == store.StartupFetch && t.FetchDue > 0 {
+		return d.scheduledFetch(ctx, t, attempt)
 	}
 	switch t.RetryStep {
 	case "resume-coding":
