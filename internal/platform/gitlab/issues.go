@@ -100,12 +100,12 @@ func (r *Reader) RecheckIssue(ctx context.Context, number int64, labels []string
 func (r *Reader) check(ctx context.Context, row issueRow, labels []string) (Issue, error) {
 	out := Issue{BlockedBy: row.BlockedBy, Number: row.IID, ID: row.ID, UpdatedAt: row.UpdatedAt}
 	skip := func(reason string) (Issue, error) { out.SkipReason = reason; return out, nil }
-	if row.State != "opened" || row.UpdatedAt.IsZero() {
-		out.Incomplete = row.State == "" || row.State == "opened"
-		return skip("Expected an open issue with an update time.")
+	if row.State != "opened" {
+		out.Incomplete = row.State == ""
+		return skip("Expected an open issue.")
 	}
-	if !r.soleOwner(row) {
-		out.Incomplete = row.Assignees == nil
+	// Missing fields cannot mask a removal in a present trigger array.
+	if row.Assignees != nil && !r.soleOwner(row) {
 		return skip("The registered owner must be the sole assignee.")
 	}
 	if len(labels) == 0 {
@@ -118,6 +118,14 @@ func (r *Reader) check(ctx context.Context, row issueRow, labels []string) (Issu
 			return skip("Missing a required trigger label.")
 		}
 		required[label] = event{}
+	}
+	if row.Assignees == nil {
+		out.Incomplete = true
+		return skip("Cannot verify the sole assignee.")
+	}
+	if row.UpdatedAt.IsZero() {
+		out.Incomplete = true
+		return skip("Missing issue update time.")
 	}
 	path := fmt.Sprintf("issues/%d/", row.IID)
 	notes, err := pages[systemNote](ctx, r, path+"notes")

@@ -109,12 +109,12 @@ func (s *TokenSource) checkIssue(ctx context.Context, repo string, labels []stri
 		out.Incomplete = row.State == "" && row.PullRequest == nil
 		return skip("Not an open issue.")
 	}
-	if row.ID <= 0 || row.UpdatedAt.IsZero() {
+	if row.ID <= 0 {
 		out.Incomplete = true
-		return skip("Missing issue identity or update time.")
+		return skip("Missing issue identity.")
 	}
-	if len(row.Assignees) != 1 || row.Assignees[0].ID != s.binding.OwnerID {
-		out.Incomplete = row.Assignees == nil
+	// Missing fields cannot mask a removal in a present trigger array.
+	if row.Assignees != nil && (len(row.Assignees) != 1 || row.Assignees[0].ID != s.binding.OwnerID) {
 		return skip("The registered owner must be the sole assignee.")
 	}
 	required := make(map[string]actor, len(labels))
@@ -124,6 +124,14 @@ func (s *TokenSource) checkIssue(ctx context.Context, repo string, labels []stri
 			return skip("A required trigger label is missing.")
 		}
 		required[strings.ToLower(label)] = actor{}
+	}
+	if row.Assignees == nil {
+		out.Incomplete = true
+		return skip("Cannot verify the sole assignee.")
+	}
+	if row.UpdatedAt.IsZero() {
+		out.Incomplete = true
+		return skip("Missing issue update time.")
 	}
 	evidence := triggerEvidence{ownerID: s.binding.OwnerID, labels: required}
 	path := fmt.Sprintf("/repos/%s/issues/%d/timeline", repo, row.Number)

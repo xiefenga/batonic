@@ -95,6 +95,9 @@ func TestPollAndRecheck(t *testing.T) {
 
 func TestRejectInvalidEvidence(t *testing.T) {
 	for _, tc := range []struct{ name, field, old, new, want string }{
+		{"removed labels without assignees", "issue", openIssue, `{"id":7,"number":42,"state":"open","updated_at":"2026-01-04T00:00:00Z","labels":[]}`, "label"},
+		{"removed assignees without labels", "issue", openIssue, `{"id":7,"number":42,"state":"open","updated_at":"2026-01-04T00:00:00Z","assignees":[]}`, "sole"},
+		{"removed labels without timestamp", "issue", openIssue, `{"id":7,"number":42,"state":"open","labels":[]}`, "label"},
 		{"omitted assignees", "issue", `"assignees"`, `"omitted"`, "sole"},
 		{"omitted labels", "issue", `"labels"`, `"omitted"`, "missing"},
 		{"multiple assignees", "issue", `{"id":1}`, `{"id":1},{"id":2}`, "sole"},

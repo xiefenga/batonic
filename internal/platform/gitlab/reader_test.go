@@ -131,6 +131,29 @@ func TestTriggerEvidence(t *testing.T) {
 	}
 }
 
+func TestPartialTriggerSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields string
+		incomplete   bool
+	}{
+		{"removed labels without assignees", `"labels":[]`, false},
+		{"removed assignees without labels", `"assignees":[]`, false},
+		{"omitted assignees", `"labels":["implement","ready"]`, true},
+		{"omitted labels", `"assignees":[{"id":7,"username":"alex"}]`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, timestamp := range []string{"", `"updated_at":"2026-12-01T12:00:00Z",`} {
+				f := responses()
+				f["issues/2"] = `{"id":42,"iid":2,"project_id":1,"state":"opened",` + timestamp + tc.fields + "}"
+				i, err := f.reader(t).RecheckIssue(t.Context(), 2, []string{"implement", "ready"})
+				if err != nil || i.Eligible || i.Incomplete != tc.incomplete || i.SkipReason == "" {
+					t.Fatalf("%s: %+v %v", f["issues/2"], i, err)
+				}
+			}
+		})
+	}
+}
+
 func TestIncompleteReads(t *testing.T) {
 	for _, body := range []string{"timeout", "limit", "incomplete", "null", "[", "[" + fixtureIssue + "]"} {
 		t.Run(body[:1], func(t *testing.T) {
