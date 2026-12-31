@@ -143,8 +143,8 @@ func issueCommand(cmd *cobra.Command, endpoint taskEndpoint, open func(context.C
 	if cmd.Name() == "show" {
 		message := false
 		if !offline && p.Enabled && t.Status == "running" {
-			recipient, e := store.MessageRecipient(ctx, home, root, issue)
-			message = e == nil && recipient.Project == p.ID && recipient.Task == t.ID && recipient.Version == t.Version && recipient.Run == t.RunID && endpoint.SupportsMessages(ctx, home)
+			settings, e := config.Load(home, p.ID)
+			message = e == nil && store.MessageAvailable(ctx, home, t, settings.Execution.MaxTurns) && endpoint.SupportsMessages(ctx, home)
 		}
 		return showTask(cmd, t, p, controls, available, offline && canRetry, message)
 	}

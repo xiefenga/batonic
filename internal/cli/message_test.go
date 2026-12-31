@@ -148,6 +148,16 @@ func TestMessageStdin(t *testing.T) {
 	if err := Execute(ctx, []string{"task", "show", "148"}, "dev", &status, io.Discard); err != nil || !strings.Contains(status.String(), "message") {
 		t.Error(status.String(), err)
 	}
+	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte("execution:\n  max_turns: 1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	status.Reset()
+	if err := Execute(ctx, []string{"task", "show", "148"}, "dev", &status, io.Discard); err != nil || strings.Contains(status.String(), "message") {
+		t.Error("message advertised at turn limit", status.String(), err)
+	}
+	if err := os.Remove(filepath.Join(home, "config.yaml")); err != nil {
+		t.Fatal(err)
+	}
 	t.Chdir(t.TempDir())
 	var out bytes.Buffer
 	root := newRoot("dev", &out, &out)
