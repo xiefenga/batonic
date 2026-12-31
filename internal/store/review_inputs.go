@@ -74,28 +74,19 @@ func missingReview(ctx context.Context, tx *sql.Tx, t Task) error {
 	return nil
 }
 
-// Preview databases can retain an unconfirmed remote write. Guard only
-// new prompts so a late native verdict can still complete the original run.
-func checkReviewSubmission(ctx context.Context, tx *sql.Tx, runID int64) error {
-	// A pending GitLab discussion can precede the submission record.
-	for _, check := range []struct{ table, query string }{
-		{"review_submissions", `SELECT EXISTS(SELECT 1 FROM review_submissions WHERE run_id=? AND possible=1)`},
-		{"pending_gitlab_discussions", `SELECT EXISTS(SELECT 1 FROM pending_gitlab_discussions WHERE run_id=?)`},
-	} {
-		var exists bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)`, check.table).Scan(&exists); err != nil {
-			return err
-		}
-		if !exists {
-			continue
-		}
-		var pending bool
-		if err := tx.QueryRowContext(ctx, check.query, runID).Scan(&pending); err != nil {
-			return err
-		}
-		if pending {
-			return ErrStale
-		}
+// A known local rejection may resume the original session, but only a
+// focused retry can reserve its prompt. Never reopen a possible write.
+func checkReviewSubmission(ctx context.Context, tx *sql.Tx, t Task, allowRejected bool) error {
+	var pending bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs r
+ LEFT JOIN review_submissions s ON r.id=s.run_id LEFT JOIN pending_gitlab_discussions d ON r.id=d.run_id
+ WHERE r.task_id=? AND r.baseline_sha=? AND r.pull_request=? AND r.role='Reviewer'
+ AND ((NOT s.withdrawn AND (s.possible OR NOT ?)) OR d.run_id IS NOT NULL))`, t.ID, t.HeadSHA, t.PullRequest, allowRejected).Scan(&pending)
+	if err != nil {
+		return err
+	}
+	if pending {
+		return ErrStale
 	}
 	return nil
 }

@@ -109,6 +109,9 @@ func (d dispatcher) launchRun(ctx context.Context, t store.Task, id github.Proce
 		return ctx.Err() == nil && (writing || purpose == "implement" && d.compatible(request, t)), writing
 	}
 	id.AllowToken = guard.allowToken
+	if purpose == "review" {
+		id.Submission = guard.beginSubmission
+	}
 	env, err := id.Start(ctx, exe, environment(d.cfg.Agents[t.Agent].Env), tokens)
 	if err != nil {
 		return nil, errors.Join(errBeforeLaunch, err)

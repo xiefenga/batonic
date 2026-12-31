@@ -67,7 +67,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 22
+const currentSchemaVersion = 23
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -80,7 +80,7 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	// Preview databases shared version numbers. Read only installed fields
 	// and replay idempotent migrations from the first missing feature.
 	if version >= 17 && version <= currentSchemaVersion {
-		var revision, messages, requests, deadlines, inputs, syncs bool
+		var revision, messages, requests, deadlines, inputs, syncs, submissions bool
 		if err := tx.QueryRowContext(ctx, `SELECT
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status'),
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages'),
@@ -88,7 +88,8 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
  EXISTS(SELECT 1 FROM pragma_table_info('read_retries') WHERE name='provider_until') AND
  EXISTS(SELECT 1 FROM pragma_table_info('fetch_failures') WHERE name='provider_until'),
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_inputs'),
- EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='target_syncs')`).Scan(&revision, &messages, &requests, &deadlines, &inputs, &syncs); err != nil {
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='target_syncs'),
+ (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('review_submissions','pending_gitlab_discussions'))=2`).Scan(&revision, &messages, &requests, &deadlines, &inputs, &syncs, &submissions); err != nil {
 			return 0, err
 		}
 		switch {
@@ -104,6 +105,8 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 			return 20, nil
 		case version >= 22 && !syncs:
 			return 21, nil
+		case version >= 23 && !submissions:
+			return 22, nil
 		}
 	}
 	if version == 14 || version == 15 {
@@ -299,6 +302,11 @@ PRAGMA user_version=11;`); err != nil {
 	case 21:
 		if _, err := tx.ExecContext(ctx, syncSchema); err != nil {
 			return fmt.Errorf("migrate target syncs: %w", err)
+		}
+		fallthrough
+	case 22:
+		if _, err := tx.ExecContext(ctx, submissionSchema); err != nil {
+			return fmt.Errorf("migrate review submissions: %w", err)
 		}
 	case currentSchemaVersion:
 	default:

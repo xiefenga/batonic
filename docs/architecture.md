@@ -261,6 +261,8 @@ Validate unknown fields, scopes, ranges and agent references on load. Report the
 
 ## Crash recovery and consistency
 
+The daemon records a managed Reviewer submission attempt before credential release or proxy forwarding. The possible-write marker survives a crash even if the caller never receives a response. SQLite charges a focused retry and its prompt together against the same task, change and head. An explicit fresh GitLab review can settle a previous possible approval only after verified withdrawal. See [submission recovery](polling.md#reconcile-a-missing-review-submission).
+
 Persist task state changes, action IDs and pending work together in a short transaction. Keep remote calls and process execution outside transactions. Recheck the task version, current SHA and control flags before dispatch. Repeated input can trigger another check but must never repeat a confirmed action.
 
 After restart or wake, load unfinished tasks, inspect surviving processes, workspaces and sessions, then refresh issues, PRs, discussions, approvals and CI. A timeout leaves the remote outcome uncertain. Check for existing PRs, commits or reviews before deciding to continue, wait or request human intervention. External writes cannot be committed atomically with SQLite. Pause if side effects remain uncertain.

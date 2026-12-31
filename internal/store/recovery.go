@@ -87,7 +87,7 @@ func (s *Store) Recovery(ctx context.Context, t Task) (Recovery, error) {
 // Keep poll discovery and run inspection in sync. An interrupted prompt
 // can have completed a remote write before the execution deadline.
 const uncertainRun = `r.status='blocked' AND r.turns>0 AND coalesce(x.exited,0)
- AND (r.reason IN ('agent','uncertain','ambiguous','repair_unverified','interrupted')
+ AND (r.reason IN ('review_submission_limit','review_submission_uncertain','agent','uncertain','ambiguous','repair_unverified','interrupted')
  OR (r.pull_request=0 AND r.reason IN ('retry_exhausted','rate_limit')))`
 
 func readRecovery(ctx context.Context, db reader, t Task) (Recovery, error) {

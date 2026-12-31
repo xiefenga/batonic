@@ -359,6 +359,7 @@ func TestReviewInputUpgrade(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			exec("DROP TABLE pending_gitlab_discussions; DROP TABLE review_submissions")
 			if tc.version < 20 {
 				exec(`DROP TRIGGER retire_request; DROP TABLE retry_requests;
  ALTER TABLE read_retries DROP COLUMN budget;
@@ -466,6 +467,18 @@ func TestReviewInputUpgrade(t *testing.T) {
 				if resolved {
 					if err != nil || next.RunID == task.RunID || next.Phase != "RunningReview" {
 						t.Fatal(next, err)
+					}
+					next = ok(db.SaveSession(ctx, next, "reviewer", nil))
+					if _, _, err = db.ReserveReviewTurn(ctx, next, "ordinary"); !errors.Is(err, ErrStale) {
+						t.Fatal("ordinary prompt bypassed retry", err)
+					}
+					retry, _, err := db.StartSubmissionRetry(ctx, next, "original new", 16, 2, 10)
+					if err != nil || retry.Turns != 1 || retry.RepairRounds != 0 {
+						t.Fatal(retry, err)
+					}
+					sub, err := db.ReviewSubmission(ctx, retry, 16)
+					if err != nil || sub.Retries != 2 || sub.Turns != 2 {
+						t.Fatal(sub, err)
 					}
 					return
 				}

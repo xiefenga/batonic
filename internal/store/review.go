@@ -226,7 +226,7 @@ func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace 
 				if !seen.New(*inputs) {
 					return ErrStale
 				}
-				if err := checkReviewSubmission(ctx, tx, current.RunID); err != nil {
+				if err := checkReviewSubmission(ctx, tx, *current, true); err != nil {
 					return err
 				}
 			} else {
@@ -282,7 +282,7 @@ func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace 
 func safeReason(reason string) bool {
 	switch reason {
 	case StartupFetch, StartupLaunch, StartupSession, StartupResumeLaunch, StartupResumeSession, "authorization", "workspace", "ambiguous", "agent", "turn_limit", "uncertain", "interrupted", "termination_unconfirmed", "configuration",
-		"review_missing", "review_dismissed", "review_conflict", "ci_timeout", "ci_infrastructure", "repair_limit",
+		"review_submission_limit", "review_submission_uncertain", "review_missing", "review_dismissed", "review_conflict", "ci_timeout", "ci_infrastructure", "repair_limit",
 		"sync_unverified", "rate_limit", "retry_exhausted", "merge_conflict", "head_changed", "closed_unmerged", "session", "permission", "base_changed", "repair_unverified", "authentication", "issue_closed":
 		return true
 	}
@@ -312,7 +312,7 @@ func (s *Store) EndRun(ctx context.Context, t Task, newHead, reason string) (Tas
 				return ErrStale
 			}
 			var resumed bool
-			if err := tx.QueryRowContext(ctx, "SELECT purpose='resume_review' FROM runs WHERE id=?", current.RunID).Scan(&resumed); err != nil {
+			if err := tx.QueryRowContext(ctx, "SELECT purpose='resume_review' AND baseline_sha=? FROM runs WHERE id=?", newHead, current.RunID).Scan(&resumed); err != nil {
 				return err
 			}
 			if !resumed {

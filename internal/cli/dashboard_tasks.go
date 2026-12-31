@@ -91,7 +91,7 @@ func (d *dashboard) phase(t store.TaskStatus) phase {
 func blockedPhase(reason string, lab bool) phase {
 	next := statusValue(reason) + " - " + nextStep(reason, false, false, lab)
 	switch reason {
-	case "review_missing", "review_dismissed", "review_conflict", "repair_limit", "turn_limit", "merge_conflict", "closed_unmerged", "issue_closed":
+	case "review_submission_limit", "review_submission_uncertain", "review_missing", "review_dismissed", "review_conflict", "repair_limit", "turn_limit", "merge_conflict", "closed_unmerged", "issue_closed":
 		return phase{"!", "Needs input", "input", next, amber}
 	}
 	return phase{"!", "Needs attention", "attention", next, rose}
