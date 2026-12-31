@@ -227,19 +227,7 @@ func (t Tree) FetchCodingBaseline(ctx context.Context, sha string, fetch func(di
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return "", err
 	}
-	ref := "refs/batonic/baselines/" + strconv.FormatInt(t.Issue, 10)
-	// A symbolic destination could redirect the fetch to a coding branch.
-	if data, err := os.ReadFile(filepath.Join(t.Repository, ref)); err == nil {
-		if !validSHA(strings.TrimRight(string(data), "\r\n")) {
-			return "", errors.New("invalid baseline ref")
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return "", err
-	}
-	if err := fetch(t.Repository, ref); err != nil {
-		return "", err
-	}
-	got, err := git(ctx, t.Repository, "rev-parse", "--verify", ref)
+	got, err := t.fetchTarget(ctx, fetch)
 	if err != nil {
 		return "", err
 	}
@@ -295,4 +283,42 @@ func (t Tree) CodingAbsent(ctx context.Context, sha string) bool {
 		}
 	}
 	return true
+}
+
+// ErrSyncTargetChanged indicates a successful fetch of a different target.
+var ErrSyncTargetChanged = errors.New("sync target changed")
+
+// FetchSync downloads a pinned target without checking it out or moving
+// the feature branch. Reject a racing fetch or workspace edit.
+func (t Tree) FetchSync(ctx context.Context, path string, rev Revision, baseline, target string, fetch func(string, string) error) error {
+	if t.Role != Coding || rev.Branch == "" || t.Verify(ctx, path, rev) != nil {
+		return errors.New("invalid sync workspace")
+	}
+	got, err := t.fetchTarget(ctx, fetch)
+	if err != nil {
+		return err
+	}
+	if got != target {
+		return ErrSyncTargetChanged
+	}
+	if !t.Advances(ctx, baseline, got) {
+		return errors.New("cannot verify sync target")
+	}
+	return t.Verify(ctx, path, rev)
+}
+
+func (t Tree) fetchTarget(ctx context.Context, fetch func(string, string) error) (string, error) {
+	ref := "refs/batonic/baselines/" + strconv.FormatInt(t.Issue, 10)
+	// A symbolic destination could redirect the fetch to a coding branch.
+	if data, err := os.ReadFile(filepath.Join(t.Repository, ref)); err == nil {
+		if !validSHA(strings.TrimRight(string(data), "\r\n")) {
+			return "", errors.New("invalid baseline ref")
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	if err := fetch(t.Repository, ref); err != nil {
+		return "", err
+	}
+	return git(ctx, t.Repository, "rev-parse", "--verify", ref)
 }
