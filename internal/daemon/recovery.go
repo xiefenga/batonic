@@ -223,6 +223,10 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 			o.IssueState = "closed"
 		}
 		o.Reason = "authorization"
+	case workflow.WriteStopped(failureReason(authErr)):
+		o.Reason = failureReason(authErr)
+	case workflow.WriteStopped(failureReason(discoveryErr)):
+		o.Reason = failureReason(discoveryErr)
 	case !exact:
 		o.Reason = "session"
 	case !clean:
@@ -309,10 +313,14 @@ func (d dispatcher) pendingIssue(ctx context.Context, t store.Task) (platform.Is
 	if err != nil {
 		return platform.Issue{}, err
 	}
-	if i.Number == t.Issue {
-		_ = d.db.SaveTitle(ctx, t.ProjectID, t.Issue, i.Title)
+	if i.Incomplete || i.ID <= 0 || i.Number <= 0 {
+		return platform.Issue{}, platform.ErrTransient
 	}
-	if !i.Eligible || i.Number != t.Issue || t.CoderID != d.p.CoderID {
+	if i.Number != t.Issue || t.IssueID != 0 && t.IssueID != i.ID {
+		return platform.Issue{}, errIssueIdentity
+	}
+	_ = d.db.SaveTitle(ctx, t.ProjectID, t.Issue, i.Title)
+	if !i.Eligible || t.CoderID != d.p.CoderID {
 		return platform.Issue{}, platform.ErrTriggerRevoked
 	}
 	return i, nil
@@ -333,4 +341,74 @@ func (d dispatcher) pendingFailure(ctx context.Context, t store.Task, err error,
 		reason = "authorization"
 	}
 	return d.finishCoding(ctx, t, blocked(reason))
+}
+
+// This foreground operation only associates existing work. Repeat all remote
+// reads without updating display evidence or target checkpoints on failure.
+func (d dispatcher) reauthorize(ctx context.Context, t store.Task, r Resume) (Result, error) {
+	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
+	defer cancel()
+	if r.Run != t.RunID || r.Version != t.Version || r.SHA != t.BaselineSHA || t.Paused || t.Cancelled ||
+		t.Phase != "Blocked" || t.Reason != "authorization" || t.PullRequest != 0 || t.IssueID != 0 || r.Coding || r.Repair || r.Session {
+		return Result{}, store.ErrStale
+	}
+	proof, err := d.db.Recovery(ctx, t)
+	if err != nil || !proof.Exited || proof.Observed || proof.Purpose != "implementation" || !d.exactRun(ctx, t, proof) {
+		return Result{}, store.ErrStale
+	}
+	local, ok := d.inspectRun(ctx, t, proof)
+	if !ok {
+		return Result{}, store.ErrStale
+	}
+	var previous, tip string
+	if d.lab == nil {
+		previous, err = d.db.GitHubTarget(ctx, t)
+		if err != nil {
+			return Result{}, err
+		}
+	}
+	var linked store.Outcome
+	for pass := 0; pass < 2; pass++ {
+		issue, err := d.eligibleIssue(ctx, t)
+		if err != nil {
+			return Result{}, store.ErrStale
+		}
+		t.IssueID = issue.ID
+		pr, err := d.source.DiscoverPullRequest(ctx, d.p.Repository, t.Issue, t.Target, local.Branch, local.SHA)
+		if err != nil || pr == nil || pr.Number <= 0 || pr.HeadSHA != local.SHA || pr.Branch != local.Branch || pr.Target != t.Target {
+			return Result{}, store.ErrStale
+		}
+		current := store.Outcome{PullRequest: pr.Number, HeadSHA: pr.HeadSHA, Branch: pr.Branch}
+		if pass > 0 && linked != current {
+			return Result{}, store.ErrStale
+		}
+		linked = current
+		var rev platform.Revision
+		if d.lab != nil {
+			rev, _, err = d.lab.Revision(ctx, *pr, t.Issue, d.p.ReviewerID)
+			if rev.BaseSHA != t.BaselineSHA {
+				return Result{}, store.ErrStale
+			}
+		} else {
+			rev, err = d.remote.ObservePullRequest(ctx, d.p.Repository, t.Issue, pr.Number, d.p.ReviewerID, t.Target, local.Branch)
+			if err == nil {
+				if pass > 0 && tip != rev.TargetSHA {
+					return Result{}, store.ErrStale
+				}
+				tip = rev.TargetSHA
+				err = d.remote.VerifyTarget(ctx, d.p.Repository, t.BaselineSHA, previous, rev.BaseSHA, tip)
+			}
+		}
+		if err != nil || rev.HeadSHA != local.SHA || rev.Closed || rev.Merged || rev.Conflict || !strings.EqualFold(rev.IssueState, "open") || rev.Verdict != "" {
+			return Result{}, store.ErrStale
+		}
+	}
+	if _, err = d.eligibleIssue(ctx, t); err != nil {
+		return Result{}, store.ErrStale
+	}
+	if after, clean := d.inspectRun(ctx, t, proof); !clean || after != local || !d.exactRun(ctx, t, proof) || !d.compatible(ctx, t) {
+		return Result{}, store.ErrStale
+	}
+	next, err := d.db.Reauthorize(ctx, t, t.IssueID, linked, previous, tip)
+	return result(next), err
 }

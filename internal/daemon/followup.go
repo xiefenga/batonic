@@ -330,8 +330,8 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 		if r.BaseSHA != t.BaselineSHA {
 			return "", "base_changed"
 		}
-		if !d.authorized(ctx, *t) {
-			return "", "authorization"
+		if reason := d.authorityReason(ctx, *t); reason != "" {
+			return "", reason
 		}
 		if !f.clean(ctx, *t) {
 			return "", "workspace"
@@ -358,11 +358,8 @@ func (f followup) clean(ctx context.Context, t store.Task) bool {
 // Revalidate external facts after session initialization, before any prompt
 // can publish a review or spend a repair round.
 func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f followup) (bool, string) {
-	if ok, err := d.authority(ctx, t); !ok {
-		if err != nil && ctx.Err() != nil {
-			return false, "interrupted"
-		}
-		return false, "authorization"
+	if reason := d.authorityReason(ctx, t); reason != "" {
+		return false, reason
 	}
 	r, err := d.revision(ctx, t)
 	if triggerRevoked(r, err) {
@@ -431,8 +428,8 @@ func (d dispatcher) verifyRepair(ctx context.Context, t store.Task) (string, str
 	if err != nil || r.Merged || r.Closed || r.Conflict || r.HeadSHA != rev.SHA || r.BaseSHA != t.BaselineSHA {
 		return "", "repair_unverified"
 	}
-	if !d.authorized(ctx, t) {
-		return "", "authorization"
+	if reason := d.authorityReason(ctx, t); reason != "" {
+		return "", reason
 	}
 	return rev.SHA, ""
 }

@@ -153,6 +153,12 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 
 func failureReason(err error) string {
 	switch {
+	case errors.Is(err, errTarget), errors.Is(err, errBaseMoved):
+		return "base_changed"
+	case errors.Is(err, errIssueIdentity):
+		return "issue_changed"
+	case errors.Is(err, platform.ErrTriggerRevoked):
+		return "authorization"
 	case errors.Is(err, platform.ErrPermission):
 		return "permission"
 	case errors.Is(err, platform.ErrCredential):
@@ -166,25 +172,37 @@ func failureReason(err error) string {
 	}
 }
 
+func (d dispatcher) authorityReason(ctx context.Context, t store.Task) string {
+	ok, err := d.authority(ctx, t)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "interrupted"
+		}
+		if workflow.WriteStopped(failureReason(err)) {
+			return failureReason(err)
+		}
+		return "uncertain"
+	}
+	if !ok {
+		return "authorization"
+	}
+	return ""
+}
+
 func (d dispatcher) authorized(ctx context.Context, t store.Task) bool {
 	ok, err := d.authority(ctx, t)
 	return ok && err == nil
 }
 
 func (d dispatcher) authority(ctx context.Context, t store.Task) (bool, error) {
-	i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
-	if err == nil && i.Number == t.Issue {
+	i, err := d.eligibleIssue(ctx, t)
+	if errors.Is(err, platform.ErrTriggerRevoked) {
+		return false, nil
+	}
+	if err == nil {
 		_ = d.db.SaveTitle(ctx, t.ProjectID, t.Issue, i.Title)
 	}
-	if err != nil || !i.Eligible || i.Number != t.Issue || t.CoderID != d.p.CoderID {
-		return false, err
-	}
-	def, err := d.source.DefaultBranch(ctx, d.p.Repository)
-	if err != nil {
-		return false, err
-	}
-	target, err := targetBranch(i.Body, def)
-	return err == nil && target == t.Target, nil
+	return err == nil, err
 }
 
 // Use the same current CI policy and persisted discovery clock for polling

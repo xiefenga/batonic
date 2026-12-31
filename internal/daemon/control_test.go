@@ -978,7 +978,7 @@ func TestRestartControlledStartup(t *testing.T) {
 				if err = d.db.SetEnabled(ctx, d.p.Path, true); err != nil {
 					t.Fatal(err)
 				}
-				claim, _, e := d.claimTask(ctx, 42)
+				claim, _, e := d.claimTask(ctx, 42, 0)
 				if e != nil {
 					t.Fatal(e)
 				}

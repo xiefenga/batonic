@@ -81,6 +81,13 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	send := func(body string) { _, _ = io.WriteString(w, body) }
 	issue := `{"id":100,"iid":42,"project_id":41,"state":"opened","title":"task","updated_at":"2026-12-01T12:00:00Z","assignees":[{"id":1,"username":"alex"}],"labels":["implement"]}`
+	if f.revocation == "auto" && path == "projects/41/issues/42" {
+		body := "new criteria"
+		if f.head != "" {
+			body = "additional criteria"
+		}
+		issue = strings.Replace(issue, `"title":"task"`, `"title":"task","description":"`+body+`","priority":1`, 1)
+	}
 	if f.revoked && path == "projects/41/issues/42" {
 		f.revokedReads++
 		// The guard reads the issue twice. Recovery first checks authority.
@@ -98,6 +105,9 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		state = "merged"
 	}
 	mr := fmt.Sprintf(`{"id":73,"iid":7,"project_id":41,"source_project_id":41,"target_project_id":41,"source_branch":"topic","target_branch":"main","author":{"id":2},"sha":%q,"state":%q,"merge_user":{"id":1,"username":"alex"}}`, f.head, state)
+	if f.revocation == "wrong-author" {
+		mr = strings.Replace(mr, `"author":{"id":2}`, `"author":{"id":9}`, 1)
+	}
 	switch strings.TrimPrefix(path, "projects/41/") {
 	case "projects/team/sub/demo", "projects/41":
 		send(`{"id":41,"path_with_namespace":"team/sub/demo","http_url_to_repo":"http://internal.invalid/team/sub/demo.git","default_branch":"main","permissions":{"project_access":{"access_level":30}}}`)
@@ -392,7 +402,7 @@ func TestGitLabForeground(t *testing.T) {
 	seed := mainSeed(t)
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
+	for _, mode := range []string{"legacy", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			f := &labFixture{t: t, approved: true, recoverReview: mode == "recover", revoke: mode == "revoke" || mode == "close-reopen" || mode == "label-503" || strings.HasPrefix(mode, "nested-"), revocation: mode}
@@ -545,6 +555,16 @@ func TestGitLabForeground(t *testing.T) {
 					}
 					return &labPeer{env, f, agent.Reference{Role: role, Agent: task.Agent, Workspace: path, ID: id}, task, purpose, mode == "disabled"}, nil
 				}
+				if phase == "legacy" {
+					c := &offlineCoder{t: t, remote: f.remote, source: &offlineSource{baseline: f.base, target: "main"}}
+					task := legacyBlock(ctx, t, d, c)
+					f.mu.Lock()
+					f.head = c.source.pr.HeadSHA
+					f.pushedOnly = true
+					f.mu.Unlock()
+					resume = legacyRequest(task)
+					return result(task)
+				}
 				if phase == "lost MR" {
 					task, created, err := db.Claim(ctx, p.ID, 42)
 					if err != nil || !created {
@@ -574,6 +594,30 @@ func TestGitLabForeground(t *testing.T) {
 					t.Fatalf("expected %s, got %+v %v", phase, res, err)
 				}
 				return res[0]
+			}
+			if mode == "legacy" {
+				pass("legacy")
+				pass("rejected")
+				f.mu.Lock()
+				f.pushedOnly = false
+				f.revocation = "wrong-author"
+				f.mu.Unlock()
+				pass("rejected")
+				f.mu.Lock()
+				f.revocation = "legacy"
+				f.base = strings.Repeat("a", 40)
+				f.mu.Unlock()
+				pass("rejected")
+				f.mu.Lock()
+				f.base = seed.base
+				f.mu.Unlock()
+				pass("Reviewing")
+				pass("rejected")
+				resume = Resume{}
+				if r := pass("Reviewing"); r.Verdict != "CHANGES_REQUESTED" || starts != 1 {
+					t.Fatal(r, starts)
+				}
+				return
 			}
 			if mode == "crash" || mode == "receipt" || mode == "recovery-close" {
 				pass("lost MR")

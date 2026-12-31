@@ -106,21 +106,50 @@ func (d dispatcher) beginCoding(ctx context.Context, i platform.Issue, t *store.
 	if t.CoderID != d.p.CoderID {
 		return blocked("authorization")
 	}
+	t.IssueID = i.ID
 	next, err := d.observations.commit(func() (store.Task, error) { return d.db.Begin(ctx, *t, d.cfg.Coding.Agent, path, baseline, target) })
 	if err != nil {
 		return blocked("interrupted")
 	}
 	*t = next
-	if ok, err := d.checkCurrent(ctx, i, *t); !ok {
-		if err != nil && ctx.Err() != nil {
-			return store.Outcome{Reason: "interrupted", BeforeLaunch: true}
-		}
-		return store.Outcome{Reason: "authorization", BeforeLaunch: true}
+	i, err = d.refreshPlan(ctx, i, *t)
+	if err != nil {
+		return store.Outcome{Reason: failureReason(err), BeforeLaunch: true}
 	}
 	if pr, err := d.source.DiscoverPullRequest(ctx, repo, i.Number, target, "", ""); err != nil || pr != nil {
+		if workflow.WriteStopped(failureReason(err)) {
+			return store.Outcome{Reason: failureReason(err), BeforeLaunch: true}
+		}
 		return store.Outcome{Reason: "ambiguous", BeforeLaunch: true}
 	}
 	return d.code(ctx, i, t, messages, nil)
+}
+
+// A stale preflight can be replanned within the same reservation. The
+// templates read the current issue by number and never interpolate its body.
+func (d dispatcher) refreshPlan(ctx context.Context, i platform.Issue, t store.Task) (platform.Issue, error) {
+	for attempt := 0; ; attempt++ {
+		now, err := d.checkCurrent(ctx, i, t)
+		if err == nil && requirementsChanged(i, now) {
+			reason, e := d.dependencyWait(ctx, now, t.Target)
+			if reason != "" || e != nil {
+				return now, platform.ErrTransient
+			}
+			if attempt >= d.cfg.Execution.MaxRetries+1 {
+				return now, platform.ErrTransient
+			}
+			i = now
+			continue
+		}
+		if !platform.Retryable(err) || attempt >= d.cfg.Execution.MaxRetries {
+			return now, err
+		}
+		select {
+		case <-ctx.Done():
+			return now, ctx.Err()
+		case <-time.After(retryDelay(d.cfg.Execution.RetryInterval, attempt)):
+		}
+	}
 }
 
 func (d dispatcher) resumeCoding(ctx context.Context, number, run int64, baseline string) (Result, error) {
@@ -235,8 +264,22 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 			branch, sha = "", ""
 		}
 		pr, lookupErr := d.source.DiscoverPullRequest(ctx, repo, i.Number, target, branch, sha)
-		if errors.Is(lookupErr, platform.ErrTriggerRevoked) {
-			return blocked("authorization")
+		if workflow.WriteStopped(failureReason(lookupErr)) {
+			return blocked(failureReason(lookupErr))
+		}
+		var authErr error
+		if t.Turns == 0 {
+			i, authErr = d.refreshPlan(ctx, i, *t)
+		} else {
+			i, authErr = d.checkCurrent(ctx, i, *t)
+		}
+		// Only a linked GitHub PR can prove a fast-forward. Leave this
+		// observation to reconciliation after the Coder has exited.
+		if errors.Is(authErr, errBaseMoved) && d.lab == nil && pr != nil && t.Turns > 0 {
+			return store.Outcome{Reason: "uncertain", Branch: branch, HeadSHA: sha}
+		}
+		if authErr != nil && workflow.WriteStopped(failureReason(authErr)) {
+			return blocked(failureReason(authErr))
 		}
 		if inspectErr != nil {
 			return blocked("workspace")
@@ -244,8 +287,7 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 		if turnErr != nil {
 			return blocked("agent")
 		}
-		authorized, authErr := d.checkCurrent(ctx, i, *t)
-		if platform.Retryable(authErr) && t.Turns > 0 {
+		if authErr != nil {
 			// A write may already have landed. Only a later observation can settle it.
 			return store.Outcome{Reason: "ambiguous", Branch: branch, HeadSHA: sha}
 		}
@@ -255,7 +297,7 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 			return blocked("workspace")
 		}
 		facts := workflow.Coding{
-			Authorized: authorized, Stopped: ctx.Err() != nil || t.Paused || t.Cancelled,
+			Authorized: true, Stopped: ctx.Err() != nil || t.Paused || t.Cancelled,
 			Ambiguous: lookupErr != nil, Verified: pr != nil,
 			SafeToContinue: rev.Branch == "" && rev.SHA == baseline,
 			Turns:          t.Turns, Limit: d.cfg.Execution.MaxTurns,

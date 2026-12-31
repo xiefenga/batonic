@@ -329,7 +329,7 @@ func TestTaskSettingsMigration(t *testing.T) {
 	db = openStore(t, home)
 	checkTask(t, db, task)
 	digest := strings.Repeat("a", 64)
-	old, created, err := db.ClaimConfigured(ctx, task.ProjectID, task.Issue, digest)
+	old, created, err := db.ClaimConfigured(ctx, task.ProjectID, task.Issue, 100, digest)
 	if err != nil || created || old.SettingsDigest != "" {
 		t.Fatal("legacy run acquired new settings")
 	}
@@ -338,7 +338,7 @@ func TestTaskSettingsMigration(t *testing.T) {
 	if err != nil || active.SettingsDigest != digest {
 		t.Fatal(err)
 	}
-	replay, created, err := db.ClaimConfigured(ctx, pending.ProjectID, pending.Issue, strings.Repeat("b", 64))
+	replay, created, err := db.ClaimConfigured(ctx, pending.ProjectID, pending.Issue, 100, strings.Repeat("b", 64))
 	if err != nil || created || replay.SettingsDigest != digest {
 		t.Fatal("replay replaced settings")
 	}

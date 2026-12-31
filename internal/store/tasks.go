@@ -62,7 +62,7 @@ PRAGMA user_version=2;`
 // Use the newly returned version after each successful operation.
 type Task struct {
 	SettingsDigest                               string
-	ID, ProjectID, Issue, CoderID                int64
+	ID, ProjectID, Issue, IssueID, CoderID       int64
 	Version, RunID, PullRequest                  int64
 	Phase, Agent, Workspace, SessionID           string
 	BaselineSHA, Target, Branch, HeadSHA, Reason string
@@ -89,18 +89,18 @@ var ErrStale = errors.New("task changed or no longer dispatchable; check its cur
 // Claim creates an implementation action once for a registered project and
 // issue. Replays return the current task without mutating it.
 func (s *Store) Claim(ctx context.Context, projectID, issue int64) (Task, bool, error) {
-	return s.claim(ctx, projectID, issue, "")
+	return s.claim(ctx, projectID, issue, 0, "")
 }
 
-// ClaimConfigured pins the nonsecret settings digest in the claim transaction.
-func (s *Store) ClaimConfigured(ctx context.Context, projectID, issue int64, digest string) (Task, bool, error) {
+// ClaimConfigured pins the issue identity and nonsecret settings digest in the claim transaction.
+func (s *Store) ClaimConfigured(ctx context.Context, projectID, issue, issueID int64, digest string) (Task, bool, error) {
 	if len(digest) != 64 || !fullSHA(digest) {
 		return Task{}, false, ErrStale
 	}
-	return s.claim(ctx, projectID, issue, digest)
+	return s.claim(ctx, projectID, issue, issueID, digest)
 }
 
-func (s *Store) claim(ctx context.Context, projectID, issue int64, digest string) (Task, bool, error) {
+func (s *Store) claim(ctx context.Context, projectID, issue, issueID int64, digest string) (Task, bool, error) {
 	if projectID <= 0 || issue <= 0 {
 		return Task{}, false, errors.New("expected a registered project and positive issue number")
 	}
@@ -116,6 +116,11 @@ func (s *Store) claim(ctx context.Context, projectID, issue int64, digest string
  ON CONFLICT(project_id,issue) DO NOTHING RETURNING id`, issue, projectID).Scan(&id)
 	created := err == nil
 	if created {
+		if issueID > 0 {
+			if _, err = tx.ExecContext(ctx, `INSERT INTO task_issues(task_id,issue_id) VALUES(?,?)`, id, issueID); err != nil {
+				return Task{}, false, err
+			}
+		}
 		if digest != "" {
 			if _, err = tx.ExecContext(ctx, `INSERT INTO task_settings(task_id,digest) VALUES(?,?)`, id, digest); err != nil {
 				return Task{}, false, err
@@ -146,7 +151,7 @@ func (s *Store) Task(ctx context.Context, projectID, issue int64) (Task, error) 
 	return readTask(ctx, s.db, projectID, issue)
 }
 
-const taskQuery = `SELECT t.id,t.project_id,t.issue,t.coder_id,t.version,t.phase,t.paused,t.cancelled,
+const taskQuery = `SELECT t.id,t.project_id,t.issue,coalesce((SELECT issue_id FROM task_issues WHERE task_id=t.id),0),t.coder_id,t.version,t.phase,t.paused,t.cancelled,
  t.workspace,t.target,t.branch,t.head_sha,t.pull_request,t.reason,coalesce(a.kind='implement',0),
  t.repair_rounds,t.ci_started,t.ci_state,t.review_sha,t.issue_state,coalesce(r.workspace,''),
  coalesce(r.id,0),coalesce(r.writer,''),coalesce(r.agent,''),coalesce((SELECT baseline_sha FROM runs WHERE task_id=t.id ORDER BY id LIMIT 1),''),
@@ -164,7 +169,7 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 	var task Task
 	var options string
 	err := row.Scan(
-		&task.ID, &task.ProjectID, &task.Issue, &task.CoderID, &task.Version, &task.Phase, &task.Paused, &task.Cancelled,
+		&task.ID, &task.ProjectID, &task.Issue, &task.IssueID, &task.CoderID, &task.Version, &task.Phase, &task.Paused, &task.Cancelled,
 		&task.Workspace, &task.Target, &task.Branch, &task.HeadSHA, &task.PullRequest, &task.Reason, &task.Pending,
 		&task.RepairRounds, &task.CIStarted, &task.CIState, &task.ReviewSHA, &task.IssueState, &task.RunWorkspace,
 		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest)
@@ -272,6 +277,15 @@ func (s *Store) Begin(ctx context.Context, t Task, agent, workspace, baselineSHA
 		if err := consume(ctx, tx, current); err != nil {
 			return err
 		}
+		if current.IssueID != 0 && current.IssueID != t.IssueID {
+			return ErrStale
+		}
+		if current.IssueID == 0 && t.IssueID > 0 {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO task_issues(task_id,issue_id) VALUES(?,?)`, current.ID, t.IssueID); err != nil {
+				return err
+			}
+			current.IssueID = t.IssueID
+		}
 		current.Phase, current.Agent, current.Workspace, current.RunWorkspace = "Coding", agent, workspace, workspace
 		current.BaselineSHA, current.Target, current.writer = baselineSHA, target, s.writer
 		return tx.QueryRowContext(ctx, `INSERT INTO runs(task_id,writer,role,purpose,agent,baseline_sha,workspace)
@@ -363,7 +377,7 @@ func (s *Store) Finish(ctx context.Context, t Task, result Outcome) (Task, error
 		if result.PullRequest <= 0 || result.Branch == "" || !fullSHA(result.HeadSHA) {
 			return Task{}, errors.New("expected a verified pull request, branch and head SHA")
 		}
-	case "rate_limit", "retry_exhausted", StartupFetch, StartupLaunch, StartupSession, "permission", "authentication", "authorization", "workspace", "ambiguous", "agent", "turn_limit", "uncertain", "interrupted", "termination_unconfirmed", "configuration":
+	case "base_changed", "issue_changed", "rate_limit", "retry_exhausted", StartupFetch, StartupLaunch, StartupSession, "permission", "authentication", "authorization", "workspace", "ambiguous", "agent", "turn_limit", "uncertain", "interrupted", "termination_unconfirmed", "configuration":
 		if result.PullRequest != 0 || result.HeadSHA != "" && !fullSHA(result.HeadSHA) {
 			return Task{}, errors.New("invalid blocked outcome")
 		}

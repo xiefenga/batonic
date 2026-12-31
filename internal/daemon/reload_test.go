@@ -210,7 +210,7 @@ func TestCredentialRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.credentials = tokenCheck(p, "Coder", "old")
-	task, _, err := d.claimTask(t.Context(), 42)
+	task, _, err := d.claimTask(t.Context(), 42, 0)
 	if err != nil || !d.compatible(t.Context(), task) {
 		t.Fatal("initial binding", err)
 	}

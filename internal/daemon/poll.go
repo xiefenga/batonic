@@ -36,11 +36,11 @@ type Result struct {
 }
 
 // Resume identifies a run and its expected revision. A positive Version
-// binds a zero-turn recovery to the current task snapshot.
+// binds an explicit recovery to the current task snapshot.
 type Resume struct {
-	Run, Version            int64
-	SHA                     string
-	Coding, Repair, Session bool
+	Run, Version                         int64
+	SHA                                  string
+	Coding, Repair, Session, Reauthorize bool
 }
 
 // Poll runs one explicit foreground pass. A nonzero number scopes the pass to
@@ -190,6 +190,9 @@ func (d dispatcher) process(ctx context.Context, item *candidate, attempt int) (
 		if err != nil || !d.compatible(ctx, t) {
 			return Result{}, store.ErrStale
 		}
+		if r.Reauthorize {
+			return d.reauthorize(ctx, t, r)
+		}
 		if r.Version != 0 {
 			return d.retryStartup(ctx, number, r, attempt)
 		}
@@ -237,7 +240,7 @@ func (d dispatcher) claim(ctx context.Context, item *candidate) (Result, error) 
 	if !i.Eligible {
 		return Result{Issue: i.Number, Phase: "Skipped", Reason: i.SkipReason}, nil
 	}
-	t, created, err := d.claimTask(ctx, i.Number)
+	t, created, err := d.claimTask(ctx, i.Number, i.ID)
 	if err != nil {
 		return Result{}, err
 	}
@@ -274,29 +277,56 @@ func targetBranch(body, def string) (string, error) {
 }
 
 func (d dispatcher) current(ctx context.Context, i platform.Issue, t store.Task) bool {
-	ok, err := d.checkCurrent(ctx, i, t)
-	return ok && err == nil
+	now, err := d.checkCurrent(ctx, i, t)
+	return err == nil && (t.Turns > 0 || !requirementsChanged(i, now))
 }
 
-func (d dispatcher) checkCurrent(ctx context.Context, i platform.Issue, t store.Task) (bool, error) {
-	now, err := d.source.RecheckIssue(ctx, d.p.Repository, i.Number, d.labels())
-	if err == nil && now.Number == i.Number && now.ID == i.ID && now.Title != i.Title {
+var errBaseMoved = errors.New("target tip moved")
+var errIssueIdentity = errors.New("issue identity changed")
+
+func requirementsChanged(a, b platform.Issue) bool {
+	return a.Title != b.Title || a.Body != b.Body || a.BlockedBy != b.BlockedBy
+}
+
+// Read the trigger and target independently of the issue text used for planning.
+// Recovery also uses this read without updating any local projections.
+func (d dispatcher) eligibleIssue(ctx context.Context, t store.Task) (platform.Issue, error) {
+	now, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
+	if err != nil {
+		return now, err
+	}
+	if now.Incomplete || now.ID <= 0 || now.Number <= 0 {
+		return now, platform.ErrTransient
+	}
+	if now.Number != t.Issue || t.IssueID != 0 && now.ID != t.IssueID {
+		return now, errIssueIdentity
+	}
+	if !now.Eligible || t.CoderID != d.p.CoderID {
+		return now, platform.ErrTriggerRevoked
+	}
+	target, err := d.codingTarget(ctx, now)
+	if err == nil && target != t.Target {
+		err = errTarget
+	}
+	return now, err
+}
+
+func (d dispatcher) checkCurrent(ctx context.Context, i platform.Issue, t store.Task) (platform.Issue, error) {
+	now, err := d.eligibleIssue(ctx, t)
+	if err != nil {
+		return now, err
+	}
+	if now.ID != i.ID {
+		return now, errIssueIdentity
+	}
+	if now.Title != i.Title {
 		_ = d.db.SaveTitle(ctx, t.ProjectID, t.Issue, now.Title)
 	}
-	if err != nil || !now.Eligible || now.Number != i.Number || now.ID != i.ID ||
-		(t.Turns == 0 && !now.UpdatedAt.Equal(i.UpdatedAt)) || now.Title != i.Title || now.Body != i.Body {
-		return false, err
+	sha, err := d.source.BranchSHA(ctx, d.p.Repository, t.Target)
+	if err == nil && sha != t.BaselineSHA {
+		err = errBaseMoved
 	}
-	def, err := d.source.DefaultBranch(ctx, d.p.Repository)
-	if err != nil {
-		return false, err
-	}
-	target, err := targetBranch(now.Body, def)
-	if err != nil || target != t.Target {
-		return false, err
-	}
-	sha, err := d.source.BranchSHA(ctx, d.p.Repository, target)
-	return err == nil && sha == t.BaselineSHA, err
+	return now, err
 }
 
 func (d dispatcher) tree(issue int64) workspace.Tree {

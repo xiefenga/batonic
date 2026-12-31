@@ -2,7 +2,7 @@
 
 [Registration](registration.md) · [Roadmap](roadmap.md) · [简体中文](zh/polling.md)
 
-Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. The writer migrates task settings at schema version 12 and dashboard evidence at version 13. Older builds cannot open version 13. Read-only status can still inspect versions 11 and 12 without upgrading them.
+Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. The writer migrates task settings at schema version 12, dashboard evidence at version 13 and provider issue IDs at version 14. Older builds cannot open version 14. Read-only status can still inspect versions 11 through 13 without upgrading them.
 
 ```sh
 batonic project poll ./checkout --issue 42
@@ -81,6 +81,21 @@ batonic project poll ./checkout --issue 113
 ```
 
 Recovery applies only to a GitHub task blocked with `uncertain` before its first review, with a verified implementation, confirmed Coder exit, matching session, clean workspace, proven target advance and no outstanding write or verdict. The recovery pass returns `Reviewing` without launching an agent. If the task stays blocked, inspect the evidence before intervening. This command does not clear other blocks or replay the Coder.
+
+### Issue edits and legacy authorization blocks
+
+Batonic rechecks the issue and target before coding. A title or description edit refreshes the plan. Changes to priority, timestamps or unrelated labels alone do not revoke access. After publication, the independent Reviewer reads the latest issue criteria. Without a verified change, the same Coder can continue only at a clean detached baseline with no uncertain write. Preserve a pushed branch while polling for a late PR or MR.
+
+Check the provider issue ID for `issue_changed` and the selected branch and ancestry for `base_changed`. Incomplete evidence prevents writes. Restoring a removed trigger or permission does not automatically clear an authorization block.
+
+Older builds could record `authorization` after a requirements edit. Stop the daemon, back up the database and run a normal poll with the upgraded binary to migrate it. Inspect the issue history, Coder identity and published work. Only if you explicitly authorize review of that existing change, use the option shown by detailed status. Substitute your registered path, issue number and current run ID, task version and **original baseline SHA**.
+
+```sh
+batonic status --once --issue 42
+batonic project poll ./checkout --issue 42 --reauthorize 31.18@89abcdef0123456789abcdef0123456789abcdef
+```
+
+The command requires a stopped original implementation with exit proof, matching registration and session, a clean managed tree and exactly one open Coder change linked to the issue at that branch and head. GitHub permits a verified fast-forward of the target. GitLab requires the original tip and reciprocal closing links. Failed checks leave the task blocked. Success records the association and queues observation together, preserving the run history and repair budget. Restart normal polling to start review after fresh checks. The recovery command starts no agent and performs no remote write.
 
 ### Live daemon controls
 
