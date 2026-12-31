@@ -392,7 +392,7 @@ func TestGitLabForeground(t *testing.T) {
 	seed := mainSeed(t)
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
+	for _, mode := range []string{"revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "grant", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			f := &labFixture{t: t, approved: true, recoverReview: mode == "recover", revoke: mode == "revoke" || mode == "close-reopen" || mode == "label-503" || strings.HasPrefix(mode, "nested-"), revocation: mode}
@@ -460,6 +460,9 @@ func TestGitLabForeground(t *testing.T) {
 					args = []string{"-test.run=^TestSilentReviewer$", "--", filepath.Join(t.TempDir(), "started"), "fail-session"}
 				}
 				cfg.Agents[cfg.Review.Agent] = config.Agent{Command: exe, Args: args}
+			}
+			if mode == "grant" {
+				cfg.Repair.MaxRounds = 0
 			}
 			cfg.Execution.MaxTurns = 2
 			cfg.Execution.MaxRetries = 1
@@ -749,6 +752,35 @@ func TestGitLabForeground(t *testing.T) {
 			view, err := store.ReadDashboard(ctx, home, 42)
 			if err != nil || len(view.Tasks) != 1 || view.Tasks[0].Title != "task" || view.Tasks[0].Review != "changes requested" || view.Tasks[0].CIState != "failed" {
 				t.Fatal(view, err)
+			}
+			if mode == "grant" {
+				if got := pass("Blocked"); got.Reason != "repair_limit" {
+					t.Fatal(got)
+				}
+				db, err := store.Open(ctx, home)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = db.Close() }()
+				if err = db.SetEnabled(ctx, p.Path, true); err != nil {
+					t.Fatal(err)
+				}
+				prepare := func(context.Context, *store.Store, string, string) (Target, error) {
+					return Target{GitLab: p, Settings: cfg}, nil
+				}
+				key := controlKey(t, dispatcher{db: db, p: project{ID: p.ID}}, 42, "check-repair")
+				key.Snapshot, err = RepairPreview(ctx, db, home, key, prepare)
+				if err != nil {
+					t.Fatal(err)
+				}
+				key.Action = "grant-repair"
+				if err = Control(ctx, db, home, key, prepare); err != nil {
+					t.Fatal(err)
+				}
+				if got := pass("Reviewing"); got.Rounds != 1 || !f.reply {
+					t.Fatal(got)
+				}
+				return
 			}
 			if mode == "repair_startup" {
 				if r := pass("Blocked"); r.Reason != store.StartupResumeSession || r.Rounds != 0 {

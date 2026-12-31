@@ -26,6 +26,7 @@ type cursor struct {
 }
 
 type dashboard struct {
+	home string
 	update
 	theme
 	now                                time.Time
@@ -246,8 +247,11 @@ func (d *dashboard) details(width, n int) []string {
 			t := *r.task
 			t.CIState = d.ui(ci(t))
 			t.Agent = d.taskClient(t)
+			if grantCandidate(t) && d.online && !d.failed && !d.frozen {
+				content = "g  Check extra repair eligibility\n"
+			}
 			if t.Title != "" {
-				content = store.DisplayTitle(t.Title) + "\n"
+				content += store.DisplayTitle(t.Title) + "\n"
 			}
 			if t.Status == "running" && !d.live(t) {
 				t.Status = "running (unverified)"

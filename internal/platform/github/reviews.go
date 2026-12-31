@@ -110,6 +110,9 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 		Conflict: snapshot.Mergeable == "CONFLICTING",
 		Merged:   snapshot.State == "MERGED", Closed: snapshot.State == "CLOSED", MergedByType: snapshot.MergedBy.Kind,
 	}
+	if verdict == "CHANGES_REQUESTED" {
+		result.Findings = platform.EvidenceDigest(snapshot.UpdatedAt, reviews, threads)
+	}
 	for _, resolved := range threads {
 		if !resolved {
 			result.OpenThreads++

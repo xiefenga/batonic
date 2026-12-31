@@ -86,6 +86,9 @@ func (r *Reader) ObserveCI(ctx context.Context, p PullRequest) (CI, error) {
 		return blocked, ErrPullRequestUncertain
 	}
 	result := CI{HeadSHA: p.HeadSHA, State: state}
+	if state == "failed" {
+		result.Failures = platform.EvidenceDigest(list)
+	}
 	if state == "pending" {
 		result.Passed, result.Total, result.HasFailure = passed, total, states["failed"]
 	}

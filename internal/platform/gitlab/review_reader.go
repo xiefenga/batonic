@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 // ReviewSession belongs to a single serialized Reviewer run. Discard it on
@@ -322,7 +324,7 @@ func (s *ReviewSession) signals(ctx context.Context, e *ReviewEvidence) error {
 			return err
 		}
 		if blocking {
-			e.Notes = append(e.Notes, Note{AuthorID: n.Author.ID, Resolvable: true, Finding: true})
+			e.Notes = append(e.Notes, Note{Digest: platform.EvidenceDigest(thread.ID, n.ID, n.Body), AuthorID: n.Author.ID, Resolvable: true, Finding: true})
 		}
 	}
 	if !s.requests {

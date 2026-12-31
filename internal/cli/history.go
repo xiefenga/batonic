@@ -30,6 +30,7 @@ func formatHistory(entries []store.HistoryEntry) string {
 		}
 		seen[e.TaskID] = true
 		fmt.Fprintf(&out, "  Current local task %s  repair rounds %d", e.Phase, e.Rounds)
+		out.WriteString(grantStatus(e.GrantState, e.GrantsUsed))
 		if e.PullRequest > 0 {
 			label := "PR #"
 			if e.GitLab {
@@ -93,4 +94,12 @@ func nextStep(reason string, paused, cancelled, lab bool) string {
 	default:
 		return "Preserve the workspace and inspect local and remote state manually before recovery."
 	}
+}
+
+func grantStatus(state string, used int) string {
+	switch state {
+	case "pending", "used", "invalidated":
+		return fmt.Sprintf("  latest repair grant %s  extra rounds used %d", state, used)
+	}
+	return ""
 }

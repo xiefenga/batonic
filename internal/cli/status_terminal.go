@@ -141,6 +141,15 @@ func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.
 			return err
 		}
 		if key != 0 {
+			if key == 'g' && d.detail && !d.help && !d.editing && d.tab == 0 && d.online && !d.failed && !d.frozen && len(d.rows) > 0 {
+				if task := d.rows[d.views[0].index].task; task != nil && grantCandidate(*task) {
+					if err := dashboardGrant(ctx, t, d.home, *task); err != nil {
+						return err
+					}
+					previous, dirty, discard, next = nil, true, pending != nil, time.Time{}
+					continue
+				}
+			}
 			wasFrozen := d.frozen
 			if d.key(key) {
 				return nil

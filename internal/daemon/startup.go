@@ -94,7 +94,7 @@ func (d dispatcher) retryStartup(ctx context.Context, number int64, r Resume, at
 		return Result{}, store.ErrStale
 	}
 	if r.Repair {
-		if r.Coding || t.PullRequest <= 0 || t.HeadSHA != r.SHA || t.Agent != d.cfg.Coding.Agent || t.RepairRounds >= d.cfg.Repair.MaxRounds {
+		if r.Coding || t.PullRequest <= 0 || t.HeadSHA != r.SHA || t.Agent != d.cfg.Coding.Agent || t.Grant == "" && t.RepairRounds >= d.cfg.Repair.MaxRounds {
 			return Result{}, store.ErrStale
 		}
 		f, why := d.plan(ctx, t, workflow.Repair, d.cfg.CI.Mode != "disabled" && t.CIState == "failed")

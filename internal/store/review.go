@@ -297,6 +297,14 @@ func (s *Store) EndRun(ctx context.Context, t Task, newHead, reason string) (Tas
 			current.HeadSHA = newHead
 			current.CIState, current.CIStarted, current.Reviewed = "", 0, false
 		}
+		if current.Grant != "" && current.Turns == 0 && reason == "repair_limit" {
+			// Retire only a certified unused reservation. Keep the run for history.
+			if _, err := tx.ExecContext(ctx, `UPDATE runs SET purpose='unstarted_repair'
+ WHERE task_id=? AND baseline_sha=? AND purpose='repair' AND turns=0 AND EXISTS(
+ SELECT 1 FROM run_recovery x WHERE x.run_id=runs.id AND x.writer=runs.writer AND x.exited=1)`, current.ID, current.HeadSHA); err != nil {
+				return err
+			}
+		}
 		current.Reason, current.Phase = reason, phase
 		_, err := tx.ExecContext(ctx, `UPDATE runs SET ended_at=unixepoch(),status=?,reason=?,head_sha=? WHERE id=?`, status, reason, current.HeadSHA, current.RunID)
 		return err
@@ -358,7 +366,8 @@ func (s *Store) Transition(ctx context.Context, t Task, phase, reason, issueStat
 	return s.change(ctx, t, func(_ *sql.Tx, current *Task) error {
 		mergedWhileBlocked := current.Phase == "Blocked" && current.PullRequest > 0 && phase == "Done"
 		revoked := current.Phase == "Blocked" && current.Reason == "uncertain" && current.PullRequest > 0 && phase == "Blocked" && reason == "authorization"
-		if current.Paused || !current.waiting() && !mergedWhileBlocked && !revoked {
+		changedGrant := current.Grant != "" && current.Phase == "Blocked" && phase == "Blocked" && reason == "head_changed"
+		if current.Paused || !current.waiting() && !mergedWhileBlocked && !revoked && !changedGrant {
 			return ErrStale
 		}
 		current.Phase, current.Reason = phase, reason

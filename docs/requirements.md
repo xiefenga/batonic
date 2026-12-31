@@ -115,7 +115,7 @@ Use two independent servers for acceptance. Check that address mismatches, proje
 | The Coder creates a commit and opens a PR/MR. | `git log --format=fuller` shows the owner as author and the Coder bot as committer. The Coder bot is also the pusher and PR/MR author. |
 | A repair changes only the second line of a two-line file created by the Coder. | Default `git blame` attributes both lines to the owner and shows different commits. The Coder bot replies on the existing PR/MR. Only the independent Reviewer bot supplies the automated verdict. |
 | CI starts late, is absent by design or is required but missing. | Batonic waits, skips after confirmation or escalates after timeout, respectively. |
-| Blocking issues remain after three repair rounds. | The task enters Blocked. No fourth round starts. |
+| Blocking issues remain after three repair rounds. | The task enters Blocked. A fourth round requires [explicit local confirmation](polling.md#grant-one-extra-repair) for this task and current findings. |
 | Restored permissions conflict, a session is lost or human input is required. | The CLI explains the pause. Batonic neither broadens access nor silently creates a replacement session. |
 | A local project tries to set a prompt or a branch adds Batonic configuration. | Neither overrides the prompt. An invalid local field produces a diagnostic. |
 | A PR/MR merges into a non-default branch and the issue remains open. | Batonic reports both facts without claiming the issue again or closing it itself. |

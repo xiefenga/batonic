@@ -2,7 +2,7 @@
 
 [Registration](registration.md) · [Roadmap](roadmap.md) · [简体中文](zh/polling.md)
 
-Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. The writer migrates task settings at schema version 12 and dashboard evidence at version 13. Older builds cannot open version 13. Read-only status can still inspect versions 11 and 12 without upgrading them.
+Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. The writer migrates task settings at schema version 12, dashboard evidence at version 13 and repair grants at version 14. Older builds cannot open version 14. Read-only status can still inspect versions 11 through 13 without upgrading them.
 
 ```sh
 batonic project poll ./checkout --issue 42
@@ -105,7 +105,7 @@ At claim time Batonic saves a digest covering the registration, workspace root, 
 
 ### Control one task
 
-Press Enter on a task in the read-only dashboard or run `batonic status --once --issue 42` for a snapshot. Both show the applicable control commands. Run them in a separate terminal.
+Press Enter on a task in the dashboard or run `batonic status --once --issue 42` for a snapshot. Both show the applicable control commands. Run them in a separate terminal.
 
 Check the repository and copy the current `Control key` (project ID, issue number, task ID and version). Refresh it before each operation. The numbers below are examples. With polling stopped, run the command directly. With the foreground daemon running, add `--live` from the same OS account and `BATONIC_HOME`. You can also copy the key from `batonic daemon tasks`.
 
@@ -129,6 +129,20 @@ Batonic saves the startup stage and exit proof together so a crash before the ru
 Resume requires an enabled project and network access to check registration, issue authorization and any existing target, base, head and session bindings. It only clears the pause. Polling still checks native evidence and verifies sessions and permissions before prompting. Safety blocks remain in effect. For interrupted runs inspect remote writes and local edits before using the specific recovery steps below.
 
 For a linked GitHub PR, resume checks the issue link and head and accepts a target advance only after verifying a fast-forward. The coding baseline stays unchanged. Initial coding and GitLab MRs still require the original target tip.
+
+### Grant one extra repair
+
+For an enabled project blocked on `repair_limit`, open task details and press `g` with the daemon online, or copy the current control key into the command below. Omit `--live` when polling is stopped.
+
+```sh
+batonic status --once --issue 42
+batonic task grant-repair 1.42.7.15 --live
+batonic status --history --issue 42
+```
+
+Batonic checks the previous process exit, authorization, session, worktree, head, review and CI before offering one round. Check the project, issue, PR or MR, usage and proposed round. Press uppercase `Y` to confirm. Escape or any other key declines. If the reply is lost, inspect status and history before taking another action.
+
+Confirmation queues observation for this task only. The grant survives restart. A pause, cancellation or changed revision invalidates unused permission. Batonic checks the findings again before launch and before reserving the first repair prompt. Only that reservation consumes the grant and increments cumulative usage. Startup retries and verification spend no additional rounds. Resume, retries and messages cannot grant another round. Each further extra round requires a new decision. Configuration stays unchanged and only a human merges.
 
 ### Daemon diagnostics
 
@@ -209,7 +223,7 @@ The default view lists unfinished tasks across registered projects, with runs ma
 
 Use `--all` to include completed and cancelled tasks. Use `--issue 42` to see every matching task, including finished work, across repositories. Check the repository before copying the workspace path or session ID. For a Codex thread, copy the exact ID beside `Coder session` or `Reviewer session`. Each role shows its latest saved ID even if a newer run has no ID yet.
 
-With interactive stdin and stdout, the read-only dashboard opens on Tasks and refreshes every two seconds. Use `1`, `2` and `3` for Tasks, saved project polling preferences and the latest 100 runs. `--issue` filters tasks and runs before the history limit. Move with arrows or `j` and `k`, press Enter for details and Esc to return. Press `/` to filter the current view, Enter to apply and Esc to clear. Use `a` to toggle finished tasks, Space to freeze or resume display refresh, `?` for help and `q` to quit. Freezing the display leaves the daemon running.
+With interactive stdin and stdout, the dashboard opens on Tasks and refreshes every two seconds. Use `1`, `2` and `3` for Tasks, saved project polling preferences and the latest 100 runs. `--issue` filters tasks and runs before the history limit. Move with arrows or `j` and `k`, press Enter for details and Esc to return. Press `/` to filter the current view, Enter to apply and Esc to clear. Use `a` to toggle finished tasks, Space to freeze or resume display refresh, `?` for help and `q` to quit. Freezing the display leaves the daemon running.
 
 The top bar shows daemon connectivity over verified local IPC. `Offline` uses local records. `Stale` marks a failed database read or expired live sample. Space holds the snapshot and both clocks until a fresh read on resume. Only an in-flight Coder or Reviewer prompt confirmed by the daemon animates. The status reply includes up to 256 opaque identifiers derived from the writer generation and run number. A saved running record without a match shows `? Unverified`, including standalone polls. The latest run clock uses its recorded start and end or the snapshot time. Only confirmed work advances locally between reads.
 
@@ -223,7 +237,7 @@ While CI is pending, `5/7` means five successes among seven eligible units in th
 
 Set `BATONIC_REDUCED_MOTION=1` for static markers or `NO_COLOR=1` for plain text. The dashboard uses terminal background defaults unless `COLORFGBG` identifies a light or dark background.
 
-Use `--once` or redirect stdin or stdout to print one text snapshot without contacting the daemon. Both modes read the existing database without creating or migrating it. Neither requires credentials, contacts a remote, triggers polling or starts agents.
+Use `--once` or redirect stdin or stdout to print one text snapshot without contacting the daemon. Both modes read the existing database without creating or migrating it. Viewing status requires no credentials, contacts no remote and starts no agents. An explicit repair check asks the daemon to verify remote evidence.
 
 ## Give the Coder access to managed Git metadata
 
