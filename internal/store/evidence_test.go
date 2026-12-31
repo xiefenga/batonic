@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -326,13 +327,14 @@ func TestReviewInputUpgrade(t *testing.T) {
 		layout  string
 	}{
 		{17, "revision_status"}, {17, "review_inputs"}, {17, "review_submissions"}, {17, "pending_gitlab_discussions"},
-		{18, "task_messages"}, {18, "review_inputs"}, {18, "pending_gitlab_discussions"},
+		{18, "resolved_submission"}, {18, "task_messages"}, {18, "review_inputs"}, {18, "pending_gitlab_discussions"},
 	} {
 		t.Run(strconv.Itoa(tc.version)+"/"+tc.layout, func(t *testing.T) {
 			layout := tc.layout
 			revision := tc.version == 18 || layout == "revision_status"
 			pending := layout == "pending_gitlab_discussions"
-			submissions := layout == "review_submissions" || pending
+			resolved := layout == "resolved_submission"
+			submissions := layout == "review_submissions" || pending || resolved
 			ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
 			db := openStore(t, home)
 			task := ok(db.BeginRun(ctx, trackedPR(t, db), "review", "codex", t.TempDir()))
@@ -374,7 +376,7 @@ func TestReviewInputUpgrade(t *testing.T) {
  possible INTEGER NOT NULL CHECK(possible IN (0,1)),
  retries INTEGER NOT NULL DEFAULT 0 CHECK(retries BETWEEN 0 AND 2)
  ) STRICT`)
-				exec("INSERT INTO review_submissions VALUES(?,16,1,0,1,1)", task.RunID)
+				exec("INSERT INTO review_submissions VALUES(?,16,1,0,?,1)", task.RunID, !resolved)
 			}
 			if pending {
 				exec("CREATE TABLE pending_gitlab_discussions (run_id INTEGER PRIMARY KEY REFERENCES runs(id)) STRICT")
@@ -392,11 +394,11 @@ func TestReviewInputUpgrade(t *testing.T) {
 				if submissions {
 					err = readSnapshot(ctx, home, func(tx *sql.Tx, _ int) error {
 						var count int
-						query := "SELECT count(*) FROM review_submissions WHERE run_id=? AND reviewer=16 AND attempt_turn=1 AND possible=1 AND retries=1"
+						query := "SELECT count(*) FROM review_submissions WHERE run_id=? AND reviewer=16 AND attempt_turn=1 AND possible=? AND retries=1"
 						if pending {
 							query += " AND run_id IN (SELECT run_id FROM pending_gitlab_discussions)"
 						}
-						if err := tx.QueryRowContext(ctx, query, task.RunID).Scan(&count); err != nil {
+						if err := tx.QueryRowContext(ctx, query, task.RunID, !resolved).Scan(&count); err != nil {
 							return err
 						}
 						if count != 1 {
@@ -426,6 +428,27 @@ func TestReviewInputUpgrade(t *testing.T) {
 				}
 				if err := db.Close(); err != nil {
 					t.Fatal(err)
+				}
+			}
+			if submissions {
+				db = openStore(t, home)
+				baseline := ok(db.ContinueMissingReview(ctx, task, "original"))
+				if baseline.Phase != "Blocked" || baseline.RunID != task.RunID {
+					t.Fatal(baseline)
+				}
+				next, err := db.ContinueMissingReview(ctx, baseline, "original new")
+				if resolved {
+					if err != nil || next.RunID == task.RunID || next.Phase != "RunningReview" {
+						t.Fatal(next, err)
+					}
+					return
+				}
+				if !errors.Is(err, ErrStale) {
+					t.Fatalf("continued with unresolved submission: %v", err)
+				}
+				late := ok(db.AcceptLateReview(ctx, baseline))
+				if late.Phase != "Reviewing" || late.RunID != task.RunID || late.Turns != task.Turns {
+					t.Fatal(late)
 				}
 			}
 		})

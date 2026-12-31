@@ -74,6 +74,26 @@ func missingReview(ctx context.Context, tx *sql.Tx, t Task) error {
 	return nil
 }
 
+// Preview databases can retain an unconfirmed remote write. Guard only
+// new prompts so a late native verdict can still complete the original run.
+func checkReviewSubmission(ctx context.Context, tx *sql.Tx, runID int64) error {
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_submissions')`).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
+	var possible bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_submissions WHERE run_id=? AND possible=1)`, runID).Scan(&possible); err != nil {
+		return err
+	}
+	if possible {
+		return ErrStale
+	}
+	return nil
+}
+
 // ContinueMissingReview reserves one continuation, or establishes a legacy baseline.
 func (s *Store) ContinueMissingReview(ctx context.Context, t Task, inputs platform.ReviewInputs) (Task, error) {
 	return s.beginRun(ctx, t, "review", t.Agent, t.RunWorkspace, "review_missing", &inputs)

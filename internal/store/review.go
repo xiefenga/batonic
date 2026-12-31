@@ -226,6 +226,9 @@ func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace 
 				if !seen.New(*inputs) {
 					return ErrStale
 				}
+				if err := checkReviewSubmission(ctx, tx, current.RunID); err != nil {
+					return err
+				}
 			} else {
 				var ok bool
 				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND task_id=? AND purpose IN ('review','retry_review','retry_fresh_review','resume_review','fresh_review')
