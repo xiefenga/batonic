@@ -31,7 +31,7 @@ For local snapshots, see [distribution and upgrades](docs/distribution.md).
 
 ## Local checks
 
-Pull requests and pushes to `main` use Linux, Windows and Intel macOS runners. Run CI manually in GitHub Actions to test Apple silicon while the hosted arm64 pool has limited capacity.
+Pull requests and pushes to `main` run CI on Linux and Intel macOS. To test Windows and Apple silicon alongside Linux, select **Actions → CI → Run workflow** on GitHub.
 
 Install the tools with the current stable Go release and put the Go binary directory on your `PATH`.
 

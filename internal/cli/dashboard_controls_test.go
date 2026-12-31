@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/xiefenga/batonic/internal/ipc"
+	"github.com/xiefenga/batonic/internal/store"
 )
 
 func controlSnapshot() update {
@@ -252,6 +253,25 @@ func TestNoticePreservesSnapshotHealth(t *testing.T) {
 			if !strings.Contains(banner, step.health) || !strings.Contains(banner, "Open") || len(d.rows) == 0 {
 				t.Fatalf("want %s alongside feedback, got %q", step.health, banner)
 			}
+		}
+	}
+}
+
+func TestPausedFetchControls(t *testing.T) {
+	u := controlSnapshot()
+	task := &u.data.Tasks[0]
+	task.Role, task.PullRequest, task.Reason, task.Paused = "Coder", 0, store.StartupFetch, true
+	for _, tc := range []struct {
+		category string
+		resume   bool
+	}{
+		{"", false}, {"transport", true},
+	} {
+		task.FetchCategory = tc.category
+		snapshot := formatStatus(u.data.Tasks, false, task.Issue)
+		controls := u.controlsFor(*task)
+		if strings.Contains(snapshot, "batonic task resume ") != tc.resume || (len(controls) == 2 && controls[0].control.Action == "resume") != tc.resume {
+			t.Fatalf("fetch category %q: controls %v, snapshot %s", tc.category, controls, snapshot)
 		}
 	}
 }

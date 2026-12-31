@@ -182,3 +182,16 @@ func (r *Reader) States(ctx context.Context, p PullRequest, issue int64) (mergeS
 	}
 	return m.State, row.State, nil
 }
+
+// CheckFetchWork checks issue relations across all MR states, including
+// merges during backoff on a non-default target.
+func (r *Reader) CheckFetchWork(ctx context.Context, repo string, issue int64, target, _, _ string) error {
+	if repo != r.binding.Repository {
+		return ErrPullRequestUncertain
+	}
+	mr, err := r.DiscoverPullRequest(ctx, issue, target, "", "")
+	if mr != nil {
+		return ErrPullRequestUncertain
+	}
+	return err
+}

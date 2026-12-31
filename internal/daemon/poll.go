@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/xiefenga/batonic/internal/config"
 	"github.com/xiefenga/batonic/internal/platform"
@@ -103,6 +104,7 @@ type dispatcher struct {
 	// Live observations stop at the execution boundary and return the
 	// persisted snapshot for fresh validation when a slot opens.
 	queueRun     func(store.Task)
+	now          func() time.Time
 	observations *observationPolicy
 	policy       func(context.Context, map[string][32]byte) bool
 	credentials  func() bool
