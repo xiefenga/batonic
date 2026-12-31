@@ -1,6 +1,10 @@
 package store
 
-import "testing"
+import (
+	"errors"
+	"strings"
+	"testing"
+)
 
 func TestOrphanOwners(t *testing.T) {
 	ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
@@ -44,6 +48,15 @@ func TestOrphanOwners(t *testing.T) {
 		}
 		checkTask(t, db, task)
 	}
+	orphan := ok(db.Task(ctx, project, 47))
+	digest := strings.Repeat("a", 64)
+	if _, err := db.RecoverPublication(ctx, orphan, "topic", head, digest, baseline, 0); !errors.Is(err, ErrStale) {
+		t.Fatal("replayed outstanding push", err)
+	}
+	linked := ok(db.RecoverPublication(ctx, orphan, "topic", head, digest, baseline, 7))
+	if linked.Phase != "Reviewing" || linked.RunID != orphan.RunID {
+		t.Fatal(linked)
+	}
 	checkTask(t, db, pending)
 	if err := db.RecoverOwners(ctx, func(string) bool { return true }); err != nil {
 		t.Fatal(err)
@@ -69,5 +82,50 @@ func TestDaemonRestartBudget(t *testing.T) {
 		if err := db.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestOwnershipUpgrade(t *testing.T) {
+	for name, drop := range map[string]string{
+		"revision":  "DROP TABLE run_owners; DROP TABLE daemon_starts;",
+		"ownership": "DROP TRIGGER reset_revision_status; DROP TABLE revision_status;",
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
+			db := openStore(t, home)
+			task := ok(db.Begin(ctx, claim(t, db, register(t, db), 42), "agent", t.TempDir(), baseline, "main"))
+			if err := db.RecordTree(ctx, task, "group"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.db.ExecContext(ctx, drop+" PRAGMA user_version=17;"); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if rows, err := ReadStatus(ctx, home, true, 42); err != nil || len(rows) != 1 || rows[0].RunID != task.RunID {
+					t.Fatal(rows, err)
+				}
+				if history, err := ReadHistory(ctx, home, 42, 1); err != nil || len(history) != 1 || history[0].ID != task.RunID {
+					t.Fatal(history, err)
+				}
+				db = openStore(t, home)
+				if err := db.RecoverOwners(ctx, func(key string) bool { return key == "group" }); err != nil {
+					t.Fatal(err)
+				}
+				got := ok(db.Task(ctx, task.ProjectID, 42))
+				want := "termination_unconfirmed"
+				if name == "ownership" {
+					want = "interrupted"
+				}
+				if got.Reason != want {
+					t.Fatal(got)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
 	}
 }

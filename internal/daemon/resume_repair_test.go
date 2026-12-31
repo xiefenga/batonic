@@ -58,6 +58,20 @@ func TestInterruptedRepair(t *testing.T) {
 	if task.Reason != "interrupted" || task.RepairRounds != 1 {
 		t.Fatal(task)
 	}
+	// Lose the next supervisor after binding the process but before StartTurn.
+	reserved := ok(d.db.ResumeRepair(ctx, task, task.BaselineSHA))
+	if err := d.db.RecordTree(ctx, reserved, "second"); err != nil {
+		t.Fatal(err)
+	}
+	d = reopenPoll(t, d)
+	if err := d.db.RecoverOwners(ctx, func(key string) bool { return key == "second" }); err != nil {
+		t.Fatal(err)
+	}
+	task = recoveryTask(t, d)
+	rows, err := store.ReadStatus(ctx, d.home, true, 42)
+	if err != nil || len(rows) != 1 || !rows[0].ResumeRepair || task.Turns != 0 || task.SessionID != active.SessionID || task.RepairRounds != 1 {
+		t.Fatal(rows, task, err)
+	}
 	request := Resume{Run: task.RunID, Version: task.Version, SHA: task.HeadSHA, ContinueRepair: true}
 	d.source = pushedSource{r.source, strings.Repeat("b", 40)}
 	if _, err := d.resumeRepair(ctx, task, request); !errors.Is(err, store.ErrStale) {

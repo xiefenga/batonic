@@ -27,7 +27,7 @@ func (d dispatcher) resumeRepair(ctx context.Context, t store.Task, r Resume) (R
 		return Result{}, store.ErrStale
 	}
 	proof, err := d.db.Recovery(ctx, t)
-	if err != nil || !proof.Exited || !proof.IsRepair() || proof.Baseline != t.HeadSHA || !d.exactRun(ctx, t, proof) {
+	if err != nil || !proof.Exited || !proof.IsRepair() || proof.Baseline != t.HeadSHA || t.Turns == 0 && proof.Purpose != "resume_repair" || !d.exactBinding(ctx, t, proof) {
 		return Result{}, store.ErrStale
 	}
 	tip, err := d.db.RepairTarget(ctx, t)

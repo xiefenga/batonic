@@ -422,7 +422,7 @@ func TestGitLabForeground(t *testing.T) {
 	seed := mainSeed(t)
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"conflict_read_error", "conflict_receipt_error", "moved_target", "target_guard", "blocked_review_refresh", "conflict_during_ci", "fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
+	for _, mode := range []string{"conflict_read_error", "conflict_receipt_error", "moved_target", "target_guard", "blocked_review_refresh", "conflict_during_ci", "fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "resolved", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			f := &labFixture{t: t, approved: true, recoverReview: mode == "recover", revoke: mode == "revoke" || mode == "close-reopen" || mode == "label-503" || strings.HasPrefix(mode, "nested-"), revocation: mode}
@@ -501,7 +501,7 @@ func TestGitLabForeground(t *testing.T) {
 			var resume Resume
 			var reviewPath string
 			seedImplementation := mode == "conflict_read_error" || mode == "moved_target" || mode == "target_guard" || mode == "blocked_review_refresh" || control || f.revoke || mode == "disabled" || mode == "missing" ||
-				mode == "startup" || mode == "retry_limit" || mode == "unpushed"
+				mode == "startup" || mode == "retry_limit" || mode == "unpushed" || mode == "resolved"
 			pass := func(phase string) Result {
 				t.Helper()
 				db, err := store.Open(ctx, home)
@@ -908,6 +908,36 @@ func TestGitLabForeground(t *testing.T) {
 					t.Fatal(r, starts)
 				}
 				pass("rejected")
+				return
+			}
+			if mode == "resolved" {
+				db := openOfflineStore(t, home)
+				d, err := gitLabDispatcher(ctx, db, p, home, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				task := recoveryTask(t, d)
+				task.Phase, task.RepairRounds = "Repairing", 1
+				f.mu.Lock()
+				f.mergeConflict = true
+				f.mu.Unlock()
+				plan := followup{purpose: "repair", path: task.Workspace, tree: d.tree(42), resumeTarget: task.BaselineSHA}
+				if _, why := d.beforeTurn(ctx, task, &plan); why != "merge_conflict" {
+					t.Fatal(why)
+				}
+				admin := fixtureGit(ctx, t, task.Workspace, "rev-parse", "--absolute-git-dir")
+				if err := os.WriteFile(filepath.Join(admin, "MERGE_HEAD"), []byte(task.BaselineSHA+"\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if _, why := d.beforeTurn(ctx, task, &plan); why != "" {
+					t.Fatal(why)
+				}
+				f.mu.Lock()
+				f.approved = true
+				f.mu.Unlock()
+				if _, why := d.beforeTurn(ctx, task, &plan); why == "" {
+					t.Fatal("accepted conflicting review signals")
+				}
 				return
 			}
 			if mode == "unpushed" {

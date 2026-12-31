@@ -539,3 +539,51 @@ func TestInterruptedMergeAfterTransientRead(t *testing.T) {
 		})
 	}
 }
+
+func TestOrphanInitialWrite(t *testing.T) {
+	ctx := t.Context()
+	d, c := acceptanceFixture(t, "main")
+	seed := fixtureSeed(t, c.source.target)
+	task, created, err := d.claimTask(ctx, 42)
+	if err != nil || !created {
+		t.Fatal(task, err)
+	}
+	task.IssueDigest = issueDigest(c.source.issue)
+	ok := func(task store.Task, err error) store.Task {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return task
+	}
+	task = ok(d.db.Begin(ctx, task, d.cfg.Coding.Agent, seed.codingTree(ctx, t, d), seed.base, c.source.target))
+	if err := d.db.RecordTree(ctx, task, "initial"); err != nil {
+		t.Fatal(err)
+	}
+	task = ok(d.db.SaveSession(ctx, task, "session-A", nil))
+	task = ok(d.db.StartTurn(ctx, task))
+	guard := turnGuard{d: d, run: task}
+	guard.turn.Store(&task)
+	if !guard.allowToken(ctx) {
+		t.Fatal("initial credentials denied")
+	}
+	d = reopenPoll(t, d)
+	if err := d.db.RecoverOwners(ctx, func(key string) bool { return key == "initial" }); err != nil {
+		t.Fatal(err)
+	}
+	task = recoveryTask(t, d)
+	if task.Reason != "uncertain" {
+		t.Fatal(task)
+	}
+	d.source = &publicationSource{offlineSource: c.source, err: platform.ErrBranchMissing}
+	req := Resume{Run: task.RunID, Version: task.Version, Branch: "topic", SHA: seed.head}
+	d.start = func(context.Context, store.Task) (coder, error) { t.Fatal("replayed push"); return nil, nil }
+	if _, err := d.resumePublication(ctx, task, req); !errors.Is(err, store.ErrStale) {
+		t.Fatal(err)
+	}
+	c.source.pr = &platform.PullRequest{Number: 7, Branch: "topic", Target: c.source.target, HeadSHA: seed.head}
+	d.source = &publicationSource{offlineSource: c.source, remote: seed.head}
+	if res, err := d.resumePublication(ctx, task, req); err != nil || res.Phase != "Reviewing" {
+		t.Fatal(res, err)
+	}
+}

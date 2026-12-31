@@ -177,7 +177,7 @@ func (g *turnGuard) allowToken(ctx context.Context) bool {
 	if !d.compatible(ctx, *t) {
 		return g.deny(ctx, ctx.Err())
 	}
-	if t.PullRequest > 0 && d.db.RecordWriteAccess(ctx, *t) != nil {
+	if d.db.RecordWriteAccess(ctx, *t) != nil {
 		return false
 	}
 	return !g.revoked.Load() && d.active(ctx, *t) && g.turn.Load() == t

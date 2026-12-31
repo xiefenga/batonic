@@ -707,7 +707,8 @@ func (s *Store) RecoverPublication(ctx context.Context, t Task, branch, head, di
 		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND task_id=? AND status='blocked' AND ended_at IS NOT NULL
  AND purpose IN ('implementation','retry_coding','resume_coding') AND reason=? AND (head_sha='' OR head_sha=?)
  AND coalesce((SELECT tip FROM github_targets WHERE task_id=?),?)=?
- AND (? > 0 OR NOT EXISTS(SELECT 1 FROM publication_effects WHERE run_id=?))
+ AND (? > 0 OR (NOT EXISTS(SELECT 1 FROM publication_effects WHERE run_id=?)
+ AND NOT EXISTS(SELECT 1 FROM run_owners o WHERE o.run_id=runs.id AND o.orphan AND o.write_access)))
  AND NOT EXISTS(SELECT 1 FROM runs WHERE task_id=? AND ended_at IS NULL))`, c.RunID, c.ID, c.Reason, head, c.ID, c.BaselineSHA, tip, pr, c.RunID, c.ID).Scan(&ok)
 		if err != nil || !ok {
 			return ErrStale

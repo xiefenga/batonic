@@ -130,11 +130,11 @@ func (s *Store) RepairTarget(ctx context.Context, t Task) (string, error) {
 // allocating a second repair on this revision.
 func (s *Store) ResumeRepair(ctx context.Context, t Task, tip string) (Task, error) {
 	return s.change(ctx, t, func(tx *sql.Tx, c *Task) error {
-		if c.Phase != "Blocked" || c.Reason != "interrupted" || c.Paused || c.Revoked || c.Turns == 0 || c.SessionID == "" || c.SessionID != t.SessionID || !maps.Equal(c.Options, t.Options) || c.RunWorkspace != c.Workspace || c.RepairRounds < 1 || c.PullRequest <= 0 || !fullSHA(tip) {
+		if c.Phase != "Blocked" || c.Reason != "interrupted" || c.Paused || c.Revoked || c.SessionID == "" || c.SessionID != t.SessionID || !maps.Equal(c.Options, t.Options) || c.RunWorkspace != c.Workspace || c.RepairRounds < 1 || c.PullRequest <= 0 || !fullSHA(tip) {
 			return ErrStale
 		}
 		proof, err := readRecovery(ctx, tx, *c)
-		if err != nil || !proof.Exited || !proof.IsRepair() || proof.Baseline != c.HeadSHA || proof.PullRequest != c.PullRequest || proof.Role != "Coder" {
+		if err != nil || !proof.Exited || !proof.IsRepair() || c.Turns == 0 && proof.Purpose != "resume_repair" || proof.Baseline != c.HeadSHA || proof.PullRequest != c.PullRequest || proof.Role != "Coder" {
 			return ErrStale
 		}
 		err = tx.QueryRowContext(ctx, `INSERT INTO runs(task_id,writer,role,purpose,agent,baseline_sha,workspace,pull_request,session_id,options)

@@ -386,6 +386,7 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f *followup) (
 	if err != nil || r.Closed || r.Merged {
 		return false, "uncertain"
 	}
+	observed := r
 	if f.resumeTarget != "" {
 		if r.TargetSHA != f.resumeTarget || !d.repairRefs(ctx, t, f.resumeTarget) {
 			return false, "head_changed"
@@ -418,13 +419,18 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f *followup) (
 		}
 		var ciHead string
 		if d.cfg.CI.Mode != "disabled" {
-			ci, err := d.ci(ctx, t)
+			var ci platform.CI
+			if d.lab != nil && observed.Conflict {
+				ci, err = d.lab.PollCI(ctx, labPull(t))
+			} else {
+				ci, err = d.ci(ctx, t)
+			}
 			ciHead = ci.HeadSHA
 			if err != nil || ci.HeadSHA != t.HeadSHA {
 				return false, "uncertain"
 			}
 			// A changed result blocks admission.
-			d.recordStatus(ctx, t, r, nil, &ci)
+			d.recordStatus(ctx, t, observed, nil, &ci)
 			if ci.State != t.CIState {
 				return false, "uncertain"
 			}

@@ -121,7 +121,7 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 	}
 	activity := "coalesce(r.started_at,0),0"
 	if version >= 19 {
-		activity = `coalesce(o.activity,r.started_at,0),coalesce(t.reason='interrupted' AND r.purpose IN ('repair','retry_repair','resume_repair') AND r.turns>0 AND r.session_id<>'' AND r.baseline_sha=t.head_sha AND o.run_id IS NOT NULL AND NOT o.write_access AND NOT o.revoked AND EXISTS(SELECT 1 FROM run_recovery x WHERE x.run_id=r.id AND x.writer=r.writer AND x.exited),0)`
+		activity = `coalesce(o.activity,r.started_at,0),coalesce(t.reason='interrupted' AND r.purpose IN ('repair','retry_repair','resume_repair') AND (r.turns>0 OR r.purpose='resume_repair') AND r.session_id<>'' AND r.baseline_sha=t.head_sha AND o.run_id IS NOT NULL AND NOT o.write_access AND NOT o.revoked AND EXISTS(SELECT 1 FROM run_recovery x WHERE x.run_id=r.id AND x.writer=r.writer AND x.exited),0)`
 		fetchJoin += " LEFT JOIN run_owners o ON o.run_id=r.id AND o.writer=r.writer"
 	}
 	rows, err := db.QueryContext(ctx, `
