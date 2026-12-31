@@ -84,6 +84,13 @@ func (d dispatcher) readRevision(ctx context.Context, t store.Task) (platform.Re
 	return r, nil
 }
 
+func (d dispatcher) pollCI(ctx context.Context, t store.Task) (platform.CI, error) {
+	if d.lab != nil {
+		return d.lab.PollCI(ctx, labPull(t))
+	}
+	return d.ci(ctx, t)
+}
+
 func (d dispatcher) ci(ctx context.Context, t store.Task) (platform.CI, error) {
 	if d.lab != nil {
 		return d.lab.ObserveCI(ctx, labPull(t))
@@ -124,11 +131,7 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 	go func() {
 		defer close(done)
 		if d.cfg.CI.Mode != "disabled" {
-			if d.lab != nil {
-				ci, ciErr = d.lab.PollCI(ctx, labPull(t))
-			} else {
-				ci, ciErr = d.ci(ctx, t)
-			}
+			ci, ciErr = d.pollCI(ctx, t)
 		}
 	}()
 	r, err := d.readRevision(ctx, t)
@@ -251,10 +254,12 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	if triggerRevoked(r, err) && (err != nil || !r.Merged && (!r.Closed || t.Phase == "Blocked" || ctx.Err() != nil)) {
 		return d.blockAuthorization(ctx, t, r.IssueState)
 	}
+	var read retryRead
+	retryCI := errors.As(err, &read)
 	// GitLab verifies the linked MR and live target before looking up
 	// review receipts or approvals. A failed supplemental read cannot
 	// defer a confirmed write stop until a potentially clean retry.
-	if err != nil && d.lab != nil && r.Conflict && r.HeadSHA == t.HeadSHA && r.TargetSHA != "" && t.Phase != "Blocked" {
+	if err != nil && !retryCI && d.lab != nil && r.Conflict && r.HeadSHA == t.HeadSHA && r.TargetSHA != "" && t.Phase != "Blocked" {
 		return d.blockObservation(ctx, t, "merge_conflict", r.IssueState)
 	}
 	if errors.Is(err, github.ErrMergeabilityPending) {
@@ -265,8 +270,7 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		// from this incomplete snapshot may authorize a writer.
 		return result(t), nil
 	}
-	var read retryRead
-	retryCI := errors.As(err, &read)
+
 	if retryCI && r.Conflict {
 		if t.Phase == "Blocked" && t.Reason != "merge_conflict" {
 			return result(t), nil
