@@ -95,3 +95,21 @@ Use an absolute path outside the checkout to a regular PEM file of at most 1 MiB
 Batonic saves a copy of the certificates with the project for its REST, Git and glab traffic only. Restart and token rotation do not reread the original file. Omit `--ca-file` during rotation or supply identical contents. Rotation cannot change trust. Certificates must be current and the server certificate must match the DNS name or IP address. If verification fails, check the chain, name and validity dates and keep TLS verification enabled.
 
 During foreground polling, Git uses a private remote helper and the role’s loopback proxy. The helper requires the exact registered origin and repository, with an optional `.git` suffix and optional trailing slash. A nested repository or a change from an omitted port to `:443` fails this check. For HTTPS the proxy verifies Git smart HTTP requests with the configured project or system trust roots. Remove repository `insteadOf` and `pushInsteadOf` rules before registration.
+
+## Optional Merger registration
+
+Manual merge remains the default. This command registers a credential for the daemon. It does not enable merging, start polling or add a merge trigger. Use the registered checkout root. Supply the secret on standard input from a trusted secret manager or protected file outside the checkout. Do not put the secret in arguments, environment variables or project settings.
+
+For GitHub, create a separate App owned by the registered owner. Select only the intended repository. Grant metadata and pull requests read access and contents write access. Replace the example App ID with its numeric ID.
+
+```sh
+batonic project register-merger ./checkout --app-id 12345 < "$HOME/.private/merger.pem"
+```
+
+For GitLab, use HTTPS and a separate Developer project access token with only the `api` scope. Name the project bot `{username} Batonic Merger`.
+
+```sh
+batonic project register-merger ./checkout < "$HOME/.private/merger.token"
+```
+
+The local registration command verifies the identity before storing the credential in the system keyring. SQLite holds IDs and a credential generation. Rotate by repeating the command with the same identity. Reconcile pending or queued requests before changing actors. Deny direct pushes and bypass privileges on the target. The Coder and Reviewer must remain unable to merge. If the host cannot verify the target rules, queue or method, merge manually on the platform.

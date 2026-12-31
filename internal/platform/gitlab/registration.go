@@ -175,6 +175,9 @@ func failure(message string) error { return &VerificationError{message} }
 // Verify checks a role without performing remote writes. Errors never include
 // response bodies, request URLs or transport errors.
 func (p Project) Verify(ctx context.Context, role, token string) (Binding, []string, error) {
+	if role == mergerRole {
+		return Binding{}, nil, failure("Use the dedicated Merger client.")
+	}
 	client, err := p.client()
 	if err != nil {
 		return Binding{}, nil, err
@@ -226,7 +229,7 @@ func (p Project) verify(ctx context.Context, client *http.Client, role, token st
 func (p Project) verifyBinding(role, token string, get func(string, any) bool) (Binding, []string, error) {
 	if !p.ValidRepository() ||
 		!regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`).MatchString(p.Owner) ||
-		(role != "Coder" && role != "Reviewer") || token == "" || strings.ContainsAny(token, " \t\r\n\x00") {
+		(role != "Coder" && role != "Reviewer" && role != mergerRole) || token == "" || strings.ContainsAny(token, " \t\r\n\x00") {
 		return Binding{}, nil, failure("Check the GitLab origin and HTTP consent, project, username, role and token.")
 	}
 	var project projectInfo
@@ -260,11 +263,14 @@ func (p Project) verifyBinding(role, token string, get func(string, any) bool) (
 		Scopes  []string
 	}
 	scope := "read_repository"
-	if role == "Coder" {
+	switch role {
+	case mergerRole:
+		scope = "api"
+	case "Coder":
 		scope = "write_repository"
 	}
 	if !get("personal_access_tokens/self", &info) || !info.Active || info.Revoked || info.UserID != self.ID ||
-		!slices.Contains(info.Scopes, "api") || !slices.Contains(info.Scopes, scope) || role == "Reviewer" && slices.Contains(info.Scopes, "write_repository") {
+		role == mergerRole && len(info.Scopes) != 1 || !slices.Contains(info.Scopes, "api") || !slices.Contains(info.Scopes, scope) || role == "Reviewer" && slices.Contains(info.Scopes, "write_repository") {
 		return Binding{}, nil, failure("Verify the " + role + " project token is active with api and " + scope + " scopes. Remove write_repository from Reviewer.")
 	}
 	var owners []account
@@ -273,6 +279,9 @@ func (p Project) verifyBinding(role, token string, get func(string, any) bool) (
 		return Binding{}, nil, failure("Verify the active human GitLab owner username.")
 	}
 	b := Binding{p, project.ID, owners[0].ID, role, Bot{self.ID, self.Username, self.Name, self.Email}}
+	if role == mergerRole {
+		return b, nil, nil
+	}
 	var branch struct {
 		Protected bool
 		Push      *bool `json:"can_push"`

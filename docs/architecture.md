@@ -98,6 +98,12 @@ stateDiagram-v2
     Done --> [*]
 ```
 
+The daemon's optional Merger consumes an explicit confirmation bound to a task version, repository, PR/MR, branches and head SHA. Status and submission use the same pure decision. Recheck the registration, live authorization, controls, writer activity, managed non-draft change, independent approval, required checks, discussions, conflicts and target rules immediately before submission. Exclude operations that can merge additional changes. Disabled workflow CI never waives platform requirements.
+
+Confirmation pins the method (default `squash`) and queue choice in the durable intent. Verify both at preview and submission. GitHub direct merges specify the method and queued merges require a matching active queue rule. GitLab direct merges and trains specify the squash option and reject conflicting project settings. Unknown policy blocks submission.
+
+Persist intent before dispatch and exclude new runs while the outcome is unknown or queued. After a restart, inspect pending and queued intents by registered project and original target, including paused or cancelled tasks. Even if a direct request timed out or an enqueue receipt was lost, read the original PR or MR and verify the repository, Coder, branches and head SHA. An open change, a missing queue entry or an inconclusive read cannot justify replay. Require definitive rejection and a new confirmation before retrying. Queue admission leaves the task in `AwaitingMerge`. Only remote confirmation for the tracked head advances it to `Done`. Record issue state separately.
+
 The diagram shows the usual paths. Recovery determines the phase from current facts. A merged PR rules out further repairs even if the local phase still says Coding or Reviewing. Pause and cancellation are independent controls that take precedence over automatic execution. Waiting for remote results or a merge and entering a blocked state all release execution slots.
 
 ### Claiming work, isolating changes and finding the PR
