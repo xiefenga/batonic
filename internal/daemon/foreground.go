@@ -227,9 +227,13 @@ func (s *scheduler) pollProject(ctx context.Context, id int64, path string, inte
 			delay = d.cfg.Scheduler.Poll
 			var results []Result
 			results, err = s.pass(ctx, d, 0, Resume{})
-			// Retry outstanding receipts on the next poll without delaying
+			fresh := results
+			if err != nil {
+				fresh = nil
+			}
+			// Retry merge work on the next poll without delaying
 			// discovery or unrelated issues when the Merger is unavailable.
-			if mergeErr := reconcileMerges(ctx, d, NewMergeService); mergeErr != nil && ctx.Err() == nil {
+			if mergeErr := s.pollMerges(ctx, d, fresh, NewMergeService); mergeErr != nil && ctx.Err() == nil {
 				log.Warn("daemon.merge_reconciliation_failed", "project_id", uint64(id))
 			}
 			for _, r := range results {

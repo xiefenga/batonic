@@ -41,6 +41,7 @@ func (d dispatcher) mergeEvidence(ctx context.Context, t store.Task, e workflow.
 	}
 	e.Authorized = e.Authorized && authorized
 	e.Managed = true
+	e.TargetSHA = r.TargetSHA
 	e.AuthorID = id.CoderID
 	e.ApproverID, e.ApprovedHead = 0, ""
 	if r.ReviewObserved && r.Verdict == "APPROVED" {

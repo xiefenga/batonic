@@ -15,6 +15,8 @@ import (
 // Share one scheduler across concurrent project passes. Only admitted tasks
 // get goroutines. The mutex serializes admission with short control updates.
 type scheduler struct {
+	refreshAutoMerges          func(context.Context, dispatcher, []Result) error
+	authorizeAutoMerge         func(context.Context, *store.Store, string, store.Task, int64) (string, bool)
 	inboxes                    map[int64]*retryInbox
 	reloadMu                   sync.Mutex
 	settings                   map[int64]projectSettings
@@ -25,6 +27,7 @@ type scheduler struct {
 	after                      func(time.Duration) <-chan time.Time
 	limit, active, quarantined int
 	projects                   map[int64]*projectQueue
+	mergeTargets               map[mergeTarget]bool
 	ready                      []*projectQueue
 }
 

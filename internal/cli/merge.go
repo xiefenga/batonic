@@ -29,6 +29,8 @@ func mergeOutcome(r ipc.MergeResult, err error, submitted bool) string {
 		return "Preview unavailable. Check the running daemon and Batonic home."
 	}
 	switch r.State {
+	case "waiting":
+		return "Waiting in Batonic. The daemon will recheck this request before submission."
 	case "pending":
 		return "Merging. Waiting for platform confirmation."
 	case "queued":
@@ -117,7 +119,7 @@ func mergeCommand() *cobra.Command {
 
 func printMergeResult(cmd *cobra.Command, r ipc.MergeResult, err error, submitted bool) error {
 	text := mergeOutcome(r, err, submitted)
-	if err != nil || r.State != "queued" && r.State != "pending" && r.State != "merged" {
+	if err != nil || r.State != "waiting" && r.State != "queued" && r.State != "pending" && r.State != "merged" {
 		return registrationFailure(text)
 	}
 	_, err = fmt.Fprintln(cmd.OutOrStdout(), text)

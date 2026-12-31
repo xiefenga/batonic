@@ -55,7 +55,7 @@ func (r MergeResult) valid(preview bool) bool {
 	switch r.State {
 	case "refused":
 		return safeText(r.Reason)
-	case "pending", "queued", "merged", "uncertain", "rejected":
+	case "waiting", "pending", "queued", "merged", "uncertain", "rejected":
 		return r.Reason == ""
 	}
 	return false
