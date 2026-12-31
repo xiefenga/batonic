@@ -225,9 +225,13 @@ func (d dispatcher) blockAuthorization(ctx context.Context, t store.Task, state 
 	if t.Phase == "Blocked" && t.Reason != "uncertain" {
 		return result(t), nil
 	}
+	return d.blockObservation(ctx, t, "authorization", state)
+}
+
+func (d dispatcher) blockObservation(ctx context.Context, t store.Task, reason, state string) (Result, error) {
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	next, err := d.db.Transition(finish, t, "Blocked", "authorization", state)
+	next, err := d.db.Transition(finish, t, "Blocked", reason, state)
 	return result(next), err
 }
 
@@ -244,6 +248,12 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	// block must also survive a later reopening of both issue and PR.
 	if triggerRevoked(r, err) && (err != nil || !r.Merged && (!r.Closed || t.Phase == "Blocked" || ctx.Err() != nil)) {
 		return d.blockAuthorization(ctx, t, r.IssueState)
+	}
+	// GitLab verifies the linked MR and live target before looking up
+	// review receipts or approvals. A failed supplemental read cannot
+	// defer a confirmed write stop until a potentially clean retry.
+	if err != nil && d.lab != nil && r.Conflict && r.HeadSHA == t.HeadSHA && r.TargetSHA != "" && t.Phase != "Blocked" {
+		return d.blockObservation(ctx, t, "merge_conflict", r.IssueState)
 	}
 	if errors.Is(err, github.ErrMergeabilityPending) {
 		if t.Phase != "Blocked" && attempt < d.cfg.Execution.MaxRetries {

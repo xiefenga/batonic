@@ -86,10 +86,13 @@ func labPull(t store.Task) platform.PullRequest {
 func (s *gitLabSource) pinnedRevision(ctx context.Context, t store.Task, p platform.PullRequest, reviewer int64) (platform.Revision, int64, error) {
 	r, id, err := s.Revision(ctx, p, t.Issue, reviewer)
 	if err == nil && !r.Closed && !r.Merged {
+		// Invalidate display evidence on every observed target move. Only
+		// normalize the dispatch base when the live tip matches the pin.
+		r.TargetSHA = r.BaseSHA
 		var tip string
 		tip, err = s.db.GitHubTarget(ctx, t)
 		if err == nil && r.BaseSHA == tip {
-			r.TargetSHA, r.BaseSHA = tip, t.BaselineSHA
+			r.BaseSHA = t.BaselineSHA
 		} else if err == nil && r.BaseSHA == t.BaselineSHA {
 			err = platform.ErrTargetChanged
 		}

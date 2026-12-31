@@ -30,6 +30,7 @@ import (
 // GitLab and the ACP peer are local fixtures. Each pass reopens the database,
 // credentials, transport, reader and dispatcher, including after approval.
 type labFixture struct {
+	failApproval, checking                         bool
 	mergeConflict, conflictDuringCI                bool
 	mu                                             sync.Mutex
 	t                                              *testing.T
@@ -99,6 +100,9 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		state = "merged"
 	}
 	mr := fmt.Sprintf(`{"id":73,"iid":7,"project_id":41,"source_project_id":41,"target_project_id":41,"source_branch":"topic","target_branch":"main","author":{"id":2},"sha":%q,"state":%q,"has_conflicts":%t,"merge_user":{"id":1,"username":"alex"}}`, f.head, state, f.mergeConflict)
+	if f.checking {
+		mr = `{"detailed_merge_status":"checking",` + mr[1:]
+	}
 	switch strings.TrimPrefix(path, "projects/41/") {
 	case "projects/team/sub/demo", "projects/41":
 		send(`{"id":41,"path_with_namespace":"team/sub/demo","http_url_to_repo":"http://internal.invalid/team/sub/demo.git","default_branch":"main","permissions":{"project_access":{"access_level":30}}}`)
@@ -166,6 +170,11 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "merge_requests/7":
 		send(mr)
 	case "merge_requests/7/approvals":
+		if f.failApproval {
+			f.failApproval = false
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		if f.approved {
 			send(`{"approved_by":[{"user":{"id":3}}]}`)
 		} else {
@@ -413,7 +422,7 @@ func TestGitLabForeground(t *testing.T) {
 	seed := mainSeed(t)
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"blocked_review_refresh", "conflict_during_ci", "fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
+	for _, mode := range []string{"conflict_read_error", "conflict_receipt_error", "moved_target", "target_guard", "blocked_review_refresh", "conflict_during_ci", "fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			f := &labFixture{t: t, approved: true, recoverReview: mode == "recover", revoke: mode == "revoke" || mode == "close-reopen" || mode == "label-503" || strings.HasPrefix(mode, "nested-"), revocation: mode}
@@ -491,7 +500,7 @@ func TestGitLabForeground(t *testing.T) {
 			starts := 0
 			var resume Resume
 			var reviewPath string
-			seedImplementation := mode == "blocked_review_refresh" || control || f.revoke || mode == "disabled" || mode == "missing" ||
+			seedImplementation := mode == "conflict_read_error" || mode == "moved_target" || mode == "target_guard" || mode == "blocked_review_refresh" || control || f.revoke || mode == "disabled" || mode == "missing" ||
 				mode == "startup" || mode == "retry_limit" || mode == "unpushed"
 			pass := func(phase string) Result {
 				t.Helper()
@@ -691,6 +700,60 @@ func TestGitLabForeground(t *testing.T) {
 				return
 			}
 			pass("Reviewing")
+			checkConflictRead := func() {
+				t.Helper()
+				originalStarts := starts
+				f.mu.Lock()
+				f.mergeConflict, f.failApproval = true, true
+				f.mu.Unlock()
+				got := pass("Blocked")
+				rows, err := store.ReadStatus(ctx, home, false, 42)
+				if err != nil || len(rows) != 1 || got.Reason != "merge_conflict" || got.Rounds != 0 || !rows[0].ReviewUnknown || rows[0].Mergeability != "conflict" || f.failApproval {
+					t.Fatal(got, rows, err)
+				}
+				f.mu.Lock()
+				f.mergeConflict = false
+				f.mu.Unlock()
+				if next := pass("Blocked"); next.Reason != "merge_conflict" || next.Rounds != 0 || starts != originalStarts {
+					t.Fatal(next, starts)
+				}
+			}
+			if mode == "conflict_read_error" {
+				checkConflictRead()
+				return
+			}
+			if mode == "target_guard" {
+				f.mu.Lock()
+				f.base = strings.Repeat("c", 40)
+				f.checking = true
+				f.mu.Unlock()
+				if got := pass("Blocked"); got.Reason != "base_changed" || got.Rounds != 0 || starts != 0 {
+					t.Fatal(got, starts)
+				}
+				return
+			}
+			if mode == "moved_target" {
+				f.mu.Lock()
+				f.mergeConflict = true
+				f.approved = false
+				f.conflict = true
+				f.mu.Unlock()
+				if got := pass("Blocked"); got.Reason != "merge_conflict" {
+					t.Fatal(got)
+				}
+				f.mu.Lock()
+				f.base = strings.Repeat("c", 40)
+				f.checking = true
+				f.mergeConflict = false
+				f.failApproval = true
+				f.mu.Unlock()
+				pass("Blocked")
+				rows, err := store.ReadStatus(ctx, home, false, 42)
+				if err != nil || len(rows) != 1 || rows[0].Mergeability != "" || !rows[0].MergeUnknown || rows[0].Review != "" || starts != 0 {
+					t.Fatal(rows, err)
+				}
+				return
+			}
 			if mode == "blocked_review_refresh" {
 				for i, want := range []string{"changes requested", "pending", "changes requested"} {
 					f.mu.Lock()
@@ -815,6 +878,10 @@ func TestGitLabForeground(t *testing.T) {
 			view, err := store.ReadDashboard(ctx, home, 42)
 			if err != nil || len(view.Tasks) != 1 || view.Tasks[0].Title != "task" || view.Tasks[0].Review != "changes requested" || view.Tasks[0].CIState != "failed" {
 				t.Fatal(view, err)
+			}
+			if mode == "conflict_receipt_error" {
+				checkConflictRead()
+				return
 			}
 			if mode == "conflict_during_ci" {
 				got := pass("Blocked")
