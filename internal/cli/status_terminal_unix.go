@@ -38,6 +38,12 @@ func (t terminal) size() (int, int, error) {
 	return int(size.Col), int(size.Row), nil
 }
 
+func (t terminal) pendingInput() (bool, error) {
+	fds := []unix.PollFd{{Fd: int32(t.in.Fd()), Events: unix.POLLIN}}
+	n, err := unix.Poll(fds, 0)
+	return n != 0, err
+}
+
 func (t terminal) readByte(timeoutMS int) (byte, error) {
 	fd := int(t.in.Fd())
 	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}

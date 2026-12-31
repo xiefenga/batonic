@@ -124,7 +124,12 @@ func printMergeResult(cmd *cobra.Command, r ipc.MergeResult, err error, submitte
 	return err
 }
 
-func askMerge(ctx context.Context, t screen, prompt string) (yes bool, err error) {
+type mergeScreen interface {
+	screen
+	pendingInput() (bool, error)
+}
+
+func askMerge(ctx context.Context, t mergeScreen, prompt string) (yes bool, err error) {
 	restore, err := t.enter()
 	if err != nil {
 		return false, err
@@ -135,6 +140,11 @@ func askMerge(ctx context.Context, t screen, prompt string) (yes bool, err error
 		}
 	}()
 	if err = t.write(prompt + " [y confirm / Esc cancel]\n"); err != nil {
+		return false, err
+	}
+	// A key typed during the live readiness check cannot approve a preview
+	// the user has not seen. Check after writing, with canonical input off.
+	if pending, err := t.pendingInput(); err != nil || pending {
 		return false, err
 	}
 	deadline := time.Now().Add(2 * time.Minute)

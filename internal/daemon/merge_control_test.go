@@ -121,3 +121,69 @@ func TestMergeControl(t *testing.T) {
 		t.Fatal("incorrect dispatch count")
 	}
 }
+
+type pollReceiptReader struct {
+	changedHeadReader
+}
+
+func (*pollReceiptReader) ConfirmMerge(context.Context, platform.MergeWrite) (bool, error) {
+	return false, nil
+}
+
+func TestReconcileMergesAfterRestart(t *testing.T) {
+	ctx := t.Context()
+	d, _ := reviewFixture(t)
+	task, err := d.db.Task(ctx, d.p.ID, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err = d.db.Transition(ctx, task, "AwaitingMerge", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := platform.MergeIdentity{Host: d.p.Host, Repository: d.p.Repository, RepositoryID: d.p.RepositoryID, OwnerID: 2, CoderID: d.p.CoderID, ReviewerID: d.p.ReviewerID, MergerID: 88}
+	reserved, err := d.db.ReserveMerge(ctx, task, id, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := d.db.MergeIntent(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = d.db.ObserveMerge(ctx, m, platform.MergeReceipt{ID: "original"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = d.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	d.db = openOfflineStore(t, d.home)
+	reader := new(pollReceiptReader)
+	opens := 0
+	open := func(_ context.Context, db *store.Store, home string, project int64, authorize MergeAuthorization) (MergeService, error) {
+		if db != d.db || home != d.home || project != d.p.ID || authorize != nil {
+			t.Fatal("expected read-only recovery for the original project")
+		}
+		opens++
+		return MergeService{Store: db, Identity: id, reader: reader}, nil
+	}
+	poll := func(receipt platform.MergeReceipt, want string) {
+		t.Helper()
+		reader.result = receipt
+		if err := reconcileMerges(ctx, d, open); err != nil {
+			t.Fatal(err)
+		}
+		got, err := d.db.MergeIntent(ctx, task.ID)
+		if err != nil || got.State != want || got.RequestID != "original" || reader.request != "original" {
+			t.Fatal(got, reader.request, err)
+		}
+	}
+	poll(platform.MergeReceipt{ID: "unrelated", Rejected: true}, "pending")
+	poll(platform.MergeReceipt{ID: "original", Queued: true}, "queued")
+	poll(platform.MergeReceipt{ID: "original", Rejected: true}, "rejected")
+	if err := reconcileMerges(ctx, d, open); err != nil || opens != 3 {
+		t.Fatal("revisited resolved request", opens, err)
+	}
+	if _, err = d.db.ReserveMerge(ctx, reserved, id, true); err != nil {
+		t.Fatal("rejected request still blocks a new reservation", err)
+	}
+}

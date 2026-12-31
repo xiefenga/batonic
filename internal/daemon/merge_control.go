@@ -21,11 +21,42 @@ func mergeFailure(err error) ipc.MergeResult {
 	return ipc.MergeResult{State: "refused", Reason: reason}
 }
 
+type mergeFactory func(context.Context, *store.Store, string, int64, MergeAuthorization) (MergeService, error)
+
+// reconcileMerges only reads the platform. A failed observation leaves its
+// reservation intact and must not prevent other requests from progressing.
+func reconcileMerges(ctx context.Context, d dispatcher, open mergeFactory) error {
+	targets, err := d.db.MergeTargets(ctx, d.p.ID)
+	if err != nil || len(targets) == 0 {
+		return err
+	}
+	service, err := open(ctx, d.db, d.home, d.p.ID, nil)
+	if err != nil {
+		return err
+	}
+	var failures error
+	for _, target := range targets {
+		intents, err := d.db.UnresolvedMerges(ctx, d.p.ID, target)
+		if err != nil {
+			return errors.Join(failures, err)
+		}
+		for _, intent := range intents {
+			if ctx.Err() != nil {
+				return errors.Join(failures, ctx.Err())
+			}
+			if _, err := service.ReconcileIntent(ctx, intent); err != nil {
+				failures = errors.Join(failures, err)
+			}
+		}
+	}
+	return failures
+}
+
 type mergeControls struct {
 	db        *store.Store
 	home      string
 	scheduler *scheduler
-	prepare   func(context.Context, *store.Store, string, int64, MergeAuthorization) (MergeService, error)
+	prepare   mergeFactory
 }
 
 func (c mergeControls) current(ctx context.Context, m ipc.MergeTarget, reserving bool) (store.Task, MergeService, error) {

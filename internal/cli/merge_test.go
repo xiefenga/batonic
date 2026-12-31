@@ -14,9 +14,18 @@ import (
 	"github.com/xiefenga/batonic/internal/store"
 )
 
+type confirmationScreen struct {
+	testScreen
+	buffered bool
+}
+
+func (s *confirmationScreen) pendingInput() (bool, error) {
+	return s.buffered, nil
+}
+
 func TestMergeConfirmationKeys(t *testing.T) {
 	for _, k := range []rune{27, 'n', '\r', 'Y', 'y', 3} {
-		screen := &testScreen{key: k}
+		screen := &confirmationScreen{testScreen: testScreen{key: k}}
 		yes, err := askMerge(t.Context(), screen, "Preview")
 		if err != nil || yes != (k == 'y') || !screen.restored || !strings.Contains(screen.String(), "Esc cancel") {
 			t.Fatalf("key %q: %v %v", k, yes, err)
@@ -245,5 +254,56 @@ func TestOutstandingMergeActions(t *testing.T) {
 		if offered != (state == "rejected") {
 			t.Fatalf("offered merge for %s: %t", state, offered)
 		}
+	}
+}
+
+func TestMergeInputDuringDelayedPreview(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	endpoint := ipc.Isolated(rand.Uint64())
+	server, err := endpoint.Listen(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	server.SetMerge("home", func(ctx context.Context, _ ipc.MergeTarget) (ipc.MergeResult, ipc.MergeSubmit) {
+		close(started)
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return ipc.MergeResult{State: "uncertain"}, nil
+		}
+		return ipc.MergeResult{State: "ready", Method: "squash", Checks: "passed"}, func(context.Context) ipc.MergeResult {
+			t.Error("submitted buffered input")
+			return ipc.MergeResult{State: "queued"}
+		}
+	})
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(ctx, cancel, nil, 1) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	screen := &confirmationScreen{}
+	go func() {
+		select {
+		case <-started:
+			screen.key = 'y'
+			screen.buffered = true
+			close(release)
+		case <-ctx.Done():
+		}
+	}()
+	m := ipc.MergeTarget{Project: 1, Task: 3, Issue: 42, Version: 1, Change: 7, Host: "github.com", Repository: "org/repo", Head: "abc", Target: "main"}
+	r, err := endpoint.Merge(ctx, "home", m, "")
+	if err != nil || r.State != "ready" {
+		t.Fatal(r, err)
+	}
+	<-release
+	yes, err := askMerge(ctx, screen, mergePrompt(m, "https://github.com/org/repo/pull/7", r))
+	if err != nil || yes || !screen.restored || !strings.Contains(screen.String(), "Source SHA abc") {
+		t.Fatal("buffered confirmation", yes, err, screen.String())
 	}
 }
