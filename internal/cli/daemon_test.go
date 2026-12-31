@@ -203,3 +203,39 @@ func offlineProject(root string) store.Project {
 		Coder:    store.App{AppID: 3, BotID: 4, InstallationID: 5, Slug: "coder", BotLogin: "coder[bot]", KeyRef: "github.com/2/3/Coder"},
 		Reviewer: store.App{AppID: 6, BotID: 7, InstallationID: 8, Slug: "reviewer", BotLogin: "reviewer[bot]", KeyRef: "github.com/2/6/Reviewer"}}
 }
+
+func TestTaskRetryCommand(t *testing.T) {
+	home := logTestHome(t)
+	t.Setenv("BATONIC_HOME", home)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	server, err := controlEndpoint.Listen(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.SetRetry(home, func(_ context.Context, c ipc.Control) (ipc.RetryResult, error) {
+		if c.Version != 4 {
+			return ipc.RetryResult{}, store.ErrStale
+		}
+		return ipc.RetryResult{Step: "retry-coding", Queued: true}, nil
+	})
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(ctx, cancel, nil, 1) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	for _, args := range [][]string{{"1.2.3.4"}, {"1.2.3.4", "--live"}, {"1.2.3.04"}, {"1.2.3.5"}} {
+		var out, diag strings.Builder
+		err := Execute(ctx, append([]string{"task", "retry"}, args...), "test", &out, &diag)
+		if args[0] == "1.2.3.4" {
+			if err != nil || out.String() != "retry-coding already queued\n" {
+				t.Fatal(err, out.String(), diag.String())
+			}
+		} else if err == nil || out.Len() != 0 {
+			t.Fatal(args, out.String())
+		}
+	}
+}

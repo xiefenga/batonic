@@ -220,6 +220,9 @@ func (d dispatcher) process(ctx context.Context, item *candidate, attempt int) (
 		if item.screenFailure != nil && attempt == 0 {
 			return Result{}, *item.screenFailure
 		}
+		if t.RetryStep != "" {
+			return d.runRequest(ctx, t, attempt)
+		}
 		return d.pollTask(ctx, t, attempt)
 	}
 	return d.claim(ctx, item)

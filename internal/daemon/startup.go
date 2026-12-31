@@ -261,6 +261,9 @@ func (d dispatcher) fetchTip(ctx context.Context, i platform.Issue, expected str
 // The caller supplies only the failed revision. Pin the provider's tip and
 // require the same evidence again after the atomic writer reservation.
 func (d dispatcher) retryFetch(ctx context.Context, t store.Task) (Result, error) {
+	if d.fetchTime().UnixNano() < t.FetchProviderUntil {
+		return Result{}, store.ErrStale
+	}
 	i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
 	if err != nil || !i.Eligible || i.Number != t.Issue {
 		return Result{}, fetchReadError(err)
@@ -298,7 +301,7 @@ func (d dispatcher) retryFetch(ctx context.Context, t store.Task) (Result, error
 			return saved, err
 		}
 		if platform.Retryable(err) && ctx.Err() == nil {
-			return d.finishCoding(ctx, active, store.Outcome{Reason: store.StartupFetch, BeforeLaunch: true, FetchCategory: "transport", FetchDue: d.fetchDeadline(active.FetchAttempt, err)})
+			return d.finishCoding(ctx, active, store.Outcome{Reason: store.StartupFetch, BeforeLaunch: true, FetchCategory: "transport", FetchDue: d.fetchDeadline(active.FetchAttempt, err), FetchProviderUntil: providerUntil(err)})
 		}
 		return d.finishCoding(ctx, active, store.Outcome{Reason: "uncertain", BeforeLaunch: true})
 	}

@@ -67,7 +67,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 18
+const currentSchemaVersion = 20
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -77,17 +77,28 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return 0, err
 	}
-	// The optional CI and task message previews also used 17. Read v16 fields
-	// until a writer installs revision_status, retaining the preview data.
-	if version == 17 {
+	// Optional CI, message and online retry previews used overlapping version numbers.
+	// Read the common v16 fields until a writer installs revision_status.
+	if version == 17 || version == 18 {
 		var preview bool
 		if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status')
  AND (EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')
- OR EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages'))`).Scan(&preview); err != nil {
+ OR EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('task_messages','retry_requests')))`).Scan(&preview); err != nil {
 			return 0, err
 		}
 		if preview {
 			return 16, nil
+		}
+	}
+	// Retry previews with revision evidence predate private task messages.
+	if version == 18 || version == 19 {
+		var preview bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='retry_requests')
+ AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages')`).Scan(&preview); err != nil {
+			return 0, err
+		}
+		if preview {
+			return 17, nil
 		}
 	}
 	if version == 14 || version == 15 {
@@ -258,6 +269,16 @@ PRAGMA user_version=11;`); err != nil {
 	case 17:
 		if _, err := tx.ExecContext(ctx, messageSchema); err != nil {
 			return fmt.Errorf("migrate task messages: %w", err)
+		}
+		fallthrough
+	case 18:
+		if err := migrateRequests(ctx, tx); err != nil {
+			return fmt.Errorf("migrate online retry: %w", err)
+		}
+		fallthrough
+	case 19:
+		if err := migrateProviderDeadlines(ctx, tx); err != nil {
+			return fmt.Errorf("migrate provider deadlines: %w", err)
 		}
 	case currentSchemaVersion:
 	default:
