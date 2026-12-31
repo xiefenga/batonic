@@ -81,9 +81,21 @@ func (d dispatcher) canResume(ctx context.Context, t store.Task) bool {
 	if t.Pending {
 		return t.Phase == "Pending" && t.RunID == 0
 	}
-	// Linked GitHub PRs prove target ancestry in revision below. Initial
-	// coding and GitLab still require the original branch tip.
-	if t.PullRequest > 0 && d.lab == nil {
+	if t.Phase == "Blocked" && t.Reason == store.StartupFetch {
+		proof, err := d.db.Recovery(ctx, t)
+		if err != nil || !proof.Exited || proof.Observed || t.FetchCategory == "" || t.SessionID != "" || t.Turns != 0 || t.PullRequest != 0 {
+			return false
+		}
+		tip, err := d.fetchTip(ctx, i, t.Target)
+		if err != nil {
+			return false
+		}
+		from := t.BaselineSHA
+		t.BaselineSHA = tip
+		return d.fetchReady(ctx, t, i, from) == nil
+	}
+	// Linked changes verify their target in revision below.
+	if t.PullRequest > 0 {
 		if !d.authorized(ctx, t) {
 			return false
 		}

@@ -26,7 +26,7 @@ CREATE TRIGGER IF NOT EXISTS cancel_instruction AFTER UPDATE ON tasks
  UPDATE instructions SET body='',state='expired' WHERE run_id IN
  (SELECT id FROM runs WHERE task_id=new.id) AND state='queued';
 END;
-PRAGMA user_version=14;`
+PRAGMA user_version=16;`
 
 // MessageTarget identifies a single live prompt without disclosing the session ID.
 type MessageTarget struct {
@@ -39,7 +39,9 @@ func (t Task) Recipient() MessageTarget {
 	role, rev := "", t.HeadSHA
 	switch t.Phase {
 	case "Coding":
-		role, rev = "Coder", t.BaselineSHA
+		if t.HeadSHA == "" {
+			role, rev = "Coder", t.BaselineSHA
+		}
 	case "RunningReview":
 		role = "Reviewer"
 	}

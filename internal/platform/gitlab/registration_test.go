@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/xiefenga/batonic/internal/credential"
+	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/zalando/go-keyring"
 )
 
@@ -233,5 +234,26 @@ func TestIPv6OriginBinding(t *testing.T) {
 		if p.matchesCloneURL("http://[::1]"+suffix) || p.RepositoryPath(p.Host+suffix) == p.Repository {
 			t.Fatal("accepted changed path")
 		}
+	}
+}
+
+func TestVerifyCoderReadFailure(t *testing.T) {
+	for _, code := range []int{503, 429, 403} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(code)
+				_, _ = fmt.Fprint(w, "secret")
+			}))
+			defer server.Close()
+			b := Binding{Project: Project{Host: server.URL, AllowHTTP: true, Repository: "team/sub/demo", Owner: "alex"}, Role: "Coder", ProjectID: 41, OwnerID: 1, Bot: Bot{ID: 2}}
+			reader, err := NewReader(b, "secret")
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = reader.VerifyCoder(t.Context())
+			if err == nil || platform.Retryable(err) != (code != 403) || strings.Contains(err.Error(), "secret") {
+				t.Fatal(err)
+			}
+		})
 	}
 }

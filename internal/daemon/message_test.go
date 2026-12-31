@@ -26,7 +26,7 @@ func TestLiveTaskMessage(t *testing.T) {
 		t.Run(role, func(t *testing.T) {
 			ctx := t.Context()
 			d := offlineProject(t)
-			d.prompts = new(sync.Map)
+			d.activities = new(sync.Map)
 			if err := d.db.SetEnabled(ctx, d.p.Path, true); err != nil {
 				t.Fatal(err)
 			}
@@ -58,7 +58,7 @@ func TestLiveTaskMessage(t *testing.T) {
 				if err != nil || target.Role != role || target != task.Recipient() {
 					t.Fatal(target, err)
 				}
-				entry, ok := d.prompts.Load(target.Activity)
+				entry, ok := d.activities.Load(target.Activity)
 				if !ok {
 					t.Fatal("missing active prompt")
 				}
@@ -93,6 +93,15 @@ func TestLiveTaskMessage(t *testing.T) {
 				if _, err := guard.Prompt(ctx, "ordinary prompt"); err != nil {
 					t.Fatal(err)
 				}
+				entry, ok := d.activities.Load(task.ActivityID())
+				if !ok || entry.(livePrompt).sample() != verifying || entry.(livePrompt).queue(ctx, task.Recipient(), rand.Text(), body) == nil {
+					t.Fatal("verification must stay visible and reject messages")
+				}
+				d.waitForTurn(ctx, task)
+				entry, ok = d.activities.Load(task.ActivityID())
+				if !ok || entry.(livePrompt).sample() != waiting || entry.(livePrompt).queue != nil {
+					t.Fatal("waiting must not expose a queue")
+				}
 				state, err := store.MessageStatus(ctx, d.home, d.p.Path, 42, id)
 				if err != nil || state != want {
 					t.Fatal(state, err)
@@ -107,7 +116,7 @@ func TestLiveTaskMessage(t *testing.T) {
 
 func TestMessageAfterMissingVerdict(t *testing.T) {
 	d, r := reviewFixture(t)
-	d.prompts = new(sync.Map)
+	d.activities = new(sync.Map)
 	calls := 0
 	d.follow = func(ctx context.Context, run store.Task, purpose, path string) (coder, error) {
 		if purpose != "review" {
@@ -123,7 +132,7 @@ func TestMessageAfterMissingVerdict(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				entry, ok := d.prompts.Load(current.ActivityID())
+				entry, ok := d.activities.Load(current.ActivityID())
 				if !ok {
 					t.Fatal("inactive")
 				}

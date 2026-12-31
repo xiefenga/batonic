@@ -29,6 +29,7 @@ const (
 type modelFixture struct {
 	requests                atomic.Int64
 	dir                     string
+	codexCommand            string
 	edit, shell, permission atomic.Bool
 	restored                atomic.Bool
 	interrupt               atomic.Pointer[context.CancelFunc]
@@ -75,6 +76,10 @@ func (m *modelFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			args := `{"cmd":"printf batonic > terminal.txt","login":false}`
 			if edit {
 				args = `{"cmd":"printf batonic > edit.txt","login":false}`
+				if m.codexCommand != "" {
+					data, _ := json.Marshal(object{"cmd": m.codexCommand, "login": false})
+					args = string(data)
+				}
 			}
 			if ask {
 				args = `{"cmd":"printf test","sandbox_permissions":"require_escalated","justification":"Check permission denial on a fixed test command."}`
