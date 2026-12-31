@@ -307,3 +307,53 @@ func TestMergeInputDuringDelayedPreview(t *testing.T) {
 		t.Fatal("buffered confirmation", yes, err, screen.String())
 	}
 }
+
+type bufferedDashboard struct {
+	testScreen
+	height        int
+	checked, sent bool
+}
+
+func (s *bufferedDashboard) size() (int, int, error) { return 110, s.height, nil }
+
+func (s *bufferedDashboard) pendingInput() (bool, error) {
+	s.checked = strings.Contains(s.String(), "Merge this revision once?")
+	return true, nil
+}
+
+func (s *bufferedDashboard) read(int) (rune, error) {
+	if s.sent {
+		return 'q', nil
+	}
+	if !strings.Contains(s.String(), "Merge this revision once?") {
+		return 'j', nil
+	}
+	s.sent = true
+	return 'y', nil
+}
+
+func TestDashboardBufferedMerge(t *testing.T) {
+	for _, height := range []int{10, 30} {
+		u := controlSnapshot()
+		u.data.Tasks = u.data.Tasks[:1]
+		u.data.Tasks[0].Phase = "AwaitingMerge"
+		u.data.Tasks[0].Target = "main"
+		u.mergeEnabled = map[int64]bool{1: true}
+		d := dashboard{theme: theme{ascii: true}}
+		d.apply(u)
+		d.frame(110, height)
+		d.key('m')
+		d.preview, d.request = d.request, nil
+		d.finishPreview(ipc.MergeResult{State: "ready", Ticket: "ticket", Checks: "passed", Method: "squash"})
+		if d.confirm == nil {
+			t.Fatal("no preview")
+		}
+		screen := &bufferedDashboard{height: height}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		err := runDashboard(ctx, screen, d, func(context.Context) update { return u })
+		cancel()
+		if err != nil || !screen.checked || !screen.sent || !strings.Contains(screen.String(), "merge cancelled") || strings.Contains(screen.String(), "Submitting confirmed merge") {
+			t.Fatal(height, err, screen.String())
+		}
+	}
+}

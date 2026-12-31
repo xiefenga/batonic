@@ -42,7 +42,7 @@ func (t terminal) write(s string) error {
 
 // Keep at most one read in flight. Restore the screen before joining a
 // cancelled read, which can still be waiting on an IPC deadline.
-func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.Context) update) (err error) {
+func runDashboard(ctx context.Context, t mergeScreen, d dashboard, load func(context.Context) update) (err error) {
 	restore, err := t.enter()
 	if err != nil {
 		return err
@@ -129,6 +129,7 @@ func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.
 				previous = nil
 			}
 			w, h = width, height
+			wasReady := d.confirmReady
 			var lines []string
 			if !dirty && previous != nil && d.tab == 0 {
 				lines = d.animate(previous, w)
@@ -140,6 +141,20 @@ func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.
 			if delta != "" {
 				if err := t.write(delta); err != nil {
 					return err
+				}
+			}
+			// A key queued during readiness, drawing or scrolling must not
+			// authorize a merge before the final preview line is visible.
+			if !wasReady && d.confirmReady && d.confirm != nil && d.confirm.key == 'm' {
+				buffered, err := t.pendingInput()
+				if err != nil {
+					return err
+				}
+				if buffered {
+					d.confirmKey(27)
+					d.notice = "Buffered input: merge cancelled. Preview again."
+					dirty = true
+					continue
 				}
 			}
 			dirty = false

@@ -2,12 +2,14 @@ package daemon
 
 import (
 	"context"
+	"log/slog"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/xiefenga/batonic/internal/config"
 
@@ -185,5 +187,53 @@ func TestReconcileMergesAfterRestart(t *testing.T) {
 	}
 	if _, err = d.db.ReserveMerge(ctx, reserved, id, true); err != nil {
 		t.Fatal("rejected request still blocks a new reservation", err)
+	}
+}
+
+func TestMergeFailureKeepsProjectInterval(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d, _ := reviewFixture(t)
+	task, err := d.db.Task(ctx, d.p.ID, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err = d.db.Transition(ctx, task, "AwaitingMerge", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := platform.MergeIdentity{Host: d.p.Host, Repository: d.p.Repository, RepositoryID: d.p.RepositoryID, OwnerID: 2, CoderID: d.p.CoderID, ReviewerID: d.p.ReviewerID, MergerID: 88}
+	task, err = d.db.ReserveMerge(ctx, task, id, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = d.db.SetControls(ctx, task, true, false); err != nil {
+		t.Fatal(err)
+	}
+	// There is a durable reservation but no usable Merger registration.
+	const interval = time.Minute
+	d.cfg.Scheduler.Poll = interval
+	s := newScheduler(1)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	var delays []time.Duration
+	s.after = func(delay time.Duration) <-chan time.Time {
+		delays = append(delays, delay)
+		if len(delays) == 2 {
+			cancel()
+			return nil
+		}
+		tick := make(chan time.Time, 1)
+		tick <- now.Add(delay)
+		return tick
+	}
+	var logs strings.Builder
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	s.pollProject(ctx, d.p.ID, d.p.Path, interval, log, func(context.Context, int64, string) (dispatcher, error) { return d, nil })
+	if len(delays) != 2 || delays[0] != interval || delays[1] != interval || strings.Count(logs.String(), "daemon.merge_reconciliation_failed") != 2 || strings.Contains(logs.String(), "daemon.poll_failed") {
+		t.Fatal(delays, logs.String())
+	}
+	if m, err := d.db.MergeIntent(t.Context(), task.ID); err != nil || m.State != "pending" {
+		t.Fatal(m, err)
 	}
 }
