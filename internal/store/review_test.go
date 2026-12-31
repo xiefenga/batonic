@@ -363,7 +363,7 @@ func TestUpgradeMissingReview(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := ok(s.EndRun(ctx, active, "", MissingReview))
-	if _, err := s.db.ExecContext(ctx, "DROP TABLE review_inputs; DROP TABLE coding_issues; DROP TABLE publication_effects; PRAGMA user_version=13"); err != nil {
+	if _, err := s.db.ExecContext(ctx, "DROP TABLE fetch_failures; DROP TABLE review_inputs; DROP TABLE coding_issues; DROP TABLE publication_effects; PRAGMA user_version=13"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {
@@ -406,7 +406,7 @@ func TestUpgradeReviewAndCodingSchemas(t *testing.T) {
 			}
 			if layout == "review" {
 				ok(s.StallReview(ctx, active, "existing"))
-				if _, err := s.db.ExecContext(ctx, "DROP TABLE coding_issues; DROP TABLE publication_effects; PRAGMA user_version=14"); err != nil {
+				if _, err := s.db.ExecContext(ctx, "DROP TABLE fetch_failures; DROP TABLE coding_issues; DROP TABLE publication_effects; PRAGMA user_version=14"); err != nil {
 					t.Fatal(err)
 				}
 			} else {
@@ -417,7 +417,7 @@ func TestUpgradeReviewAndCodingSchemas(t *testing.T) {
 				if err := s.RecordPublicationEffect(ctx, task); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := s.db.ExecContext(ctx, "DROP TABLE review_inputs; PRAGMA user_version=14"); err != nil {
+				if _, err := s.db.ExecContext(ctx, "DROP TABLE fetch_failures; DROP TABLE review_inputs; PRAGMA user_version=14"); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -439,6 +439,60 @@ func TestUpgradeReviewAndCodingSchemas(t *testing.T) {
 			}
 			if layout == "coding" && (!recorded || got.IssueDigest != strings.Repeat("a", 64)) {
 				t.Fatal("lost coding records")
+			}
+		})
+	}
+}
+
+func TestUpgradeVersion15Recovery(t *testing.T) {
+	for _, layout := range []string{"review", "fetch"} {
+		t.Run(layout, func(t *testing.T) {
+			ctx, ok := t.Context(), mustTask(t)
+			home := t.TempDir()
+			db := openStore(t, home)
+			task := trackedPR(t, db)
+			active := ok(db.BeginRun(ctx, task, "review", "codex", t.TempDir()))
+			active = ok(db.SaveSession(ctx, active, "review-A", nil))
+			active = ok(db.StartTurn(ctx, active))
+			if err := db.ConfirmExit(ctx, active); err != nil {
+				t.Fatal(err)
+			}
+			var setup string
+			if layout == "review" {
+				ok(db.StallReview(ctx, active, "existing"))
+				setup = "DROP TABLE fetch_failures"
+			} else {
+				ok(db.EndRun(ctx, active, "", MissingReview))
+				fetch := ok(db.Begin(ctx, claim(t, db, task.ProjectID, 43), "agent", t.TempDir(), baseline, "main"))
+				ok(db.Finish(ctx, fetch, Outcome{Reason: StartupFetch, FetchCategory: "transport", FetchDue: 9000}))
+				setup = "DROP TABLE review_inputs"
+			}
+			if _, err := db.db.ExecContext(ctx, setup+"; PRAGMA user_version=15"); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			checkStatus := func() {
+				t.Helper()
+				rows, err := ReadStatus(ctx, home, true, 42)
+				if err != nil || len(rows) != 1 || rows[0].RunID != active.RunID {
+					t.Fatal(rows, err)
+				}
+				if layout == "fetch" {
+					rows, err = ReadStatus(ctx, home, true, 43)
+					if err != nil || len(rows) != 1 || rows[0].FetchCategory != "transport" || rows[0].FetchDue != 9000 {
+						t.Fatal(rows, err)
+					}
+				}
+			}
+			checkStatus()
+			db = openStore(t, home)
+			checkStatus()
+			got := ok(db.Task(ctx, task.ProjectID, task.Issue))
+			prior, first, err := db.StalledInputs(ctx, got, "baseline")
+			if err != nil || first != (layout == "fetch") || layout == "review" && prior != "existing" {
+				t.Fatal(prior, first, err)
 			}
 		})
 	}

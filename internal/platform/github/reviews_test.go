@@ -239,6 +239,9 @@ func TestTargetAncestry(t *testing.T) {
 				}
 				_, _ = fmt.Fprintf(w, `{"status":%q,"ahead_by":2,"behind_by":0,"base_commit":{"sha":%q},"merge_base_commit":{"sha":%q}}`, tc.status, previous, tc.ancestor)
 			})
+			if err := s.VerifyFetchAdvance(t.Context(), "org/repo", previous, tip); (err == nil) != tc.valid {
+				t.Fatal(err)
+			}
 			err := s.VerifyTarget(t.Context(), "org/repo", reviewBaseSHA, previous, reviewBaseSHA, tip)
 			if errors.Is(err, platform.ErrTargetChanged) != (tc.status == "behind" || tc.status == "diverged") {
 				t.Fatal("incorrect drift classification", err)

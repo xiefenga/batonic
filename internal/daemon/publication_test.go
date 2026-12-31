@@ -104,19 +104,34 @@ func seedUnpublished(t *testing.T, d dispatcher, c *offlineCoder) {
 }
 
 func TestResumeUnpublished(t *testing.T) {
-	for _, mode := range []string{"compatible", "conflict", "late", "during open", "delayed", "rate_limit", "retry_exhausted", "foreign push", "deleted push"} {
+	for _, mode := range []string{"compatible", "after fetch retry", "conflict", "late", "during open", "delayed", "rate_limit", "retry_exhausted", "foreign push", "deleted push"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
 			d, c := acceptanceFixture(t, "main")
 			s := &publicationSource{offlineSource: c.source, err: platform.ErrBranchMissing}
 			d.source = s
-			if mode == "compatible" {
+			switch mode {
+			case "after fetch retry":
+				start := d.start
+				d.start = transientStart(d)
+				if _, err := d.run(ctx, 42, Resume{}); err != nil {
+					t.Fatal(err)
+				}
+				retry := failedStartup(t, d.home, store.StartupFetch)
+				s.baseline = advanceRemote(t, c.remote, retry.SHA)
+				d.source, d.start = advancingSource{s.offlineSource, retry.SHA}, start
+				c.after = func(c *offlineCoder) { c.publishCommit(ctx); c.source.pr = nil }
+				if out, err := d.run(ctx, 42, retry); err != nil || len(out) != 1 || out[0].Reason != "uncertain" {
+					t.Fatal(out, err)
+				}
+				d.source = s
+			case "compatible":
 				c.after = func(c *offlineCoder) { c.publishCommit(ctx); c.source.pr = nil }
 				if out, err := d.claim(ctx, &candidate{issue: s.issue}); err != nil || out.Reason != "uncertain" {
 					t.Fatal(out, err)
 				}
-			} else {
+			default:
 				seedUnpublished(t, d, c)
 			}
 			initialStarts := c.starts
@@ -125,6 +140,9 @@ func TestResumeUnpublished(t *testing.T) {
 			}
 			d = reopenPoll(t, d)
 			task := recoveryTask(t, d)
+			if mode == "after fetch retry" && (task.InitialSHA == task.BaselineSHA || task.BaselineSHA != s.baseline || task.IssueDigest != issueDigest(s.issue) || initialStarts != 1) {
+				t.Fatal(task, initialStarts)
+			}
 			path := task.Workspace
 			r := Resume{Coding: true, Run: task.RunID, Version: task.Version, Branch: task.Branch, SHA: task.HeadSHA}
 			reject := func(bad Resume) {

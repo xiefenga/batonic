@@ -30,6 +30,12 @@ func codingFailure(err error) string {
 // Check the same issue and selected branch on each side of an initial turn.
 // The tip checkpoint survives restarts without changing the run reservation.
 func (d dispatcher) publication(ctx context.Context, t store.Task, expected *platform.Issue) (string, error) {
+	return d.publicationAt(ctx, t, expected, "")
+}
+
+// A fetch reservation must still match the exact tip whose links and ancestry
+// were checked. Never checkpoint a subsequent advance on its behalf.
+func (d dispatcher) publicationAt(ctx context.Context, t store.Task, expected *platform.Issue, pinned string) (string, error) {
 	now, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
 	if err != nil {
 		return "", err
@@ -60,6 +66,9 @@ func (d dispatcher) publication(ctx context.Context, t store.Task, expected *pla
 	tip, err := d.source.BranchSHA(ctx, d.p.Repository, target)
 	if err != nil {
 		return "", err
+	}
+	if pinned != "" && tip != pinned {
+		return "", platform.ErrTargetChanged
 	}
 	if tip != previous {
 		switch {

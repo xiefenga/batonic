@@ -39,6 +39,8 @@ func (d *dashboard) phase(t store.TaskStatus) phase {
 		return phase{"Ⅱ", "Paused", "paused", next, amber}
 	case t.Phase == "Waiting":
 		return phase{"◷", "Waiting", "waiting", statusValue(t.Reason), amber}
+	case t.Phase == "Blocked" && t.Reason == store.StartupFetch && t.FetchDue > 0:
+		return phase{"◷", "Waiting", "waiting", "Waiting for the next eligible fetch retry", amber}
 	case t.Phase == "Blocked":
 		return blockedPhase(t.Reason, t.GitLab)
 	case t.Phase == "Done":

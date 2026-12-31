@@ -163,6 +163,27 @@ func TestDependencyStatus(t *testing.T) {
 	}
 }
 
+func TestFetchStatus(t *testing.T) {
+	task := store.TaskStatus{Phase: "Blocked", Issue: 42, Role: "Coder", Reason: store.StartupFetch, Status: "blocked", Revision: strings.Repeat("a", 40), RunID: 192, Version: 3}
+	if got := formatStatus([]store.TaskStatus{task}, false, 42); strings.Contains(got, "--retry-coding") || !strings.Contains(got, "exit evidence unavailable") {
+		t.Fatal(got)
+	}
+	task.FetchCategory = "transport"
+	if got := (&dashboard{}).phase(task).group; got != "attention" {
+		t.Fatal(got)
+	}
+	task.FetchDue = 1800000000000
+	if got := (&dashboard{}).phase(task).group; got != "waiting" {
+		t.Fatal(got)
+	}
+	got := formatStatus([]store.TaskStatus{task}, false, 42)
+	for _, want := range []string{"Unverified local hint", "Automatic fetch retry 1", "--retry-coding 192.3@" + task.Revision} {
+		if !strings.Contains(got, want) {
+			t.Fatal(got)
+		}
+	}
+}
+
 func TestDefaultStatusDuringTransitions(t *testing.T) {
 	for _, scenario := range []string{"cancel", "disappearing checks", "confirmed absence"} {
 		t.Run(scenario, func(t *testing.T) {

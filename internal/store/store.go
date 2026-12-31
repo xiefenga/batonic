@@ -63,7 +63,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 15
+const currentSchemaVersion = 16
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
@@ -189,11 +189,25 @@ PRAGMA user_version=11;`); err != nil {
  run_id INTEGER PRIMARY KEY REFERENCES runs(id)
  ) STRICT;
  INSERT OR IGNORE INTO publication_effects SELECT id FROM runs WHERE status='blocked' AND reason IN ('ambiguous','agent') AND role='Coder' AND pull_request=0;
+ PRAGMA user_version=14;`); err != nil {
+			return fmt.Errorf("migrate coding issue bindings: %w", err)
+		}
+		fallthrough
+	case 15:
+		// Version 15 had either fetch recovery or review evidence. Add the
+		// missing table without replacing records from either layout.
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS fetch_failures (
+ run_id INTEGER PRIMARY KEY REFERENCES runs(id),
+ version INTEGER NOT NULL,
+ category TEXT NOT NULL CHECK(category IN ('transport','authentication','permission','missing','local','unknown')),
+ attempt INTEGER NOT NULL CHECK(attempt>=0),
+ due INTEGER NOT NULL CHECK(due=0 OR category='transport')
+ ) STRICT;
  CREATE TABLE IF NOT EXISTS review_inputs (
  run_id INTEGER PRIMARY KEY REFERENCES runs(id), fingerprints TEXT NOT NULL
  ) STRICT;
- PRAGMA user_version=15;`); err != nil {
-			return fmt.Errorf("migrate coding issue bindings and review inputs: %w", err)
+ PRAGMA user_version=16;`); err != nil {
+			return fmt.Errorf("migrate fetch failures and review inputs: %w", err)
 		}
 	case currentSchemaVersion:
 	default:
