@@ -133,13 +133,8 @@ func (r *Reader) check(ctx context.Context, row issueRow, labels []string) (Issu
 	if err != nil {
 		return Issue{}, err
 	}
-	if !applied(events, row.ID, required) {
-		out.Incomplete = true
-		for _, e := range required {
-			if e.id > 0 && !e.added {
-				out.Incomplete = false
-			}
-		}
+	if ok, incomplete := applied(events, row.ID, required); !ok {
+		out.Incomplete = incomplete
 		return skip("Cannot verify trigger label history.")
 	}
 	actors := map[int64]bool{assignment.actor: true}
@@ -237,34 +232,38 @@ type labelEvent struct {
 	Action       string
 }
 
-func applied(events []labelEvent, issueID int64, required map[string]event) bool {
+// Only a complete scan can prove removal. Earlier events must not turn
+// a malformed page or conflicting replay into a permanent denial.
+func applied(events []labelEvent, issueID int64, required map[string]event) (ok, incomplete bool) {
 	seen := map[int64]event{}
 	for _, v := range events {
 		name := v.Label.Name
 		if v.ResourceID != issueID || v.ResourceType != "Issue" || name == "" || (v.Action != "add" && v.Action != "remove") {
-			return false
+			return false, true
 		}
 		// A replay can change the label name, so record every event ID.
 		current := event{id: v.ID, actor: v.User.ID, at: v.Created, added: v.Action == "add", label: name}
 		if prev, ok := seen[v.ID]; ok {
 			if prev != current {
-				return false
+				return false, true
 			}
 			continue
 		}
 		seen[v.ID] = current
 		e, ok := required[name]
 		if !e.observe(current) {
-			return false
+			return false, true
 		}
 		if ok {
 			required[name] = e
 		}
 	}
 	for _, e := range required {
-		if !e.added {
-			return false
+		if e.id == 0 {
+			incomplete = true
+		} else if !e.added {
+			return false, false
 		}
 	}
-	return true
+	return !incomplete, incomplete
 }

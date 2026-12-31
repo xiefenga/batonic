@@ -299,3 +299,57 @@ func TestDependencyAddedBeforeStartupRetry(t *testing.T) {
 	}
 	rejectStartup(t, d, retry)
 }
+
+type editedDependencies struct {
+	*dependencySource
+	reads, changeAt int
+}
+
+func (s *editedDependencies) RecheckIssue(ctx context.Context, repo string, n int64, labels []string) (platform.Issue, error) {
+	s.reads++
+	if s.reads == s.changeAt {
+		s.issue.Body = "new acceptance criteria"
+		s.links = map[int64][]int64{42: {41}}
+	}
+	return s.offlineSource.RecheckIssue(ctx, repo, n, labels)
+}
+
+func TestEditedDependencyAfterReservation(t *testing.T) {
+	for _, mode := range []string{"initial", "fetch before", "fetch after"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			d, c := acceptanceFixture(t, "main")
+			src := &editedDependencies{dependencySource: &dependencySource{offlineSource: c.source}, changeAt: 1}
+			if mode != "initial" {
+				start := d.start
+				d.start = transientStart(d)
+				if _, err := d.run(ctx, 42, Resume{}); err != nil {
+					t.Fatal(err)
+				}
+				failed := recoveryTask(t, d)
+				d.start = start
+				d.now = func() time.Time { return time.UnixMilli(failed.FetchDue) }
+				src.changeAt = 2
+				if mode == "fetch after" {
+					src.changeAt = 3
+				}
+			}
+			d.source = src
+			c.after = (*offlineCoder).publish
+			out, err := d.run(ctx, 42, Resume{})
+			if err != nil || len(out) != 1 || out[0].Phase != "Waiting" || out[0].Reason != "awaiting merge #41" || c.starts != 0 {
+				t.Fatal(out, err, c.starts, src.reads)
+			}
+			d = reopenPoll(t, d)
+			waiting := recoveryTask(t, d)
+			if waiting.FetchAttempt != 0 || waiting.Turns != 0 || mode == "initial" && (!waiting.Pending || waiting.Reason != "awaiting merge #41") {
+				t.Fatal(waiting)
+			}
+			src.links = nil
+			out, err = d.run(ctx, 42, Resume{})
+			if err != nil || len(out) != 1 || out[0].Phase != "Reviewing" || c.starts != 1 || c.writes != 1 {
+				t.Fatal(out, err, c.starts)
+			}
+		})
+	}
+}

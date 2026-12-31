@@ -109,6 +109,12 @@ func (d dispatcher) beginCoding(ctx context.Context, i platform.Issue, t *store.
 	if t.CoderID != d.p.CoderID {
 		return blocked("authorization")
 	}
+	if t.Target != "" && t.Target != target {
+		return blocked("base_changed")
+	}
+	if t.IssueDigest != "" && t.IssueDigest != issueDigest(i) {
+		return blocked("authorization")
+	}
 	t.IssueDigest = issueDigest(i)
 	next, err := d.observations.commit(func() (store.Task, error) { return d.db.Begin(ctx, *t, d.cfg.Coding.Agent, path, baseline, target) })
 	if err != nil {
@@ -118,6 +124,10 @@ func (d dispatcher) beginCoding(ctx context.Context, i platform.Issue, t *store.
 	if ok, err := d.checkCurrent(ctx, i, *t); !ok {
 		if err != nil && ctx.Err() != nil {
 			return store.Outcome{Reason: "interrupted", BeforeLaunch: true}
+		}
+		var wait dependencyHold
+		if errors.As(err, &wait) {
+			return store.Outcome{Reason: string(wait), BeforeLaunch: true}
 		}
 		return store.Outcome{Reason: codingFailure(err), BeforeLaunch: true}
 	}
@@ -159,6 +169,7 @@ func (d dispatcher) resumeCoding(ctx context.Context, number, run int64, baselin
 	if !d.compatible(ctx, t) || !d.messageMatches(t, "coding", messages) {
 		return Result{}, store.ErrStale
 	}
+	t.IssueDigest = issueDigest(i)
 	active, err := d.db.ResumeCoding(ctx, t)
 	if err != nil {
 		return Result{}, err
@@ -253,6 +264,12 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 		}
 		authorized, authErr := d.checkCurrent(ctx, i, *t)
 		if !authorized {
+			var wait dependencyHold
+			if errors.As(authErr, &wait) {
+				// The session is already open. Only explicit session recovery
+				// may continue after the dependency clears.
+				return blocked("interrupted")
+			}
 			return store.Outcome{Reason: codingFailure(authErr), Branch: branch, HeadSHA: sha}
 		}
 		if turnErr != nil && pr == nil {

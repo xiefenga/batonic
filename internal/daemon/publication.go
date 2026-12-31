@@ -72,7 +72,7 @@ func (d dispatcher) publicationAt(ctx context.Context, t store.Task, expected *p
 		if reason, err := d.dependencyWait(ctx, now, target); err != nil {
 			return "", err
 		} else if reason != "" {
-			return "", store.ErrStale
+			return "", dependencyHold(reason)
 		}
 	}
 	previous, err := d.db.GitHubTarget(ctx, t)
@@ -166,11 +166,7 @@ func (d dispatcher) resumePublication(ctx context.Context, t store.Task, r Resum
 	if after, ok := d.inspectRun(ctx, t, run); !ok || after != rev {
 		return Result{}, store.ErrStale
 	}
-	digest := t.IssueDigest
-	if digest == "" {
-		digest = issueDigest(i)
-	}
-	active, err := d.db.RecoverPublication(ctx, t, rev.Branch, rev.SHA, digest, tip, number)
+	active, err := d.db.RecoverPublication(ctx, t, rev.Branch, rev.SHA, issueDigest(i), tip, number)
 	if err != nil || number > 0 {
 		return result(active), err
 	}

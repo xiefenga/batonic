@@ -79,7 +79,7 @@ func (d dispatcher) canResume(ctx context.Context, t store.Task) bool {
 		return false
 	}
 	if t.Pending {
-		return t.Phase == "Pending" && t.RunID == 0
+		return t.Phase == "Pending" && (t.RunID == 0 || d.authorized(ctx, t))
 	}
 	if t.Phase == "Blocked" && t.Reason == store.StartupFetch {
 		proof, err := d.db.Recovery(ctx, t)
