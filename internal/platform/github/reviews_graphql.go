@@ -8,7 +8,7 @@ import (
 )
 
 const reviewQuery = `query Revision($owner: String!, $name: String!, $issue: Int!, $number: Int!,
-  $reviewCursor: String, $threadCursor: String, $readReviews: Boolean!, $readThreads: Boolean!) {
+  $commentCursor: String, $readComments: Boolean!, $reviewCursor: String, $threadCursor: String, $readReviews: Boolean!, $readThreads: Boolean!) {
   repository(owner: $owner, name: $name) {
     databaseId nameWithOwner
     issue(number: $issue) { number state title }
@@ -17,6 +17,10 @@ const reviewQuery = `query Revision($owner: String!, $name: String!, $issue: Int
       headRefName headRefOid headRef { target { oid } } headRepository { databaseId }
       baseRefName baseRefOid baseRef { target { oid } } baseRepository { databaseId }
       author { __typename ... on Bot { databaseId } }
+      comments(first: 100, after: $commentCursor) @include(if: $readComments) {
+        nodes { id body author { ... on User { databaseId } } }
+        pageInfo { hasNextPage endCursor }
+      }
       reviews(first: 100, after: $reviewCursor) @include(if: $readReviews) {
         nodes {
           id state submittedAt commit { oid }
@@ -41,9 +45,15 @@ type reviewPage struct {
 	}
 	PullRequest struct {
 		reviewSnapshot
+		Comments      pullConnection[conversationComment]
 		Reviews       pullConnection[formalReview]
 		ReviewThreads pullConnection[reviewThread]
 	}
+}
+
+type conversationComment struct {
+	ID, Body string
+	Author   struct{ DatabaseID int64 }
 }
 
 type reviewThread struct {

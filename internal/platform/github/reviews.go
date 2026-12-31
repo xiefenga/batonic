@@ -39,14 +39,17 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 	owner, _, _ := strings.Cut(repo, "/")
 	var snapshot reviewSnapshot
 	var issueState, title string
-	var reviewPages, threadPages pullPages
+	var reviewPages, threadPages, commentPages pullPages
+	comments := make(map[string]conversationComment)
+	readComments := true
 	reviews := make(map[string]formalReview)
 	threads := make(map[string]bool)
 	readReviews, readThreads := true, true
 	var partial Revision
-	for readReviews || readThreads {
+	for readReviews || readThreads || readComments {
 		page, err := s.readReviewPage(ctx, map[string]any{
 			"owner": owner, "name": name, "issue": issue, "number": number,
+			"readComments": readComments, "commentCursor": commentPages.cursor,
 			"readReviews": readReviews, "readThreads": readThreads,
 			"reviewCursor": reviewPages.cursor, "threadCursor": threadPages.cursor,
 		})
@@ -76,6 +79,18 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 		snapshot = pr.reviewSnapshot
 		issueState = page.Issue.State
 		title = page.Issue.Title
+		if readComments {
+			readComments, err = pr.Comments.advance(&commentPages)
+			if err != nil {
+				return partial, ErrReviewUncertain
+			}
+			for _, c := range pr.Comments.Nodes {
+				if old, ok := comments[c.ID]; c.ID == "" || ok && old != c {
+					return partial, ErrReviewUncertain
+				}
+				comments[c.ID] = c
+			}
+		}
 		if readReviews {
 			readReviews, err = pr.Reviews.advance(&reviewPages)
 			if err != nil {
@@ -109,6 +124,11 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 		HeadSHA: snapshot.HeadRefOID, BaseSHA: snapshot.BaseRefOID, TargetSHA: snapshot.BaseRef.Target.OID, Verdict: verdict, IssueState: issueState,
 		Conflict: snapshot.Mergeable == "CONFLICTING",
 		Merged:   snapshot.State == "MERGED", Closed: snapshot.State == "CLOSED", MergedByType: snapshot.MergedBy.Kind,
+	}
+	for _, c := range comments {
+		if c.Author.DatabaseID == s.binding.OwnerID {
+			result.OwnerInputs.Add(c.ID, c.Body)
+		}
 	}
 	for _, resolved := range threads {
 		if !resolved {

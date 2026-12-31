@@ -9,6 +9,8 @@ import (
 	"maps"
 	"path/filepath"
 	"strings"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 // A project already uniquely identifies a host and repository. Keep the
@@ -336,7 +338,24 @@ func (s *Store) RevokeRun(ctx context.Context, t Task) error {
 
 // StartTurn counts a single authorized prompt before dispatch.
 func (s *Store) StartTurn(ctx context.Context, t Task) (Task, error) {
+	return s.startTurn(ctx, t, nil)
+}
+
+// StartReviewTurn records the observed inputs atomically with the prompt.
+func (s *Store) StartReviewTurn(ctx context.Context, t Task, inputs platform.ReviewInputs) (Task, error) {
+	return s.startTurn(ctx, t, &inputs)
+}
+
+func (s *Store) startTurn(ctx context.Context, t Task, inputs *platform.ReviewInputs) (Task, error) {
 	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
+		if inputs != nil {
+			if current.Phase != "RunningReview" {
+				return ErrStale
+			}
+			if err := saveReviewInputs(ctx, tx, *current, *inputs); err != nil {
+				return err
+			}
+		}
 		if !s.owns(current) || current.Revoked || current.SessionID == "" {
 			return ErrStale
 		}

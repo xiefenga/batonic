@@ -34,7 +34,8 @@ func revisionJSON(reviews, threads string) string {
 		"baseRefOid":"%[1]s","baseRef":{"target":{"oid":"%[1]s"}},"baseRepository":{"databaseId":5},
 		"headRefOid":"%[2]s","headRef":{"target":{"oid":"%[2]s"}},"headRepository":{"databaseId":5},
 		"reviews":{"nodes":[%[3]s],"pageInfo":{"hasNextPage":false,"endCursor":"r"}},
-		"reviewThreads":{"nodes":[%[4]s],"pageInfo":{"hasNextPage":false,"endCursor":"t"}}
+		"comments":{"nodes":[],"pageInfo":{"hasNextPage": false}},
+  "reviewThreads":{"nodes":[%[4]s],"pageInfo":{"hasNextPage":false,"endCursor":"t"}}
 	}}}}`, reviewBaseSHA, workspaceSHA, reviews, threads)
 }
 
@@ -354,5 +355,16 @@ func TestGraphQLRateLimitReset(t *testing.T) {
 		if !errors.Is(err, platform.ErrRateLimit) || !platform.RetryAt(err).Equal(reset) || strings.Contains(err.Error(), "private") {
 			t.Errorf("got %v, reset %v", err, platform.RetryAt(err))
 		}
+	}
+}
+
+func TestReviewConversation(t *testing.T) {
+	first := strings.Replace(revisionJSON("", ""), `"comments":{"nodes":[],"pageInfo":{"hasNextPage": false}}`, `"comments":{"nodes":[{"id":"1","body":"bot","author":{"databaseId":3}}],"pageInfo":{"hasNextPage":true,"endCursor":"c"}}`, 1)
+	second := strings.Replace(revisionJSON("", ""), `"comments":{"nodes":[]`, `"comments":{"nodes":[{"id":"2","body":" host passed ","author":{"databaseId":1}}]`, 1)
+	got, err := observe(t, reviewStep{"", "", first}, reviewStep{"-", "-", second})
+	var want platform.ReviewInputs
+	want.Add("2", "host passed")
+	if err != nil || got.OwnerInputs != want || got.Verdict != "" {
+		t.Fatal(got, err)
 	}
 }

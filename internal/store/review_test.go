@@ -330,3 +330,60 @@ func TestFreshGitLabReviewHistory(t *testing.T) {
 		t.Fatal(count, err)
 	}
 }
+
+func TestLegacyMissingReview(t *testing.T) {
+	ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
+	s := openStore(t, home)
+	task := trackedPR(t, s)
+	task = ok(s.BeginRun(ctx, task, "review", "codex", t.TempDir()))
+	task = ok(s.SaveSession(ctx, task, "reviewer", nil))
+	for range 10 {
+		task = ok(s.StartTurn(ctx, task))
+	}
+	if err := s.ConfirmExit(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	old := ok(s.EndRun(ctx, task, "", "review_missing"))
+	if _, err := s.db.ExecContext(ctx, "DROP TABLE review_inputs; PRAGMA user_version=13"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = openStore(t, home)
+	baseline := ok(s.ContinueMissingReview(ctx, old, "a b"))
+	if baseline.RunID != old.RunID || baseline.Phase != "Blocked" || baseline.Turns != 10 {
+		t.Fatal(baseline)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = openStore(t, home)
+	if _, err := s.ContinueMissingReview(ctx, baseline, "b a a"); !errors.Is(err, ErrStale) {
+		t.Fatal(err)
+	}
+	next := ok(s.ContinueMissingReview(ctx, baseline, "b c"))
+	if next.RunID == old.RunID || next.Turns != 0 || next.Phase != "RunningReview" {
+		t.Fatal(next)
+	}
+	if _, err := s.ContinueMissingReview(ctx, baseline, "b c"); !errors.Is(err, ErrStale) {
+		t.Fatal(err)
+	}
+	next = ok(s.SaveSession(ctx, next, "reviewer", nil))
+	seen, err := s.ReviewInputs(ctx, next)
+	if err != nil || seen.New("c") {
+		t.Fatal("reservation evidence lost", err)
+	}
+	next = ok(s.StartReviewTurn(ctx, next, "b"))
+	next = ok(s.EndRun(ctx, next, "", "review_missing"))
+	if _, err := s.ContinueMissingReview(ctx, next, "d"); !errors.Is(err, ErrStale) {
+		t.Fatal("missing exit proof", err)
+	}
+	if _, err := s.AcceptLateReview(ctx, next); !errors.Is(err, ErrStale) {
+		t.Fatal("missing exit proof", err)
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM runs WHERE id=? AND turns=10 AND reason='review_missing' AND session_id='reviewer'", old.RunID).Scan(&count); err != nil || count != 1 {
+		t.Fatal(count, err)
+	}
+}

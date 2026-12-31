@@ -63,7 +63,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 16
+const currentSchemaVersion = 17
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -231,6 +231,16 @@ PRAGMA user_version=11;`); err != nil {
 	case 15:
 		if _, err := tx.ExecContext(ctx, retrySchema); err != nil {
 			return fmt.Errorf("migrate read retries: %w", err)
+		}
+		fallthrough
+	case 16:
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS review_inputs (
+ run_id INTEGER NOT NULL REFERENCES runs(id),
+ digest TEXT NOT NULL,
+ PRIMARY KEY(run_id,digest)
+ ) STRICT;
+ PRAGMA user_version=17;`); err != nil {
+			return fmt.Errorf("migrate review inputs: %w", err)
 		}
 	case currentSchemaVersion:
 	default:

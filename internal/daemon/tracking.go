@@ -222,6 +222,10 @@ func (d dispatcher) transition(ctx context.Context, t store.Task, phase, reason,
 	return d.observations.commit(func() (store.Task, error) { return d.db.Transition(ctx, t, phase, reason, state) })
 }
 
+func formalVerdict(r platform.Revision) bool {
+	return r.Verdict == "APPROVED" || r.Verdict == "CHANGES_REQUESTED"
+}
+
 func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Result, error) {
 	if t.Paused || t.Cancelled {
 		return result(t), nil
@@ -276,6 +280,13 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	if d.lab == nil && t.Phase == "Blocked" && t.Reason == "uncertain" && !r.Conflict && !r.Merged && !r.Closed &&
 		r.HeadSHA == t.HeadSHA && r.TargetSHA != t.BaselineSHA && r.Verdict == "" && t.ReviewSHA == "" && t.RepairRounds == 0 {
 		return d.recoverFirstReview(ctx, t, r.TargetSHA)
+	}
+	if t.Phase == "Blocked" && t.Reason == "review_missing" && formalVerdict(r) && !r.Conflict && !r.Merged && !r.Closed &&
+		r.HeadSHA == t.HeadSHA && r.BaseSHA == t.BaselineSHA && d.compatible(ctx, t) && d.authorized(ctx, t) {
+		next, e := d.db.AcceptLateReview(ctx, t)
+		if !errors.Is(e, store.ErrStale) {
+			return result(next), e
+		}
 	}
 	if r.Merged || r.Closed || t.Phase == "Blocked" {
 		return d.terminal(ctx, t, r)

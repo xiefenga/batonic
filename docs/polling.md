@@ -316,6 +316,22 @@ batonic project poll ./checkout --issue 42 --retry-repair 31.16@89abcdef01234567
 
 Batonic checks registration, issue triggers, target, revision and native evidence again. A retry reserves a new run once, preserves the failed record and starts a new process with the initial prompt for that revision. Poll normally afterward. Stop on stale arguments, an existing verdict for a review retry, uncertain writes, unconfirmed exit or missing required sessions. Runs with a saved session or reserved prompt cannot use startup retry. See the separate recovery commands below.
 
+## Continue a review without a verdict
+
+On the same PR or MR head, the Reviewer gets an initial prompt and one continuation on unchanged evidence. After two completed turns without a native verdict, Batonic releases the slot and shows `review_missing` under Needs input. A smaller `execution.max_turns` wins. New evidence before a prompt starts a new pair within the original run limit (default 10). ACP text never counts as a verdict.
+
+Batonic remembers fingerprints of nonempty GitHub PR conversation comments and GitLab MR discussion notes by the registered owner’s numeric ID. It hashes each comment ID and trimmed body. New comments and unseen edits count. Timestamps, ordering, deletions, repeated content on the same ID, system notes and discussions pinned to other heads do not. Ordinary polls check for a late exact-head verdict before any further work.
+
+For a completed Reviewer run with `review.session: resume`, check the remote writes and post new evidence, such as host test results. Use the latest run ID from `batonic status --once --issue 42` and the full head SHA.
+
+```sh
+batonic project poll ./checkout --issue 42 --resume-review <run-id>@<full-head-sha>
+```
+
+For older runs without saved inputs, run this command **before** posting the new result. The first call records the current conversation and stays blocked. Post a distinct result and run the same command again.
+
+Batonic requires recorded process exit, the saved Reviewer session, a clean review tree, valid authorization and the verified revision. It preserves the original run and allows one prompt in a new run. Replaying the command or the same evidence cannot start another turn. A late approval or change request returns the task to ordinary gate checks without a prompt. Conflicting or uncertain writes require separate investigation.
+
 ## Recover an uncertain GitLab review
 
 A successful approval or withdrawal can return an approvals object without an MR ID. Batonic checks the authenticated Reviewer’s action and numeric membership, then independently reads the approval list and verifies the same open MR and head. Aggregate approval alone cannot prove who approved a revision. Batonic never automatically retries an uncertain POST.

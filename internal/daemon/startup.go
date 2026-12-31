@@ -105,7 +105,7 @@ func (d dispatcher) retryStartup(ctx context.Context, number int64, r Resume, at
 		// though the failed run left the task blocked.
 		observed := t
 		observed.Phase = "Repairing"
-		if _, why = d.beforeTurn(ctx, observed, f); why != "" || !d.registered(ctx) {
+		if _, why = d.beforeTurn(ctx, observed, &f); why != "" || !d.registered(ctx) {
 			return Result{}, store.ErrStale
 		}
 		active, err := d.reserveStartup(ctx, t, r, f.prior)
@@ -137,7 +137,7 @@ func (d dispatcher) retryStartup(ctx context.Context, number int64, r Resume, at
 		// Recheck GitHub issue linkage even at an unchanged target.
 		observed.Phase = "RunningReview"
 	}
-	if _, why := d.beforeTurn(ctx, observed, f); why != "" || !d.registered(ctx) {
+	if _, why := d.beforeTurn(ctx, observed, &f); why != "" || !d.registered(ctx) {
 		return Result{}, store.ErrStale
 	}
 	if d.lab != nil {
