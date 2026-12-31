@@ -134,10 +134,10 @@ func (s *Store) ObserveStatus(ctx context.Context, t Task, reviewer int64, r pla
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE task_display SET head=?1,reviewer=?2,review=?3,
  ci=CASE WHEN ?4 THEN ?5 ELSE ci END,passed=CASE WHEN ?4 THEN ?6 ELSE passed END,
- total=CASE WHEN ?4 THEN ?7 ELSE total END,failure=CASE WHEN ?4 THEN ?8 ELSE failure END
+ total=CASE WHEN ?4 THEN ?7 ELSE total END,failure=CASE WHEN ?4 THEN ?8 ELSE failure END,ci_detail=CASE WHEN ?4 THEN ?12 ELSE ci_detail END
  WHERE task_id=?9 AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=?9 AND t.version=?10 AND t.head_sha=?1 AND t.pull_request=?11)
- AND (head<>?1 OR reviewer<>?2 OR review<>?3 OR (?4 AND (ci<>?5 OR passed<>?6 OR total<>?7 OR failure<>?8)))`,
-		t.HeadSHA, reviewer, review, ci != nil, checks.State, checks.Passed, checks.Total, checks.HasFailure, t.ID, t.Version, t.PullRequest)
+ AND (head<>?1 OR reviewer<>?2 OR review<>?3 OR (?4 AND (ci<>?5 OR passed<>?6 OR total<>?7 OR failure<>?8 OR ci_detail<>?12)))`,
+		t.HeadSHA, reviewer, review, ci != nil, checks.State, checks.Passed, checks.Total, checks.HasFailure, t.ID, t.Version, t.PullRequest, DisplayTitle(checks.Detail))
 	if err != nil {
 		return err
 	}

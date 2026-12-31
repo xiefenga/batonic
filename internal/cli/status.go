@@ -141,6 +141,9 @@ func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool
 	if t.Reason != "" {
 		fmt.Fprintf(out, "  reason %s", statusValue(t.Reason))
 	}
+	if t.CIDetail != "" {
+		fmt.Fprintf(out, "\n  CI checks: %s", statusValue(t.CIDetail))
+	}
 	if t.RunID == 0 {
 		out.WriteString("\n  No runs recorded\n")
 	} else {

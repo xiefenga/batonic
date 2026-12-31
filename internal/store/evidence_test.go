@@ -44,11 +44,11 @@ func TestStatusUpgradeAndObservations(t *testing.T) {
 		check(s.SaveTitle(ctx, task.ProjectID, task.Issue, name))
 	}
 	r := platform.Revision{HeadSHA: task.HeadSHA, Verdict: "APPROVED", ReviewObserved: true}
-	ci := platform.CI{HeadSHA: task.HeadSHA, State: "pending", Passed: 5, Total: 7}
+	ci := platform.CI{HeadSHA: task.HeadSHA, State: "pending", Detail: "Windows cancelled, optional, ignored", Passed: 5, Total: 7}
 	observe := func() { check(s.ObserveStatus(ctx, task, 16, r, &ci)) }
 	observe()
 	first := read()
-	if first.Title != "新しい 題 [2J" || first.Review != "approved" || first.Total != 7 || first.Passed != 5 || first.CIState != "pending" {
+	if first.CIDetail != ci.Detail || first.Title != "新しい 題 [2J" || first.Review != "approved" || first.Total != 7 || first.Passed != 5 || first.CIState != "pending" {
 		t.Fatal(first)
 	}
 	observe()
@@ -60,7 +60,7 @@ func TestStatusUpgradeAndObservations(t *testing.T) {
 	r.Verdict = "CHANGES_REQUESTED"
 	ci = platform.CI{HeadSHA: task.HeadSHA, State: "passed"}
 	observe()
-	if got := read(); got.Review != "changes requested" || got.CIState != "passed" || len(got.Events) != 3 || got.Events[2].Fact != "CI passed" {
+	if got := read(); got.CIDetail != "" || got.Review != "changes requested" || got.CIState != "passed" || len(got.Events) != 3 || got.Events[2].Fact != "CI passed" {
 		t.Fatal(got)
 	}
 	r.Verdict = "DISMISSED"

@@ -47,8 +47,8 @@ func (r *offlineTracking) VerifyTarget(_ context.Context, _, baseline, previous,
 	}
 	return nil
 }
-func (r *offlineTracking) ObserveCI(_ context.Context, repo, head string) (github.CI, error) {
-	if repo != "org/project" || head != r.source.pr.HeadSHA {
+func (r *offlineTracking) ObserveCI(_ context.Context, repo, head, target string) (github.CI, error) {
+	if repo != "org/project" || head != r.source.pr.HeadSHA || target != r.source.pr.Target {
 		r.t.Error("CI queried for the wrong revision")
 	}
 	return r.ci, nil
@@ -179,7 +179,7 @@ func (p *offlineFollowup) Prompt(ctx context.Context, text string) (agent.Turn, 
 			p.revision.Verdict = "APPROVED"
 		}
 	} else {
-		if stored.Phase != "Repairing" || stored.RepairRounds != 1 || !strings.Contains(text, "failed checks") || !strings.Contains(text, "review comments") {
+		if stored.Phase != "Repairing" || stored.RepairRounds != 1 || strings.Contains(text, "failed checks") != (stored.CIState == "failed") || !strings.Contains(text, "review comments") {
 			p.t.Fatal("expected one combined repair")
 		}
 		p.onRepair()
@@ -201,11 +201,15 @@ func (p *offlineFollowup) publishRepair() {
 
 func TestOfflineCombinedRepair(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{"resume", "fresh"} {
+	for _, mode := range []string{"resume", "fresh", "optional"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			d, c := acceptanceFixture(t, "release/1.5")
 			c.after = (*offlineCoder).publish
+			optional := mode == "optional"
+			if optional {
+				mode = "resume"
+			}
 			d.cfg.Review.Session = mode
 			reviewPass(t, d, "Reviewing")
 			d, r := trackingFixture(t, d, c)
@@ -289,6 +293,21 @@ func TestOfflineCombinedRepair(t *testing.T) {
 			reviewPass(t, d, "Reviewing")
 			if r.revision.Verdict != "CHANGES_REQUESTED" {
 				t.Fatal("missing initial review")
+			}
+			if optional {
+				d.cfg.Execution.MaxRetries = 0
+				r.ci.State = "infrastructure"
+				for range 2 {
+					if got := reviewPass(t, d, "Blocked"); got.Reason != "ci_infrastructure" || got.Rounds != 0 {
+						t.Fatal(got)
+					}
+				}
+				if err := d.db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				d.db = openOfflineStore(t, d.home)
+				r.ci.State = "passed"
+				r.ci.Detail = "Windows cancelled, optional, ignored"
 			}
 			r.revision.TargetSHA = strings.Repeat("b", 40)
 			r.revision.BaseSHA = r.revision.TargetSHA

@@ -404,6 +404,9 @@ func (d *dashboard) summary(r dashboardRow, w int, stack bool) []string {
 	}
 	left := []string{d.paint(muted, "SELECTED TASK"), d.bold(fmt.Sprintf("#%d %s", t.Issue, d.issueTitle(t))), d.paint(muted, meta), d.paint(r.state.color, d.ui("→ ")+r.state.next)}
 	right := d.events(t)
+	if t.CIDetail != "" {
+		right = append([]string{d.ui(statusValue(t.CIDetail))}, right...)
+	}
 	if w >= 90 && w < 108 {
 		left[0] += d.paint(muted, d.ui(" · Review ")+d.ui(review(t)))
 	}

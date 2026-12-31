@@ -27,7 +27,7 @@ func (g *gates) VerifyTarget(_ context.Context, _, baseline, previous, recorded,
 	}
 	return nil
 }
-func (g *gates) ObserveCI(context.Context, string, string) (github.CI, error) {
+func (g *gates) ObserveCI(context.Context, string, string, string) (github.CI, error) {
 	g.calls++
 	return g.ci, nil
 }
@@ -115,5 +115,43 @@ func TestPollDashboardEvidence(t *testing.T) {
 		if got.Title != title || got.Review != "approved" || got.Passed != 2 || got.Total != 3 || got.Phase != "Reviewing" {
 			t.Fatal(got)
 		}
+	}
+}
+
+func TestRecheckCIBlock(t *testing.T) {
+	for _, tc := range []struct{ name, phase, reason string }{
+		{"approval", "AwaitingMerge", ""}, {"conflict", "Blocked", "merge_conflict"}, {"revoked", "Blocked", "authorization"}, {"stale", "Blocked", "ci_infrastructure"}, {"limit", "Blocked", "repair_limit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, g, task := pollingTask(t)
+			d.cfg.Execution.MaxRetries = 0
+			g.ci.State = "infrastructure"
+			reviewPass(t, d, "Blocked")
+			g.ci.State = "passed"
+			g.ci.Detail = "Windows cancelled, optional, ignored"
+			switch tc.name {
+			case "conflict":
+				g.r.Conflict = true
+				g.r.Verdict = "CHANGES_REQUESTED"
+			case "revoked":
+				d.source.(*offlineSource).revoked = true
+			case "stale":
+				g.ci.HeadSHA = task.BaselineSHA
+			case "limit":
+				g.r.Verdict = "CHANGES_REQUESTED"
+				d.cfg.Repair.MaxRounds = 0
+			}
+			for range 2 {
+				if got := reviewPass(t, d, tc.phase); got.Reason != tc.reason || got.Rounds != 0 {
+					t.Fatal(got)
+				}
+			}
+			if tc.name == "conflict" {
+				rows, err := store.ReadStatus(t.Context(), d.home, true, 42)
+				if err != nil || len(rows) != 1 || rows[0].Review != "changes requested" || rows[0].CIDetail != g.ci.Detail {
+					t.Fatal(rows, err)
+				}
+			}
+		})
 	}
 }

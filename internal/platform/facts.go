@@ -21,12 +21,20 @@ type PullRequest struct {
 
 // CI contains observed platform facts.
 type CI struct {
+	Checks []CICheck
+	Detail string
 	// Progress counts successful and eligible units only on complete pending snapshots.
 	Passed, Total int
 	HasFailure    bool
 	HeadSHA       string
 	// State is pending, empty, absent, passed, failed or infrastructure.
 	State string
+}
+
+// CICheck identifies a current check or missing requirement. ProviderID zero means no specific app.
+type CICheck struct {
+	Name, Requirement, Conclusion string
+	ProviderID, ID                int64
 }
 
 // Revision contains observed platform facts.

@@ -63,7 +63,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 16
+const currentSchemaVersion = 17
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -231,6 +231,20 @@ PRAGMA user_version=11;`); err != nil {
 	case 15:
 		if _, err := tx.ExecContext(ctx, retrySchema); err != nil {
 			return fmt.Errorf("migrate read retries: %w", err)
+		}
+		fallthrough
+	case 16:
+		var exists bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')").Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := tx.ExecContext(ctx, "ALTER TABLE task_display ADD COLUMN ci_detail TEXT NOT NULL DEFAULT ''"); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, "PRAGMA user_version=17"); err != nil {
+			return err
 		}
 	case currentSchemaVersion:
 	default:
