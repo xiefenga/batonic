@@ -105,6 +105,26 @@ func scanIntent(row interface{ Scan(...any) error }) (MergeIntent, error) {
 	return m, err
 }
 
+// MergeTargets lists targets with outstanding submissions, independently of
+// the current task phase, branch, or control flags.
+func (s *Store) MergeTargets(ctx context.Context, projectID int64) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT target FROM merge_intents
+ WHERE project_id=? AND state IN ('pending','queued') ORDER BY target`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var targets []string
+	for rows.Next() {
+		var target string
+		if err := rows.Scan(&target); err != nil {
+			return nil, err
+		}
+		targets = append(targets, target)
+	}
+	return targets, rows.Err()
+}
+
 // UnresolvedMerges lists the original reservations even when a task is
 // paused, cancelled or tracking a different revision.
 func (s *Store) UnresolvedMerges(ctx context.Context, projectID int64, target string) ([]MergeIntent, error) {

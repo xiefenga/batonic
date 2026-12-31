@@ -262,3 +262,18 @@ func TestDefaultStatusDuringTransitions(t *testing.T) {
 		})
 	}
 }
+
+func TestTaskDetailsShowChangeLink(t *testing.T) {
+	for _, tc := range []struct {
+		gitlab     bool
+		host, want string
+	}{
+		{false, "github.com", "https://github.com/org/repo/pull/12"},
+		{true, "https://gitlab.example", "https://gitlab.example/org/repo/-/merge_requests/12"},
+	} {
+		task := store.TaskStatus{ID: 1, Issue: 42, Repository: "org/repo", Host: tc.host, GitLab: tc.gitlab, PullRequest: 12}
+		if got := formatStatus([]store.TaskStatus{task}, false, 42); !strings.Contains(got, "Change: "+tc.want) {
+			t.Errorf("missing %s in %s", tc.want, got)
+		}
+	}
+}

@@ -30,8 +30,8 @@ type taskEndpoint interface {
 
 func taskCommands(endpoint taskEndpoint, open func(context.Context, string) error) *cobra.Command {
 	root := &cobra.Command{Use: "task", Short: "Inspect or control a registered task", RunE: func(*cobra.Command, []string) error { return errInvalidArguments }}
-	root.AddCommand(messageCommand())
-	root.SetHelpTemplate("Usage:\n  batonic task show|open|pause|resume|cancel|retry ISSUE [--project PATH]\n  batonic task message ISSUE TEXT|--stdin [--project PATH]\n  batonic task pause|resume|cancel|retry PROJECT.ISSUE.TASK.VERSION [--live]\n\nCancellation is permanent. Use cancel ISSUE --yes for noninteractive confirmation. Exact-key retry requires the daemon. Offline retry by issue number is limited to startup recovery.\n")
+	root.AddCommand(messageCommand(), mergeCommand())
+	root.SetHelpTemplate("Usage:\n  batonic task show|open|pause|resume|cancel|retry ISSUE [--project PATH]\n  batonic task merge ISSUE (interactive, running daemon required)\n  batonic task message ISSUE TEXT|--stdin [--project PATH]\n  batonic task pause|resume|cancel|retry PROJECT.ISSUE.TASK.VERSION [--live]\n\nCancellation is permanent. Use cancel ISSUE --yes for noninteractive confirmation. Exact-key retry requires the daemon. Offline retry by issue number is limited to startup recovery.\n")
 	for _, action := range []string{"show", "open", "pause", "resume", "cancel", "retry"} {
 		var live, yes bool
 		var path string
@@ -126,7 +126,7 @@ func issueCommand(cmd *cobra.Command, endpoint taskEndpoint, open func(context.C
 		}
 		return nil
 	}
-	controls := taskControls(t, []store.ProjectStatus{p})
+	controls := taskControls(t, []store.ProjectStatus{p}, false)
 	retryKey := ipc.Control{Action: "retry", Project: t.ProjectID, Issue: t.Issue, Task: t.ID, Version: t.Version}
 	retryCandidate := p.Enabled && !t.Paused && !t.Cancelled && t.Phase != "Done"
 	var selected taskAction

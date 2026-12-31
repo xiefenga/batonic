@@ -47,13 +47,13 @@ func (d *dashboard) phase(t store.TaskStatus) phase {
 	case t.Phase == "Done":
 		return phase{"✓", "Done", "done", "Finished", muted}
 	case t.MergeState == "pending":
-		return phase{"◷", "Verifying", "waiting", "Verify the original merge request before retrying", amber}
+		return phase{"◷", "Merging", "waiting", "Verify the original merge request before retrying", amber}
 	case t.MergeState == "queued":
 		return phase{"◷", "Queued", "waiting", "Waiting for native merge confirmation", cyan}
 	case t.MergeState == "rejected":
 		return phase{"!", "Rejected", "blocked", "Check platform rejection before confirming again", amber}
 	case t.MergeState == "merged":
-		return phase{"◷", "Verifying", "waiting", "Waiting for task reconciliation", cyan}
+		return phase{"◷", "Merged", "waiting", "Waiting for task reconciliation", cyan}
 	case t.Phase == "AwaitingMerge" && !t.MergeUnknown && !t.ReviewUnknown && !t.CIUnknown && t.Mergeability != "conflict" && review(t) == "Approved" && (ci(t) == "Pass" || ci(t) == "Absent") && !t.HasFailure:
 		return phase{"✓", "Ready", "ready", "Ready for human merge", mint}
 	case d.eligible(t) && slices.Contains(d.Verifying, t.Activity):

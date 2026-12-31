@@ -111,6 +111,8 @@ func (s *testScreen) enter() (func() error, error) {
 	return func() error { s.restored = true; return nil }, nil
 }
 
+func (s *testScreen) pendingInput() (bool, error) { return false, nil }
+
 func (s *testScreen) size() (int, int, error) { return 80, 24, nil }
 
 func (s *testScreen) write(v string) error { _, err := s.WriteString(v); return err }
