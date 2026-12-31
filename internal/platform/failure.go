@@ -10,6 +10,8 @@ import (
 
 // Read failure categories carry no request data or credential material.
 var (
+	ErrBranchMissing  = errors.New("branch not found")
+	ErrTargetChanged  = errors.New("target history changed")
 	ErrTriggerRevoked = errors.New("issue trigger revoked")
 	ErrIssueClosed    = fmt.Errorf("%w: issue closed", ErrTriggerRevoked)
 	ErrTransient      = errors.New("temporary platform failure")

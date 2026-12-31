@@ -63,7 +63,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 14
+const currentSchemaVersion = 15
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
@@ -74,6 +74,19 @@ func migrate(ctx context.Context, db *sql.DB) error {
 	var version int
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return err
+	}
+	// The retry preview also used version 14, before coding issue bindings
+	// landed. Apply the missing publication migration to those databases
+	// without repeating its backfill on installations already upgraded.
+	if version == 14 {
+		var preview bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='read_retries')
+ AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='publication_effects')`).Scan(&preview); err != nil {
+			return err
+		}
+		if preview {
+			version = 13
+		}
 	}
 	switch version {
 	case 0:
@@ -180,6 +193,18 @@ PRAGMA user_version=11;`); err != nil {
 		}
 		fallthrough
 	case 13:
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS coding_issues (
+ task_id INTEGER PRIMARY KEY REFERENCES tasks(id), digest TEXT NOT NULL CHECK(length(digest)=64)
+ ) STRICT;
+ CREATE TABLE IF NOT EXISTS publication_effects (
+ run_id INTEGER PRIMARY KEY REFERENCES runs(id)
+ ) STRICT;
+ INSERT OR IGNORE INTO publication_effects SELECT id FROM runs WHERE status='blocked' AND reason IN ('ambiguous','agent') AND role='Coder' AND pull_request=0;
+ PRAGMA user_version=14;`); err != nil {
+			return fmt.Errorf("migrate coding issue bindings: %w", err)
+		}
+		fallthrough
+	case 14:
 		if _, err := tx.ExecContext(ctx, retrySchema); err != nil {
 			return fmt.Errorf("migrate read retries: %w", err)
 		}

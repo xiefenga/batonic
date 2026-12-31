@@ -29,7 +29,7 @@ func TestReadStatus(t *testing.T) {
  (?1,'private','Coder','implementation','codex','a','old','verified',2,1),
  (?1,'private','Reviewer','review','pi','b','review-id','verified',3,2),
  (?1,'private','Coder','repair','codex','b','code-id','verified',4,3),
- (?1,'private','Coder','repair','codex','c','','running',NULL,4)`, active.ID); err != nil {
+ (?1,'private','Coder','retry_repair','codex','c','','running',NULL,4)`, active.ID); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(home, "batonic.db")
@@ -47,7 +47,7 @@ func TestReadStatus(t *testing.T) {
 	}
 	r := tasks[0]
 	if r.Repository != p.Repository || r.RunID != 5 || r.Role != "Coder" || r.Agent != "codex" ||
-		r.Status != "running" || r.StartedAt != 4 || r.PullRequest != 8 ||
+		!r.RetryRun || r.Status != "running" || r.StartedAt != 4 || r.PullRequest != 8 ||
 		r.CIState != "failed" || r.RepairRounds != 2 || r.CoderSession != "" || r.Workspace != "" {
 		t.Fatalf("running: %+v", r)
 	}

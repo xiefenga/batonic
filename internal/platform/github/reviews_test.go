@@ -239,6 +239,9 @@ func TestTargetAncestry(t *testing.T) {
 				_, _ = fmt.Fprintf(w, `{"status":%q,"ahead_by":2,"behind_by":0,"base_commit":{"sha":%q},"merge_base_commit":{"sha":%q}}`, tc.status, previous, tc.ancestor)
 			})
 			err := s.VerifyTarget(t.Context(), "org/repo", reviewBaseSHA, previous, reviewBaseSHA, tip)
+			if errors.Is(err, platform.ErrTargetChanged) != (tc.status == "behind" || tc.status == "diverged") {
+				t.Fatal("incorrect drift classification", err)
+			}
 			if (err == nil) != tc.valid {
 				t.Fatal(err)
 			}
@@ -343,7 +346,7 @@ func TestGraphQLRateLimitReset(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{"errors":[{"type":"RATE_LIMITED","message":"private"}]}`)
 	})
 	_, reviewErr := s.readReviewPage(t.Context(), map[string]any{})
-	_, pullErr := s.pullQuery(t.Context(), listMerged, map[string]any{}, "org/repo")
+	_, pullErr := s.pullQuery(t.Context(), listHistory, map[string]any{}, "org/repo")
 	for _, err := range []error{reviewErr, pullErr} {
 		if !errors.Is(err, platform.ErrRateLimit) || !platform.RetryAt(err).Equal(reset) || strings.Contains(err.Error(), "private") {
 			t.Errorf("got %v, reset %v", err, platform.RetryAt(err))
