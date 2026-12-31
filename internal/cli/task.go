@@ -13,7 +13,7 @@ import (
 
 func taskCommand() *cobra.Command {
 	root := &cobra.Command{Use: "task", Short: "Control a task using its current status key", RunE: func(*cobra.Command, []string) error { return errInvalidArguments }}
-	root.AddCommand(messageCommand())
+	root.AddCommand(messageCommand(), mergeCommand())
 	for _, action := range []string{"pause", "resume", "cancel", "retry"} {
 		var live bool
 		cmd := &cobra.Command{Use: action + " PROJECT.ISSUE.TASK.VERSION", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {

@@ -17,6 +17,9 @@ import (
 )
 
 type taskAction struct {
+	target                      ipc.MergeTarget
+	preview                     ipc.MergeResult
+	link                        string
 	key                         rune
 	label, effect, url          string
 	control                     ipc.Control
@@ -98,6 +101,13 @@ func (u update) controlsFor(t store.TaskStatus) []taskAction {
 		if a.reason == "-" {
 			a.reason = statusValue(t.Phase)
 		}
+		if u.mergeEnabled[p.ID] && p.Enabled && !t.Paused && t.Phase == "AwaitingMerge" && t.PullRequest > 0 && t.Target != "" && t.HeadSHA != "" {
+			if link, _ := taskLink(t); link != "" {
+				m := a
+				m.key, m.label, m.link, m.target = 'm', "Merge", link, mergeTarget(t)
+				actions = append(actions, m)
+			}
+		}
 		if !t.Paused {
 			a.key, a.label, a.control.Action, a.effect = 'p', "Pause", "pause", "Stop dispatch and request shutdown. Preserve work."
 			actions = append(actions, a)
@@ -119,7 +129,15 @@ func (d *dashboard) actionKeys() []string {
 	return keys
 }
 
+func (a taskAction) snapshot() taskAction {
+	a.preview = ipc.MergeResult{}
+	return a
+}
+
 func (a taskAction) prompt() string {
+	if a.key == 'm' {
+		return mergePrompt(a.target, a.link, a.preview)
+	}
 	c := a.control
 	return fmt.Sprintf("%s P%d %s #%d\nTask %d v%d  Role %s\nHead %s\nReason %s\n%s", a.label, c.Project, a.project, c.Issue, c.Task, c.Version, a.role, a.head, a.reason, a.effect)
 }
@@ -153,7 +171,14 @@ func (a taskAction) submit(ctx context.Context, home string, load func(context.C
 	u := load(ctx)
 	if time.Since(u.at) <= 3*time.Second {
 		for _, t := range u.data.Tasks {
-			if t.ID == a.control.Task && slices.Contains(u.controlsFor(t), a) {
+			if t.ID == a.control.Task && slices.Contains(u.controlsFor(t), a.snapshot()) {
+				if a.key == 'm' {
+					if a.preview.Ticket == "" {
+						return "Preview again before confirming."
+					}
+					r, err := controlEndpoint.Merge(ctx, home, a.target, a.preview.Ticket)
+					return mergeOutcome(r, err, true)
+				}
 				err := apply(ctx, home, a.control)
 				switch {
 				case err == nil:
@@ -167,4 +192,27 @@ func (a taskAction) submit(ctx context.Context, home string, load func(context.C
 		}
 	}
 	return "Stale selection: no control sent."
+}
+
+// A pending preview can be abandoned while the daemon checks live evidence.
+func (d *dashboard) finishPreview(r ipc.MergeResult) {
+	d.busy = false
+	a := d.preview
+	d.preview = nil
+	if a == nil {
+		return
+	}
+	if !slices.Contains(d.actions(), *a) || time.Since(d.at) > 3*time.Second {
+		d.notice = "Stale selection: preview cancelled."
+		return
+	}
+	if r.State != "ready" || r.Ticket == "" {
+		d.notice = mergeOutcome(r, nil, false)
+		return
+	}
+	a.preview = r
+	d.confirm = a
+	d.offset = 0
+	d.confirmReady = false
+	d.notice = ""
 }

@@ -243,6 +243,14 @@ Use `--all` to include completed and cancelled tasks. Use `--issue 42` to see ev
 
 With interactive stdin and stdout, the dashboard opens on Tasks and refreshes every two seconds. Use `1`, `2` and `3` for Tasks, saved project polling preferences and the latest 100 runs. `--issue` filters tasks and runs before the history limit. Move with arrows or `j` and `k`, press Enter for details and Esc to return. Press `/` to filter the current view, Enter to apply and Esc to clear. Use `a` to toggle finished tasks, Space to freeze or resume display refresh, `?` for help and `q` to quit. Freezing the display leaves the daemon running.
 
+The default `merge.mode` is `manual`. Press Enter or run `batonic status --once --issue 42` to see the linked PR or MR. Merge on the platform and wait for Batonic to observe the result.
+
+To allow individual confirmations, set `merge: {mode: confirm}` in the Batonic home’s `config.yaml` or `projects/<project-id>/config.yaml`. The project setting wins. Reload the daemon after editing. Repository files cannot grant permission. This setting alone never triggers a merge.
+
+With a compatible live daemon and a dedicated Merger, select the task and press `m` or run `batonic task merge 42` in an interactive terminal. If multiple projects match, select the task in the dashboard. Check the project, PR or MR URL, full source SHA, target branch, method (default `squash`), checks and queue choice. Use `j` and `k` to scroll in the dashboard. Press `y` to confirm once or Esc to cancel. Preview again if the selection, revision or target changes. Redirected input or output cannot confirm.
+
+Ready means you can inspect a proposal. Queued means the platform accepted a queue entry. Merging awaits a result. A refusal requires a fresh preview after addressing the reason. If a response is lost, check status and the platform before retrying. Only platform confirmation establishes completion. Issue closure is separate.
+
 Select a task and press `?` for available actions. Press `o` to open the linked PR or MR in your browser, or the issue if no change is linked. With a fresh snapshot and a compatible daemon for the same Batonic home, press `p` to pause or resume, or `x` to cancel permanently. Review the project, task, role, revision, reason and effect. Scroll with `j` if needed, then press `y` to confirm or Esc to go back. Freezing disables task changes. Quitting leaves the daemon running.
 
 Queued means the dashboard is checking the request. Completed confirms the daemon recorded the control. Check status for process shutdown. A stale selection or refusal requires a fresh check. If the outcome is unknown, verify it before retrying. The dashboard never resends automatically. Live retry, messaging and extra repair rounds are unavailable. See task details for applicable foreground recovery commands.

@@ -8,6 +8,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/xiefenga/batonic/internal/ipc"
 )
 
 const (
@@ -48,11 +50,16 @@ func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.
 	ctx, cancel := context.WithCancel(ctx)
 	var pending chan update
 	var result chan string
+	var preview chan ipc.MergeResult
+	var cancelPreview context.CancelFunc
 	defer func() {
 		cancel()
 		err = errors.Join(err, t.write("\x1b[?25h\x1b[?1049l"), restore())
 		if pending != nil {
 			<-pending
+		}
+		if preview != nil {
+			<-preview
 		}
 		if result != nil {
 			<-result
@@ -69,6 +76,11 @@ func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.
 	dirty := true
 	for ctx.Err() == nil {
 		select {
+		case r := <-preview:
+			cancelPreview()
+			preview = nil
+			d.finishPreview(r)
+			dirty = true
 		case message := <-result:
 			result = nil
 			d.busy = false
@@ -134,7 +146,7 @@ func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.
 		}
 		// Bound resize latency while idle. Wake on frame boundaries during motion.
 		wait := 200 * time.Millisecond
-		if pending != nil || result != nil {
+		if pending != nil || result != nil || preview != nil {
 			wait = 50 * time.Millisecond
 		}
 		if !d.frozen && !d.resuming && !d.failed && d.online {
@@ -157,11 +169,33 @@ func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.
 			if d.key(key) {
 				return nil
 			}
+			if preview != nil && d.preview == nil {
+				cancelPreview()
+			}
 			if d.request != nil {
 				a := *d.request
 				d.request = nil
 				d.busy = true
+				if a.key == 'm' && a.preview.Ticket == "" {
+					d.preview = &a
+					d.notice = "Checking merge requirements. Esc cancels."
+					preview = make(chan ipc.MergeResult, 1)
+					previewCtx, stop := context.WithCancel(ctx)
+					cancelPreview = stop
+					go func(ch chan ipc.MergeResult, home string) {
+						r, err := controlEndpoint.Merge(previewCtx, home, a.target, "")
+						if err != nil {
+							r = ipc.MergeResult{State: "refused", Reason: mergeOutcome(r, err, false)}
+						}
+						ch <- r
+					}(preview, d.home)
+					dirty = true
+					continue
+				}
 				d.notice = "Queued locally: " + a.label
+				if a.key == 'm' {
+					d.notice = "Submitting confirmed merge…"
+				}
 				result = make(chan string, 1)
 				go func(ch chan string, home string) { ch <- a.submit(ctx, home, load, controlEndpoint.Apply) }(result, d.home)
 			}
