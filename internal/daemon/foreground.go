@@ -118,6 +118,8 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 		}
 		return d, nil
 	}
+	merges := mergeControls{db: db, home: home, scheduler: s, prepare: NewMergeService}
+	server.SetMerge(home, merges.preview)
 	server.SetRetryCheck(home, func(ctx context.Context, c ipc.Control) bool {
 		r, err := s.retryAdmission(ctx, db, c, preview, true)
 		return err == nil && !r.Queued

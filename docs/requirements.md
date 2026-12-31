@@ -57,6 +57,10 @@ A missing mandatory check alone justifies neither approval nor a change request.
 
 Track GitHub checks, commit statuses and Actions or GitLab pipelines for the same revision. Waiting for CI releases the agent slot.
 
+For GitHub, check both classic protection and active rulesets on the PR target branch on every observation. Match required contexts to the current head and the specified GitHub App ID, if any. Inspect the latest Actions attempt when a workflow fails or is cancelled. With six required successes and one confirmed optional cancellation, status names the ignored job. A required test failure still calls for repair. Missing required results, cancelled required checks and unknown rules cannot pass. An empty response alone cannot establish optionality or absent CI.
+
+After bounded retries, a CI infrastructure block consumes no repair round. Later polls can resume a GitHub task on conclusive evidence for the same head after checking authorization and controls again. Conflicts and repair limits still block dispatch. Approval waits for human merge. GitLab retains its own pipeline and allowed-failure rules.
+
 | CI mode | Required behavior |
 |---|---|
 | `auto` (default) | Wait for configured CI. Skip only when Batonic can confirm that CI is absent. An empty first query is inconclusive. |
@@ -79,6 +83,8 @@ Always resume the original Coder session for repairs. The Coder reads discussion
 Follow-up reviews resume the original Reviewer session by default (`resume`). A local project override can request a new session for each revision (`fresh`). Both policies require checking previous findings, regressions introduced by the fix and all issue acceptance criteria. A new commit requires fresh review evidence and CI checks. The default limit is three automatic repair rounds.
 
 ### 5. Merge and finish
+
+Human merge remains the default. In `confirm` mode, pressing `m` in the dashboard or running `batonic task merge 42` opens a preview. Only explicit confirmation authorizes the daemon to submit one specific PR or MR revision through an independent Merger. Approval, passing CI, a trigger label and a ready status never grant that authority. Refuse a changed revision, lost authorization, active work or any unverified requirement. Prefer a native queue with a head precondition. If a required queue cannot enforce that precondition, stop and ask the user to merge on the platform.
 
 Only a confirmed remote merge completes the task. Report the actual issue state separately, including when a merge into `release/1.5` leaves it open. Never force closure. Escalate closure without merge. Show whether target branch protections can enforce human-only merges. Warn if missing or unverifiable.
 

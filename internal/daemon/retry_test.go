@@ -278,7 +278,7 @@ type failedCI struct {
 	failure error
 }
 
-func (g failedCI) ObserveCI(context.Context, string, string) (platform.CI, error) {
+func (g failedCI) ObserveCI(context.Context, string, string, string) (platform.CI, error) {
 	return platform.CI{}, g.failure
 }
 

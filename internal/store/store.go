@@ -67,7 +67,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 20
+const currentSchemaVersion = 25
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -77,28 +77,42 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return 0, err
 	}
-	// Optional CI, message and online retry previews used overlapping version numbers.
-	// Read the common v16 fields until a writer installs revision_status.
-	if version == 17 || version == 18 {
-		var preview bool
-		if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status')
- AND (EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')
- OR EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('task_messages','retry_requests')))`).Scan(&preview); err != nil {
+	// Preview databases shared version numbers. Read only installed fields
+	// and replay idempotent migrations from the first missing feature.
+	if version >= 17 && version <= currentSchemaVersion {
+		var revision, messages, requests, deadlines, inputs, syncs, submissions, detail, merger bool
+		if err := tx.QueryRowContext(ctx, `SELECT
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status'),
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages'),
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='retry_requests') AND EXISTS(SELECT 1 FROM pragma_table_info('read_retries') WHERE name='worker'),
+ EXISTS(SELECT 1 FROM pragma_table_info('read_retries') WHERE name='provider_until') AND
+ EXISTS(SELECT 1 FROM pragma_table_info('fetch_failures') WHERE name='provider_until'),
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_inputs'),
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='target_syncs'),
+ (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('review_submissions','pending_gitlab_discussions'))=2,
+ EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail'),
+ (SELECT count(*)=2 FROM sqlite_schema WHERE type='table' AND name IN ('merge_intents','merger_bindings'))`).Scan(&revision, &messages, &requests, &deadlines, &inputs, &syncs, &submissions, &detail, &merger); err != nil {
 			return 0, err
 		}
-		if preview {
+		switch {
+		case !revision:
 			return 16, nil
-		}
-	}
-	// Retry previews with revision evidence predate private task messages.
-	if version == 18 || version == 19 {
-		var preview bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='retry_requests')
- AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages')`).Scan(&preview); err != nil {
-			return 0, err
-		}
-		if preview {
+		case version >= 18 && !messages:
 			return 17, nil
+		case version >= 19 && !requests:
+			return 18, nil
+		case version >= 20 && !deadlines:
+			return 19, nil
+		case version >= 21 && !inputs:
+			return 20, nil
+		case version >= 22 && !syncs:
+			return 21, nil
+		case version >= 23 && !submissions:
+			return 22, nil
+		case version >= 24 && !detail:
+			return 23, nil
+		case version >= 25 && !merger:
+			return 24, nil
 		}
 	}
 	if version == 14 || version == 15 {
@@ -279,6 +293,50 @@ PRAGMA user_version=11;`); err != nil {
 	case 19:
 		if err := migrateProviderDeadlines(ctx, tx); err != nil {
 			return fmt.Errorf("migrate provider deadlines: %w", err)
+		}
+		fallthrough
+	case 20:
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS review_inputs (
+ run_id INTEGER NOT NULL REFERENCES runs(id),
+ digest TEXT NOT NULL,
+ PRIMARY KEY(run_id,digest)
+ ) STRICT;
+ PRAGMA user_version=21;`); err != nil {
+			return fmt.Errorf("migrate review inputs: %w", err)
+		}
+		fallthrough
+	case 21:
+		if _, err := tx.ExecContext(ctx, syncSchema); err != nil {
+			return fmt.Errorf("migrate target syncs: %w", err)
+		}
+		fallthrough
+	case 22:
+		if _, err := tx.ExecContext(ctx, submissionSchema); err != nil {
+			return fmt.Errorf("migrate review submissions: %w", err)
+		}
+		fallthrough
+	case 23:
+		var exists bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')").Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := tx.ExecContext(ctx, "ALTER TABLE task_display ADD COLUMN ci_detail TEXT NOT NULL DEFAULT ''"); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `
+CREATE TRIGGER IF NOT EXISTS reset_ci_detail AFTER UPDATE OF head ON task_display
+ WHEN new.head='' AND new.ci_detail<>'' BEGIN
+ UPDATE task_display SET ci_detail='' WHERE task_id=new.task_id;
+END;
+PRAGMA user_version=24;`); err != nil {
+			return err
+		}
+		fallthrough
+	case 24:
+		if _, err := tx.ExecContext(ctx, mergeSchema); err != nil {
+			return fmt.Errorf("migrate merge intents: %w", err)
 		}
 	case currentSchemaVersion:
 	default:

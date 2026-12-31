@@ -19,7 +19,7 @@ func (d *dashboard) eligible(t store.TaskStatus) bool {
 	if !d.online || d.failed || d.resuming || t.Paused || t.Cancelled || t.Status != "running" || t.EndedAt != 0 || t.RunID <= 0 || t.Activity == "" {
 		return false
 	}
-	return t.Role == "Coder" && (t.Phase == "Coding" || t.Phase == "Repairing") || t.Role == "Reviewer" && t.Phase == "RunningReview"
+	return t.Role == "Coder" && (t.Phase == "Coding" || t.Phase == "Repairing" || t.Phase == "Syncing") || t.Role == "Reviewer" && t.Phase == "RunningReview"
 }
 
 func (d *dashboard) prompting(t store.TaskStatus) bool {
@@ -46,6 +46,14 @@ func (d *dashboard) phase(t store.TaskStatus) phase {
 		return blockedPhase(t.Reason, t.GitLab)
 	case t.Phase == "Done":
 		return phase{"✓", "Done", "done", "Finished", muted}
+	case t.MergeState == "pending":
+		return phase{"◷", "Merging", "waiting", "Verify the original merge request before retrying", amber}
+	case t.MergeState == "queued":
+		return phase{"◷", "Queued", "waiting", "Waiting for native merge confirmation", cyan}
+	case t.MergeState == "rejected":
+		return phase{"!", "Rejected", "blocked", "Check platform rejection before confirming again", amber}
+	case t.MergeState == "merged":
+		return phase{"◷", "Merged", "waiting", "Waiting for task reconciliation", cyan}
 	case t.Phase == "AwaitingMerge" && !t.MergeUnknown && !t.ReviewUnknown && !t.CIUnknown && t.Mergeability != "conflict" && review(t) == "Approved" && (ci(t) == "Pass" || ci(t) == "Absent") && !t.HasFailure:
 		return phase{"✓", "Ready", "ready", "Ready for human merge", mint}
 	case d.eligible(t) && slices.Contains(d.Verifying, t.Activity):
@@ -67,7 +75,7 @@ func (d *dashboard) phase(t store.TaskStatus) phase {
 			p.glyph = string([]rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")[(d.tick+d.offsets[t.ID])%10])
 		}
 		return p
-	case t.Status == "running" || t.Phase == "RunningReview" || t.Phase == "Coding" || t.Phase == "Repairing":
+	case t.Status == "running" || t.Phase == "RunningReview" || t.Phase == "Coding" || t.Phase == "Repairing" || t.Phase == "Syncing":
 		return phase{"?", "Unverified", "unverified", "Recorded " + statusValue(t.Phase) + d.ui(" · liveness unknown"), muted}
 	case t.Phase == "Pending":
 		return phase{"◷", "Queued", "waiting", "Waiting for dispatch", amber}
@@ -91,7 +99,7 @@ func (d *dashboard) phase(t store.TaskStatus) phase {
 func blockedPhase(reason string, lab bool) phase {
 	next := statusValue(reason) + " - " + nextStep(reason, false, false, lab)
 	switch reason {
-	case "review_missing", "review_dismissed", "review_conflict", "repair_limit", "turn_limit", "merge_conflict", "closed_unmerged", "issue_closed":
+	case "review_submission_limit", "review_submission_uncertain", "review_missing", "review_dismissed", "review_conflict", "repair_limit", "turn_limit", "merge_conflict", "closed_unmerged", "issue_closed":
 		return phase{"!", "Needs input", "input", next, amber}
 	}
 	return phase{"!", "Needs attention", "attention", next, rose}
@@ -407,7 +415,11 @@ func (d *dashboard) summary(r dashboardRow, w int, stack bool) []string {
 	}
 	left := []string{d.paint(muted, "SELECTED TASK"), d.bold(fmt.Sprintf("#%d %s", t.Issue, d.issueTitle(t))), d.paint(muted, meta), d.paint(r.state.color, d.ui("→ ")+r.state.next)}
 	right := d.events(t)
-	if actions := revisionActions(t); len(actions) > 0 {
+	actions := revisionActions(t)
+	if t.CIDetail != "" && len(actions) < 4 {
+		actions = append(actions, d.ui(statusValue(t.CIDetail)))
+	}
+	if len(actions) > 0 {
 		right = actions
 		if len(actions) < 4 {
 			right = append([]string{"REVISION FINDINGS"}, actions...)

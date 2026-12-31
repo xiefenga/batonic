@@ -29,9 +29,12 @@ func RunHelper() (handled bool, code int) {
 		return true, invoke(os.Getenv("BATONIC_GIT"), args, "")
 	case "gh":
 		if !allowedGH(args, os.Getenv("GH_REPO")) {
+			if len(args) > 1 && args[0] == "api" && ghScope(args) == "write" && strings.Contains(strings.Join(args[1:], " "), "/reviews") {
+				requestToken("rejected")
+			}
 			return true, 1
 		}
-		token := requestToken()
+		token := requestToken(ghScope(args))
 		if token != "" {
 			return true, invoke(os.Getenv("BATONIC_GH"), args, token)
 		}
@@ -81,13 +84,41 @@ func askpass(prompt, repo string) string {
 		case "Username for 'https://github.com/" + path + "':":
 			return "x-access-token"
 		case "Password for 'https://x-access-token@github.com/" + path + "':":
-			return requestToken()
+			return requestToken("read")
 		}
 	}
 	return ""
 }
 
-func requestToken() string {
+// Only downgrade credentials. An unrecognized mutation given a read token
+// cannot publish a verdict, even if gh interprets its arguments differently.
+func ghScope(args []string) string {
+	switch args[0] {
+	case "pr":
+		if args[1] == "review" || args[1] == "comment" {
+			return "write"
+		}
+	case "api":
+		if args[1] == "graphql" {
+			return "read"
+		}
+		scope := "read"
+		for i, arg := range args[1:] {
+			if (arg == "-X" || arg == "--method") && i+2 < len(args) && args[i+2] == "GET" || arg == "-XGET" || arg == "--method=GET" {
+				return "read"
+			}
+			for _, flag := range []string{"-X", "--method", "-f", "-F", "--field", "--raw-field", "--input"} {
+				if strings.HasPrefix(arg, flag) {
+					scope = "write"
+				}
+			}
+		}
+		return scope
+	}
+	return "read"
+}
+
+func requestToken(scope string) string {
 	addr := os.Getenv("BATONIC_AUTH_ADDR")
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil || host != "127.0.0.1" {
@@ -99,6 +130,7 @@ func requestToken() string {
 	if err != nil {
 		return ""
 	}
+	req.Header.Set("X-Batonic-Scope", scope)
 	req.Header.Set("X-Batonic-Repo", os.Getenv("GH_REPO"))
 	req.Header.Set("Authorization", "Bearer "+os.Getenv("BATONIC_AUTH_KEY"))
 	client := http.Client{

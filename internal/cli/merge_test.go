@@ -225,3 +225,25 @@ func TestCancelMergeRead(t *testing.T) {
 		t.Fatal(serverErr, err, screen.step, screen.String())
 	}
 }
+
+func TestOutstandingMergeActions(t *testing.T) {
+	u := controlSnapshot()
+	u.mergeEnabled = map[int64]bool{1: true}
+	task := u.data.Tasks[0]
+	task.Phase = "AwaitingMerge"
+	task.Target = "main"
+	for state, want := range map[string]string{"pending": "Merging", "queued": "Queued", "merged": "Merged", "rejected": "Rejected"} {
+		task.MergeState = state
+		d := dashboard{}
+		if label := d.phase(task).label; label != want {
+			t.Fatalf("state %s: %s", state, label)
+		}
+		offered := false
+		for _, a := range u.controlsFor(task) {
+			offered = offered || a.key == 'm'
+		}
+		if offered != (state == "rejected") {
+			t.Fatalf("offered merge for %s: %t", state, offered)
+		}
+	}
+}

@@ -64,7 +64,7 @@ Compare the passing package’s `Elapsed` seconds and all Git starts, including 
 
 ## 2. A fixed workflow driven by external events
 
-The first release supports one sequence of work. An issue leads to implementation, a PR or MR, review and optional CI, repairs in the original session when needed, and a human merge. Go defines the transitions. Configuration can adjust agents, re-review behavior and limits. It cannot add steps or select another workflow.
+The first release supports one sequence of work. An issue leads to implementation, a PR or MR, review and optional CI, repairs in the original session when needed, and a human merge decision. Go defines the transitions. Configuration can adjust agents, re-review behavior and limits. It cannot add steps or select another workflow.
 
 An issue can remain open throughout coding, CI, repairs and the wait for a human merge. Batonic tracks the phase on the task and advances it using external facts about the current revision. Table-driven tests cover duplicate, late, out-of-order and rediscovered events after recovery. This requires neither a permanent history of all events nor a workflow DSL.
 
@@ -161,7 +161,7 @@ HTTP exposes tokens and code and cannot authenticate the server. Warn at registr
 
 ### Two bots per person per project
 
-Create two identities with [project access tokens](https://docs.gitlab.com/user/project/settings/project_access_tokens/). Use the display name format `{username} Batonic {role}` and distinguish roles by actual user ID. Two personal tokens for one account share an identity. Humans merge changes in the first release, so no merge bot is needed.
+Create two identities with [project access tokens](https://docs.gitlab.com/user/project/settings/project_access_tokens/). Use the display name format `{username} Batonic {role}` and distinguish roles by actual user ID. Two personal tokens for one account share an identity. Human merge is the default. An explicitly authorized daemon submission requires a separate Merger identity.
 
 | Identity | Suggested initial role and scopes | Registration checks |
 |---|---|---|
@@ -171,6 +171,8 @@ Create two identities with [project access tokens](https://docs.gitlab.com/user/
 These roles worked in one CE 19.7 project without CI. GitLab.com restricts project tokens by subscription tier. Self-managed instances may impose additional policies. Registration must report missing capabilities and never silently fall back to a personal account. Verify bot identity after token rotation.
 
 The [`api` scope](https://docs.gitlab.com/security/tokens/access_token_scopes/) grants broad API access. Omitting Git write scope alone cannot prevent the reviewer from writing code through the API. Combine [branch protection](https://docs.gitlab.com/user/project/repository/branches/protected/), isolated environments and native agent permissions. Neither bot may push directly to the target branch or merge into it.
+
+For the opt-in exception, use a separate repository-scoped GitHub App with metadata and pull request read access for reconciliation and contents write for submission, or a GitLab Developer project bot with only the API scope. Verify independent numeric IDs and target protection. Reject direct push rights, administrator privileges and rule bypass. Only local registration and the daemon handle Merger credentials. Keep them out of agent environments, prompts, worktrees and logs. Never substitute a personal account, Coder or Reviewer. Require a matching SHA on [GitHub submissions](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request-asynchronously) and [GitLab train requests](https://docs.gitlab.com/api/merge_trains/).
 
 ### Agents use glab and the daemon uses REST
 

@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/xiefenga/batonic/internal/agent"
@@ -32,6 +33,7 @@ type gitLabSource struct {
 	guard                      *turnGuard
 	run                        int64
 	freshRun, freshMR, retryMR int64
+	requireWithdrawal          bool
 }
 
 func gitLabDispatcher(ctx context.Context, db *store.Store, p store.GitLabProject, home string, cfg config.Settings) (dispatcher, error) {
@@ -95,6 +97,12 @@ func (s *gitLabSource) pinnedRevision(ctx context.Context, t store.Task, p platf
 		r.TargetSHA = r.BaseSHA
 		var tip string
 		tip, err = s.db.GitHubTarget(ctx, t)
+		if err == nil && r.BaseSHA != tip && r.Conflict && !t.Paused && !t.Cancelled {
+			if err = s.VerifyAdvance(ctx, tip, r.BaseSHA); err == nil {
+				err = s.db.AdvanceGitHubTarget(ctx, t, tip, r.BaseSHA)
+				tip = r.BaseSHA
+			}
+		}
 		if err == nil && r.BaseSHA == tip {
 			r.BaseSHA = t.BaselineSHA
 		} else if err == nil && r.BaseSHA == t.BaselineSHA {
@@ -133,6 +141,7 @@ func (s *gitLabSource) revision(ctx context.Context, t store.Task) (platform.Rev
 	if err != nil {
 		return r, err
 	}
+	r.OwnerInputs = evidence.OwnerInputs
 	r.ReviewObserved = evidence.Observed == round
 	r.Verdict = evidence.Verdict(round, reviewer)
 	r.OpenThreads = len(evidence.Notes)
@@ -149,6 +158,8 @@ func (d dispatcher) launchGitLab(ctx context.Context, t store.Task, purpose, pat
 	}
 	return d.lab.guard.d.startAgent(ctx, t, purpose, path, env, env.Env, func(dir, ref string) error { return env.Fetch(ctx, dir, t.Target, ref) })
 }
+
+var errLateVerdict = errors.New("review verdict arrived before launch")
 
 var errReviewPreparation = errors.New("cannot verify GitLab review preparation")
 
@@ -201,7 +212,13 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 			}
 		} else {
 			r, err := d.revision(ctx, t)
-			if err != nil || strings.EqualFold(r.IssueState, "closed") || r.Merged || r.Closed || r.Conflict || r.BaseSHA != t.BaselineSHA || r.Verdict != "" {
+			if err != nil || strings.EqualFold(r.IssueState, "closed") || r.Merged || r.Closed || r.Conflict || r.BaseSHA != t.BaselineSHA || r.HeadSHA != t.HeadSHA {
+				return nil, gitLabSetupError(ctx, gitlab.ErrPullRequestUncertain)
+			}
+			if t.Reviewed && formalVerdict(r) {
+				return nil, gitLabSetupError(ctx, errLateVerdict)
+			}
+			if r.Verdict != "" {
 				return nil, gitLabSetupError(ctx, gitlab.ErrPullRequestUncertain)
 			}
 		}
@@ -220,6 +237,11 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 		if err != nil {
 			return nil, errReviewPreparation
 		}
+		if expected != 0 && !session.PreparedReadOnly() {
+			if err := d.db.ConfirmWithdrawal(ctx, t, b.Bot.ID); err != nil {
+				return nil, errReviewPreparation
+			}
+		}
 		d.lab.review, d.lab.run = session, t.RunID
 	}
 	// The proxy starts before session initialization. Permit writes only
@@ -229,9 +251,13 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 		if ctx.Err() != nil {
 			return false
 		}
-		return guard.allowToken(request)
+		return t.SyncTarget == "" && guard.allowToken(request)
 	}
 	scope := gitlab.RunScope{Purpose: purpose, PullRequest: t.PullRequest, Review: session, Authorize: authorize}
+	if session != nil {
+		scope.Submission = guard.beginSubmission
+		scope.Discussion = guard.beginDiscussion
+	}
 	env, err := b.ManagedProcess(ctx, token, p.AuthorName, p.AuthorEmail, environment(d.cfg.Agents[t.Agent].Env), scope)
 	// Reviewer setup may already have changed remote approval state.
 	if err != nil && (role == "Coder" || session.PreparedReadOnly()) {
@@ -263,6 +289,9 @@ func (s *gitLabSource) checkRevision(ctx context.Context, t store.Task, allowRet
 		return 0, err
 	}
 	if allowRetained {
+		if s.requireWithdrawal && !slices.Contains(evidence.ApprovedBy, reviewer) {
+			return 0, gitlab.ErrPullRequestUncertain
+		}
 		evidence.ApprovedBy = nil
 	}
 	if evidence.Verdict(round, reviewer) != "" {

@@ -108,7 +108,7 @@ func taskControls(t store.TaskStatus, projects []store.ProjectStatus, mergeEnabl
 		if a.reason == "-" {
 			a.reason = statusValue(t.Phase)
 		}
-		if mergeEnabled && p.Enabled && !t.Paused && t.Phase == "AwaitingMerge" && t.PullRequest > 0 && t.Target != "" && t.HeadSHA != "" {
+		if mergeEnabled && (t.MergeState == "" || t.MergeState == "rejected") && p.Enabled && !t.Paused && t.Phase == "AwaitingMerge" && t.PullRequest > 0 && t.Target != "" && t.HeadSHA != "" {
 			if link, _ := taskLink(t); link != "" {
 				m := a
 				m.key, m.label, m.link, m.target = 'm', "Merge", link, mergeTarget(t)

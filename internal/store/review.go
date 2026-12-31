@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 // Replace the v2 phase constraint in place so all task IDs and foreign
@@ -169,21 +171,21 @@ func verifySession(ctx context.Context, tx *sql.Tx, t Task, id string, options m
 // BeginRun reserves a review or repair on the expected head. The workspace
 // and baseline of the original implementation remain on the task.
 func (s *Store) BeginRun(ctx context.Context, t Task, purpose, agent, workspace string) (Task, error) {
-	return s.beginRun(ctx, t, purpose, agent, workspace, "")
+	return s.beginRun(ctx, t, purpose, agent, workspace, "", nil)
 }
 
 // ResumeReview reserves a new run for the last interrupted Reviewer session.
 // Keep the old run and review SHA intact for audit and cleanup.
 func (s *Store) ResumeReview(ctx context.Context, t Task) (Task, error) {
-	return s.beginRun(ctx, t, "review", t.Agent, t.RunWorkspace, "interrupted")
+	return s.beginRun(ctx, t, "review", t.Agent, t.RunWorkspace, "interrupted", nil)
 }
 
 // FreshGitLabReview reserves an independent review after a completed uncertain turn.
 func (s *Store) FreshGitLabReview(ctx context.Context, t Task) (Task, error) {
-	return s.beginRun(ctx, t, "review", t.Agent, t.RunWorkspace, "uncertain")
+	return s.beginRun(ctx, t, "review", t.Agent, t.RunWorkspace, "uncertain", nil)
 }
 
-func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace string, recovery string) (Task, error) {
+func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace string, recovery string, inputs *platform.ReviewInputs) (Task, error) {
 	resume := recovery != ""
 	if strings.TrimSpace(agent) == "" || !filepath.IsAbs(workspace) || filepath.Clean(workspace) != workspace {
 		return Task{}, errors.New("expected an agent and absolute workspace")
@@ -208,14 +210,35 @@ func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace 
 			if current.Phase != "Blocked" || current.Reason != recovery || !current.Reviewed || current.SessionID == "" || current.Agent != agent || current.RunWorkspace != workspace {
 				return ErrStale
 			}
-			var ok bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND task_id=? AND purpose IN ('review','retry_review','retry_fresh_review','resume_review','fresh_review')
+			if inputs != nil {
+				if err := missingReview(ctx, tx, *current); err != nil {
+					return err
+				}
+				seen, err := reviewInputs(ctx, tx, *current)
+				if err != nil {
+					return err
+				}
+				if len(seen) == 0 {
+					// Pre-migration runs have no trustworthy baseline. Never treat
+					// historical comments as evidence that arrived after the block.
+					return saveReviewInputs(ctx, tx, *current, *inputs)
+				}
+				if !seen.New(*inputs) {
+					return ErrStale
+				}
+				if err := checkReviewSubmission(ctx, tx, *current, true); err != nil {
+					return err
+				}
+			} else {
+				var ok bool
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND task_id=? AND purpose IN ('review','retry_review','retry_fresh_review','resume_review','fresh_review')
  AND role='Reviewer' AND status='blocked' AND reason=? AND ended_at IS NOT NULL AND baseline_sha=? AND pull_request=? AND turns>0
  AND (reason='interrupted' OR (head_sha=baseline_sha AND EXISTS(SELECT 1 FROM gitlab_bots WHERE project_id=?))))`, current.RunID, current.ID, recovery, current.HeadSHA, current.PullRequest, current.ProjectID).Scan(&ok); err != nil {
-				return err
-			}
-			if !ok {
-				return ErrStale
+					return err
+				}
+				if !ok {
+					return ErrStale
+				}
 			}
 		} else if current.Phase != "Reviewing" {
 			return ErrStale
@@ -245,8 +268,13 @@ func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace 
 		if err != nil {
 			return err
 		}
+		current.SyncTarget, current.SyncCombined = "", false
 		current.Phase, current.Agent, current.RunWorkspace, current.writer = phase, agent, workspace, s.writer
 		current.SessionID, current.Options, current.Turns, current.Reason = "", map[string]string{}, 0, ""
+		if inputs != nil {
+			// Consume the authorizing observation even if it disappears during startup.
+			return saveReviewInputs(ctx, tx, *current, *inputs)
+		}
 		return nil
 	})
 }
@@ -254,8 +282,8 @@ func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace 
 func safeReason(reason string) bool {
 	switch reason {
 	case StartupFetch, StartupLaunch, StartupSession, StartupResumeLaunch, StartupResumeSession, "authorization", "workspace", "ambiguous", "agent", "turn_limit", "uncertain", "interrupted", "termination_unconfirmed", "configuration",
-		"review_missing", "review_dismissed", "review_conflict", "ci_timeout", "ci_infrastructure", "repair_limit",
-		"rate_limit", "retry_exhausted", "merge_conflict", "head_changed", "closed_unmerged", "session", "permission", "base_changed", "repair_unverified", "authentication", "issue_closed":
+		"review_submission_limit", "review_submission_uncertain", "review_missing", "review_dismissed", "review_conflict", "ci_timeout", "ci_infrastructure", "repair_limit",
+		"sync_unverified", "rate_limit", "retry_exhausted", "merge_conflict", "head_changed", "closed_unmerged", "session", "permission", "base_changed", "repair_unverified", "authentication", "issue_closed":
 		return true
 	}
 	return false
@@ -279,7 +307,17 @@ func (s *Store) EndRun(ctx context.Context, t Task, newHead, reason string) (Tas
 			}
 			status, phase = "blocked", "Blocked"
 		case current.Turns == 0:
-			return ErrStale
+			// A late verdict can make a reserved continuation unnecessary.
+			if current.Phase != "RunningReview" || !current.Reviewed || newHead != current.HeadSHA {
+				return ErrStale
+			}
+			var resumed bool
+			if err := tx.QueryRowContext(ctx, "SELECT purpose='resume_review' AND baseline_sha=? FROM runs WHERE id=?", newHead, current.RunID).Scan(&resumed); err != nil {
+				return err
+			}
+			if !resumed {
+				return ErrStale
+			}
 		case current.Phase == "RunningReview":
 			if newHead != "" && newHead != current.HeadSHA {
 				return ErrStale
@@ -356,11 +394,19 @@ func (s *Store) Transition(ctx context.Context, t Task, phase, reason, issueStat
 	default:
 		return Task{}, ErrStale
 	}
-	return s.change(ctx, t, func(_ *sql.Tx, current *Task) error {
+	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
 		mergedWhileBlocked := current.Phase == "Blocked" && current.PullRequest > 0 && phase == "Done"
 		revoked := current.Phase == "Blocked" && current.Reason == "uncertain" && current.PullRequest > 0 && phase == "Blocked" && reason == "authorization"
-		if current.Paused || !current.waiting() && !mergedWhileBlocked && !revoked {
+		unsafeSync := current.Phase == "Blocked" && current.Reason == "merge_conflict" && phase == "Blocked"
+		ciRecheck := current.Phase == "Blocked" && current.Reason == "ci_infrastructure" && current.PullRequest > 0 &&
+			(phase == "Reviewing" || phase == "Blocked" && (reason == "authorization" || reason == "merge_conflict" || reason == "base_changed" || reason == "head_changed" || reason == "closed_unmerged"))
+		if current.Paused || !current.waiting() && !mergedWhileBlocked && !revoked && !unsafeSync && !ciRecheck {
 			return ErrStale
+		}
+		if phase == "Done" {
+			if _, err := tx.ExecContext(ctx, `UPDATE merge_intents SET state='merged' WHERE task_id=? AND pull_request=? AND target=? AND head=? AND branch=? AND state IN ('pending','queued')`, current.ID, current.PullRequest, current.Target, current.HeadSHA, current.Branch); err != nil {
+				return err
+			}
 		}
 		current.Phase, current.Reason = phase, reason
 		if issueState != "" {
