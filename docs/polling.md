@@ -132,6 +132,23 @@ Resume requires an enabled project and network access to check registration, iss
 
 Once coding starts, the coding baseline stays fixed. Before first publication, GitHub and GitLab require the same target at its last verified commit or a proven fast-forward from it. Linked GitHub PRs can continue to follow verified advances. GitLab MRs remain pinned to the target verified at publication.
 
+### Send context to the current agent
+
+From the exact enabled checkout root, use the same account and Batonic home as the running daemon. Check the role and revision first. For shell-history-sensitive context, use stdin from a private source. Never include credentials.
+
+```sh
+batonic status --once --issue 148
+batonic task message 148 "Check the new host verification comment on PR #149."
+batonic task message 148 --stdin < private-note.txt
+batonic task message --status MESSAGE_ID
+```
+
+Use one nonblank UTF-8 message (up to 4096 bytes, no NUL) per continuation. The receipt identifies the project, issue, role, run, version and revision. Replace MESSAGE_ID with the returned ID. Only an active implementation Coder or Reviewer with a saved session and another turn available can receive it. For example, a review without a native verdict can use the next normal turn to check a comment. An ended review, repair or one-turn recovery cannot be extended.
+
+`queued` means accepted for the next safe continuation in that same session. Pause holds delivery. Cancellation, run exit (including shutdown on pause), daemon restart or a changed revision invalidates pending context (`expired`). Check the new recipient before authorizing another message. `delivered` means ACP returned successfully. Only native evidence determines progress. During dispatch or after an ambiguous send the receipt reads `uncertain`. Check the agent session and platform activity before sending anything again. Batonic never retries that instruction.
+
+Queued text is encrypted with a daemon-only in-memory key and removed on reservation or expiry. Text-free receipts remain in SQLite. Keep the home and database including journal, WAL and SHM private (Unix owner only, Windows current account owner with access limited to that account, SYSTEM and Administrators, and inheritable account access on the directory). Batonic excludes text from diagnostics, status and public updates. The agent receives quoted private context and may retain session history. Context grants no changes to prompts, permissions, identity, target, merge policy or repair limits.
+
 ### Daemon diagnostics
 
 `batonic daemon` writes readable events to stderr and private JSON Lines files under `$BATONIC_HOME/logs/` (default `~/.batonic/logs/`). Stdout stays available for command results. Only the daemon writes log files. The global `config.yaml` settings apply to both outputs on startup and reload.

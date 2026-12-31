@@ -18,8 +18,10 @@ import (
 
 // Store owns the user's SQLite connection.
 type Store struct {
-	db     *sql.DB
-	writer string
+	db         *sql.DB
+	writer     string
+	home       string
+	messageKey [32]byte
 }
 
 // Open creates or migrates the database inside an absolute Batonic home.
@@ -48,7 +50,9 @@ func Open(ctx context.Context, home string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Store{db: db, writer: rand.Text()}, nil
+	s := &Store{db: db, writer: rand.Text(), home: home}
+	rand.Read(s.messageKey[:])
+	return s, nil
 }
 
 func databaseURL(path, options string) string {
@@ -63,7 +67,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 17
+const currentSchemaVersion = 18
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -73,12 +77,13 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return 0, err
 	}
-	// The optional-CI preview also used 17. Read its v16-compatible fields
-	// until a writer installs revision_status, retaining the extra CI column.
+	// The optional CI and task message previews also used 17. Read v16 fields
+	// until a writer installs revision_status, retaining the preview data.
 	if version == 17 {
 		var preview bool
 		if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status')
- AND EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')`).Scan(&preview); err != nil {
+ AND (EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')
+ OR EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages'))`).Scan(&preview); err != nil {
 			return 0, err
 		}
 		if preview {
@@ -248,6 +253,11 @@ PRAGMA user_version=11;`); err != nil {
 	case 16:
 		if _, err := tx.ExecContext(ctx, revisionSchema); err != nil {
 			return fmt.Errorf("migrate revision evidence: %w", err)
+		}
+		fallthrough
+	case 17:
+		if _, err := tx.ExecContext(ctx, messageSchema); err != nil {
+			return fmt.Errorf("migrate task messages: %w", err)
 		}
 	case currentSchemaVersion:
 	default:

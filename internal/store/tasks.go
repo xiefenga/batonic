@@ -336,9 +336,23 @@ func (s *Store) RevokeRun(ctx context.Context, t Task) error {
 
 // StartTurn counts a single authorized prompt before dispatch.
 func (s *Store) StartTurn(ctx context.Context, t Task) (Task, error) {
-	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
+	next, _, err := s.ReserveTurn(ctx, t)
+	return next, err
+}
+
+// ReserveTurn consumes queued context in the same transaction as the turn.
+func (s *Store) ReserveTurn(ctx context.Context, t Task) (Task, Instruction, error) {
+	var instruction Instruction
+	next, err := s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
 		if !s.owns(current) || current.Revoked || current.SessionID == "" {
 			return ErrStale
+		}
+		if current.Turns > 0 {
+			var err error
+			instruction, err = s.takeMessage(ctx, tx, *current)
+			if err != nil {
+				return err
+			}
 		}
 		if current.Turns == 0 {
 			switch current.Phase {
@@ -350,6 +364,10 @@ func (s *Store) StartTurn(ctx context.Context, t Task) (Task, error) {
 		}
 		return tx.QueryRowContext(ctx, `UPDATE runs SET turns=turns+1 WHERE id=? RETURNING turns`, current.RunID).Scan(&current.Turns)
 	})
+	if err != nil {
+		return Task{}, Instruction{}, err
+	}
+	return next, instruction, nil
 }
 
 // SetControls persists independent pause and cancellation flags and

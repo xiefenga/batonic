@@ -23,6 +23,9 @@ type Target struct {
 // Serve polls a snapshot of enabled projects until cancellation. The caller
 // holds the user lock and supplies the same local checks as explicit polling.
 func Serve(ctx context.Context, db *store.Store, home string, cfg config.Settings, log *slog.Logger, endpoint ipc.Endpoint, logging func(config.Settings), prepare func(context.Context, *store.Store, string, string) (Target, error)) error {
+	if err := db.ExpireMessages(ctx); err != nil {
+		return err
+	}
 	paths, err := db.Enabled(ctx)
 	if err != nil {
 		return err
@@ -80,6 +83,26 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 		}
 		return dispatcher{}, errors.New("registration changed")
 	}
+	server.SetMessage(home, func(ctx context.Context, m ipc.Message) error {
+		r := m.Target
+		path := paths[r.Project]
+		if path == "" {
+			return store.ErrStale
+		}
+		d, err := load(ctx, r.Project, path)
+		if err != nil {
+			return store.ErrStale
+		}
+		t, err := db.Task(ctx, r.Project, r.Issue)
+		if err != nil || t.Recipient() != r || t.Turns >= d.cfg.Execution.MaxTurns || !d.compatible(ctx, t) {
+			return store.ErrStale
+		}
+		activity, ok := active.Load(t.ActivityID())
+		if !ok || activity.(func() runActivity)() == inactive {
+			return store.ErrStale
+		}
+		return db.QueueMessage(ctx, r, m.Instruction)
+	})
 	server.SetControl(home, func(request context.Context, c ipc.Control) error {
 		return s.control(request, db, c, load)
 	})

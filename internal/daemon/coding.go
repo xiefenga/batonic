@@ -320,12 +320,12 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 				}
 				text += "\nPreserve the current unpublished branch and commit. Check for late remote writes first and stop if any exist. Fetch and verify the selected target at " + tip + ". Keep compatible commits unchanged. If there are conflicts, merge that verified tip into this branch, resolve them and retest before publishing. Never reset, force push, duplicate a push or open a duplicate change."
 			}
-			started, err := d.db.StartTurn(ctx, *t)
+			started, instruction, err := d.db.ReserveTurn(ctx, *t)
 			if err != nil {
 				return blocked("interrupted")
 			}
 			*t = started
-			turn, err := server.Prompt(ctx, text)
+			turn, err := d.promptTurn(ctx, server, text, instruction)
 			// A request for human intervention takes precedence over tree
 			// inspection and any change already published by this turn.
 			if err != nil {
