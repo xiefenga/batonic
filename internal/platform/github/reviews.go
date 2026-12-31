@@ -22,11 +22,26 @@ var ErrMergeabilityPending = errors.New("GitHub mergeability is pending")
 // ErrReviewUncertain means the observation is incomplete or contradictory.
 var ErrReviewUncertain = errors.New("cannot verify GitHub pull request revision and review evidence")
 
+// Keep incomplete observations out of the revision returned to dispatch.
+type incompleteRead struct {
+	error
+	facts Revision
+}
+
+func (e incompleteRead) Unwrap() error { return e.error }
+
+// IncompleteEvidence returns display-only findings from a validated PR identity.
+func IncompleteEvidence(err error) (Revision, bool) {
+	var e incompleteRead
+	ok := errors.As(err, &e)
+	return e.facts, ok
+}
+
 // ObservePullRequest reads the current head, not the last locally recorded
 // one. The caller can therefore verify the result of a repair. An empty
 // verdict means no formal review by the designated Reviewer on this head.
 // On failure, only a verified issue closure survives an incomplete read.
-func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue, number, reviewerID int64, target, branch string) (Revision, error) {
+func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue, number, reviewerID int64, target, branch string) (_ Revision, failure error) {
 	name, err := repoName(repo)
 	if err != nil {
 		return Revision{}, err
@@ -43,7 +58,12 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 	reviews := make(map[string]formalReview)
 	threads := make(map[string]bool)
 	readReviews, readThreads := true, true
-	var partial Revision
+	var partial, display Revision
+	defer func() {
+		if failure != nil && display.HeadSHA != "" {
+			failure = incompleteRead{failure, display}
+		}
+	}()
 	for readReviews || readThreads {
 		page, err := s.readReviewPage(ctx, map[string]any{
 			"owner": owner, "name": name, "issue": issue, "number": number,
@@ -66,16 +86,21 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 		}
 		// Mergeability can settle between pages. Discard this read before
 		// comparing snapshots so a retry starts with both cursors empty.
-		if pr.State == "OPEN" && pr.Mergeable == "UNKNOWN" {
+		if snapshot.Number != 0 && snapshot.Mergeable != pr.Mergeable && (snapshot.Mergeable == "UNKNOWN" || pr.Mergeable == "UNKNOWN") {
+			display = Revision{}
 			return partial, ErrMergeabilityPending
 		}
 		// Never combine pages from different heads or a concurrent merge.
 		if snapshot.Number != 0 && (snapshot != pr.reviewSnapshot || issueState != page.Issue.State) {
+			display = Revision{}
 			return partial, ErrReviewUncertain
 		}
 		snapshot = pr.reviewSnapshot
 		issueState = page.Issue.State
 		title = page.Issue.Title
+		if snapshot.State == "OPEN" {
+			display = Revision{HeadSHA: snapshot.HeadRefOID, TargetSHA: snapshot.BaseRef.Target.OID, Conflict: snapshot.Mergeable == "CONFLICTING", MergeUnknown: snapshot.Mergeable == "UNKNOWN"}
+		}
 		if readReviews {
 			readReviews, err = pr.Reviews.advance(&reviewPages)
 			if err != nil {
@@ -87,6 +112,21 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 				}
 				reviews[review.ID] = review
 			}
+		}
+		// A complete change request survives a later thread read failure.
+		if !readReviews && display.HeadSHA != "" {
+			if v, e := effectiveVerdict(reviews, reviewerID, snapshot.HeadRefOID); e == nil && (v == "CHANGES_REQUESTED" || v == "DISMISSED") {
+				display.Verdict, display.ReviewObserved = v, true
+			}
+		}
+		if display.MergeUnknown {
+			// Complete the review connection on the same pending snapshot.
+			// Thread counts cannot authorize a verdict and can wait for retry.
+			if readReviews {
+				readThreads = false
+				continue
+			}
+			return partial, ErrMergeabilityPending
 		}
 		if readThreads {
 			readThreads, err = pr.ReviewThreads.advance(&threadPages)

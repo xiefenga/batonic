@@ -94,7 +94,16 @@ func (d dispatcher) ci(ctx context.Context, t store.Task) (platform.CI, error) {
 // Status is best effort. Projection failures must never affect dispatch.
 func (d dispatcher) recordStatus(ctx context.Context, t store.Task, r platform.Revision, err error, ci *platform.CI) {
 	if err != nil {
-		r = platform.Revision{}
+		// Only independently pinned findings may survive an incomplete read.
+		if evidence, ok := github.IncompleteEvidence(err); ok {
+			r = evidence
+		} else if d.lab != nil && r.HeadSHA != "" && r.HeadSHA != t.HeadSHA {
+			r = platform.Revision{HeadSHA: r.HeadSHA}
+		} else if d.lab == nil || r.TargetSHA == "" {
+			r = platform.Revision{}
+		} else {
+			r.Verdict, r.ReviewObserved = "", false
+		}
 	}
 	if r.IssueTitle != "" {
 		_ = d.db.SaveTitle(ctx, t.ProjectID, t.Issue, r.IssueTitle)
@@ -118,16 +127,20 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if d.cfg.CI.Mode != "disabled" && (t.Phase != "Blocked" || d.recheckCI(t)) {
-			ci, ciErr = d.ci(ctx, t)
+		if d.cfg.CI.Mode != "disabled" {
+			if d.lab != nil {
+				ci, ciErr = d.lab.PollCI(ctx, labPull(t))
+			} else {
+				ci, ciErr = d.ci(ctx, t)
+			}
 		}
 	}()
 	r, err := d.readRevision(ctx, t)
 	<-done
 	if ciErr != nil {
 		d.recordStatus(ctx, t, r, err, &platform.CI{})
-	} else if t.Phase == "Blocked" && !d.recheckCI(t) {
-		d.recordStatus(ctx, t, r, err, nil)
+	} else if d.cfg.CI.Mode == "disabled" {
+		d.recordStatus(ctx, t, r, err, &platform.CI{HeadSHA: t.HeadSHA, State: "disabled"})
 	} else {
 		d.recordStatus(ctx, t, r, err, &ci)
 	}
@@ -182,10 +195,13 @@ func (d dispatcher) authorized(ctx context.Context, t store.Task) bool {
 
 func (d dispatcher) authority(ctx context.Context, t store.Task) (bool, error) {
 	i, err := d.source.RecheckIssue(ctx, d.p.Repository, t.Issue, d.labels())
+	if err == nil && i.Incomplete {
+		return false, platform.ErrTransient
+	}
 	if err == nil && i.Number == t.Issue {
 		_ = d.db.SaveTitle(ctx, t.ProjectID, t.Issue, i.Title)
 	}
-	if err != nil || !i.Eligible || i.Number != t.Issue || t.CoderID != d.p.CoderID {
+	if err != nil || !i.Eligible || i.Number != t.Issue || t.CoderID != d.p.CoderID || strings.HasPrefix(t.IssueDigest, "id:") && t.IssueDigest != issueDigest(i) {
 		return false, err
 	}
 	def, err := d.source.DefaultBranch(ctx, d.p.Repository)
@@ -193,7 +209,10 @@ func (d dispatcher) authority(ctx context.Context, t store.Task) (bool, error) {
 		return false, err
 	}
 	target, err := targetBranch(i.Body, def)
-	return err == nil && target == t.Target, nil
+	if err != nil || target != t.Target {
+		return false, platform.ErrTargetChanged
+	}
+	return true, nil
 }
 
 // Use the same current CI policy and persisted discovery clock for polling
@@ -216,9 +235,13 @@ func (d dispatcher) blockAuthorization(ctx context.Context, t store.Task, state 
 	if t.Phase == "Blocked" && t.Reason != "uncertain" && !d.recheckCI(t) {
 		return result(t), nil
 	}
+	return d.blockObservation(ctx, t, "authorization", state)
+}
+
+func (d dispatcher) blockObservation(ctx context.Context, t store.Task, reason, state string) (Result, error) {
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	next, err := d.db.Transition(finish, t, "Blocked", "authorization", state)
+	next, err := d.db.Transition(finish, t, "Blocked", reason, state)
 	return result(next), err
 }
 
@@ -236,6 +259,12 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	if triggerRevoked(r, err) && (err != nil || !r.Merged && (!r.Closed || t.Phase == "Blocked" || ctx.Err() != nil)) {
 		return d.blockAuthorization(ctx, t, r.IssueState)
 	}
+	// GitLab verifies the linked MR and live target before looking up
+	// review receipts or approvals. A failed supplemental read cannot
+	// defer a confirmed write stop until a potentially clean retry.
+	if err != nil && d.lab != nil && r.Conflict && r.HeadSHA == t.HeadSHA && r.TargetSHA != "" && t.Phase != "Blocked" {
+		return d.blockObservation(ctx, t, "merge_conflict", r.IssueState)
+	}
 	if errors.Is(err, github.ErrMergeabilityPending) {
 		if t.Phase != "Blocked" && attempt < d.cfg.Execution.MaxRetries {
 			return Result{}, retryRead{"mergeability", err}
@@ -251,6 +280,10 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	if (err == nil || retryCI) && !r.Merged && !r.Closed && (t.Phase != "Blocked" || d.recheckCI(t)) && r.HeadSHA == t.HeadSHA && r.BaseSHA == t.BaselineSHA && !r.Conflict {
 		stage = "trigger"
 		allowed, err = d.authority(ctx, t)
+		if errors.Is(err, platform.ErrTargetChanged) {
+			b, e := d.transition(ctx, t, "Blocked", "base_changed", r.IssueState)
+			return result(b), e
+		}
 		if err == nil && !allowed {
 			return d.blockAuthorization(ctx, t, r.IssueState)
 		}
@@ -260,7 +293,7 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	if retryCI && (err == nil || platform.Retryable(err) && platform.RetryAt(read.cause).After(platform.RetryAt(err))) {
 		return Result{}, read
 	}
-	if t.Phase != "Blocked" && platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
+	if (t.Phase != "Blocked" || d.queueRun != nil) && platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
 		return Result{}, retryRead{stage, err}
 	}
 	if ctx.Err() != nil {

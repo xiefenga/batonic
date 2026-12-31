@@ -179,7 +179,7 @@ func (p *offlineFollowup) Prompt(ctx context.Context, text string) (agent.Turn, 
 			p.revision.Verdict = "APPROVED"
 		}
 	} else {
-		if stored.Phase != "Repairing" || stored.RepairRounds != 1 || strings.Contains(text, "failed checks") != (stored.CIState == "failed") || !strings.Contains(text, "review comments") {
+		if stored.Phase != "Repairing" || stored.RepairRounds != 1 || strings.Contains(text, "failed checks") != (stored.CIState == "failed") || !strings.Contains(text, "review comments") || strings.Count(text, "Current revision findings") != 1 || strings.Contains(text, "CI failed - inspect failed checks") != (stored.CIState == "failed") || p.revision.Verdict == "CHANGES_REQUESTED" && !strings.Contains(text, "Changes requested - address review") {
 			p.t.Fatal("expected one combined repair")
 		}
 		p.onRepair()
@@ -607,7 +607,14 @@ func TestRepairAdmissionProjectsRerun(t *testing.T) {
 			t.Fatal("blocked poll changed recent events")
 		}
 		previous = task.Events
-		// Blocked polls skip CI and must preserve the last verified observation.
-		r.ci.State = "passed"
+	}
+	// A fresh CI result updates the display but cannot clear an uncertain write.
+	r.ci.State = "passed"
+	if got := reviewPass(t, d, "Blocked"); got.Reason != "uncertain" || got.Rounds != 0 {
+		t.Fatal(got)
+	}
+	rows, err := store.ReadStatus(ctx, d.home, false, 42)
+	if err != nil || len(rows) != 1 || rows[0].CIState != "passed" || rows[0].Review != "changes requested" {
+		t.Fatal(rows, err)
 	}
 }

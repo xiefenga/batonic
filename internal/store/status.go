@@ -17,6 +17,8 @@ type TaskStatus struct {
 	FetchCategory                                         string
 	FetchDue                                              int64
 	FetchAttempt                                          int
+	Mergeability                                          string
+	ReviewUnknown, CIUnknown, MergeUnknown                bool
 	Title, Review, CIDetail                               string
 	Passed, Total                                         int
 	HasFailure                                            bool
@@ -105,8 +107,13 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
       WHEN d.head=t.head_sha THEN d.ci ELSE t.ci_state END,
  CASE WHEN ?3 THEN (SELECT json_group_array(json_object('At',at,'Fact',fact) ORDER BY at,id) FROM task_events WHERE task_id=t.id) ELSE '[]' END`
 	}
-	detail := "''"
+	freshness := "'',0,0,0"
 	if version >= 17 {
+		join += " LEFT JOIN revision_status e ON e.task_id=t.id"
+		freshness = "coalesce(e.mergeability,''),coalesce(e.review_unknown,0),coalesce(e.ci_unknown,0),coalesce(e.merge_unknown,0)"
+	}
+	detail := "''"
+	if version >= 21 {
 		detail = "CASE WHEN d.head=t.head_sha AND d.ci<>'' THEN d.ci_detail ELSE '' END"
 	}
 	fetch, fetchJoin := "'',0,0", ""
@@ -115,7 +122,7 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 		fetch = `coalesce(f.category,''),CASE WHEN f.version=t.version THEN f.due ELSE 0 END,coalesce(f.attempt,0)`
 	}
 	rows, err := db.QueryContext(ctx, `
- SELECT `+fetch+`,t.id,t.project_id,coalesce(r.ended_at,0),p.host,p.repository,b.project_id IS NOT NULL,t.issue,t.phase,t.pull_request,
+ SELECT `+freshness+`,`+fetch+`,t.id,t.project_id,coalesce(r.ended_at,0),p.host,p.repository,b.project_id IS NOT NULL,t.issue,t.phase,t.pull_request,
  `+fields+`,`+detail+`,t.repair_rounds,t.reason,t.paused,t.cancelled,
  `+recoveryFlags+`, coalesce(r.purpose IN ('retry_coding','retry_review','retry_fresh_review','retry_repair'),0),
  t.head_sha,CASE WHEN ?3 AND r.status='running' AND r.reason!='authorization' THEN r.writer ELSE '' END,t.version,coalesce(r.baseline_sha,''),coalesce(r.id,0),coalesce(r.role,''),coalesce(r.agent,''),coalesce(r.status,''),coalesce(r.started_at,0),
@@ -137,7 +144,7 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 	for rows.Next() {
 		var t TaskStatus
 		var writer, events string
-		if err := rows.Scan(&t.FetchCategory, &t.FetchDue, &t.FetchAttempt, &t.ID, &t.ProjectID, &t.EndedAt, &t.Host, &t.Repository, &t.GitLab, &t.Issue, &t.Phase, &t.PullRequest,
+		if err := rows.Scan(&t.Mergeability, &t.ReviewUnknown, &t.CIUnknown, &t.MergeUnknown, &t.FetchCategory, &t.FetchDue, &t.FetchAttempt, &t.ID, &t.ProjectID, &t.EndedAt, &t.Host, &t.Repository, &t.GitLab, &t.Issue, &t.Phase, &t.PullRequest,
 			&t.Title, &t.Review, &t.Passed, &t.Total, &t.HasFailure, &t.CIState, &events, &t.CIDetail, &t.RepairRounds, &t.Reason, &t.Paused, &t.Cancelled,
 			&t.RetryRepair, &t.ResumeSession, &t.RetryRun, &t.HeadSHA, &writer, &t.Version, &t.Revision, &t.RunID, &t.Role, &t.Agent, &t.Status, &t.StartedAt, &t.Workspace, &t.CoderSession, &t.ReviewerSession); err != nil {
 			return nil, err

@@ -18,8 +18,10 @@ import (
 
 // Store owns the user's SQLite connection.
 type Store struct {
-	db     *sql.DB
-	writer string
+	db         *sql.DB
+	writer     string
+	home       string
+	messageKey [32]byte
 }
 
 // Open creates or migrates the database inside an absolute Batonic home.
@@ -48,7 +50,9 @@ func Open(ctx context.Context, home string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Store{db: db, writer: rand.Text()}, nil
+	s := &Store{db: db, writer: rand.Text(), home: home}
+	rand.Read(s.messageKey[:])
+	return s, nil
 }
 
 func databaseURL(path, options string) string {
@@ -63,7 +67,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 17
+const currentSchemaVersion = 21
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -72,6 +76,26 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	var version int
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return 0, err
+	}
+	// Preview builds reused version numbers. Find the last consecutive
+	// migration present for both read-only status and idempotent upgrades.
+	if version >= 17 && version <= 21 {
+		var revision, messages, requests, deadlines, detail bool
+		if err := tx.QueryRowContext(ctx, `SELECT
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status'),
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages'),
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='retry_requests')
+ AND EXISTS(SELECT 1 FROM pragma_table_info('read_retries') WHERE name='worker'),
+ EXISTS(SELECT 1 FROM pragma_table_info('read_retries') WHERE name='provider_until')
+ AND EXISTS(SELECT 1 FROM pragma_table_info('fetch_failures') WHERE name='provider_until'),
+ EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')`).Scan(&revision, &messages, &requests, &deadlines, &detail); err != nil {
+			return 0, err
+		}
+		for i, installed := range []bool{revision, messages, requests, deadlines, detail} {
+			if !installed {
+				return min(version, 16+i), nil
+			}
+		}
 	}
 	if version == 14 || version == 15 {
 		expected := "publication_effects"
@@ -234,6 +258,26 @@ PRAGMA user_version=11;`); err != nil {
 		}
 		fallthrough
 	case 16:
+		if _, err := tx.ExecContext(ctx, revisionSchema); err != nil {
+			return fmt.Errorf("migrate revision evidence: %w", err)
+		}
+		fallthrough
+	case 17:
+		if _, err := tx.ExecContext(ctx, messageSchema); err != nil {
+			return fmt.Errorf("migrate task messages: %w", err)
+		}
+		fallthrough
+	case 18:
+		if err := migrateRequests(ctx, tx); err != nil {
+			return fmt.Errorf("migrate online retry: %w", err)
+		}
+		fallthrough
+	case 19:
+		if err := migrateProviderDeadlines(ctx, tx); err != nil {
+			return fmt.Errorf("migrate provider deadlines: %w", err)
+		}
+		fallthrough
+	case 20:
 		var exists bool
 		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')").Scan(&exists); err != nil {
 			return err
@@ -243,7 +287,12 @@ PRAGMA user_version=11;`); err != nil {
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, "PRAGMA user_version=17"); err != nil {
+		if _, err := tx.ExecContext(ctx, `
+CREATE TRIGGER IF NOT EXISTS reset_ci_detail AFTER UPDATE OF head ON task_display
+ WHEN new.head='' AND new.ci_detail<>'' BEGIN
+ UPDATE task_display SET ci_detail='' WHERE task_id=new.task_id;
+END;
+PRAGMA user_version=21;`); err != nil {
 			return err
 		}
 	case currentSchemaVersion:

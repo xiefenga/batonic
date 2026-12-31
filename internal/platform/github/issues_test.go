@@ -95,6 +95,11 @@ func TestPollAndRecheck(t *testing.T) {
 
 func TestRejectInvalidEvidence(t *testing.T) {
 	for _, tc := range []struct{ name, field, old, new, want string }{
+		{"removed labels without assignees", "issue", openIssue, `{"id":7,"number":42,"state":"open","updated_at":"2026-01-04T00:00:00Z","labels":[]}`, "label"},
+		{"removed assignees without labels", "issue", openIssue, `{"id":7,"number":42,"state":"open","updated_at":"2026-01-04T00:00:00Z","assignees":[]}`, "sole"},
+		{"removed labels without timestamp", "issue", openIssue, `{"id":7,"number":42,"state":"open","labels":[]}`, "label"},
+		{"omitted assignees", "issue", `"assignees"`, `"omitted"`, "sole"},
+		{"omitted labels", "issue", `"labels"`, `"omitted"`, "missing"},
 		{"multiple assignees", "issue", `{"id":1}`, `{"id":1},{"id":2}`, "sole"},
 		{"not owner", "issue", `{"id":1}`, `{"id":2}`, "sole"},
 		{"missing label", "issue", "Ready", "later", "missing"},
@@ -102,6 +107,9 @@ func TestRejectInvalidEvidence(t *testing.T) {
 		{"no assignment", "timeline", assigned + ",", "", "assignment"},
 		{"wrong target", "timeline", `"assignee":{"id":1}`, `"assignee":{"id":9}`, "assignment"},
 		{"unassigned", "timeline", "assigned", "unassigned", "assignment"},
+		{"removed label without assignment evidence", "timeline", events, strings.Replace(labeled, "labeled", "unlabeled", 1) + "," + ready, "label"},
+		{"removed label without other actor", "timeline", events, assigned + "," + strings.Replace(labeled, `"id":12`, `"id":0`, 1) + "," + strings.Replace(ready, "labeled", "unlabeled", 1), "label"},
+		{"unassigned without label evidence", "timeline", events, strings.Replace(assigned, "assigned", "unassigned", 1), "assignment"},
 		{"removed label", "timeline", `"labeled"`, `"unlabeled"`, "label"},
 		{"latest removal", "timeline", ready, ready + `,{"event":"unlabeled","label":{"name":"Ready"},"id":4,"created_at":"2026-01-04T00:00:00Z"}`, "label"},
 		{"actor missing", "timeline", `"id":11`, `"id":0`, "assignment"},
@@ -133,7 +141,8 @@ func TestRejectInvalidEvidence(t *testing.T) {
 				}
 			})
 			v, err := s.RecheckIssue(t.Context(), "org/repo", 42, []string{"batonic::implement", "ready"})
-			if err != nil || v.Eligible || !strings.Contains(v.SkipReason, tc.want) || v.Body != "" || v.Title != "" || strings.Contains(v.SkipReason, "private") {
+			incomplete := strings.HasPrefix(tc.name, "omitted") || tc.name == "no assignment" || tc.name == "wrong target" || tc.name == "actor missing" || tc.name == "late page" || tc.name == "missing label evidence"
+			if err != nil || v.Incomplete != incomplete || v.Eligible || !strings.Contains(v.SkipReason, tc.want) || v.Body != "" || v.Title != "" || strings.Contains(v.SkipReason, "private") {
 				t.Fatalf("reason %q, err %v", v.SkipReason, err)
 			}
 		})

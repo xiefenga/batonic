@@ -109,6 +109,12 @@ func (d dispatcher) beginCoding(ctx context.Context, i platform.Issue, t *store.
 	if t.CoderID != d.p.CoderID {
 		return blocked("authorization")
 	}
+	if t.Target != "" && t.Target != target {
+		return blocked("base_changed")
+	}
+	if t.IssueDigest != "" && t.IssueDigest != issueDigest(i) {
+		return blocked("authorization")
+	}
 	t.IssueDigest = issueDigest(i)
 	next, err := d.observations.commit(func() (store.Task, error) { return d.db.Begin(ctx, *t, d.cfg.Coding.Agent, path, baseline, target) })
 	if err != nil {
@@ -119,6 +125,10 @@ func (d dispatcher) beginCoding(ctx context.Context, i platform.Issue, t *store.
 		if err != nil && ctx.Err() != nil {
 			return store.Outcome{Reason: "interrupted", BeforeLaunch: true}
 		}
+		var wait dependencyHold
+		if errors.As(err, &wait) {
+			return store.Outcome{Reason: string(wait), BeforeLaunch: true}
+		}
 		return store.Outcome{Reason: codingFailure(err), BeforeLaunch: true}
 	}
 	if pr, err := d.source.DiscoverPullRequest(ctx, repo, i.Number, target, "", ""); err != nil || pr != nil {
@@ -128,10 +138,18 @@ func (d dispatcher) beginCoding(ctx context.Context, i platform.Issue, t *store.
 }
 
 func (d dispatcher) resumeCoding(ctx context.Context, number, run int64, baseline string) (Result, error) {
+	t, err := d.db.Task(ctx, d.p.ID, number)
+	if err != nil || t.RunID != run || t.BaselineSHA != baseline {
+		return Result{}, store.ErrStale
+	}
+	return d.resumeCodingTask(ctx, t)
+}
+
+func (d dispatcher) resumeCodingTask(ctx context.Context, t store.Task) (Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
 	defer cancel()
-	t, err := d.db.Task(ctx, d.p.ID, number)
-	if err != nil || t.RunID != run || t.BaselineSHA != baseline || t.CoderID != d.p.CoderID || t.Agent != d.cfg.Coding.Agent || t.Phase != "Blocked" || t.Reason != "interrupted" || t.PullRequest != 0 || t.Paused || t.Cancelled {
+	number, baseline := t.Issue, t.BaselineSHA
+	if t.CoderID != d.p.CoderID || t.Agent != d.cfg.Coding.Agent || t.Phase != "Blocked" || t.Reason != "interrupted" || t.PullRequest != 0 || t.Paused || t.Cancelled {
 		return Result{}, store.ErrStale
 	}
 	tree := d.tree(number)
@@ -159,6 +177,7 @@ func (d dispatcher) resumeCoding(ctx context.Context, number, run int64, baselin
 	if !d.compatible(ctx, t) || !d.messageMatches(t, "coding", messages) {
 		return Result{}, store.ErrStale
 	}
+	t.IssueDigest = issueDigest(i)
 	active, err := d.db.ResumeCoding(ctx, t)
 	if err != nil {
 		return Result{}, err
@@ -253,6 +272,12 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 		}
 		authorized, authErr := d.checkCurrent(ctx, i, *t)
 		if !authorized {
+			var wait dependencyHold
+			if errors.As(authErr, &wait) {
+				// The session is already open. Only explicit session recovery
+				// may continue after the dependency clears.
+				return blocked("interrupted")
+			}
 			return store.Outcome{Reason: codingFailure(authErr), Branch: branch, HeadSHA: sha}
 		}
 		if turnErr != nil && pr == nil {
@@ -320,12 +345,12 @@ func (d dispatcher) code(ctx context.Context, i platform.Issue, t *store.Task, m
 				}
 				text += "\nPreserve the current unpublished branch and commit. Check for late remote writes first and stop if any exist. Fetch and verify the selected target at " + tip + ". Keep compatible commits unchanged. If there are conflicts, merge that verified tip into this branch, resolve them and retest before publishing. Never reset, force push, duplicate a push or open a duplicate change."
 			}
-			started, err := d.db.StartTurn(ctx, *t)
+			started, instruction, err := d.db.ReserveTurn(ctx, *t)
 			if err != nil {
 				return blocked("interrupted")
 			}
 			*t = started
-			turn, err := server.Prompt(ctx, text)
+			turn, err := d.promptTurn(ctx, server, text, instruction)
 			// A request for human intervention takes precedence over tree
 			// inspection and any change already published by this turn.
 			if err != nil {

@@ -96,3 +96,28 @@ func WriteStopped(reason string) bool {
 	}
 	return false
 }
+
+// RepairContext groups findings for one revision. Only Decide can authorize
+// a repair. A conflict or infrastructure failure is diagnostic, never work
+// to dispatch to a Coder.
+type RepairContext struct {
+	Conflict, ChangesRequested, Failed, Infrastructure bool
+}
+
+// Actions returns the independent findings in stable display order.
+func (r RepairContext) Actions() []string {
+	var actions []string
+	if r.Conflict {
+		actions = append(actions, "Merge conflict - inspect target")
+	}
+	if r.ChangesRequested {
+		actions = append(actions, "Changes requested - address review")
+	}
+	if r.Infrastructure {
+		actions = append(actions, "CI infrastructure - check service")
+	}
+	if r.Failed {
+		actions = append(actions, "CI failed - inspect failed checks")
+	}
+	return actions
+}

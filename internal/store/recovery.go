@@ -161,6 +161,9 @@ func (s *Store) Reconcile(ctx context.Context, t Task, r Recovery, o Observation
 			// A rerun can supersede the display even when the head and aggregate
 			// state are unchanged. A new head resets the projection in task_progress.
 			if c.HeadSHA == t.HeadSHA && c.HeadSHA != "" {
+				if _, err := tx.ExecContext(ctx, `UPDATE revision_status SET ci_unknown=0 WHERE task_id=? AND ci_unknown=1`, c.ID); err != nil {
+					return err
+				}
 				if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO task_display(task_id) VALUES(?)`, c.ID); err != nil {
 					return err
 				}

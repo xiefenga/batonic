@@ -9,6 +9,7 @@ type Issue struct {
 	BlockedBy   int // Provider-reported lower bound when available.
 	UpdatedAt   time.Time
 	Eligible    bool
+	Incomplete  bool // Missing evidence cannot prove trigger revocation.
 	SkipReason  string
 	Title, Body string
 }
@@ -42,10 +43,11 @@ type Revision struct {
 	IssueTitle          string
 	ReviewObserved      bool
 	HeadSHA, BaseSHA    string
-	TargetSHA           string // Live GitHub target tip, independent of the recorded PR base.
+	TargetSHA           string // Live target tip, independent of the coding baseline.
 	Verdict, IssueState string
 	MergedByType        string
 	Merged, Closed      bool
 	OpenThreads         int
 	Conflict            bool
+	MergeUnknown        bool // Provider has not established whether the revision conflicts.
 }

@@ -31,6 +31,7 @@ func Isolated(id uint64) Endpoint { return Endpoint{suffix: fmt.Sprintf("-test-%
 
 // Response is the complete allowlist of live daemon metadata.
 type Response struct {
+	Retry    *RetryResult `json:",omitempty"`
 	Command  string
 	Refused  bool `json:",omitempty"`
 	Reloaded bool `json:",omitempty"`
@@ -58,7 +59,11 @@ func validCommand(cmd string) bool {
 }
 
 func (r Response) valid(cmd string) bool {
-	if _, ok := parseCommand(cmd); r.Refused && !ok {
+	c, ok := parseCommand(cmd)
+	if (c.Action == "retry" && !r.Refused) != (r.Retry != nil) || r.Retry != nil && !r.Retry.valid() {
+		return false
+	}
+	if r.Refused && !ok {
 		return false
 	}
 	if r.Reloaded && !isReload(cmd) || !validCommand(cmd) || r.Command != cmd || r.Enabled < 0 || cmd != "status" && r.Enabled != 0 ||
@@ -145,6 +150,8 @@ func (e Endpoint) Call(ctx context.Context, cmd string) (Response, error) {
 
 // Server owns the listener and all accepted connections.
 type Server struct {
+	message         func(context.Context, []byte) string
+	retry           func(context.Context, string) (*RetryResult, error)
 	controlsCommand string
 	reloadCommand   string
 	reload          func(context.Context) bool
@@ -199,8 +206,12 @@ func (s *Server) Serve(ctx context.Context, stop context.CancelFunc, db *store.S
 }
 
 func (s *Server) handle(ctx context.Context, c io.ReadWriter, stop context.CancelFunc, db *store.Store, enabled int) {
-	line, err := readLine(c, 160)
-	if err != nil || !bytes.HasPrefix(line, []byte("v1 ")) || ctx.Err() != nil {
+	line, err := readLine(c, 6*store.MessageLimit+1024)
+	if err == nil && ctx.Err() == nil && s.message != nil && bytes.HasPrefix(line, []byte("message ")) {
+		_, _ = io.WriteString(c, s.message(ctx, line)+"\n")
+		return
+	}
+	if err != nil || len(line) >= 160 || !bytes.HasPrefix(line, []byte("v1 ")) || ctx.Err() != nil {
 		return
 	}
 	cmd := string(line[3:])
@@ -235,10 +246,13 @@ func (s *Server) handle(ctx context.Context, c io.ReadWriter, stop context.Cance
 		}
 		r.Reloaded = s.reload(ctx)
 	default:
-		if _, ok := parseCommand(cmd); !ok || s.control == nil {
+		if ctrl, ok := parseCommand(cmd); ok && ctrl.Action == "retry" && s.retry != nil {
+			r.Retry, err = s.retry(ctx, cmd)
+		} else if !ok || ctrl.Action == "retry" || s.control == nil {
 			return
+		} else {
+			err = s.control(ctx, cmd)
 		}
-		err = s.control(ctx, cmd)
 		if errors.Is(err, ErrRefused) {
 			r.Refused = true
 			err = nil

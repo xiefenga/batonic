@@ -23,6 +23,9 @@ type Target struct {
 // Serve polls a snapshot of enabled projects until cancellation. The caller
 // holds the user lock and supplies the same local checks as explicit polling.
 func Serve(ctx context.Context, db *store.Store, home string, cfg config.Settings, log *slog.Logger, endpoint ipc.Endpoint, logging func(config.Settings), prepare func(context.Context, *store.Store, string, string) (Target, error)) error {
+	if err := db.ExpireMessages(ctx); err != nil {
+		return err
+	}
 	paths, err := db.Enabled(ctx)
 	if err != nil {
 		return err
@@ -80,6 +83,29 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 		}
 		return dispatcher{}, errors.New("registration changed")
 	}
+	server.SetMessage(home, func(ctx context.Context, m ipc.Message) error {
+		r := m.Target
+		path := paths[r.Project]
+		if path == "" {
+			return store.ErrStale
+		}
+		d, err := load(ctx, r.Project, path)
+		if err != nil {
+			return store.ErrStale
+		}
+		t, err := db.Task(ctx, r.Project, r.Issue)
+		if err != nil || t.Recipient() != r || t.Turns >= d.cfg.Execution.MaxTurns || !d.compatible(ctx, t) {
+			return store.ErrStale
+		}
+		activity, ok := active.Load(t.ActivityID())
+		if !ok || activity.(func() runActivity)() == inactive {
+			return store.ErrStale
+		}
+		return db.QueueMessage(ctx, r, m.Instruction)
+	})
+	server.SetRetry(home, func(ctx context.Context, c ipc.Control) (ipc.RetryResult, error) {
+		return s.requestRetry(ctx, db, c, load)
+	})
 	server.SetControl(home, func(request context.Context, c ipc.Control) error {
 		return s.control(request, db, c, load)
 	})
@@ -176,6 +202,7 @@ func (s *scheduler) pollProject(ctx context.Context, id int64, path string, inte
 		if err == nil {
 			live.collect()
 			d.live = live
+			d.observations = accepted.observations
 			delay = d.cfg.Scheduler.Poll
 			var results []Result
 			results, err = s.pass(ctx, d, 0, Resume{})
@@ -208,7 +235,7 @@ func (s *scheduler) pollProject(ctx context.Context, id int64, path string, inte
 		if err == nil && !live.discoveryDue.IsZero() {
 			wait = min(wait, live.discoveryDue.Sub(s.now()))
 		}
-		if d.live != nil && len(live.retries) > 0 {
+		if d.live != nil {
 			d.live = nil
 			live.wait(ctx, s, d, changed, wait)
 			continue
