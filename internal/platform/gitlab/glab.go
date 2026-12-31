@@ -1,8 +1,10 @@
 package gitlab
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -100,11 +102,25 @@ func (p *ProcessEnv) configureProxy(ctx context.Context, origin *url.URL, b Bind
 				return
 			}
 		}
-		if apiWrite && p.run != nil && p.run.Review != nil && r.Method == http.MethodPost && p.run.Submission != nil {
-			if release := p.run.Submission(r.Context()); release == nil || !release(r.Context()) {
+		if apiWrite && p.run != nil && p.run.Review != nil && r.Method == http.MethodPost && p.run.Discussion != nil {
+			confirm := p.run.Discussion(r.Context())
+			if confirm == nil {
 				w.WriteHeader(http.StatusConflict)
 				return
 			}
+			// Inspect only this response, before the client can start an approval.
+			discussionProxy := proxy
+			discussionProxy.ModifyResponse = func(resp *http.Response) error {
+				if err := proxy.ModifyResponse(resp); err != nil {
+					return err
+				}
+				if p.run.Review.optionalResponse(resp) {
+					confirm()
+				}
+				return nil
+			}
+			discussionProxy.ServeHTTP(w, r)
+			return
 		}
 		proxy.ServeHTTP(w, r)
 	})}
@@ -139,4 +155,28 @@ func allowedWrite(r *http.Request, prefix, purpose string) bool {
 	default:
 		return false
 	}
+}
+
+// optionalResponse preserves the upstream body for glab. Incomplete,
+// oversized or unattributable responses leave the write fenced.
+func (s *ReviewSession) optionalResponse(resp *http.Response) bool {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		return false
+	}
+	const limit = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(data), resp.Body), resp.Body}
+	var d discussion
+	if err != nil || len(data) > limit || json.Unmarshal(data, &d) != nil || d.ID == "" || len(d.Notes) != 1 {
+		return false
+	}
+	n := d.Notes[0]
+	if n.ID <= 0 || n.System == nil || *n.System || n.Author.ID != s.reviewer || n.Position == nil || n.Position.Head != s.round.HeadSHA {
+		return false
+	}
+	blocking, err := blockingFinding(n.Body, len(n.Suggestions) > 0)
+	return err == nil && !blocking
 }

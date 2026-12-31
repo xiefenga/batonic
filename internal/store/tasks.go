@@ -347,7 +347,9 @@ func (s *Store) startTurn(ctx context.Context, t Task, reserve func(*sql.Tx, Tas
 			}
 		} else if current.Phase == "RunningReview" {
 			var pending bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_submissions s JOIN runs r ON r.id=s.run_id WHERE r.task_id=? AND r.baseline_sha=? AND r.pull_request=? AND NOT s.withdrawn)`, current.ID, current.HeadSHA, current.PullRequest).Scan(&pending); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs r
+ LEFT JOIN review_submissions s ON r.id=s.run_id LEFT JOIN pending_gitlab_discussions d ON r.id=d.run_id
+ WHERE r.task_id=? AND r.baseline_sha=? AND r.pull_request=? AND (NOT s.withdrawn OR d.run_id IS NOT NULL))`, current.ID, current.HeadSHA, current.PullRequest).Scan(&pending); err != nil {
 				return err
 			}
 			if pending {

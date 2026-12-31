@@ -105,6 +105,7 @@ type RunScope struct {
 	Review      *ReviewSession
 	Authorize   func(context.Context) bool
 	Submission  func(context.Context) func(context.Context) bool
+	Discussion  func(context.Context) func()
 }
 
 func (run RunScope) valid(b Binding, token string) bool {

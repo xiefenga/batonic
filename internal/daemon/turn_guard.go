@@ -242,3 +242,15 @@ func (g *turnGuard) beginSubmission(ctx context.Context) func(context.Context) b
 		return g.turn.Load() == t && !g.revoked.Load() && g.d.db.RecordSubmission(request, *t, g.d.p.ReviewerID, true) == nil && g.turn.Load() == t && !g.revoked.Load()
 	}
 }
+
+func (g *turnGuard) beginDiscussion(ctx context.Context) func() {
+	t := g.turn.Load()
+	if t == nil || g.revoked.Load() || t.Phase != "RunningReview" || g.d.db.BeginDiscussion(ctx, *t) != nil {
+		return nil
+	}
+	return func() {
+		if g.turn.Load() == t && !g.revoked.Load() {
+			_ = g.d.db.ConfirmOptionalDiscussion(ctx, *t)
+		}
+	}
+}

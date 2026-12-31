@@ -40,6 +40,11 @@ type labFixture struct {
 	revocation                                     string
 	revokedReads                                   int
 	approvals, withdrawals, ciReads, failReads     int
+	discussions                                    int
+}
+
+func (f *labFixture) optionalNote() string {
+	return `{"id":"thread","notes":[{"id":10,"author":{"id":3},"system":false,"resolvable":true,"resolved":false,"position":{"head_sha":"` + f.finding + `"},"body":"Optional: simplify this"}]}`
 }
 
 func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -217,8 +222,19 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if role != "Reviewer" {
 				f.t.Error("wrong finding actor")
 			}
+			f.discussions++
+			if f.revocation == "unknown-note" {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 			f.finding = f.head
+			if f.revocation == "optional" {
+				send(f.optionalNote())
+				return
+			}
 			send("{}")
+		} else if f.finding != "" && f.revocation == "optional" {
+			send("[" + f.optionalNote() + "]")
 		} else if f.finding == "" {
 			send("[]")
 		} else {
@@ -388,6 +404,18 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 			}
 			return agent.Turn{StopReason: "end_turn"}, nil
 		}
+		if f.revocation == "optional" || f.revocation == "unknown-note" {
+			err := p.post(ctx, "/7/discussions")
+			if f.revocation == "unknown-note" {
+				if err == nil || p.post(ctx, "/7/approve?sha="+p.task.HeadSHA) == nil {
+					t.Fatal("uncertain note permitted approval")
+				}
+				return agent.Turn{StopReason: "end_turn"}, nil
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
 		if f.revocation == "submission" && !strings.Contains(text, "outstanding submission") {
 			if p.post(ctx, "/7/approve") == nil {
 				t.Fatal("accepted unpinned approval")
@@ -428,7 +456,7 @@ func TestGitLabForeground(t *testing.T) {
 	seed := mainSeed(t)
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"conflict_read_error", "conflict_receipt_error", "moved_target", "target_guard", "blocked_review_refresh", "conflict_during_ci", "fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "submission", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
+	for _, mode := range []string{"conflict_read_error", "conflict_receipt_error", "moved_target", "target_guard", "blocked_review_refresh", "conflict_during_ci", "fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "submission", "optional", "unknown-note", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			f := &labFixture{t: t, approved: true, recoverReview: mode == "recover", revoke: mode == "revoke" || mode == "close-reopen" || mode == "label-503" || strings.HasPrefix(mode, "nested-"), revocation: mode}
@@ -483,7 +511,8 @@ func TestGitLabForeground(t *testing.T) {
 				t.Fatal(err)
 			}
 			cfg.GitLab.Trigger.Labels = []string{"implement"}
-			if mode == "missing" || mode == "startup" || mode == "disabled" || mode == "submission" {
+			submission := mode == "submission" || mode == "optional" || mode == "unknown-note"
+			if mode == "missing" || mode == "startup" || mode == "disabled" || submission {
 				cfg.CI.Mode = "disabled"
 			}
 			if mode == "missing" || mode == "startup" {
@@ -506,7 +535,7 @@ func TestGitLabForeground(t *testing.T) {
 			starts := 0
 			var resume Resume
 			var reviewPath string
-			seedImplementation := mode == "conflict_read_error" || mode == "moved_target" || mode == "target_guard" || mode == "blocked_review_refresh" || control || f.revoke || mode == "disabled" || mode == "submission" || mode == "missing" ||
+			seedImplementation := mode == "conflict_read_error" || mode == "moved_target" || mode == "target_guard" || mode == "blocked_review_refresh" || control || f.revoke || mode == "disabled" || submission || mode == "missing" ||
 				mode == "startup" || mode == "retry_limit" || mode == "unpushed"
 			pass := func(phase string) Result {
 				t.Helper()
@@ -587,7 +616,7 @@ func TestGitLabForeground(t *testing.T) {
 						reviewPath = path
 						id = fmt.Sprintf("review-%d", task.RunID)
 					}
-					return &labPeer{env, f, agent.Reference{Role: role, Agent: task.Agent, Workspace: path, ID: id}, task, purpose, mode == "disabled" || mode == "submission"}, nil
+					return &labPeer{env, f, agent.Reference{Role: role, Agent: task.Agent, Workspace: path, ID: id}, task, purpose, mode == "disabled" || submission}, nil
 				}
 				if phase == "lost MR" {
 					task, created, err := db.Claim(ctx, p.ID, 42)
@@ -838,9 +867,19 @@ func TestGitLabForeground(t *testing.T) {
 				}
 				return
 			}
-			if mode == "submission" {
+			if mode == "unknown-note" {
+				if r := pass("Blocked"); r.Reason != "review_submission_uncertain" || f.discussions != 1 || f.approvals != 0 || starts != 1 {
+					t.Fatal(r, starts, f.discussions, f.approvals)
+				}
+				pass("Blocked")
+				return
+			}
+			if submission {
 				if r := pass("Reviewing"); r.Verdict != "APPROVED" || r.Rounds != 0 || f.approvals != 1 || starts != 1 {
 					t.Fatal(r, starts, f.approvals)
+				}
+				if mode == "optional" && f.discussions != 1 {
+					t.Fatal(f.discussions)
 				}
 				pass("AwaitingMerge")
 				return
@@ -994,6 +1033,15 @@ func TestGitLabForeground(t *testing.T) {
 				pass("rejected")
 				f.mu.Lock()
 				f.conflict = false
+				f.approved = false
+				f.mu.Unlock()
+				pass("rejected")
+				unchanged, err := store.ReadStatus(ctx, home, false, 42)
+				if err != nil || len(unchanged) != 1 || unchanged[0].RunID != run || unchanged[0].Reason != "uncertain" {
+					t.Fatal(unchanged, err)
+				}
+				f.mu.Lock()
+				f.approved = true
 				f.mu.Unlock()
 				if starts != 4 || f.withdrawals != 1 || f.approvals != 1 {
 					t.Fatal("premature write or launch")

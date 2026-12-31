@@ -50,3 +50,42 @@ func TestSubmissionReservation(t *testing.T) {
 		t.Fatal(sub, resumed, err)
 	}
 }
+
+func TestDiscussionFence(t *testing.T) {
+	ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
+	db := openStore(t, home)
+	task := trackedPR(t, db)
+	task = ok(db.BeginRun(ctx, task, "review", "codex", t.TempDir()))
+	task = ok(db.SaveSession(ctx, task, "review-A", nil))
+	task = ok(db.StartTurn(ctx, task))
+	if err := db.BeginDiscussion(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.BeginDiscussion(ctx, task); !errors.Is(err, ErrStale) {
+		t.Fatal("duplicate note", err)
+	}
+	if err := db.RecordSubmission(ctx, task, 23, false); !errors.Is(err, ErrStale) {
+		t.Fatal("approval raced pending note", err)
+	}
+	if err := db.ConfirmOptionalDiscussion(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	sub, err := db.ReviewSubmission(ctx, task, 23)
+	if err != nil || sub.Attempted || sub.Possible || sub.Retries != 0 {
+		t.Fatal(sub, err)
+	}
+	if err := db.BeginDiscussion(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.StartSubmissionRetry(ctx, task, 23, 2, 10); !errors.Is(err, ErrStale) {
+		t.Fatal("retried pending note", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = openStore(t, home)
+	sub, err = db.ReviewSubmission(ctx, task, 23)
+	if err != nil || !sub.Discussion || !sub.Attempted || !sub.Possible || sub.Retries != 0 {
+		t.Fatal(sub, err)
+	}
+}

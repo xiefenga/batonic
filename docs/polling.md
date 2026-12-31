@@ -330,6 +330,8 @@ If GitHub released a write token or the GitLab proxy may have forwarded a submis
 
 A successful approval or withdrawal can return an approvals object without an MR ID. Batonic checks the authenticated Reviewer’s action and numeric membership, then independently reads the approval list and verifies the same open MR and head. Aggregate approval alone cannot prove who approved a revision. Batonic never automatically retries an uncertain POST.
 
+A confirmed non-blocking discussion on the current head leaves approval available. An unconfirmed discussion prevents another submission. After a possible approval write, fresh recovery requires the registered Reviewer’s retained approval to be visible for withdrawal. If it is missing, keep polling the original run.
+
 If a completed Reviewer run is blocked as `uncertain`, inspect `batonic status --issue 42`, confirm the Reviewer has stopped and check the MR for outstanding writes. With `review.session: fresh`, use the latest blocked Reviewer run ID and the unchanged full MR head SHA once.
 
 ```sh

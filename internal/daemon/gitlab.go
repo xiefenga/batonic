@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/xiefenga/batonic/internal/agent"
@@ -32,6 +33,7 @@ type gitLabSource struct {
 	guard                      *turnGuard
 	run                        int64
 	freshRun, freshMR, retryMR int64
+	requireWithdrawal          bool
 }
 
 func gitLabDispatcher(ctx context.Context, db *store.Store, p store.GitLabProject, home string, cfg config.Settings) (dispatcher, error) {
@@ -235,6 +237,7 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 	scope := gitlab.RunScope{Purpose: purpose, PullRequest: t.PullRequest, Review: session, Authorize: authorize}
 	if session != nil {
 		scope.Submission = guard.beginSubmission
+		scope.Discussion = guard.beginDiscussion
 	}
 	env, err := b.ManagedProcess(ctx, token, p.AuthorName, p.AuthorEmail, environment(d.cfg.Agents[t.Agent].Env), scope)
 	// Reviewer setup may already have changed remote approval state.
@@ -267,6 +270,9 @@ func (s *gitLabSource) checkRevision(ctx context.Context, t store.Task, allowRet
 		return 0, err
 	}
 	if allowRetained {
+		if s.requireWithdrawal && !slices.Contains(evidence.ApprovedBy, reviewer) {
+			return 0, gitlab.ErrPullRequestUncertain
+		}
 		evidence.ApprovedBy = nil
 	}
 	if evidence.Verdict(round, reviewer) != "" {

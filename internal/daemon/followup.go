@@ -123,9 +123,10 @@ func (d dispatcher) resumeReview(ctx context.Context, number, run int64, head st
 		return Result{}, store.ErrStale
 	}
 	if fresh {
-		if f.prior != nil || f.name != t.Agent {
+		if f.prior != nil || f.name != t.Agent || sub.Discussion || sub.Attempted && !sub.Possible {
 			return Result{}, store.ErrStale
 		}
+		d.lab.requireWithdrawal = sub.Possible
 		mr, err := d.lab.freshRevision(ctx, t)
 		if err != nil {
 			return Result{}, err
