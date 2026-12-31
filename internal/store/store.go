@@ -63,7 +63,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 17
+const currentSchemaVersion = 18
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -72,6 +72,19 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	var version int
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return 0, err
+	}
+	// Several previews used 17. Read their v16-compatible fields
+	// until a writer installs revision_status without dropping preview data.
+	if version == 17 {
+		var preview bool
+		if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status')
+ AND (EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')
+ OR EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('review_inputs','review_submissions')))`).Scan(&preview); err != nil {
+			return 0, err
+		}
+		if preview {
+			return 16, nil
+		}
 	}
 	if version == 14 || version == 15 {
 		expected := "publication_effects"
@@ -234,12 +247,17 @@ PRAGMA user_version=11;`); err != nil {
 		}
 		fallthrough
 	case 16:
+		if _, err := tx.ExecContext(ctx, revisionSchema); err != nil {
+			return fmt.Errorf("migrate revision evidence: %w", err)
+		}
+		fallthrough
+	case 17:
 		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS review_inputs (
  run_id INTEGER NOT NULL REFERENCES runs(id),
  digest TEXT NOT NULL,
  PRIMARY KEY(run_id,digest)
  ) STRICT;
- PRAGMA user_version=17;`); err != nil {
+ PRAGMA user_version=18;`); err != nil {
 			return fmt.Errorf("migrate review inputs: %w", err)
 		}
 	case currentSchemaVersion:

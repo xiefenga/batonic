@@ -310,3 +310,38 @@ func TestRepairCredentialRevision(t *testing.T) {
 		}
 	}
 }
+
+type incompleteApproval struct{ *gates }
+
+func (f incompleteApproval) ObservePullRequest(context.Context, string, int64, int64, int64, string, string) (platform.Revision, error) {
+	return f.r, platform.ErrTransient
+}
+func (f incompleteApproval) ObserveCI(context.Context, string, string) (platform.CI, error) {
+	return f.ci, platform.ErrTransient
+}
+
+func TestTransientReadCannotClearFindingsOrApprove(t *testing.T) {
+	d, g, task := pollingTask(t)
+	d.cfg.Execution.MaxRetries = 1
+	d.queueRun = func(store.Task) { t.Fatal("incomplete read dispatched") }
+	ctx := t.Context()
+	g.r.Verdict, g.r.Conflict, g.ci.State = "CHANGES_REQUESTED", true, "failed"
+	if _, _, err := d.observe(ctx, task, 0); err != nil {
+		t.Fatal(err)
+	}
+	g.r.Verdict, g.r.Conflict, g.ci.State = "APPROVED", false, "passed"
+	d.remote = incompleteApproval{g}
+	var retry retryRead
+	if _, err := d.track(ctx, task, 0); !errors.As(err, &retry) {
+		t.Fatal(err)
+	}
+	rows, err := store.ReadStatus(ctx, d.home, false, task.Issue)
+	if err != nil || len(rows) != 1 {
+		t.Fatal(rows, err)
+	}
+	got := rows[0]
+	if got.Review != "changes requested" || got.Mergeability != "conflict" || got.CIState != "failed" ||
+		!got.ReviewUnknown || !got.CIUnknown || !got.MergeUnknown || got.Version != task.Version || got.RunID != task.RunID || got.RepairRounds != 0 || got.Phase == "AwaitingMerge" {
+		t.Fatal(got)
+	}
+}

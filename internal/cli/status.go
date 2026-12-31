@@ -152,6 +152,12 @@ func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool
 		next = nextStep(t.Reason, t.Paused, t.Cancelled, t.GitLab)
 	}
 	fmt.Fprintf(out, "  %s\n", next)
+	if t.Mergeability == "clear" && t.Reason != "head_changed" {
+		out.WriteString("  No merge conflict observed\n")
+	}
+	for _, action := range revisionActions(t) {
+		fmt.Fprintf(out, "  %s\n", action)
+	}
 	if details {
 		fmt.Fprintf(out, "  Head: %s\n", statusValue(t.HeadSHA))
 		if events := d.events(t); len(events) > 1 {

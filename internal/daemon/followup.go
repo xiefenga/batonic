@@ -22,6 +22,7 @@ type followup struct {
 	prior               *agent.Reference
 	messages            prompt.Coding
 	prepared            bool
+	findings            workflow.RepairContext
 	inputs              platform.ReviewInputs
 	continuation        bool
 }
@@ -330,6 +331,9 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 		if t.Turns > 0 {
 			text = f.messages.Continue
 		}
+		if actions := f.findings.Actions(); len(actions) > 0 {
+			text += "\nCurrent revision findings\n" + strings.Join(actions, "\n")
+		}
 		var started store.Task
 		if f.purpose == "review" {
 			seen, readErr := d.db.ReviewInputs(ctx, *t)
@@ -446,12 +450,13 @@ func (d dispatcher) beforeTurn(ctx context.Context, t store.Task, f *followup) (
 			if err != nil || ci.HeadSHA != t.HeadSHA {
 				return false, "uncertain"
 			}
-			// A changed result blocks admission. Subsequent blocked polls skip CI.
+			// A changed result blocks admission.
 			d.recordStatus(ctx, t, r, nil, &ci)
 			if ci.State != t.CIState {
 				return false, "uncertain"
 			}
 		}
+		f.findings = workflow.RepairContext{ChangesRequested: r.Verdict == "CHANGES_REQUESTED", Failed: d.cfg.CI.Mode != "disabled" && t.CIState == "failed"}
 		step := d.evaluate(t, r, ciHead, t.CIStarted == 0, true)
 		if step.Action != workflow.Repair {
 			if step.Reason != "" {

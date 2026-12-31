@@ -236,3 +236,152 @@ func TestRecoverySupersedesDisplayedCI(t *testing.T) {
 		})
 	}
 }
+
+func TestRevisionEvidenceReplayAndReadErrors(t *testing.T) {
+	ctx, home := t.Context(), t.TempDir()
+	db := openStore(t, home)
+	task := trackedPR(t, db)
+	r := platform.Revision{HeadSHA: task.HeadSHA, TargetSHA: "tip", ReviewObserved: true, Verdict: "CHANGES_REQUESTED", Conflict: true}
+	ci := platform.CI{HeadSHA: task.HeadSHA, State: "failed"}
+	save := func(rev platform.Revision, checks platform.CI) TaskStatus {
+		t.Helper()
+		if err := db.ObserveStatus(ctx, task, 16, rev, &checks); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := ReadStatus(ctx, home, false, task.Issue)
+		if err != nil || len(rows) != 1 || rows[0].Version != task.Version || rows[0].RepairRounds != 0 {
+			t.Fatal(rows, err)
+		}
+		return rows[0]
+	}
+	first := save(r, ci)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = openStore(t, home)
+	if got := save(r, ci); !reflect.DeepEqual(first, got) {
+		t.Fatal(first, got)
+	}
+	unknown := save(platform.Revision{}, platform.CI{})
+	if unknown.Review != "changes requested" || unknown.CIState != "failed" || unknown.Mergeability != "conflict" || !unknown.CIUnknown || !unknown.ReviewUnknown || !unknown.MergeUnknown {
+		t.Fatal(unknown)
+	}
+	clear := r
+	clear.Verdict, clear.Conflict = "APPROVED", false
+	passed := platform.CI{HeadSHA: task.HeadSHA, State: "passed"}
+	if got := save(clear, passed); got.Review != "approved" || got.Mergeability != "clear" || got.CIState != "passed" {
+		t.Fatal(got)
+	}
+	if got := save(platform.Revision{}, platform.CI{}); got.Review != "" || got.CIState != "" || got.Mergeability != "" {
+		t.Fatal(got)
+	}
+	if got := save(r, ci); got.Review != first.Review || got.CIState != first.CIState || got.Mergeability != first.Mergeability || got.MergeUnknown {
+		t.Fatal(got)
+	}
+	if got := save(platform.Revision{HeadSHA: task.HeadSHA, TargetSHA: "next", MergeUnknown: true}, platform.CI{}); got.Review != "" || got.CIState != "" || got.Mergeability != "" {
+		t.Fatal(got)
+	}
+}
+
+func TestOptionalCIPreviewUpgrade(t *testing.T) {
+	ctx, home := t.Context(), t.TempDir()
+	db := openStore(t, home)
+	task := trackedPR(t, db)
+	if err := db.ObserveStatus(ctx, task, 16, platform.Revision{HeadSHA: task.HeadSHA, Verdict: "CHANGES_REQUESTED"}, &platform.CI{HeadSHA: task.HeadSHA, State: "failed"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.ExecContext(ctx, `DROP TABLE review_inputs; DROP TRIGGER reset_revision_status; DROP TABLE revision_status;
+ ALTER TABLE task_display ADD COLUMN ci_detail TEXT NOT NULL DEFAULT '';
+ UPDATE task_display SET ci_detail='check'; PRAGMA user_version=17;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if i > 0 {
+			db = openStore(t, home)
+			var detail string
+			if err := db.db.QueryRowContext(ctx, "SELECT ci_detail FROM task_display WHERE task_id=?", task.ID).Scan(&detail); err != nil || detail != "check" {
+				t.Fatal(detail, err)
+			}
+			if err := db.ObserveStatus(ctx, task, 16, platform.Revision{HeadSHA: task.HeadSHA, Verdict: "CHANGES_REQUESTED", Conflict: true}, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rows, err := ReadStatus(ctx, home, false, 42)
+		if err != nil || len(rows) != 1 || rows[0].Review != "changes requested" || rows[0].CIState != "failed" || rows[0].Version != task.Version || (rows[0].Mergeability == "conflict") != (i > 0) {
+			t.Fatal(rows, err)
+		}
+	}
+}
+
+func TestReviewInputUpgrade(t *testing.T) {
+	for _, layout := range []string{"revision_status", "review_inputs", "review_submissions"} {
+		t.Run(layout, func(t *testing.T) {
+			ctx, home, ok := t.Context(), t.TempDir(), mustTask(t)
+			db := openStore(t, home)
+			task := ok(db.BeginRun(ctx, trackedPR(t, db), "review", "codex", t.TempDir()))
+			task = ok(db.SaveSession(ctx, task, "reviewer", nil))
+			task = ok(db.StartReviewTurn(ctx, task, "original"))
+			if err := db.ConfirmExit(ctx, task); err != nil {
+				t.Fatal(err)
+			}
+			task = ok(db.EndRun(ctx, task, "", "review_missing"))
+			if err := db.ObserveStatus(ctx, task, 16, platform.Revision{HeadSHA: task.HeadSHA, Conflict: true}, nil); err != nil {
+				t.Fatal(err)
+			}
+			exec := func(query string, args ...any) {
+				t.Helper()
+				if _, err := db.db.ExecContext(ctx, query, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if layout != "revision_status" {
+				exec("DROP TRIGGER reset_revision_status; DROP TABLE revision_status")
+			}
+			if layout != "review_inputs" {
+				exec("DROP TABLE review_inputs")
+			}
+			if layout == "review_submissions" {
+				exec(`CREATE TABLE review_submissions (
+ run_id INTEGER PRIMARY KEY REFERENCES runs(id), reviewer INTEGER NOT NULL,
+ attempt_turn INTEGER NOT NULL, withdrawn INTEGER NOT NULL,
+ possible INTEGER NOT NULL, retries INTEGER NOT NULL
+ ) STRICT`)
+				exec("INSERT INTO review_submissions VALUES(?,16,1,0,1,1)", task.RunID)
+			}
+			exec("PRAGMA user_version=17")
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				rows, err := ReadStatus(ctx, home, false, 42)
+				if err != nil || len(rows) != 1 || rows[0].Version != task.Version || (rows[0].Mergeability == "conflict") != (layout == "revision_status") {
+					t.Fatal(rows, err)
+				}
+				db = openStore(t, home)
+				var version int
+				if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != currentSchemaVersion {
+					t.Fatal(version, err)
+				}
+				seen, err := db.ReviewInputs(ctx, task)
+				if err != nil || seen["original"] != (layout == "review_inputs") {
+					t.Fatal(seen, err)
+				}
+				if layout == "review_submissions" {
+					var retries int
+					if err := db.db.QueryRowContext(ctx, "SELECT retries FROM review_submissions WHERE run_id=? AND possible=1", task.RunID).Scan(&retries); err != nil || retries != 1 {
+						t.Fatal(retries, err)
+					}
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}

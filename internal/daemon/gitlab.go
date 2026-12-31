@@ -86,10 +86,13 @@ func labPull(t store.Task) platform.PullRequest {
 func (s *gitLabSource) pinnedRevision(ctx context.Context, t store.Task, p platform.PullRequest, reviewer int64) (platform.Revision, int64, error) {
 	r, id, err := s.Revision(ctx, p, t.Issue, reviewer)
 	if err == nil && !r.Closed && !r.Merged {
+		// Invalidate display evidence on every observed target move. Only
+		// normalize the dispatch base when the live tip matches the pin.
+		r.TargetSHA = r.BaseSHA
 		var tip string
 		tip, err = s.db.GitHubTarget(ctx, t)
 		if err == nil && r.BaseSHA == tip {
-			r.TargetSHA, r.BaseSHA = tip, t.BaselineSHA
+			r.BaseSHA = t.BaselineSHA
 		} else if err == nil && r.BaseSHA == t.BaselineSHA {
 			err = platform.ErrTargetChanged
 		}
@@ -100,14 +103,16 @@ func (s *gitLabSource) pinnedRevision(ctx context.Context, t store.Task, p platf
 func (s *gitLabSource) revision(ctx context.Context, t store.Task) (platform.Revision, error) {
 	p := labPull(t)
 	r, id, err := s.pinnedRevision(ctx, t, p, s.project.Reviewer.ID)
-	if err != nil || r.Conflict || r.Closed || r.Merged || t.Phase == "Blocked" && t.Reason != "interrupted" && t.Reason != "review_missing" {
+	if err != nil || r.Closed || r.Merged {
 		return r, err
 	}
 	reviewer := s.project.Reviewer.ID
 	round := gitlab.ReviewRound{HeadSHA: t.HeadSHA, Number: int(t.RunID)}
 	var evidence gitlab.ReviewEvidence
 	switch {
-	case t.Phase == "RunningReview" && s.run == t.RunID && s.review != nil:
+	case (r.Conflict || t.Phase == "Blocked") && t.ReviewSHA != t.HeadSHA:
+		evidence, err = s.ReadReview(ctx, p, id, reviewer, round, false, r.Conflict)
+	case t.Phase == "RunningReview" && !r.Conflict && s.run == t.RunID && s.review != nil:
 		evidence, err = s.review.Observe(ctx)
 	case t.ReviewSHA == t.HeadSHA:
 		var run int64
@@ -115,7 +120,7 @@ func (s *gitLabSource) revision(ctx context.Context, t store.Task) (platform.Rev
 		run, approved, err = s.db.ReviewReceipt(ctx, t, id, reviewer)
 		round.Number = int(run)
 		if err == nil {
-			evidence, err = s.ReadReview(ctx, p, id, reviewer, round, approved)
+			evidence, err = s.ReadReview(ctx, p, id, reviewer, round, approved, r.Conflict)
 		}
 	default:
 		// A new revision must start a fresh round, even with a retained approval.
@@ -128,7 +133,7 @@ func (s *gitLabSource) revision(ctx context.Context, t store.Task) (platform.Rev
 	r.ReviewObserved = evidence.Observed == round
 	r.Verdict = evidence.Verdict(round, reviewer)
 	r.OpenThreads = len(evidence.Notes)
-	if r.Verdict == "APPROVED" && t.Phase == "RunningReview" && s.run == t.RunID && s.review != nil {
+	if !r.Conflict && r.Verdict == "APPROVED" && t.Phase == "RunningReview" && s.run == t.RunID && s.review != nil {
 		err = s.db.RecordApproval(ctx, t, id, reviewer)
 	}
 	return r, err
@@ -258,7 +263,7 @@ func (s *gitLabSource) checkRevision(ctx context.Context, t store.Task, allowRet
 		return 0, gitlab.ErrPullRequestUncertain
 	}
 	round := gitlab.ReviewRound{HeadSHA: t.HeadSHA, Number: int(t.RunID)}
-	evidence, err := s.ReadReview(ctx, p, id, reviewer, round, false)
+	evidence, err := s.ReadReview(ctx, p, id, reviewer, round, false, false)
 	if err != nil {
 		return 0, err
 	}
