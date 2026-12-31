@@ -20,7 +20,7 @@ type TaskStatus struct {
 	FetchAttempt                                          int
 	Mergeability                                          string
 	ReviewUnknown, CIUnknown, MergeUnknown                bool
-	Title, Review                                         string
+	Title, Review, CIDetail                               string
 	Passed, Total                                         int
 	HasFailure                                            bool
 	Events                                                []StatusEvent
@@ -113,6 +113,10 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 		join += " LEFT JOIN revision_status e ON e.task_id=t.id"
 		freshness = "coalesce(e.mergeability,''),coalesce(e.review_unknown,0),coalesce(e.ci_unknown,0),coalesce(e.merge_unknown,0)"
 	}
+	detail := "''"
+	if version >= 24 {
+		detail = "CASE WHEN d.head=t.head_sha AND d.ci<>'' THEN d.ci_detail ELSE '' END"
+	}
 	fetch, fetchJoin := "'',0,0,0", ""
 	if version >= 15 {
 		// Retry previews can already have the separate deadline. For older
@@ -132,7 +136,7 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 	}
 	rows, err := db.QueryContext(ctx, `
  SELECT `+freshness+`,`+fetch+`,t.id,t.project_id,coalesce(r.ended_at,0),p.host,p.repository,b.project_id IS NOT NULL,t.issue,CASE WHEN r.purpose='sync' AND t.phase='Repairing' THEN 'Syncing' ELSE t.phase END,t.pull_request,
- `+fields+`,t.repair_rounds,t.reason,t.paused,t.cancelled,
+ `+fields+`,`+detail+`,t.repair_rounds,t.reason,t.paused,t.cancelled,
  `+recoveryFlags+`, coalesce(r.purpose IN ('retry_coding','retry_review','retry_fresh_review','retry_repair'),0),
  t.head_sha,CASE WHEN ?3 AND r.status='running' AND r.reason!='authorization' THEN r.writer ELSE '' END,t.version,coalesce(r.baseline_sha,''),coalesce(r.id,0),coalesce(r.role,''),coalesce(r.agent,''),coalesce(r.status,''),coalesce(r.started_at,0),
  CASE WHEN ?3 THEN t.workspace ELSE '' END,
@@ -154,7 +158,7 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 		var t TaskStatus
 		var writer, events string
 		if err := rows.Scan(&t.Mergeability, &t.ReviewUnknown, &t.CIUnknown, &t.MergeUnknown, &t.FetchCategory, &t.FetchDue, &t.FetchAttempt, &t.FetchProviderUntil, &t.ID, &t.ProjectID, &t.EndedAt, &t.Host, &t.Repository, &t.GitLab, &t.Issue, &t.Phase, &t.PullRequest,
-			&t.Title, &t.Review, &t.Passed, &t.Total, &t.HasFailure, &t.CIState, &events, &t.RepairRounds, &t.Reason, &t.Paused, &t.Cancelled,
+			&t.Title, &t.Review, &t.Passed, &t.Total, &t.HasFailure, &t.CIState, &events, &t.CIDetail, &t.RepairRounds, &t.Reason, &t.Paused, &t.Cancelled,
 			&t.RetryRepair, &t.ResumeSession, &t.RetryRun, &t.HeadSHA, &writer, &t.Version, &t.Revision, &t.RunID, &t.Role, &t.Agent, &t.Status, &t.StartedAt, &t.Workspace, &t.CoderSession, &t.ReviewerSession); err != nil {
 			return nil, err
 		}

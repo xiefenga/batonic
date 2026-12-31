@@ -407,7 +407,11 @@ func (d *dashboard) summary(r dashboardRow, w int, stack bool) []string {
 	}
 	left := []string{d.paint(muted, "SELECTED TASK"), d.bold(fmt.Sprintf("#%d %s", t.Issue, d.issueTitle(t))), d.paint(muted, meta), d.paint(r.state.color, d.ui("→ ")+r.state.next)}
 	right := d.events(t)
-	if actions := revisionActions(t); len(actions) > 0 {
+	actions := revisionActions(t)
+	if t.CIDetail != "" && len(actions) < 4 {
+		actions = append(actions, d.ui(statusValue(t.CIDetail)))
+	}
+	if len(actions) > 0 {
 		right = actions
 		if len(actions) < 4 {
 			right = append([]string{"REVISION FINDINGS"}, actions...)

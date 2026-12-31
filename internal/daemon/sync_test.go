@@ -195,7 +195,7 @@ type limitedSyncCI struct {
 	failure error
 }
 
-func (l *limitedSyncCI) ObserveCI(context.Context, string, string) (platform.CI, error) {
+func (l *limitedSyncCI) ObserveCI(context.Context, string, string, string) (platform.CI, error) {
 	l.reads++
 	return platform.CI{}, l.failure
 }

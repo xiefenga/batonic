@@ -67,7 +67,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 23
+const currentSchemaVersion = 24
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -80,16 +80,17 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	// Preview databases shared version numbers. Read only installed fields
 	// and replay idempotent migrations from the first missing feature.
 	if version >= 17 && version <= currentSchemaVersion {
-		var revision, messages, requests, deadlines, inputs, syncs, submissions bool
+		var revision, messages, requests, deadlines, inputs, syncs, submissions, detail bool
 		if err := tx.QueryRowContext(ctx, `SELECT
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status'),
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages'),
- EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='retry_requests'),
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='retry_requests') AND EXISTS(SELECT 1 FROM pragma_table_info('read_retries') WHERE name='worker'),
  EXISTS(SELECT 1 FROM pragma_table_info('read_retries') WHERE name='provider_until') AND
  EXISTS(SELECT 1 FROM pragma_table_info('fetch_failures') WHERE name='provider_until'),
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_inputs'),
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='target_syncs'),
- (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('review_submissions','pending_gitlab_discussions'))=2`).Scan(&revision, &messages, &requests, &deadlines, &inputs, &syncs, &submissions); err != nil {
+ (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('review_submissions','pending_gitlab_discussions'))=2,
+ EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')`).Scan(&revision, &messages, &requests, &deadlines, &inputs, &syncs, &submissions, &detail); err != nil {
 			return 0, err
 		}
 		switch {
@@ -107,6 +108,8 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 			return 21, nil
 		case version >= 23 && !submissions:
 			return 22, nil
+		case version >= 24 && !detail:
+			return 23, nil
 		}
 	}
 	if version == 14 || version == 15 {
@@ -307,6 +310,25 @@ PRAGMA user_version=11;`); err != nil {
 	case 22:
 		if _, err := tx.ExecContext(ctx, submissionSchema); err != nil {
 			return fmt.Errorf("migrate review submissions: %w", err)
+		}
+		fallthrough
+	case 23:
+		var exists bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')").Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := tx.ExecContext(ctx, "ALTER TABLE task_display ADD COLUMN ci_detail TEXT NOT NULL DEFAULT ''"); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `
+CREATE TRIGGER IF NOT EXISTS reset_ci_detail AFTER UPDATE OF head ON task_display
+ WHEN new.head='' AND new.ci_detail<>'' BEGIN
+ UPDATE task_display SET ci_detail='' WHERE task_id=new.task_id;
+END;
+PRAGMA user_version=24;`); err != nil {
+			return err
 		}
 	case currentSchemaVersion:
 	default:

@@ -277,7 +277,7 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 			o.IssueState, o.Verdict = rev.IssueState, rev.Verdict
 			if d.cfg.CI.Mode != "disabled" && !rev.Merged && !rev.Closed {
 				if ci, e := d.ci(ctx, expected); e == nil && ci.HeadSHA == expected.HeadSHA {
-					o.CI = ci.State
+					o.CI, o.CIDetail = ci.State, ci.Detail
 					o.Passed, o.Total, o.HasFailure = ci.Passed, ci.Total, ci.HasFailure
 				}
 			}

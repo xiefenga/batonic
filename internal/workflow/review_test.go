@@ -9,6 +9,9 @@ func TestEvaluation(t *testing.T) {
 		action Action
 		reason string
 	}{
+		{"conflict despite optional cancellation", func(e *Evaluation) { e.Conflict = true; e.Verdict = "CHANGES_REQUESTED" }, Block, "merge_conflict"},
+		{"required tests failed after approval", func(e *Evaluation) { e.Mode = "required"; e.CI = "failed" }, Repair, ""},
+		{"unknown requirements after approval", func(e *Evaluation) { e.CI = "infrastructure" }, Block, "ci_infrastructure"},
 		{"green", func(*Evaluation) {}, AwaitMerge, ""},
 		{"no verdict", func(e *Evaluation) { e.Verdict = ""; e.CI = "pending" }, Review, ""},
 		{"missing after execution", func(e *Evaluation) { e.Verdict = ""; e.Reviewed = true }, Block, "review_missing"},

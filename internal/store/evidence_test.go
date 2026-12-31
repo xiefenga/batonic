@@ -46,11 +46,11 @@ func TestStatusUpgradeAndObservations(t *testing.T) {
 		check(s.SaveTitle(ctx, task.ProjectID, task.Issue, name))
 	}
 	r := platform.Revision{HeadSHA: task.HeadSHA, Verdict: "APPROVED", ReviewObserved: true}
-	ci := platform.CI{HeadSHA: task.HeadSHA, State: "pending", Passed: 5, Total: 7}
+	ci := platform.CI{HeadSHA: task.HeadSHA, State: "pending", Detail: "Windows cancelled, optional, ignored", Passed: 5, Total: 7}
 	observe := func() { check(s.ObserveStatus(ctx, task, 16, r, &ci)) }
 	observe()
 	first := read()
-	if first.Title != "新しい 題 [2J" || first.Review != "approved" || first.Total != 7 || first.Passed != 5 || first.CIState != "pending" {
+	if first.CIDetail != ci.Detail || first.Title != "新しい 題 [2J" || first.Review != "approved" || first.Total != 7 || first.Passed != 5 || first.CIState != "pending" {
 		t.Fatal(first)
 	}
 	observe()
@@ -62,7 +62,7 @@ func TestStatusUpgradeAndObservations(t *testing.T) {
 	r.Verdict = "CHANGES_REQUESTED"
 	ci = platform.CI{HeadSHA: task.HeadSHA, State: "passed"}
 	observe()
-	if got := read(); got.Review != "changes requested" || got.CIState != "passed" || len(got.Events) != 3 || got.Events[2].Fact != "CI passed" {
+	if got := read(); got.CIDetail != "" || got.Review != "changes requested" || got.CIState != "passed" || len(got.Events) != 3 || got.Events[2].Fact != "CI passed" {
 		t.Fatal(got)
 	}
 	r.Verdict = "DISMISSED"
@@ -285,6 +285,111 @@ func TestRevisionEvidenceReplayAndReadErrors(t *testing.T) {
 	}
 }
 
+func TestCIDetailUpgrade(t *testing.T) {
+	for _, layout := range []string{
+		"16", "17-revision", "17-ci-preview", "17-task_messages", "18-task_messages", "18-ci-preview", "18-target_syncs",
+		"18-run_owners", "17-review_inputs", "18-review_inputs", "17-review_submissions", "18-review_submissions",
+		"17-repair_grants", "18-repair_grants", "19-ci-preview", "19-target_syncs", "20-main", "21-target_syncs", "21-ci-preview", "22-ci-preview", "23-ci-preview",
+	} {
+		t.Run(layout, func(t *testing.T) {
+			ctx, home := t.Context(), t.TempDir()
+			db := openStore(t, home)
+			task := trackedPR(t, db)
+			r := platform.Revision{HeadSHA: task.HeadSHA, TargetSHA: "tip", Conflict: true, Verdict: "CHANGES_REQUESTED"}
+			ci := platform.CI{HeadSHA: task.HeadSHA, State: "passed", Detail: "Windows cancelled, optional, ignored"}
+			save := func() {
+				t.Helper()
+				if err := db.ObserveStatus(ctx, task, 16, r, &ci); err != nil {
+					t.Fatal(err)
+				}
+			}
+			save()
+			setup := "DROP TABLE pending_gitlab_discussions; DROP TABLE review_submissions; DROP TRIGGER sync_progress; DROP TABLE target_syncs; DROP TABLE review_inputs; DROP TRIGGER reset_ci_detail;"
+			if layout[:2] < "20" {
+				setup += "DROP TRIGGER retire_request; DROP TABLE retry_requests; ALTER TABLE read_retries DROP COLUMN worker; ALTER TABLE read_retries DROP COLUMN budget; ALTER TABLE read_retries DROP COLUMN advanced; ALTER TABLE read_retries DROP COLUMN provider_until; ALTER TABLE fetch_failures DROP COLUMN provider_until;"
+			}
+			hasRevision := layout == "17-revision" || layout[:2] >= "18"
+			if !hasRevision {
+				setup += "DROP TRIGGER reset_revision_status; DROP TABLE revision_status;"
+			}
+			hasDetail := strings.HasSuffix(layout, "-ci-preview")
+			if !hasDetail {
+				setup += "ALTER TABLE task_display DROP COLUMN ci_detail;"
+			}
+			_, preview, _ := strings.Cut(layout, "-")
+			if preview == "revision" || preview == "ci-preview" || preview == "main" {
+				preview = ""
+			}
+			if preview == "task_messages" || layout[:2] >= "19" {
+				setup += "INSERT INTO task_messages SELECT 'known',id,5,'binding',x'1234','queued' FROM runs;"
+			} else {
+				setup += "DROP TRIGGER expire_run_messages; DROP TRIGGER expire_task_messages; DROP TABLE task_messages;"
+			}
+			switch preview {
+			case "target_syncs":
+				setup += syncSchema + "INSERT INTO target_syncs SELECT id,task_id,'source','target',1 FROM runs;"
+			case "review_submissions":
+				setup += submissionSchema + "INSERT INTO review_submissions SELECT id,16,1,0,1,1 FROM runs;"
+			case "review_inputs":
+				setup += "CREATE TABLE review_inputs(run_id INTEGER NOT NULL REFERENCES runs(id), digest TEXT NOT NULL, PRIMARY KEY(run_id,digest)) STRICT; INSERT INTO review_inputs SELECT id,'original' FROM runs;"
+			case "run_owners", "repair_grants":
+				setup += "CREATE TABLE " + preview + " (run_id INTEGER REFERENCES runs(id)); INSERT INTO " + preview + " SELECT id FROM runs;"
+			}
+			if _, err := db.db.ExecContext(ctx, setup+"PRAGMA user_version="+layout[:2]); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			read := func() TaskStatus {
+				t.Helper()
+				rows, err := ReadStatus(ctx, home, false, task.Issue)
+				if err != nil || len(rows) != 1 || rows[0].Review != "changes requested" || rows[0].CIState != "passed" || rows[0].Version != task.Version {
+					t.Fatal(err, rows)
+				}
+				return rows[0]
+			}
+			before := read()
+			db = openStore(t, home)
+			after := read()
+			if _, err := db.Task(ctx, task.ProjectID, task.Issue); err != nil {
+				t.Fatal(err)
+			}
+			var version int
+			if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != currentSchemaVersion {
+				t.Fatal(version, err)
+			}
+			if preview != "" {
+				var count int
+				if err := db.db.QueryRowContext(ctx, "SELECT count(*) FROM "+preview+" WHERE run_id=?", task.RunID).Scan(&count); err != nil || count != 1 {
+					t.Fatal(count, err)
+				}
+			}
+			if hasRevision != (after.Mergeability == "conflict") || before.Mergeability != after.Mergeability || hasDetail != (after.CIDetail == ci.Detail) {
+				t.Fatal(before, after)
+			}
+			save()
+			ci.Detail = "Linux cancelled, optional, ignored"
+			save()
+			if got := read(); got.CIDetail != ci.Detail || got.Mergeability != "conflict" {
+				t.Fatal(got)
+			}
+			newHead := strings.Repeat("f", 40)
+			if _, err := db.db.ExecContext(ctx, "UPDATE tasks SET head_sha=? WHERE id=?", newHead, task.ID); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := ReadStatus(ctx, home, false, task.Issue)
+			if err != nil || len(rows) != 1 || rows[0].HeadSHA != newHead || rows[0].CIDetail != "" || rows[0].Mergeability != "" || rows[0].Review != "" {
+				t.Fatal(rows, err)
+			}
+			var detail string
+			if err := db.db.QueryRowContext(ctx, "SELECT ci_detail FROM task_display WHERE task_id=?", task.ID).Scan(&detail); err != nil || detail != "" {
+				t.Fatal(detail, err)
+			}
+		})
+	}
+}
+
 func TestOptionalCIPreviewUpgrade(t *testing.T) {
 	ctx, home := t.Context(), t.TempDir()
 	db := openStore(t, home)
@@ -293,7 +398,7 @@ func TestOptionalCIPreviewUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := db.db.ExecContext(ctx, `DROP TABLE review_inputs; DROP TRIGGER expire_run_messages; DROP TRIGGER expire_task_messages; DROP TABLE task_messages; DROP TRIGGER reset_revision_status; DROP TABLE revision_status;
- ALTER TABLE task_display ADD COLUMN ci_detail TEXT NOT NULL DEFAULT '';
+ DROP TRIGGER reset_ci_detail;
  UPDATE task_display SET ci_detail='check'; PRAGMA user_version=17;`); err != nil {
 		t.Fatal(err)
 	}
@@ -537,7 +642,7 @@ PRAGMA user_version=21;
 			if err := db.ObserveStatus(ctx, task, 16, platform.Revision{HeadSHA: task.HeadSHA, Conflict: true}, &platform.CI{HeadSHA: task.HeadSHA, State: "failed"}); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := db.db.ExecContext(ctx, "DROP TABLE review_inputs;"+tc.setup); err != nil {
+			if _, err := db.db.ExecContext(ctx, "DROP TABLE review_inputs; DROP TRIGGER reset_ci_detail; ALTER TABLE task_display DROP COLUMN ci_detail;"+tc.setup); err != nil {
 				t.Fatal(err)
 			}
 			if err := db.Close(); err != nil {

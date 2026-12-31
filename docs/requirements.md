@@ -57,6 +57,10 @@ A missing mandatory check alone justifies neither approval nor a change request.
 
 Track GitHub checks, commit statuses and Actions or GitLab pipelines for the same revision. Waiting for CI releases the agent slot.
 
+For GitHub, check both classic protection and active rulesets on the PR target branch on every observation. Match required contexts to the current head and the specified GitHub App ID, if any. Inspect the latest Actions attempt when a workflow fails or is cancelled. With six required successes and one confirmed optional cancellation, status names the ignored job. A required test failure still calls for repair. Missing required results, cancelled required checks and unknown rules cannot pass. An empty response alone cannot establish optionality or absent CI.
+
+After bounded retries, a CI infrastructure block consumes no repair round. Later polls can resume a GitHub task on conclusive evidence for the same head after checking authorization and controls again. Conflicts and repair limits still block dispatch. Approval waits for human merge. GitLab retains its own pipeline and allowed-failure rules.
+
 | CI mode | Required behavior |
 |---|---|
 | `auto` (default) | Wait for configured CI. Skip only when Batonic can confirm that CI is absent. An empty first query is inconclusive. |

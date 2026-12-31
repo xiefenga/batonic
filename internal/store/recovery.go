@@ -102,6 +102,7 @@ func readRecovery(ctx context.Context, db reader, t Task) (Recovery, error) {
 
 // Observation contains independently checked remote facts for a lost run.
 type Observation struct {
+	CIDetail string
 	Outcome
 	CI, Verdict, IssueState string
 	Passed, Total           int
@@ -174,9 +175,9 @@ func (s *Store) Reconcile(ctx context.Context, t Task, r Recovery, o Observation
 				if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO task_display(task_id) VALUES(?)`, c.ID); err != nil {
 					return err
 				}
-				if _, err := tx.ExecContext(ctx, `UPDATE task_display SET head=?1,ci=?2,passed=?3,total=?4,failure=?5
- WHERE task_id=?6 AND (head<>?1 OR ci<>?2 OR passed<>?3 OR total<>?4 OR failure<>?5)`,
-					c.HeadSHA, c.CIState, o.Passed, o.Total, o.HasFailure, c.ID); err != nil {
+				if _, err := tx.ExecContext(ctx, `UPDATE task_display SET head=?1,ci=?2,passed=?3,total=?4,failure=?5,ci_detail=?7
+ WHERE task_id=?6 AND (head<>?1 OR ci<>?2 OR passed<>?3 OR total<>?4 OR failure<>?5 OR ci_detail<>?7)`,
+					c.HeadSHA, c.CIState, o.Passed, o.Total, o.HasFailure, c.ID, DisplayTitle(o.CIDetail)); err != nil {
 					return err
 				}
 			}
