@@ -17,7 +17,7 @@ const reviewQuery = `query Revision($owner: String!, $name: String!, $issue: Int
       headRefName headRefOid headRef { target { oid } } headRepository { databaseId }
       baseRefName baseRefOid baseRef { target { oid } } baseRepository { databaseId }
       author { __typename ... on Bot { databaseId } }
-      comments(first: 100, after: $commentCursor) @include(if: $readComments) {
+      comments(first: 20, after: $commentCursor) @include(if: $readComments) {
         nodes { id body author { ... on User { databaseId } } }
         pageInfo { hasNextPage endCursor }
       }
@@ -61,12 +61,16 @@ type reviewThread struct {
 	IsResolved *bool
 }
 
+// Keep the comment page small enough for the bounded response reader even
+// when full test logs expand during JSON escaping.
+type reviewResponse struct {
+	Data   struct{ Repository reviewPage }
+	Errors []json.RawMessage
+}
+
 func (s *TokenSource) readReviewPage(ctx context.Context, variables map[string]any) (reviewPage, error) {
 	request := map[string]any{"query": reviewQuery, "variables": variables}
-	var response struct {
-		Data   struct{ Repository reviewPage }
-		Errors []json.RawMessage
-	}
+	var response reviewResponse
 	var headers http.Header
 	if err := s.read(ctx, http.MethodPost, "/graphql", request, &response, &headers); err != nil {
 		return reviewPage{}, fmt.Errorf("read GitHub review evidence: %w", err)

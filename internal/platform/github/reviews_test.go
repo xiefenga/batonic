@@ -368,3 +368,29 @@ func TestReviewConversation(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+func TestLargeReviewConversation(t *testing.T) {
+	const size = 55 << 10
+	var comments []string
+	for i := range 20 {
+		comments = append(comments, fmt.Sprintf(`{"id":"log-%d","body":"%s","author":{"databaseId":3}}`, i, strings.Repeat("x", size)))
+	}
+	page := strings.Replace(revisionJSON(reviewJSON("approved", "APPROVED", 1), ""), `"comments":{"nodes":[]`, `"comments":{"nodes":[`+strings.Join(comments, ",")+`]`, 1)
+	if len(page) <= 1<<20 {
+		t.Fatal("expected a response larger than 1 MiB")
+	}
+	got, err := observe(t, reviewStep{response: page})
+	if err != nil || got.Verdict != "APPROVED" || got.OwnerInputs != "" {
+		t.Fatal(got, err)
+	}
+}
+
+func TestOtherGraphQLReadsRetainLimit(t *testing.T) {
+	page := `{"body":"` + strings.Repeat("x", 1<<20) + `"}`
+	api := mockAPI(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, page) })
+	var headers http.Header
+	var result map[string]string
+	if err := api.requestWithHeaders(t.Context(), http.MethodPost, "/graphql", "", nil, &result, &headers); err == nil {
+		t.Fatal("oversized unrelated GraphQL response accepted")
+	}
+}
