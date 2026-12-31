@@ -124,18 +124,18 @@ func NewMergeService(ctx context.Context, db *store.Store, home string, projectI
 		e.Authorized = e.Authorized && allowed
 		return e, nil
 	}
-	service.current = func(ctx context.Context, t store.Task, w platform.MergeWrite) bool {
+	service.credentialCurrent = func(ctx context.Context) bool {
 		current, err := db.Merger(ctx, projectID)
 		if err != nil || current != b {
 			return false
 		}
-		enabled, err := db.Enabled(ctx)
-		if err != nil || enabled[projectID] != path {
-			return false
-		}
 		data, err := key.Get()
 		defer clear(data)
-		if err != nil || sha256.Sum256(data) != fingerprint {
+		return err == nil && sha256.Sum256(data) == fingerprint
+	}
+	service.current = func(ctx context.Context, t store.Task, w platform.MergeWrite) bool {
+		enabled, err := db.Enabled(ctx)
+		if err != nil || enabled[projectID] != path || !service.credentialCurrent(ctx) {
 			return false
 		}
 		method, ok := authorize(ctx, t)

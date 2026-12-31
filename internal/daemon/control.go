@@ -65,6 +65,7 @@ func (s *scheduler) control(ctx context.Context, db *store.Store, c ipc.Control,
 	s.mu.Unlock()
 	if err == nil && c.Action != "resume" {
 		s.cancelPending(c.Project)
+		s.withdrawTask(ctx, db, "", t.ID)
 	}
 	return err
 }

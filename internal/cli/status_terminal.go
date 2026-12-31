@@ -145,14 +145,17 @@ func runDashboard(ctx context.Context, t mergeScreen, d dashboard, load func(con
 			}
 			// A key queued during readiness, drawing or scrolling must not
 			// authorize a merge before the final preview line is visible.
-			if !wasReady && d.confirmReady && d.confirm != nil && d.confirm.key == 'm' {
+			if !wasReady && d.confirmReady && d.confirm != nil && (d.confirm.key == 'm' || d.confirm.key == 'a') {
 				buffered, err := t.pendingInput()
 				if err != nil {
 					return err
 				}
 				if buffered {
-					d.confirmKey(27)
 					d.notice = "Buffered input: merge cancelled. Preview again."
+					if d.confirm.key == 'a' {
+						d.notice = "Buffered input: consent unchanged. Preview again."
+					}
+					d.confirmKey(27)
 					dirty = true
 					continue
 				}
@@ -191,7 +194,7 @@ func runDashboard(ctx context.Context, t mergeScreen, d dashboard, load func(con
 				a := *d.request
 				d.request = nil
 				d.busy = true
-				if a.key == 'm' && a.preview.Ticket == "" {
+				if (a.key == 'm' || a.key == 'a') && a.preview.Ticket == "" {
 					d.preview = &a
 					d.notice = "Checking merge requirements. Esc cancels."
 					preview = make(chan ipc.MergeResult, 1)
@@ -208,7 +211,7 @@ func runDashboard(ctx context.Context, t mergeScreen, d dashboard, load func(con
 					continue
 				}
 				d.notice = "Queued locally: " + a.label
-				if a.key == 'm' {
+				if a.key == 'm' || a.key == 'a' {
 					d.notice = "Submitting confirmed merge…"
 				}
 				result = make(chan string, 1)

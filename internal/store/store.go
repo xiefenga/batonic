@@ -67,7 +67,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 26
+const currentSchemaVersion = 27
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -375,6 +375,11 @@ PRAGMA user_version=24;`); err != nil {
 					return err
 				}
 			}
+		}
+		fallthrough
+	case 26:
+		if _, err := tx.ExecContext(ctx, autoMergeSchema); err != nil {
+			return fmt.Errorf("migrate task merge consent: %w", err)
 		}
 	case currentSchemaVersion:
 	default:

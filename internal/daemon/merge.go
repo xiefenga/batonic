@@ -42,13 +42,14 @@ type mergeReader interface {
 // MergeService has no polling trigger. The caller supplies the registration,
 // a fresh authorization and evidence reader, and an isolated write client.
 type MergeService struct {
-	Store      *store.Store
-	Identity   platform.MergeIdentity
-	Observe    func(context.Context, store.Task) (workflow.MergeEvidence, error)
-	Writer     MergeWriter
-	reader     mergeReader
-	generation string
-	current    func(context.Context, store.Task, platform.MergeWrite) bool
+	Store             *store.Store
+	Identity          platform.MergeIdentity
+	Observe           func(context.Context, store.Task) (workflow.MergeEvidence, error)
+	Writer            MergeWriter
+	reader            mergeReader
+	credentialCurrent func(context.Context) bool
+	generation        string
+	current           func(context.Context, store.Task, platform.MergeWrite) bool
 }
 
 // MergeConfirmation pins the version and operation shown for confirmation.

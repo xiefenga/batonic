@@ -151,6 +151,7 @@ func (e Endpoint) Call(ctx context.Context, cmd string) (Response, error) {
 
 // Server owns the listener and all accepted connections.
 type Server struct {
+	autoMerge       func(context.Context, MergeTarget) (MergeResult, MergeSubmit)
 	merge           func(context.Context, []byte) MergeResult
 	messagesCommand string
 	message         func(context.Context, []byte) string
@@ -215,7 +216,7 @@ func (s *Server) Serve(ctx context.Context, stop context.CancelFunc, db *store.S
 					return
 				}
 				result := s.merge(request, line)
-				if data, err := json.Marshal(result); err == nil && result.valid(true) {
+				if data, err := json.Marshal(result); err == nil {
 					_, _ = c.Write(append(data, '\n'))
 				}
 				return

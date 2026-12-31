@@ -86,6 +86,10 @@ Follow-up reviews resume the original Reviewer session by default (`resume`). A 
 
 Human merge remains the default. In `confirm` mode, pressing `m` in the dashboard or running `batonic task merge 42` opens a preview. Only explicit confirmation authorizes the daemon to submit one specific PR or MR revision through an independent Merger. Approval, passing CI, a trigger label and a ready status never grant that authority. Refuse a changed revision, lost authorization, active work or any unverified requirement. Prefer a native queue with a head precondition. If a required queue cannot enforce that precondition, stop and ask the user to merge on the platform.
 
+The defaults are `manual` and `squash`. Local project settings override user defaults field by field. Review existing tasks before activating `auto` because ready changes may enter the queue immediately. Press `a` or run `batonic task auto-merge 42` to opt in one task, including future revisions of the same change, target and method. A task opt-out with `batonic task auto-merge 42 --off` overrides inherited automation. Refuse ambiguous or stale requests. Repository content, prompts, labels and agents cannot authorize merging.
+
+Each head requires fresh approval, required checks, protections, credentials and writer checks through the shared merge service and serialized queue. Pausing, disabling or withdrawing consent stops pending automation. Reconcile native queue entries and report unconfirmed removal or a completed merge. Restart must never replay an uncertain write.
+
 Only a confirmed remote merge completes the task. Report the actual issue state separately, including when a merge into `release/1.5` leaves it open. Never force closure. Escalate closure without merge. Show whether target branch protections can enforce human-only merges. Warn if missing or unverifiable.
 
 ## Local operation and user control
@@ -128,4 +132,4 @@ Use two independent servers for acceptance. Check that address mismatches, proje
 
 ## Out of scope
 
-The first release starts with a published issue. Future possibilities include drafting requirements, automatic merges, comment commands, collaborative edits on the same task branch, multiple reviewers, other providers, webhooks, a workflow DSL, a web UI and distributed scheduling.
+The first release starts with a published issue. Future possibilities include drafting requirements, comment commands, collaborative edits on the same task branch, multiple reviewers, other providers, webhooks, a workflow DSL, a web UI and distributed scheduling.

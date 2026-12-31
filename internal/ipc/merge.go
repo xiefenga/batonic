@@ -17,6 +17,7 @@ const mergeTimeout = time.Minute
 // MergeTarget identifies the exact displayed change. Unique requires an
 // unambiguous issue match across all projects for the issue-only CLI.
 type MergeTarget struct {
+	Consent                               string
 	Project, Issue, Task, Version, Change int64
 	Host, Repository, Head, Target        string
 	GitLab, Unique                        bool
@@ -25,6 +26,7 @@ type MergeTarget struct {
 // MergeResult contains display-safe fields only. A ticket is valid for one
 // submit against the original target on the daemon that issued it.
 type MergeResult struct {
+	Policy, Decision                      string
 	State, Reason, Method, Checks, Ticket string
 	Queue                                 bool
 }
@@ -40,11 +42,21 @@ func safeText(s string) bool {
 
 func (r mergeRequest) valid() bool {
 	t := r.Target
+	if t.Consent != "" && t.Consent != "on" && t.Consent != "off" && t.Consent != "toggle" {
+		return false
+	}
 	_, err := hex.DecodeString(r.Ticket)
 	return err == nil && (r.Ticket == "" || len(r.Ticket) == 32) && t.Project > 0 && t.Issue > 0 && t.Task > 0 && t.Version > 0 && t.Change > 0 && safeText(t.Host) && safeText(t.Repository) && safeText(t.Head) && safeText(t.Target)
 }
 
-func (r MergeResult) valid(preview bool) bool {
+func (r MergeResult) valid(preview bool, consent string) bool {
+	if r.State == "ready" && consent != "" {
+		if r.Queue || (r.Policy != "manual" && r.Policy != "confirm" && r.Policy != "auto") || (r.Decision != "on" && r.Decision != "off") || (consent != "toggle" && r.Decision != consent) {
+			return false
+		}
+	} else if r.Policy != "" || r.Decision != "" {
+		return false
+	}
 	if r.State == "ready" {
 		_, err := hex.DecodeString(r.Ticket)
 		return preview && len(r.Ticket) == 32 && err == nil && r.Reason == "" && safeText(r.Checks) && (r.Method == "squash" || r.Method == "merge" || r.Method == "rebase")
@@ -55,8 +67,12 @@ func (r MergeResult) valid(preview bool) bool {
 	switch r.State {
 	case "refused":
 		return safeText(r.Reason)
+	case "already-merged", "removed", "removal-unconfirmed":
+		return !preview && r.Reason == "" && (consent == "toggle" || consent == "off")
+	case "enabled", "disabled":
+		return !preview && r.Reason == "" && (consent == "toggle" || consent == "on" && r.State == "enabled" || consent == "off" && r.State == "disabled")
 	case "waiting", "pending", "queued", "merged", "uncertain", "rejected":
-		return r.Reason == ""
+		return consent == "" && r.Reason == ""
 	}
 	return false
 }
@@ -98,7 +114,7 @@ func (e Endpoint) Merge(ctx context.Context, home string, target MergeTarget, ti
 		return MergeResult{}, err
 	}
 	var r MergeResult
-	if !canonicalMerge(line, &r) || !r.valid(ticket == "") {
+	if !canonicalMerge(line, &r) || !r.valid(ticket == "", target.Consent) {
 		return MergeResult{}, errProtocol
 	}
 	return r, nil
@@ -118,12 +134,17 @@ func (s *Server) SetMerge(home string, preview func(context.Context, MergeTarget
 	var mu sync.Mutex
 	tickets := make(map[string]pending)
 	stale := MergeResult{State: "refused", Reason: "Confirmation expired or changed. Preview again."}
-	s.merge = func(ctx context.Context, line []byte) MergeResult {
+	s.merge = func(ctx context.Context, line []byte) (result MergeResult) {
 		data, ok := bytes.CutPrefix(line, []byte(mergePrefix(home)))
 		var req mergeRequest
 		if !ok || !canonicalMerge(data, &req) || !req.valid() {
 			return stale
 		}
+		defer func() {
+			if !result.valid(req.Ticket == "", req.Target.Consent) {
+				result = stale
+			}
+		}()
 		if req.Ticket != "" {
 			mu.Lock()
 			p, ok := tickets[req.Ticket]
@@ -134,7 +155,14 @@ func (s *Server) SetMerge(home string, preview func(context.Context, MergeTarget
 			}
 			return p.submit(ctx)
 		}
-		r, submit := preview(ctx, req.Target)
+		handler := preview
+		if req.Target.Consent != "" {
+			handler = s.autoMerge
+		}
+		if handler == nil {
+			return stale
+		}
+		r, submit := handler(ctx, req.Target)
 		if r.State != "ready" {
 			return r
 		}
@@ -158,4 +186,10 @@ func (s *Server) SetMerge(home string, preview func(context.Context, MergeTarget
 		tickets[r.Ticket] = pending{req.Target, now.Add(2 * time.Minute), submit}
 		return r
 	}
+}
+
+// SetAutoMerge binds a distinct consent handler. The operation is part of
+// the target checked on ticket consumption and cannot become a one-shot merge.
+func (s *Server) SetAutoMerge(handler func(context.Context, MergeTarget) (MergeResult, MergeSubmit)) {
+	s.autoMerge = handler
 }

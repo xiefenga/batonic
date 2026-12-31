@@ -30,6 +30,10 @@ func (d *dashboard) phase(t store.TaskStatus) phase {
 	switch {
 	case t.Reason == "termination_unconfirmed":
 		return blockedPhase(t.Reason, t.GitLab)
+	case t.MergeState == "withdrawal unconfirmed":
+		return phase{"!", "Unconfirmed", "blocked", "Automatic merge removal unconfirmed. Check the platform immediately.", amber}
+	case t.MergeState == "already merged":
+		return phase{"✓", "Merged", "done", "The change already merged", cyan}
 	case t.Cancelled:
 		return phase{"×", "Cancelled", "cancelled", "Cancelled", muted}
 	case t.Paused:

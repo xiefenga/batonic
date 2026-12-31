@@ -220,6 +220,7 @@ ci:
   timeout: 30m
 merge:
   mode: manual
+  method: squash
 execution:
   timeout: 60m
   max_turns: 10
@@ -243,11 +244,13 @@ ci:
 | Scope | Supported settings |
 |---|---|
 | Global only | Agent registration, `command`, `args`, `env`, `config_options`, platform instances and host aliases, global concurrency, workspace root, log level and retention, global prompt files |
-| Global defaults with project overrides | Per-project concurrency, polling interval, cleanup policy, trigger labels, agents and optional models for both roles, re-review strategy, repair limit, CI mode and timeout, merge mode, execution limits and retry parameters |
+| Global defaults with project overrides | Per-project concurrency, polling interval, cleanup policy, trigger labels, agents and optional models for both roles, re-review strategy, repair limit, CI mode and timeout, merge mode and method, execution limits and retry parameters |
 | Project registration | Local path, instance, remote project, owner and bot bindings. Instance aliases identify repositories only. They cannot authorize new credential destinations |
 | System credential store | GitHub App keys and GitLab tokens per project and role. SQLite stores references only |
 
-A single merge confirmation uses two authenticated requests bound to the same Batonic home. The daemon keeps the exact operation in memory for up to two minutes. It consumes the ticket before dispatch, and a restart invalidates unused tickets. The client cannot supply the method or queue choice. The daemon rechecks trusted settings and live requirements before writing. Each daemon poll checks outstanding requests against the platform, including after restart. It uses the original receipt when available and never resubmits. A definitive rejection releases the reservation. Unknown outcomes keep it pending. There is no offline write path.
+A single merge confirmation uses two authenticated requests bound to the same Batonic home. The daemon keeps the exact operation in memory for up to two minutes. It consumes the ticket before dispatch, and a restart invalidates unused tickets. The client cannot supply the method or queue choice. The daemon rechecks trusted settings and live requirements before writing. Each daemon poll checks outstanding requests against the platform, including after restart. It uses the original receipt when available and never resubmits. A definitive rejection releases the reservation. Unknown outcomes keep it pending. Merge submission requires a running daemon.
+
+Task consent and one-time confirmation use separate tickets. SQLite records the consent revision independently of credential generation. Existing and new tasks without an override inherit the local project settings, with global defaults for omitted fields. An explicit task opt-out blocks inherited automation. A task opt-in covers future revisions of the same change, target and method. Each head must pass fresh verification through the shared queue. Withdrawal is persisted before attempting native removal. An uncertain outcome retains the reservation for manual verification and prevents a repeat write after restart.
 
 Validate unknown fields, scopes, ranges and agent references on load. Report the source of effective settings. Resolve relative workspace roots against the global home. Reloaded scheduling settings can take effect at the next dispatch. Existing tasks record choices affecting session continuity and the global prompt version to avoid switching engines mid-task. Recheck rotated credentials and tighter permissions before the next use. Stale snapshots cannot grant additional access.
 

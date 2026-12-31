@@ -30,8 +30,8 @@ type taskEndpoint interface {
 
 func taskCommands(endpoint taskEndpoint, open func(context.Context, string) error) *cobra.Command {
 	root := &cobra.Command{Use: "task", Short: "Inspect or control a registered task", RunE: func(*cobra.Command, []string) error { return errInvalidArguments }}
-	root.AddCommand(messageCommand(), mergeCommand())
-	root.SetHelpTemplate("Usage:\n  batonic task show|open|pause|resume|cancel|retry ISSUE [--project PATH]\n  batonic task merge ISSUE (interactive, running daemon required)\n  batonic task message ISSUE TEXT|--stdin [--project PATH]\n  batonic task pause|resume|cancel|retry PROJECT.ISSUE.TASK.VERSION [--live]\n\nCancellation is permanent. Use cancel ISSUE --yes for noninteractive confirmation. Exact-key retry requires the daemon. Offline retry by issue number is limited to startup recovery.\n")
+	root.AddCommand(messageCommand(), mergeCommand(), changeCommand(true))
+	root.SetHelpTemplate("Usage:\n  batonic task show|open|pause|resume|cancel|retry ISSUE [--project PATH]\n  batonic task auto-merge ISSUE [--off] (interactive, running daemon required)\n  batonic task merge ISSUE (interactive, running daemon required)\n  batonic task message ISSUE TEXT|--stdin [--project PATH]\n  batonic task pause|resume|cancel|retry PROJECT.ISSUE.TASK.VERSION [--live]\n\nCancellation is permanent. Use cancel ISSUE --yes for noninteractive confirmation. Exact-key retry requires the daemon. Offline retry by issue number is limited to startup recovery.\n")
 	for _, action := range []string{"show", "open", "pause", "resume", "cancel", "retry"} {
 		var live, yes bool
 		var path string
@@ -219,6 +219,10 @@ func showTask(cmd *cobra.Command, t store.TaskStatus, p store.ProjectStatus, con
 	}
 	if available {
 		for _, a := range controls {
+			if a.key == 'a' {
+				names = append(names, "auto-merge")
+				continue
+			}
 			names = append(names, a.control.Action)
 		}
 	}

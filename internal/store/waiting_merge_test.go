@@ -305,6 +305,14 @@ func TestWaitingMergeConsent(t *testing.T) {
 		if err := db.BindMerger(ctx, task.ProjectID, w.Identity, MergerBinding{BotID: w.Identity.MergerID, Generation: "test"}, ""); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := db.db.ExecContext(ctx, "INSERT INTO enabled_projects VALUES(?)", task.ProjectID); err != nil {
+			t.Fatal(err)
+		}
+		for i := int64(0); i < revision; i++ {
+			if err := db.SetAutoMergeConsent(ctx, task, i, w.Method, true); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if err := db.WaitForAutomaticMerge(ctx, task, w, baseline, "test", revision); err != nil {
 			t.Fatal(err)
 		}

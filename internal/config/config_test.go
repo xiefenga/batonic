@@ -132,7 +132,7 @@ func TestMergeMode(t *testing.T) {
 		t.Fatal("revoked confirmation policy remained current")
 	}
 	for _, path := range []string{"projects/1", ""} {
-		write(t, home, path, "merge: {mode: auto}")
+		write(t, home, path, "merge: {mode: unknown}")
 		if _, err := Load(home, 1); err == nil || !strings.Contains(err.Error(), filepath.Join(home, path, "config.yaml")) {
 			t.Fatalf("expected invalid merge mode in %q, got %v", path, err)
 		}

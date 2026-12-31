@@ -108,6 +108,14 @@ func taskControls(t store.TaskStatus, projects []store.ProjectStatus, mergeEnabl
 		if a.reason == "-" {
 			a.reason = statusValue(t.Phase)
 		}
+		if t.PullRequest > 0 && t.HeadSHA != "" && t.Target != "" {
+			if link, _ := taskLink(t); link != "" {
+				m := a
+				m.key, m.label, m.link, m.target = 'a', "Auto-merge", link, mergeTarget(t)
+				m.target.Consent = "toggle"
+				actions = append(actions, m)
+			}
+		}
 		if mergeEnabled && (t.MergeState == "" || t.MergeState == "rejected") && p.Enabled && !t.Paused && t.Phase == "AwaitingMerge" && t.PullRequest > 0 && t.Target != "" && t.HeadSHA != "" {
 			if link, _ := taskLink(t); link != "" {
 				m := a
@@ -142,7 +150,7 @@ func (a taskAction) snapshot() taskAction {
 }
 
 func (a taskAction) prompt() string {
-	if a.key == 'm' {
+	if a.key == 'm' || a.key == 'a' {
 		return mergePrompt(a.target, a.link, a.preview)
 	}
 	c := a.control
@@ -179,7 +187,7 @@ func (a taskAction) submit(ctx context.Context, home string, load func(context.C
 	if time.Since(u.at) <= 3*time.Second {
 		for _, t := range u.data.Tasks {
 			if t.ID == a.control.Task && slices.Contains(u.controlsFor(t), a.snapshot()) {
-				if a.key == 'm' {
+				if a.key == 'm' || a.key == 'a' {
 					if a.preview.Ticket == "" {
 						return "Preview again before confirming."
 					}

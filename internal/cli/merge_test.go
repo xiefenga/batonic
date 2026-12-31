@@ -155,6 +155,15 @@ func TestMergeCommandRequiresInteractiveConfirmation(t *testing.T) {
 	task = must(db.StartTurn(ctx, task))
 	task = must(db.Finish(ctx, task, store.Outcome{PullRequest: 7, Branch: "topic", HeadSHA: strings.Repeat("b", 40)}))
 	task = must(db.Transition(ctx, task, "AwaitingMerge", "", "open"))
+	for _, args := range [][]string{{"task", "auto-merge", "42"}, {"task", "auto-merge", "42", "--off"}} {
+		var out, diag bytes.Buffer
+		if err := Execute(ctx, args, "test", &out, &diag); err == nil || out.Len() != 0 || !strings.Contains(diag.String(), "interactive") {
+			t.Fatal(args, err, out.String(), diag.String())
+		}
+		if _, revision, err := db.AutoMergeConsent(ctx, task); err != nil || revision != 0 {
+			t.Fatal(revision, err)
+		}
+	}
 	for _, mode := range []string{"manual", "confirm"} {
 		check(os.WriteFile(filepath.Join(home, "config.yaml"), []byte("merge: {mode: "+mode+"}"), 0600))
 		var out, diag bytes.Buffer
