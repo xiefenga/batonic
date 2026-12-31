@@ -39,14 +39,17 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 	owner, _, _ := strings.Cut(repo, "/")
 	var snapshot reviewSnapshot
 	var issueState, title string
-	var reviewPages, threadPages pullPages
+	var reviewPages, threadPages, commentPages pullPages
+	var inputs platform.ReviewInputs
+	readComments := true
 	reviews := make(map[string]formalReview)
 	threads := make(map[string]bool)
 	readReviews, readThreads := true, true
 	var partial Revision
-	for readReviews || readThreads {
+	for readReviews || readThreads || readComments {
 		page, err := s.readReviewPage(ctx, map[string]any{
 			"owner": owner, "name": name, "issue": issue, "number": number,
+			"readComments": readComments, "commentCursor": commentPages.cursor,
 			"readReviews": readReviews, "readThreads": readThreads,
 			"reviewCursor": reviewPages.cursor, "threadCursor": threadPages.cursor,
 		})
@@ -76,6 +79,17 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 		snapshot = pr.reviewSnapshot
 		issueState = page.Issue.State
 		title = page.Issue.Title
+		if readComments {
+			readComments, err = pr.Comments.advance(&commentPages)
+			if err != nil {
+				return partial, ErrReviewUncertain
+			}
+			for _, comment := range pr.Comments.Nodes {
+				if comment.Author.DatabaseID > 0 && comment.Author.DatabaseID == s.binding.OwnerID {
+					inputs.AddOwnerComment(snapshot.HeadRefOID, comment.Body)
+				}
+			}
+		}
 		if readReviews {
 			readReviews, err = pr.Reviews.advance(&reviewPages)
 			if err != nil {
@@ -105,7 +119,7 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 	if err != nil {
 		return partial, err
 	}
-	result := Revision{IssueTitle: title, ReviewObserved: true,
+	result := Revision{ReviewInputs: inputs, IssueTitle: title, ReviewObserved: true,
 		HeadSHA: snapshot.HeadRefOID, BaseSHA: snapshot.BaseRefOID, TargetSHA: snapshot.BaseRef.Target.OID, Verdict: verdict, IssueState: issueState,
 		Conflict: snapshot.Mergeable == "CONFLICTING",
 		Merged:   snapshot.State == "MERGED", Closed: snapshot.State == "CLOSED", MergedByType: snapshot.MergedBy.Kind,

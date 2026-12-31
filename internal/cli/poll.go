@@ -44,7 +44,7 @@ func pollCommand() *cobra.Command {
 		return registrationFailure("Check flags with 'batonic project poll --help'.")
 	})
 	cmd.Flags().Int64Var(&number, "issue", 0, "Limit polling to one issue and verify all triggers")
-	cmd.Flags().StringVar(&value, "resume-review", "", "Resume an interrupted review or start a fresh uncertain GitLab review at this exact head")
+	cmd.Flags().StringVar(&value, "resume-review", "", "Resume a stalled review with new owner evidence, resume an interrupted review or start a fresh uncertain GitLab review at this exact head")
 	cmd.Flags().StringVar(&value, "resume-coding", "", "Resume a detached baseline (RUN_ID@SHA) or unpublished commit (RUN_ID.VERSION@SHA:BRANCH)")
 	cmd.Flags().StringVar(&value, "retry-coding", "", "Retry initial Coder startup with RUN_ID.VERSION@BASE_SHA")
 	cmd.Flags().StringVar(&value, "retry-review", "", "Retry Reviewer startup with RUN_ID.VERSION@HEAD_SHA")

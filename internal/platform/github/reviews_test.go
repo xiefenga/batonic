@@ -34,7 +34,8 @@ func revisionJSON(reviews, threads string) string {
 		"baseRefOid":"%[1]s","baseRef":{"target":{"oid":"%[1]s"}},"baseRepository":{"databaseId":5},
 		"headRefOid":"%[2]s","headRef":{"target":{"oid":"%[2]s"}},"headRepository":{"databaseId":5},
 		"reviews":{"nodes":[%[3]s],"pageInfo":{"hasNextPage":false,"endCursor":"r"}},
-		"reviewThreads":{"nodes":[%[4]s],"pageInfo":{"hasNextPage":false,"endCursor":"t"}}
+		"comments":{"nodes":[],"pageInfo":{"hasNextPage":false}},
+  "reviewThreads":{"nodes":[%[4]s],"pageInfo":{"hasNextPage":false,"endCursor":"t"}}
 	}}}}`, reviewBaseSHA, workspaceSHA, reviews, threads)
 }
 
@@ -115,7 +116,7 @@ func TestReviewVerdicts(t *testing.T) {
 }
 
 func TestIndependentReviewCursors(t *testing.T) {
-	first := strings.ReplaceAll(revisionJSON(reviewJSON("a", "APPROVED", 1), unresolvedThread), `"hasNextPage":false`, `"hasNextPage":true`)
+	first := strings.ReplaceAll(revisionJSON(reviewJSON("a", "APPROVED", 1), unresolvedThread), `"hasNextPage":false,"endCursor"`, `"hasNextPage":true,"endCursor"`)
 	second := strings.Replace(revisionJSON(reviewJSON("b", "CHANGES_REQUESTED", 2), unresolvedThread), `"hasNextPage":false,"endCursor":"t"`, `"hasNextPage":true,"endCursor":"t2"`, 1)
 	last := revisionJSON("", `{"id":"outdated","isResolved":false}`)
 	got, err := observe(t, reviewStep{"", "", first}, reviewStep{"r", "t", second}, reviewStep{"-", "t2", last})
@@ -153,7 +154,7 @@ func TestReviewUncertainty(t *testing.T) {
 }
 
 func TestConflictingReviewPages(t *testing.T) {
-	first := strings.Replace(revisionJSON(reviewJSON("a", "APPROVED", 1), ""), `"hasNextPage":false`, `"hasNextPage":true`, 1)
+	first := strings.Replace(revisionJSON(reviewJSON("a", "APPROVED", 1), ""), `"hasNextPage":false,"endCursor"`, `"hasNextPage":true,"endCursor"`, 1)
 	for _, second := range []string{
 		revisionJSON(reviewJSON("b", "CHANGES_REQUESTED", 1), ""),
 		revisionJSON(reviewJSON("a", "DISMISSED", 2), ""),
@@ -253,7 +254,7 @@ func TestTargetAncestry(t *testing.T) {
 }
 
 func TestClosedIssueDuringPagination(t *testing.T) {
-	first := strings.ReplaceAll(revisionJSON(reviewJSON("old", "APPROVED", 1), unresolvedThread), `"hasNextPage":false`, `"hasNextPage":true`)
+	first := strings.ReplaceAll(revisionJSON(reviewJSON("old", "APPROVED", 1), unresolvedThread), `"hasNextPage":false,"endCursor"`, `"hasNextPage":true,"endCursor"`)
 	closed := strings.Replace(strings.Replace(revisionJSON("", ""), "OPEN", "CLOSED", 1), "MERGEABLE", "UNKNOWN", 1)
 	got, err := observe(t, reviewStep{"", "", first}, reviewStep{"r", "t", closed})
 	if !errors.Is(err, ErrMergeabilityPending) || got != (Revision{IssueState: "CLOSED"}) {
@@ -270,9 +271,9 @@ func TestPendingMergeability(t *testing.T) {
 }
 
 func TestPendingMergeabilityRestartsPagination(t *testing.T) {
-	first := strings.ReplaceAll(revisionJSON(reviewJSON("comment", "COMMENTED", 1), resolvedThread), `"hasNextPage":false`, `"hasNextPage":true`)
+	first := strings.ReplaceAll(revisionJSON(reviewJSON("comment", "COMMENTED", 1), resolvedThread), `"hasNextPage":false,"endCursor"`, `"hasNextPage":true,"endCursor"`)
 	pending := strings.Replace(first, "MERGEABLE", "UNKNOWN", 1)
-	stale := strings.ReplaceAll(revisionJSON(reviewJSON("old", "CHANGES_REQUESTED", 3), unresolvedThread), `"hasNextPage":false`, `"hasNextPage":true`)
+	stale := strings.ReplaceAll(revisionJSON(reviewJSON("old", "CHANGES_REQUESTED", 3), unresolvedThread), `"hasNextPage":false,"endCursor"`, `"hasNextPage":true,"endCursor"`)
 	last := revisionJSON(reviewJSON("new", "APPROVED", 2), "")
 	for _, tc := range []struct {
 		name  string
@@ -333,5 +334,20 @@ func TestApprovalWithNullDecision(t *testing.T) {
 	got, err := observe(t, reviewStep{response: response})
 	if err != nil || got.Verdict != "APPROVED" || got.HeadSHA != workspaceSHA || got.OpenThreads != 1 {
 		t.Fatalf("result %+v, error %v", got, err)
+	}
+}
+
+func TestOwnerEvidenceAcrossPages(t *testing.T) {
+	page := func(owner int, head, detail string, more bool) string {
+		comment := fmt.Sprintf(`"comments":{"nodes":[{"author":{"databaseId":%d},"body":"batonic-evidence %s %s"}],"pageInfo":{"hasNextPage":%t,"endCursor":"next"}}`, owner, head, detail, more)
+		return strings.Replace(revisionJSON("", ""), `"comments":{"nodes":[],"pageInfo":{"hasNextPage":false}}`, comment, 1)
+	}
+	for _, first := range []string{page(9, workspaceSHA, "other", true), page(1, reviewBaseSHA, "old", true), page(1, workspaceSHA, "tests   passed", true)} {
+		r, err := observe(t, reviewStep{"", "", first}, reviewStep{"-", "-", page(1, workspaceSHA, "tests passed", false)})
+		var want platform.ReviewInputs
+		want.AddOwnerComment(workspaceSHA, "batonic-evidence "+workspaceSHA+" tests passed")
+		if err != nil || want == "" || r.ReviewInputs != want || r.Verdict != "" {
+			t.Fatal(r, err)
+		}
 	}
 }

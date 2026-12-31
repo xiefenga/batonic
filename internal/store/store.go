@@ -63,7 +63,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 15
+const currentSchemaVersion = 16
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
@@ -179,7 +179,9 @@ PRAGMA user_version=11;`); err != nil {
 			return fmt.Errorf("migrate status evidence: %w", err)
 		}
 		fallthrough
-	case 13:
+	case 13, 14:
+		// Main and the review continuation branch used version 14 for different
+		// tables. Preserve both sets of records on upgrade from either layout.
 		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS coding_issues (
  task_id INTEGER PRIMARY KEY REFERENCES tasks(id), digest TEXT NOT NULL CHECK(length(digest)=64)
  ) STRICT;
@@ -191,7 +193,9 @@ PRAGMA user_version=11;`); err != nil {
 			return fmt.Errorf("migrate coding issue bindings: %w", err)
 		}
 		fallthrough
-	case 14:
+	case 15:
+		// Version 15 had either fetch recovery or review evidence. Add the
+		// missing table without replacing records from either layout.
 		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS fetch_failures (
  run_id INTEGER PRIMARY KEY REFERENCES runs(id),
  version INTEGER NOT NULL,
@@ -199,8 +203,11 @@ PRAGMA user_version=11;`); err != nil {
  attempt INTEGER NOT NULL CHECK(attempt>=0),
  due INTEGER NOT NULL CHECK(due=0 OR category='transport')
  ) STRICT;
- PRAGMA user_version=15;`); err != nil {
-			return fmt.Errorf("migrate fetch failures: %w", err)
+ CREATE TABLE IF NOT EXISTS review_inputs (
+ run_id INTEGER PRIMARY KEY REFERENCES runs(id), fingerprints TEXT NOT NULL
+ ) STRICT;
+ PRAGMA user_version=16;`); err != nil {
+			return fmt.Errorf("migrate fetch failures and review inputs: %w", err)
 		}
 	case currentSchemaVersion:
 	default:

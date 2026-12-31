@@ -32,7 +32,7 @@ import (
 type labFixture struct {
 	mu                                             sync.Mutex
 	t                                              *testing.T
-	remote, base, previous, head, finding          string
+	remote, base, previous, head, finding, result  string
 	approved, merged, reply, pushedOnly, pendingCI bool
 	recoverReview, conflict, revoke, revoked       bool
 	revocation                                     string
@@ -209,6 +209,8 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			f.finding = f.head
 			send("{}")
+		} else if f.result != "" {
+			send(fmt.Sprintf(`[{"id":"host","notes":[{"id":11,"author":{"id":1},"system":false,"resolvable":false,"body":%q}]}]`, f.result))
 		} else if f.finding == "" {
 			send("[]")
 		} else {
@@ -479,6 +481,9 @@ func TestGitLabForeground(t *testing.T) {
 				cfg.Agents[cfg.Review.Agent] = config.Agent{Command: exe, Args: args}
 			}
 			cfg.Execution.MaxTurns = 2
+			if mode == "missing" {
+				cfg.Execution.MaxTurns = 10
+			}
 			cfg.Execution.MaxRetries = 1
 			cfg.Execution.RetryInterval = time.Millisecond
 			if f.recoverReview {
@@ -771,16 +776,52 @@ func TestGitLabForeground(t *testing.T) {
 				f.mu.Lock()
 				f.approved = false
 				f.mu.Unlock()
-				if r := pass("Blocked"); r.Reason != "review_missing" || starts != 2 || f.withdrawals != 1 || f.approvals != 0 {
+				if r := pass("Blocked"); r.Reason != store.ReviewStalled || starts != 2 || f.withdrawals != 1 || f.approvals != 0 {
 					t.Fatal(r, starts, f.withdrawals)
 				}
 				pass("rejected")
 				return
 			}
 			if mode == "missing" {
-				if r := pass("Blocked"); r.Reason != "review_missing" || r.CI != "disabled" || f.ciReads != 0 || f.approvals != 0 {
+				if r := pass("Blocked"); r.Reason != store.ReviewStalled || r.CI != "disabled" || f.ciReads != 0 || f.approvals != 0 {
 					t.Fatal(r)
 				}
+				history, err := store.ReadHistory(ctx, home, 42, 2)
+				if err != nil || len(history) != 2 || history[0].Turns != 2 {
+					t.Fatal(history, err)
+				}
+				run := history[0].ID
+				resume = Resume{Run: run, SHA: f.head}
+				pass("rejected")
+				f.mu.Lock()
+				f.result = "batonic-evidence " + f.base + " passed"
+				f.mu.Unlock()
+				pass("rejected")
+				f.mu.Lock()
+				f.result = "batonic-evidence " + f.head + " passed"
+				// Owner evidence cannot override the pinned publication target.
+				pinned := f.base
+				f.base = strings.Repeat("c", 40)
+				f.mu.Unlock()
+				pass("rejected")
+				f.mu.Lock()
+				f.base = pinned
+				f.approved = true
+				f.mu.Unlock()
+				pass("rejected")
+				f.mu.Lock()
+				f.approved = false
+				f.mu.Unlock()
+				if r := pass("Blocked"); r.Reason != store.ReviewStalled || starts != 2 || r.Rounds != 0 {
+					t.Fatal(r, starts)
+				}
+				pass("rejected")
+				history, err = store.ReadHistory(ctx, home, 42, 2)
+				if err != nil || len(history) != 2 || history[0].Turns != 1 || history[1].ID != run {
+					t.Fatal(history, err)
+				}
+				resume.Run = history[0].ID
+				pass("rejected")
 				return
 			}
 			if r := pass("Reviewing"); r.Verdict != "CHANGES_REQUESTED" || r.CI != "failed" {
@@ -965,6 +1006,8 @@ func TestSilentReviewer(t *testing.T) {
 				}
 			}
 			result = `{"sessionId":"review-only"}`
+		case "session/load":
+			result = `{}`
 		case "session/prompt":
 			fmt.Println(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"review-only","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"APPROVED"}}}}`)
 			result = `{"stopReason":"end_turn"}`

@@ -2,7 +2,7 @@
 
 [Registration](registration.md) · [Roadmap](roadmap.md) · [简体中文](zh/polling.md)
 
-Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. Schema version 14 adds a digest of the coding issue identity and content. Older builds cannot open the upgraded database. Read-only status can still inspect versions 11 through 13 without upgrading them.
+Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. Schema version 16 preserves coding issue digests, publication records, fetch retry state and review evidence fingerprints. Upgrades from either version 15 layout retain existing records. Older builds cannot open the upgraded database. Read-only status can still inspect versions 11 through 15 without upgrading them.
 
 ```sh
 batonic project poll ./checkout --issue 42
@@ -323,6 +323,28 @@ batonic project poll ./checkout --issue 42 --resume-review <run-id>@<full-head-s
 ```
 
 Batonic rechecks authorization, the clean review worktree, target and source commits, MR links, discussions and change requests. Conflicting evidence blocks recovery. A new run preserves the old record. Before opening an independent session, Batonic withdraws only the assigned Reviewer’s retained approval if present and confirms absence. Approval requires a new explicit SHA-guarded action. Poll normally to recheck review and CI.
+
+## Resume a stalled review
+
+On one head, the Reviewer gets an initial turn and one continuation with the same evidence. If both finish normally without a native verdict, Batonic blocks with `review_stalled`. New evidence before dispatch starts another pair within the same run. The total never exceeds `execution.max_turns`, even when set to one. Agent messages, CI activity and thread counts do not reset the limit.
+
+Check the platform for pending writes first. A normal poll can reconcile a late verdict. To supply a host test result, the registered human owner can post a top-level PR comment or ordinary MR note in this form, replacing the placeholder with the full current head SHA.
+
+```text
+batonic-evidence <full-head-sha> macOS host ran go test ./... successfully
+```
+
+Batonic compares fingerprints of whitespace-normalized result text available before prompts. Reordering, deleting or reposting the same result cannot grant another turn. A comment never establishes a verdict. With `review.session: resume`, use the latest blocked run ID from `batonic status --history --issue 42` and the same SHA.
+
+```sh
+batonic project poll ./checkout --issue 42 --resume-review <run-id>@<full-head-sha>
+```
+
+This reserves one turn in a new run and retains the old record. Batonic requires confirmed process exit, the saved session, a clean tree, valid authorization, matching revision, new evidence and no existing or conflicting verdict. If that turn also stalls, another result and the new run ID are required.
+
+For an older `review_missing` run, first check for a late verdict with a normal poll. If the original Reviewer completed at least one turn and Batonic can verify its exit and session, run the same `--resume-review` command **before posting new evidence**. Older databases have no comment fingerprints. The first request records all existing results as the baseline, reports `review_baseline_recorded` and leaves the task blocked. Post a distinct owner result as shown above, then repeat the command with the same run ID and SHA. Timestamps and reposted results do not count.
+
+If a valid verdict arrives after reservation but before the first prompt, Batonic records the unused continuation with zero turns and returns to `Reviewing`. The original run stays in history. No review is resubmitted.
 
 ## Resume an interrupted run
 

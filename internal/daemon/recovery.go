@@ -327,8 +327,10 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 	}
 	// With no verified effect, keep the exact interrupted session eligible
 	// for explicit resume. Resume rechecks authorization, trees and platform.
-	if t.Reason == "interrupted" && (o.Reason == "uncertain" || o.Reason == "workspace") && (o.HeadSHA == "" || interruptedPublication(t, run) && expected.PullRequest == 0) && !o.Merged {
-		o.Reason = "interrupted"
+	resumable := t.Reason == "interrupted" || t.Reason == store.ReviewStalled || t.Reason == store.MissingReview
+	unconfirmed := o.HeadSHA == "" || interruptedPublication(t, run) && expected.PullRequest == 0
+	if resumable && unconfirmed && !o.Merged && (o.Reason == "uncertain" || o.Reason == "workspace") {
+		o.Reason = t.Reason
 	}
 	policy := d.observations
 	if o.Reason == "authorization" {

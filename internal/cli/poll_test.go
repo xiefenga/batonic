@@ -108,3 +108,15 @@ func TestPublicationArguments(t *testing.T) {
 		t.Fatal("missing branch")
 	}
 }
+
+func TestReviewInputGuidance(t *testing.T) {
+	for _, tc := range []struct{ reason, action string }{
+		{store.ReviewStalled, "--resume-review"},
+		{"review_baseline_recorded", "then repeat this command"},
+	} {
+		got := taskDetail(daemon.Result{Phase: "Blocked", Reason: tc.reason, PullRequest: 7}, false)
+		if !strings.Contains(got, "[Needs input]") || !strings.Contains(got, tc.action) || strings.Count(got, "batonic-evidence") != 1 {
+			t.Error(got)
+		}
+	}
+}

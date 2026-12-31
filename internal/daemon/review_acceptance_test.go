@@ -388,8 +388,8 @@ func TestOfflineCIBlocks(t *testing.T) {
 	}
 }
 
-func TestResumeInterruptedReview(t *testing.T) {
-	t.Parallel()
+func blockedReviewer(t *testing.T, reason string) (dispatcher, *offlineTracking, store.Task, agent.Reference) {
+	t.Helper()
 	d, r := reviewFixture(t)
 	ctx := t.Context()
 	d.cfg.Review.Session = "resume"
@@ -399,10 +399,11 @@ func TestResumeInterruptedReview(t *testing.T) {
 	}
 	tree := d.tree(42)
 	tree.Role = workspace.Review
-	path, err := tree.Prepare(ctx, workspace.Revision{SHA: task.HeadSHA})
+	path, err := tree.ReviewPath(ctx, task.HeadSHA)
 	if err != nil {
 		t.Fatal(err)
 	}
+	fixtureWorktree(ctx, t, tree.Repository, path, task.HeadSHA, "--detach")
 	active, err := d.db.BeginRun(ctx, task, "review", d.cfg.Review.Agent, path)
 	if err != nil {
 		t.Fatal(err)
@@ -419,12 +420,25 @@ func TestResumeInterruptedReview(t *testing.T) {
 	if err = d.db.ConfirmExit(ctx, active); err != nil {
 		t.Fatal(err)
 	}
-	blocked, err := d.db.EndRun(ctx, active, "", "interrupted")
+	var blocked store.Task
+	if reason == store.ReviewStalled {
+		blocked, err = d.db.StallReview(ctx, active, "existing")
+	} else {
+		blocked, err = d.db.EndRun(ctx, active, "", reason)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
+	return d, r, blocked, ref
+}
+
+func TestResumeInterruptedReview(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	d, r, blocked, ref := blockedReviewer(t, "interrupted")
+	task, path := blocked, ref.Workspace
 	d = reopenPoll(t, d)
-	if got := reviewPass(t, d, "Blocked"); got.InterruptedRun != active.RunID {
+	if got := reviewPass(t, d, "Blocked"); got.InterruptedRun != blocked.RunID {
 		t.Fatal(got)
 	}
 	reject := func(head string) {
@@ -590,5 +604,172 @@ func TestRepairAdmissionProjectsRerun(t *testing.T) {
 		previous = task.Events
 		// Blocked polls skip CI and must preserve the last verified observation.
 		r.ci.State = "passed"
+	}
+}
+
+type silentReview struct {
+	*offlineFollowup
+	completed func()
+}
+
+func (p *silentReview) Prompt(context.Context, string) (agent.Turn, error) {
+	p.completed()
+	return agent.Turn{StopReason: "end_turn"}, nil
+}
+
+func TestReviewProgress(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		limit, want int
+	}{
+		{"unchanged", 10, 2}, {"smaller limit", 1, 1}, {"new evidence", 10, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d, r := reviewFixture(t)
+			d.cfg.Execution.MaxTurns = tc.limit
+			d.cfg.Review.Session = "resume"
+			r.revision.ReviewInputs = "a b"
+			turns, starts := 0, 0
+			d.follow = func(_ context.Context, run store.Task, _ string, path string) (coder, error) {
+				starts++
+				peer := &offlineFollowup{offlineTracking: r, run: run, restore: starts > 1, ref: agent.Reference{Role: agent.Reviewer, Agent: run.Agent, Workspace: path, ID: "review-A", Options: map[string]string{"mode": "native"}}}
+				return &silentReview{peer, func() {
+					turns++
+					r.revision.ReviewInputs = "b a b"
+					if tc.name == "new evidence" && turns == 2 {
+						r.revision.ReviewInputs = "c"
+					}
+				}}, nil
+			}
+			if got := reviewPass(t, d, "Blocked"); got.Reason != store.ReviewStalled || turns != tc.want || got.Rounds != 0 {
+				t.Fatal(got, turns)
+			}
+			// Exercise each recovery path once. The configured cap only needs
+			// the initial run, while the other cases reopen the persisted block.
+			if tc.limit == 1 {
+				return
+			}
+			d = reopenPoll(t, d)
+			blocked := recoveryTask(t, d)
+			resume := func() error { _, err := d.resumeReview(t.Context(), 42, blocked.RunID, blocked.HeadSHA); return err }
+			if tc.name == "unchanged" {
+				r.revision.ReviewInputs = "d"
+				r.revision.Verdict = "APPROVED"
+				if resume() == nil {
+					t.Fatal("late verdict ignored")
+				}
+				reviewPass(t, d, "Reviewing")
+				if starts != 1 {
+					t.Fatal("duplicated review")
+				}
+				return
+			}
+			if got := reviewPass(t, d, "Blocked"); got.Reason != store.ReviewStalled {
+				t.Fatal(got)
+			}
+			if resume() == nil {
+				t.Fatal("replayed inputs")
+			}
+			r.revision.ReviewInputs = "d"
+			r.revision.HeadSHA = blocked.BaselineSHA
+			if resume() == nil {
+				t.Fatal("stale revision")
+			}
+			r.revision.HeadSHA = blocked.HeadSHA
+			if err := resume(); err != nil {
+				t.Fatal(err)
+			}
+			if resume() == nil || starts != 2 || turns != tc.want+1 {
+				t.Fatal("duplicate resume", starts, turns)
+			}
+			blocked = recoveryTask(t, d)
+			if resume() == nil || blocked.RepairRounds != 0 {
+				t.Fatal("reused prior evidence")
+			}
+		})
+	}
+}
+
+func TestLegacyReviewContinuation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	d, r, old, ref := blockedReviewer(t, store.MissingReview)
+	r.revision.ReviewInputs = "existing prior"
+	resume := func() (Result, error) { return d.resumeReview(ctx, 42, old.RunID, old.HeadSHA) }
+	if got, err := resume(); err != nil || got.Reason != "review_baseline_recorded" {
+		t.Fatal(got, err)
+	}
+	d = reopenPoll(t, d)
+	if got := reviewPass(t, d, "Blocked"); got.Reason != store.MissingReview {
+		t.Fatal(got)
+	}
+	r.revision.ReviewInputs = "prior existing prior"
+	if _, err := resume(); err == nil {
+		t.Fatal("historical evidence authorized a resume")
+	}
+	r.revision.ReviewInputs = "prior new"
+	starts := 0
+	d.follow = func(_ context.Context, run store.Task, _ string, _ string) (coder, error) {
+		starts++
+		return &offlineFollowup{offlineTracking: r, run: run, restore: true, ref: ref}, nil
+	}
+	if got, err := resume(); err != nil || got.Phase != "Reviewing" || got.Rounds != 0 {
+		t.Fatal(got, err)
+	}
+	if _, err := resume(); err == nil || starts != 1 {
+		t.Fatal("replayed legacy resume")
+	}
+	history, err := store.ReadHistory(ctx, d.home, 42, 2)
+	if err != nil || len(history) != 2 || history[0].Turns != 1 || history[1].ID != old.RunID || history[1].Reason != store.MissingReview {
+		t.Fatal(history, err)
+	}
+}
+
+type lateReview struct {
+	*offlineTracking
+	reads, deliver int
+	verdict        string
+}
+
+func (r *lateReview) ObservePullRequest(ctx context.Context, repo string, issue, pr, reviewer int64, target, branch string) (github.Revision, error) {
+	r.reads++
+	if r.reads == r.deliver {
+		r.revision.Verdict = r.verdict
+	}
+	return r.offlineTracking.ObservePullRequest(ctx, repo, issue, pr, reviewer, target, branch)
+}
+
+func TestVerdictAfterReviewReservation(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, verdict string
+		read          int
+	}{
+		{"before launch", "APPROVED", 2}, {"after restore", "CHANGES_REQUESTED", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d, r, old, ref := blockedReviewer(t, store.ReviewStalled)
+			r.revision.ReviewInputs = "new"
+			d.remote = &lateReview{offlineTracking: r, deliver: tc.read, verdict: tc.verdict}
+			starts := 0
+			d.follow = func(_ context.Context, run store.Task, _ string, _ string) (coder, error) {
+				starts++
+				return &silentReview{&offlineFollowup{offlineTracking: r, run: run, restore: true, ref: ref}, func() { t.Fatal("sent a prompt after a native verdict") }}, nil
+			}
+			got, err := d.resumeReview(t.Context(), 42, old.RunID, old.HeadSHA)
+			if err != nil || got.Phase != "Reviewing" || got.Rounds != 0 || starts != tc.read-2 {
+				t.Fatal(got, err, starts)
+			}
+			current := recoveryTask(t, reopenPoll(t, d))
+			if current.RunID <= old.RunID || current.Turns != 0 || !current.Reviewed || current.Phase != "Reviewing" {
+				t.Fatal(current)
+			}
+			if _, err := d.resumeReview(t.Context(), 42, old.RunID, old.HeadSHA); err == nil {
+				t.Fatal("reused reservation")
+			}
+		})
 	}
 }

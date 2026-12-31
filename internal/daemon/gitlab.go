@@ -100,7 +100,7 @@ func (s *gitLabSource) pinnedRevision(ctx context.Context, t store.Task, p platf
 func (s *gitLabSource) revision(ctx context.Context, t store.Task) (platform.Revision, error) {
 	p := labPull(t)
 	r, id, err := s.pinnedRevision(ctx, t, p, s.project.Reviewer.ID)
-	if err != nil || r.Conflict || r.Closed || r.Merged || t.Phase == "Blocked" && t.Reason != "interrupted" {
+	if err != nil || r.Conflict || r.Closed || r.Merged || t.Phase == "Blocked" && t.Reason != "interrupted" && t.Reason != store.ReviewStalled && t.Reason != store.MissingReview {
 		return r, err
 	}
 	reviewer := s.project.Reviewer.ID
@@ -124,6 +124,11 @@ func (s *gitLabSource) revision(ctx context.Context, t store.Task) (platform.Rev
 	if err != nil {
 		return r, err
 	}
+	// A stalled continuation must never withdraw a late approval.
+	if t.Phase == "Blocked" && (t.Reason == store.ReviewStalled || t.Reason == store.MissingReview) {
+		s.retryMR = id
+	}
+	r.ReviewInputs = evidence.Inputs
 	r.ReviewObserved = evidence.Observed == round
 	r.Verdict = evidence.Verdict(round, reviewer)
 	r.OpenThreads = len(evidence.Notes)
@@ -140,6 +145,8 @@ func (d dispatcher) launchGitLab(ctx context.Context, t store.Task, purpose, pat
 	}
 	return d.lab.guard.d.startAgent(ctx, t, purpose, path, env, env.Env, func(dir, ref string) error { return env.Fetch(ctx, dir, t.Target, ref) })
 }
+
+var errLateVerdict = errors.New("native verdict observed before GitLab review preparation")
 
 var errReviewPreparation = errors.New("cannot verify GitLab review preparation")
 
@@ -192,6 +199,9 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 			}
 		} else {
 			r, err := d.revision(ctx, t)
+			if err == nil && t.Reviewed && t.Turns == 0 && r.HeadSHA == t.HeadSHA && (r.Verdict == "APPROVED" || r.Verdict == "CHANGES_REQUESTED") {
+				return nil, gitLabSetupError(ctx, errLateVerdict)
+			}
 			if err != nil || strings.EqualFold(r.IssueState, "closed") || r.Merged || r.Closed || r.Conflict || r.BaseSHA != t.BaselineSHA || r.Verdict != "" {
 				return nil, gitLabSetupError(ctx, gitlab.ErrPullRequestUncertain)
 			}
