@@ -84,6 +84,13 @@ func (d dispatcher) readRevision(ctx context.Context, t store.Task) (platform.Re
 	return r, nil
 }
 
+func (d dispatcher) pollCI(ctx context.Context, t store.Task) (platform.CI, error) {
+	if d.lab != nil {
+		return d.lab.PollCI(ctx, labPull(t))
+	}
+	return d.ci(ctx, t)
+}
+
 func (d dispatcher) ci(ctx context.Context, t store.Task) (platform.CI, error) {
 	if d.lab != nil {
 		return d.lab.ObserveCI(ctx, labPull(t))
@@ -124,11 +131,7 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 	go func() {
 		defer close(done)
 		if d.cfg.CI.Mode != "disabled" {
-			if d.lab != nil {
-				ci, ciErr = d.lab.PollCI(ctx, labPull(t))
-			} else {
-				ci, ciErr = d.ci(ctx, t)
-			}
+			ci, ciErr = d.pollCI(ctx, t)
 		}
 	}()
 	r, err := d.readRevision(ctx, t)
@@ -140,7 +143,9 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 	} else {
 		d.recordStatus(ctx, t, r, err, &ci)
 	}
-	if err == nil && (r.Merged || r.Closed || r.Conflict || strings.EqualFold(r.IssueState, "closed") || r.HeadSHA != t.HeadSHA || r.BaseSHA != t.BaselineSHA) {
+	// A reported CI outage is still a complete observation for a conflict.
+	// Only failed reads need scheduler backoff before sync admission.
+	if err == nil && (r.Merged || r.Closed || r.Conflict && ciErr == nil || strings.EqualFold(r.IssueState, "closed") || r.HeadSHA != t.HeadSHA || r.BaseSHA != t.BaselineSHA) {
 		return r, ci, nil
 	}
 	if err != nil {
@@ -228,7 +233,7 @@ func triggerRevoked(r platform.Revision, err error) bool {
 
 // Persist confirmed revocation even when the observation deadline expires.
 func (d dispatcher) blockAuthorization(ctx context.Context, t store.Task, state string) (Result, error) {
-	if t.Phase == "Blocked" && t.Reason != "uncertain" {
+	if t.Phase == "Blocked" && t.Reason != "uncertain" && t.Reason != "merge_conflict" {
 		return result(t), nil
 	}
 	return d.blockObservation(ctx, t, "authorization", state)
@@ -259,10 +264,12 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	if triggerRevoked(r, err) && (err != nil || !r.Merged && (!r.Closed || t.Phase == "Blocked" || ctx.Err() != nil)) {
 		return d.blockAuthorization(ctx, t, r.IssueState)
 	}
+	var read retryRead
+	retryCI := errors.As(err, &read)
 	// GitLab verifies the linked MR and live target before looking up
 	// review receipts or approvals. A failed supplemental read cannot
 	// defer a confirmed write stop until a potentially clean retry.
-	if err != nil && d.lab != nil && r.Conflict && r.HeadSHA == t.HeadSHA && r.TargetSHA != "" && t.Phase != "Blocked" {
+	if err != nil && !retryCI && d.lab != nil && r.Conflict && r.HeadSHA == t.HeadSHA && r.TargetSHA != "" && t.Phase != "Blocked" {
 		return d.blockObservation(ctx, t, "merge_conflict", r.IssueState)
 	}
 	if errors.Is(err, github.ErrMergeabilityPending) {
@@ -273,8 +280,13 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		// from this incomplete snapshot may authorize a writer.
 		return result(t), nil
 	}
-	var read retryRead
-	retryCI := errors.As(err, &read)
+
+	if retryCI && r.Conflict {
+		if t.Phase == "Blocked" && t.Reason != "merge_conflict" {
+			return result(t), nil
+		}
+		return Result{}, read
+	}
 	stage := "revision"
 	var allowed bool
 	if (err == nil || retryCI) && !r.Merged && !r.Closed && t.Phase != "Blocked" && r.HeadSHA == t.HeadSHA && r.BaseSHA == t.BaselineSHA && !r.Conflict {
@@ -320,6 +332,9 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		if !errors.Is(e, store.ErrStale) {
 			return result(next), e
 		}
+	}
+	if !r.Merged && !r.Closed && r.Conflict && (t.Phase != "Blocked" || t.Reason == "merge_conflict") {
+		return d.syncConflict(ctx, t, r, ci, attempt)
 	}
 	if r.Merged || r.Closed || t.Phase == "Blocked" {
 		return d.terminal(ctx, t, r)

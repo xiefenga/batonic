@@ -102,6 +102,9 @@ func (d dispatcher) launchRun(ctx context.Context, t store.Task, id github.Proce
 	}
 	guard := &turnGuard{d: d, run: t}
 	id.Authorize = func(request context.Context) (bool, bool) {
+		if t.SyncTarget != "" {
+			return ctx.Err() == nil && t.Phase == "Repairing" && d.compatible(request, t), false
+		}
 		writing := guard.turn.Load() != nil
 		return ctx.Err() == nil && (writing || purpose == "implement" && d.compatible(request, t)), writing
 	}
@@ -195,7 +198,14 @@ func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, pat
 	}
 	tree := d.tree(t.Issue)
 	rev := workspace.Revision{SHA: t.HeadSHA, Branch: t.Branch}
-	if purpose == "implement" && t.HeadSHA == "" {
+	if purpose == "repair" && t.SyncTarget != "" {
+		if err := tree.FetchSync(ctx, path, rev, t.BaselineSHA, t.SyncTarget, fetch); err != nil {
+			if errors.Is(err, agent.ErrTerminationUnconfirmed) {
+				return nil, err
+			}
+			return nil, errors.Join(errWorkspace, err)
+		}
+	} else if purpose == "implement" && t.HeadSHA == "" {
 		rev = workspace.Revision{SHA: t.BaselineSHA}
 		prepared, err := tree.FetchCodingBaseline(ctx, rev.SHA, func(dir, ref string) error {
 			if err := ctx.Err(); err != nil {

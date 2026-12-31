@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS review_submissions (
 CREATE TABLE IF NOT EXISTS pending_gitlab_discussions (
  run_id INTEGER PRIMARY KEY REFERENCES runs(id)
 ) STRICT;
-PRAGMA user_version=22;`
+PRAGMA user_version=23;`
 
 // Submission records managed transport evidence, never model output.
 type Submission struct {

@@ -241,7 +241,7 @@ exec git-remote-http batonic "$BATONIC_GIT_ENDPOINT"
 
 // Fetch pins one target through the Coder's private smart HTTP transport.
 func (p *ProcessEnv) Fetch(ctx context.Context, dir, target, ref string) error {
-	if p.run == nil || p.run.Purpose != "implement" || !regexp.MustCompile(`^refs/batonic/baselines/[1-9][0-9]*$`).MatchString(ref) || target == "" || strings.ContainsAny(target, ":*") {
+	if p.run == nil || (p.run.Purpose != "implement" && p.run.Purpose != "repair") || !regexp.MustCompile(`^refs/batonic/baselines/[1-9][0-9]*$`).MatchString(ref) || target == "" || strings.ContainsAny(target, ":*") {
 		return errors.New("invalid GitLab fetch")
 	}
 	cmd := exec.CommandContext(ctx, "git", "-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance", p.remote, "refs/heads/"+target+":"+ref)

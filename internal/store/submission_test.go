@@ -133,6 +133,9 @@ func TestSubmissionPreviewUpgrade(t *testing.T) {
 		{name: "message-input", version: 19, revision: true, messages: true, input: true},
 		{name: "requests", version: 20, revision: true, messages: true, requests: true},
 		{name: "inputs-and-submissions-only", version: 21, revision: true, messages: true, requests: true, input: true, ledger: true},
+		{name: "sync-and-review", version: 22, revision: true, messages: true, requests: true, input: true},
+		{name: "sync-and-ledger", version: 22, revision: true, messages: true, requests: true, input: true, ledger: true, pending: true},
+		{name: "sync-missing-discussion", version: 23, revision: true, messages: true, requests: true, input: true, ledger: true},
 		{name: "requests-input", version: 21, revision: true, messages: true, requests: true, input: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -152,7 +155,10 @@ func TestSubmissionPreviewUpgrade(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			layout := ""
+			layout := "DROP TRIGGER sync_progress; DROP TABLE target_syncs;"
+			if tc.version >= 22 {
+				layout = "INSERT INTO target_syncs SELECT id,task_id,'source','target',1 FROM runs WHERE role='Coder';"
+			}
 			if !tc.revision {
 				layout += noRevision
 			}
@@ -212,6 +218,11 @@ func TestSubmissionPreviewUpgrade(t *testing.T) {
 				}
 				if err := db.db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('revision_status','task_messages','retry_requests','review_submissions','pending_gitlab_discussions')").Scan(&count); err != nil || count != 5 {
 					t.Fatal(count, err)
+				}
+				if tc.version >= 22 {
+					if err := db.db.QueryRowContext(ctx, "SELECT count(*) FROM target_syncs WHERE task_id=? AND combined=1 AND target='target'", task.ID).Scan(&count); err != nil || count != 1 {
+						t.Fatal(count, err)
+					}
 				}
 				if tc.messages {
 					if state, err := MessageState(ctx, home, "saved"); err != nil || state != "delivered" {

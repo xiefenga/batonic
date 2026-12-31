@@ -23,6 +23,7 @@ type followup struct {
 	prior               *agent.Reference
 	messages            prompt.Coding
 	prepared            bool
+	sync                syncEvidence
 	findings            workflow.RepairContext
 	inputs              platform.ReviewInputs
 	continuation        bool
@@ -203,6 +204,9 @@ func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f fol
 			head, beforeLaunch = active.HeadSHA, true
 		} else if err != nil {
 			failure := d.launchFailure(ctx, active, err, f.prior != nil)
+			if errors.Is(err, workspace.ErrSyncTargetChanged) {
+				failure.Reason, failure.BeforeLaunch = "merge_conflict", true
+			}
 			reason, beforeLaunch = failure.Reason, failure.BeforeLaunch
 		} else {
 			head, reason = d.runFollowup(ctx, &active, f, server)
@@ -210,6 +214,9 @@ func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f fol
 	}
 	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer stop()
+	if beforeLaunch && active.SyncTarget != "" && reason == "merge_conflict" && d.confirmExit(finish, active, reason) != nil {
+		reason = terminationUnconfirmed
+	}
 	launchReason := reason
 	if interrupted(ctx, reason) {
 		reason = "interrupted"
@@ -293,7 +300,11 @@ func (d dispatcher) prepareFollowup(ctx context.Context, t store.Task, f followu
 }
 
 func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, server coder) (head, reason string) {
+	closed := false
 	defer func() {
+		if closed {
+			return
+		}
 		if err := d.closeRun(ctx, *t, server, reason); err != nil {
 			reason = closeReason(err)
 		}
@@ -408,6 +419,17 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 		if turn.StopReason != "end_turn" {
 			return "", "interrupted"
 		}
+		if t.SyncTarget != "" {
+			closed = true
+			if err := server.Close(); err != nil {
+				return "", closeReason(err)
+			}
+			head, reason = d.publishSync(ctx, *t, f.sync)
+			if reason != terminationUnconfirmed && d.confirmExit(ctx, *t, reason) != nil {
+				return "", terminationUnconfirmed
+			}
+			return head, reason
+		}
 		if f.purpose == "repair" {
 			return d.verifyRepair(ctx, *t)
 		}
@@ -459,6 +481,19 @@ func (d dispatcher) checkTurn(ctx context.Context, t store.Task, f *followup, su
 	}
 	if err != nil || r.Closed || r.Merged {
 		return false, "uncertain"
+	}
+	if t.SyncTarget != "" && f.purpose == "repair" {
+		e, why := d.refreshSyncEvidence(ctx, t, r)
+		if why != "" {
+			return false, why
+		}
+		if e != f.sync || e.target != t.SyncTarget {
+			return false, "merge_conflict"
+		}
+		if !f.clean(ctx, t) {
+			return false, "workspace"
+		}
+		return false, ""
 	}
 	if r.Conflict {
 		return false, "merge_conflict"
@@ -518,7 +553,7 @@ func (d dispatcher) checkTurn(ctx context.Context, t store.Task, f *followup, su
 
 func (d dispatcher) verifyRepair(ctx context.Context, t store.Task) (string, string) {
 	rev, err := d.tree(t.Issue).Inspect(ctx, t.BaselineSHA)
-	if err != nil || rev.Branch != t.Branch || !d.tree(t.Issue).Advances(ctx, t.HeadSHA, rev.SHA) {
+	if err != nil || rev.Branch != t.Branch || !d.tree(t.Issue).Advances(ctx, t.HeadSHA, rev.SHA) || t.SyncTarget != "" && !d.tree(t.Issue).Advances(ctx, t.SyncTarget, rev.SHA) {
 		return "", "repair_unverified"
 	}
 	t.HeadSHA = rev.SHA
@@ -526,7 +561,7 @@ func (d dispatcher) verifyRepair(ctx context.Context, t store.Task) (string, str
 	if triggerRevoked(r, err) {
 		return "", "authorization"
 	}
-	if err != nil || r.Merged || r.Closed || r.Conflict || r.HeadSHA != rev.SHA || r.BaseSHA != t.BaselineSHA {
+	if err != nil || r.Merged || r.Closed || r.Conflict && (t.SyncTarget == "" || r.TargetSHA == t.SyncTarget) || r.HeadSHA != rev.SHA || r.BaseSHA != t.BaselineSHA {
 		return "", "repair_unverified"
 	}
 	if ok, err := d.authority(ctx, t); !ok {

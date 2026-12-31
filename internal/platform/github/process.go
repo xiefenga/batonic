@@ -283,3 +283,17 @@ func (p *ProcessEnv) Fetch(ctx context.Context, dir, repo, target, ref string) e
 	cmd.Env = p.Env
 	return agent.RunFetch(cmd)
 }
+
+// Push publishes one verified commit through the isolated Git helper.
+func (p *ProcessEnv) Push(ctx context.Context, dir, repo, branch, sha string) error {
+	if _, err := repoName(repo); err != nil {
+		return err
+	}
+	if !regexp.MustCompile("^[0-9a-f]{40}$").MatchString(sha) || branch == "" || strings.ContainsAny(branch, ":*") {
+		return errors.New("invalid sync refspec")
+	}
+	cmd := exec.CommandContext(ctx, filepath.Join(p.dir, toolName("git")), "-c", "core.hooksPath=/dev/null",
+		"push", "--no-follow-tags", "--recurse-submodules=no", "https://github.com/"+repo+".git", sha+":refs/heads/"+branch)
+	cmd.Dir, cmd.Env = dir, p.Env
+	return agent.RunFetch(cmd)
+}

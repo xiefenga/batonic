@@ -24,7 +24,8 @@ func ReadHistory(ctx context.Context, home string, issue int64, limit int) ([]Hi
 	err := readSnapshot(ctx, home, func(tx *sql.Tx, _ int) error {
 		rows, err := tx.QueryContext(ctx, `SELECT r.id,t.id,t.project_id,t.issue,t.pull_request,t.repair_rounds,
  r.started_at,coalesce(r.ended_at,0),r.turns,b.project_id IS NOT NULL,t.paused,t.cancelled,
- r.role,r.purpose,r.status,r.reason,t.phase,t.reason
+ r.role,r.purpose,r.status,r.reason,
+ CASE WHEN t.phase='Repairing' AND EXISTS(SELECT 1 FROM runs active WHERE active.task_id=t.id AND active.purpose='sync' AND active.ended_at IS NULL) THEN 'Syncing' ELSE t.phase END,t.reason
  FROM runs r JOIN tasks t ON t.id=r.task_id LEFT JOIN gitlab_bots b ON b.project_id=t.project_id
  WHERE (?1=0 OR t.issue=?1) ORDER BY r.id DESC LIMIT ?2`, issue, limit)
 		if err != nil {
@@ -42,12 +43,12 @@ func ReadHistory(ctx context.Context, home string, issue int64, limit int) ([]Hi
 				e.Role = "unknown"
 			}
 			switch e.Purpose {
-			case "implementation", "review", "repair", "resume_coding", "resume_review", "fresh_review", "retry_coding", "retry_review", "retry_fresh_review", "retry_repair", "unstarted_review", "unstarted_repair":
+			case "implementation", "review", "repair", "sync", "resume_coding", "resume_review", "fresh_review", "retry_coding", "retry_review", "retry_fresh_review", "retry_repair", "unstarted_review", "unstarted_repair":
 			default:
 				e.Purpose = "unknown"
 			}
 			switch e.Phase {
-			case "Pending", "Coding", "Reviewing", "RunningReview", "Repairing", "AwaitingMerge", "Done", "Blocked":
+			case "Pending", "Coding", "Reviewing", "RunningReview", "Repairing", "Syncing", "AwaitingMerge", "Done", "Blocked":
 			default:
 				e.Phase = "unknown"
 			}

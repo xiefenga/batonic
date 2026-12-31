@@ -366,6 +366,24 @@ func TestScopedBaselineFetch(t *testing.T) {
 	if run(checkout, "show-ref") != original || run(checkout, "branch", "--list") != "* main" || run(remote, "branch", "--list") != "* main" {
 		t.Fatal("changed developer refs")
 	}
+	main := run(remote, "rev-parse", "refs/heads/main")
+	// The daemon's PATH must never select the push transport. A missing
+	// helper must fail even when the system Git could complete the push.
+	missing := &ProcessEnv{dir: t.TempDir(), Env: fixture.Env}
+	sha := run(checkout, "rev-parse", "HEAD")
+	if err := missing.Push(ctx, checkout, id.Repository, "topic", sha); err == nil {
+		t.Fatal("push bypassed missing helper")
+	}
+	t.Setenv("PATH", t.TempDir())
+	if err := fixture.Push(ctx, checkout, id.Repository, "topic", sha); err != nil {
+		t.Fatal(err)
+	}
+	if run(remote, "rev-parse", "refs/heads/topic") != sha {
+		t.Fatal("wrong sync commit")
+	}
+	if run(remote, "rev-parse", "refs/heads/main") != main || run(checkout, "show-ref") != original {
+		t.Fatal("sync changed target or developer refs")
+	}
 }
 
 func TestCredentialGuard(t *testing.T) {
