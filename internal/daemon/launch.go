@@ -7,11 +7,12 @@ import (
 	"io"
 	"maps"
 	"os"
-	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/credential"
+	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/platform/github"
 	"github.com/xiefenga/batonic/internal/store"
 	"github.com/xiefenga/batonic/internal/workspace"
@@ -126,7 +127,28 @@ func (d dispatcher) startAgent(ctx context.Context, t store.Task, purpose, path 
 			_ = env.Close()
 		}
 	}()
-	cfg := d.cfg.Agents[t.Agent]
+	launchEnv, err := d.workspaceEnv(ctx, t, purpose, path, values, fetch)
+	if err != nil {
+		return nil, err
+	}
+	// A baseline fetch or remote identity check may have taken a long time.
+	if ctx.Err() == nil && !d.compatible(ctx, t) {
+		return nil, errRevoked
+	}
+	command, err := d.agentCommand(t.Agent, purpose, path, launchEnv)
+	if err != nil {
+		return nil, err
+	}
+	server, err := agent.Start(ctx, command)
+	if err != nil {
+		return nil, err
+	}
+	success = true
+	return managed{server, env}, nil
+}
+
+func (d dispatcher) agentCommand(name, purpose, path string, launchEnv []string) (agent.Command, error) {
+	cfg := d.cfg.Agents[name]
 	options := maps.Clone(cfg.Options)
 	role, model := agent.Coder, d.cfg.Coding.Model
 	if purpose == "review" {
@@ -137,29 +159,30 @@ func (d dispatcher) startAgent(ctx context.Context, t store.Task, purpose, path 
 			options = map[string]string{}
 		}
 		if v, ok := options["model"]; ok && v != model {
-			return nil, agent.ErrOptions
+			return agent.Command{}, agent.ErrOptions
 		}
 		options["model"] = model
 	}
-	launchEnv, err := d.workspaceEnv(ctx, t, purpose, path, values, fetch)
-	if err != nil {
-		return nil, err
-	}
-	// A baseline fetch or remote identity check may have taken a long time.
-	if ctx.Err() == nil && !d.compatible(ctx, t) {
-		return nil, errRevoked
-	}
-	server, err := agent.Start(ctx, agent.Command{
-		Agent: t.Agent, Role: role, Path: cfg.Command, Args: cfg.Args, Dir: path,
+	command := agent.Command{
+		Agent: name, Role: role, Path: cfg.Command, Args: cfg.Args, Dir: path,
 		Env: launchEnv, Options: options, MaxTurns: d.cfg.Execution.MaxTurns,
-	})
-	if err != nil {
-		return nil, err
 	}
-	success = true
-	return managed{server, env}, nil
+	if err := command.ApplyCodexDefaults(d.home); err != nil {
+		return agent.Command{}, err
+	}
+	// GitLab isolates HOME in a per-run temporary directory. Keep Codex
+	// sessions across repairs without changing the Git or glab environment.
+	if d.lab != nil && role == agent.Coder && (cfg.Command == "codex-acp" || cfg.Command == "codex-acp.exe") && cfg.Env["CODEX_HOME"] == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || !filepath.IsAbs(home) {
+			return agent.Command{}, agent.ErrOptions
+		}
+		command.Env = append(command.Env, "CODEX_HOME="+filepath.Join(home, ".codex"))
+	}
+	return command, nil
 }
 
+var errFetchVerification = errors.New("cannot verify fetched target")
 var errBaselineFetch = errors.New("cannot fetch initial baseline")
 var errWorkspace = errors.New("cannot verify managed workspace")
 
@@ -169,9 +192,9 @@ func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, pat
 	}
 	tree := d.tree(t.Issue)
 	rev := workspace.Revision{SHA: t.HeadSHA, Branch: t.Branch}
-	if purpose == "implement" {
+	if purpose == "implement" && t.HeadSHA == "" {
 		rev = workspace.Revision{SHA: t.BaselineSHA}
-		prepared, err := tree.FetchBaseline(ctx, rev.SHA, func(dir, ref string) error {
+		prepared, err := tree.FetchCodingBaseline(ctx, rev.SHA, func(dir, ref string) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -181,16 +204,28 @@ func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, pat
 				}
 				// RunFetch reports a completed failure only after checking
 				// the tree. A raw exit status provides no such guarantee.
-				var exit *exec.ExitError
+				var failure agent.FetchFailure
 				interrupted := ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
-				if interrupted || errors.As(err, &exit) {
+				if interrupted || (!errors.As(err, &failure) && !errors.Is(err, agent.ErrFetchNotStarted)) {
 					return errors.Join(errBaselineFetch, agent.ErrTerminationUnconfirmed)
 				}
 				return errors.Join(errBaselineFetch, err)
 			}
 			return nil
+		}, func(fetched string) error {
+			tip, err := d.publication(ctx, t, nil)
+			if err != nil {
+				return errors.Join(errFetchVerification, err)
+			}
+			if tip != fetched {
+				return errors.Join(errFetchVerification, platform.ErrTargetChanged)
+			}
+			if !d.active(ctx, t) {
+				return errors.Join(errFetchVerification, store.ErrStale)
+			}
+			return nil
 		})
-		if errors.Is(err, errBaselineFetch) {
+		if errors.Is(err, errFetchVerification) || errors.Is(err, errBaselineFetch) {
 			return nil, err
 		}
 		if err != nil {
@@ -199,7 +234,7 @@ func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, pat
 		if prepared != path {
 			return nil, errWorkspace
 		}
-	} else if purpose != "repair" {
+	} else if purpose != "repair" && purpose != "implement" {
 		return nil, errWorkspace
 	}
 	return preparedCoderEnv(ctx, tree, path, rev, env)

@@ -39,8 +39,8 @@ func TestTaskDetail(t *testing.T) {
 	if got := taskDetail(daemon.Result{PullRequest: 7}, true); got != "MR !7" {
 		t.Fatal(got)
 	}
-	s := taskDetail(daemon.Result{PullRequest: 7, IssueState: "OPEN", OpenThreads: 1, Rounds: 2, Cleanup: "trees retained", Reason: "closed_unmerged"}, false)
-	for _, v := range []string{"PR #7", "issue=OPEN", "open_threads=1", "repairs=2", "trees retained", "closed_unmerged"} {
+	s := taskDetail(daemon.Result{Phase: "Blocked", PullRequest: 7, IssueState: "OPEN", OpenThreads: 1, Rounds: 2, Cleanup: "trees retained", Reason: "closed_unmerged"}, false)
+	for _, v := range []string{"PR #7", "issue=OPEN", "open_threads=1", "repairs=2", "trees retained", "closed_unmerged", "Needs input", "Verify the issue"} {
 		if !strings.Contains(s, v) {
 			t.Fatalf("missing %s in %s", v, s)
 		}
@@ -95,5 +95,16 @@ func TestResumeSessionArguments(t *testing.T) {
 	}
 	if _, err := parseRecovery("resume-session", "4@"+sha, 42); err == nil {
 		t.Fatal("missing version")
+	}
+}
+
+func TestPublicationArguments(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	r, err := parseRecovery("resume-coding", "4.8@"+sha+":fix/topic", 42)
+	if err != nil || r != (daemon.Resume{Run: 4, Version: 8, Coding: true, SHA: sha, Branch: "fix/topic"}) {
+		t.Fatal(r, err)
+	}
+	if _, err := parseRecovery("resume-coding", "4.8@"+sha, 42); err == nil {
+		t.Fatal("missing branch")
 	}
 }

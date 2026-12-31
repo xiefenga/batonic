@@ -14,6 +14,9 @@ import (
 // TaskStatus contains local progress without credentials, session options or writer metadata.
 // RunID is zero if no run has started.
 type TaskStatus struct {
+	FetchCategory                                         string
+	FetchDue                                              int64
+	FetchAttempt                                          int
 	Title, Review                                         string
 	Passed, Total                                         int
 	HasFailure                                            bool
@@ -22,6 +25,7 @@ type TaskStatus struct {
 	ID, ProjectID, EndedAt                                int64
 	Host, Repository, Phase, CIState, Reason              string
 	Issue, PullRequest, RepairRounds                      int64
+	RetryRun                                              bool
 	GitLab, Paused, Cancelled, RetryRepair, ResumeSession bool
 	RunID, StartedAt, Version                             int64
 	Role, Agent, Status, Revision                         string
@@ -130,15 +134,24 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 	if version >= 13 {
 		join = ` LEFT JOIN task_display d ON d.task_id=t.id
  LEFT JOIN project_apps v ON v.project_id=t.project_id AND v.role='Reviewer'`
+		// Display observations can precede ObserveCI. Disappearing checks
+		// remain inconclusive until the workflow confirms absence.
 		fields = `coalesce(d.title,''),CASE WHEN d.head=t.head_sha AND d.reviewer=coalesce(b.reviewer_id,v.bot_id) THEN d.review ELSE '' END,
  coalesce(d.passed,0),coalesce(d.total,0),coalesce(d.failure,0),
- CASE WHEN d.head=t.head_sha THEN d.ci ELSE t.ci_state END,
+ CASE WHEN d.head=t.head_sha AND d.ci='absent' AND t.ci_state!='absent' THEN 'empty'
+      WHEN d.head=t.head_sha THEN d.ci ELSE t.ci_state END,
  CASE WHEN ?3 THEN (SELECT json_group_array(json_object('At',at,'Fact',fact) ORDER BY at,id) FROM task_events WHERE task_id=t.id) ELSE '[]' END`
 	}
+	fetch, fetchJoin := "'',0,0", ""
+	if version >= 15 {
+		fetchJoin = " LEFT JOIN fetch_failures f ON f.run_id=r.id"
+		fetch = `coalesce(f.category,''),CASE WHEN f.version=t.version THEN f.due ELSE 0 END,coalesce(f.attempt,0)`
+	}
 	rows, err := db.QueryContext(ctx, `
- SELECT t.id,t.project_id,coalesce(r.ended_at,0),p.host,p.repository,b.project_id IS NOT NULL,t.issue,t.phase,t.pull_request,
+ SELECT `+fetch+`,t.id,t.project_id,coalesce(r.ended_at,0),p.host,p.repository,b.project_id IS NOT NULL,t.issue,t.phase,t.pull_request,
  `+fields+`,t.repair_rounds,t.reason,t.paused,t.cancelled,
- `+recoveryFlags+`, t.head_sha,CASE WHEN ?3 AND r.status='running' AND r.reason!='authorization' THEN r.writer ELSE '' END,t.version,coalesce(r.baseline_sha,''),coalesce(r.id,0),coalesce(r.role,''),coalesce(r.agent,''),coalesce(r.status,''),coalesce(r.started_at,0),
+ `+recoveryFlags+`, coalesce(r.purpose IN ('retry_coding','retry_review','retry_fresh_review','retry_repair'),0),
+ t.head_sha,CASE WHEN ?3 AND r.status='running' AND r.reason!='authorization' THEN r.writer ELSE '' END,t.version,coalesce(r.baseline_sha,''),coalesce(r.id,0),coalesce(r.role,''),coalesce(r.agent,''),coalesce(r.status,''),coalesce(r.started_at,0),
  CASE WHEN ?3 THEN t.workspace ELSE '' END,
  CASE WHEN ?3 THEN coalesce((SELECT session_id FROM runs
  WHERE task_id=t.id AND role='Coder' AND session_id<>'' ORDER BY id DESC LIMIT 1),'') ELSE '' END,
@@ -146,8 +159,8 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
  WHERE task_id=t.id AND role='Reviewer' AND session_id<>'' ORDER BY id DESC LIMIT 1),'') ELSE '' END
  FROM tasks t JOIN projects p ON p.id=t.project_id
  LEFT JOIN gitlab_bots b ON b.project_id=p.id `+join+`
- LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE task_id=t.id)
- WHERE (?4='' OR p.path=?4) AND (?1=0 OR t.issue=?1) AND (?2 OR t.phase!='Done' AND t.cancelled=0)
+ LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE task_id=t.id) `+fetchJoin+`
+ WHERE (?4='' OR p.path=?4) AND (?1=0 OR t.issue=?1) AND (?2 OR t.reason='termination_unconfirmed' OR (t.phase!='Done' AND t.cancelled=0))
  ORDER BY CASE WHEN r.status='running' THEN 0 ELSE 1 END,p.host,p.repository,t.issue`, issue, all || issue > 0, details, path)
 	if err != nil {
 		return nil, err
@@ -157,9 +170,9 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 	for rows.Next() {
 		var t TaskStatus
 		var writer, events string
-		if err := rows.Scan(&t.ID, &t.ProjectID, &t.EndedAt, &t.Host, &t.Repository, &t.GitLab, &t.Issue, &t.Phase, &t.PullRequest,
+		if err := rows.Scan(&t.FetchCategory, &t.FetchDue, &t.FetchAttempt, &t.ID, &t.ProjectID, &t.EndedAt, &t.Host, &t.Repository, &t.GitLab, &t.Issue, &t.Phase, &t.PullRequest,
 			&t.Title, &t.Review, &t.Passed, &t.Total, &t.HasFailure, &t.CIState, &events, &t.RepairRounds, &t.Reason, &t.Paused, &t.Cancelled,
-			&t.RetryRepair, &t.ResumeSession, &t.HeadSHA, &writer, &t.Version, &t.Revision, &t.RunID, &t.Role, &t.Agent, &t.Status, &t.StartedAt, &t.Workspace, &t.CoderSession, &t.ReviewerSession); err != nil {
+			&t.RetryRepair, &t.ResumeSession, &t.RetryRun, &t.HeadSHA, &writer, &t.Version, &t.Revision, &t.RunID, &t.Role, &t.Agent, &t.Status, &t.StartedAt, &t.Workspace, &t.CoderSession, &t.ReviewerSession); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(events), &t.Events); err != nil {
@@ -168,10 +181,13 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 		if writer != "" {
 			t.Activity = activityID(writer, t.RunID)
 		}
-		if t.Phase != "Blocked" && t.Reason != "termination_unconfirmed" {
+		t.Phase = DisplayPhase(t.Phase, t.Reason)
+		if t.Phase == "Blocked" || t.Reason == "termination_unconfirmed" {
+			if !safeReason(t.Reason) {
+				t.Reason = "unknown"
+			}
+		} else if t.Phase != "Waiting" {
 			t.Reason = ""
-		} else if !safeReason(t.Reason) {
-			t.Reason = "unknown"
 		}
 		tasks = append(tasks, t)
 	}

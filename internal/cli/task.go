@@ -124,16 +124,16 @@ func sendControl(cmd *cobra.Command, home string, c ipc.Control, live, auto bool
 }
 
 func startupRetry(t store.TaskStatus) (daemon.Resume, bool) {
-	if t.Phase != "Blocked" || t.Status != "blocked" || t.Paused || t.Cancelled || t.ResumeSession {
+	if t.Phase != "Blocked" || t.Status != "blocked" || t.Paused || t.Cancelled || t.ResumeSession || !retryAvailable(t) {
 		return daemon.Resume{}, false
 	}
 	flag := "retry-review"
 	switch {
-	case t.Role == "Coder" && t.PullRequest > 0 && t.RetryRepair:
+	case t.Role == "Coder" && t.PullRequest > 0:
 		flag = "retry-repair"
-	case t.Role == "Coder" && t.PullRequest == 0 && store.StartupFailure(t.Reason):
+	case t.Role == "Coder" && t.PullRequest == 0:
 		flag = "retry-coding"
-	case t.Role == "Reviewer" && t.PullRequest > 0 && store.StartupFailure(t.Reason):
+	case t.Role == "Reviewer" && t.PullRequest > 0:
 	default:
 		return daemon.Resume{}, false
 	}
@@ -166,7 +166,11 @@ func retryTask(cmd *cobra.Command, home, path string, t store.TaskTarget) error 
 
 func showTask(cmd *cobra.Command, t store.TaskTarget) error {
 	next := (&dashboard{}).phase(t.TaskStatus).next
-	if t.Reason != "" || t.Cancelled {
+	if t.Reason == store.StartupFetch && !t.Paused && !t.Cancelled {
+		if t.FetchDue == 0 {
+			next = fetchAdvice(t.FetchCategory)
+		}
+	} else if t.Reason != "" || t.Cancelled {
 		next = nextStep(t.Reason, t.Paused, t.Cancelled, t.GitLab)
 	}
 	controls := []string{"open"}
@@ -174,7 +178,7 @@ func showTask(cmd *cobra.Command, t store.TaskTarget) error {
 		switch {
 		case !t.Paused:
 			controls = append(controls, "pause")
-		case t.Enabled && t.Reason != "termination_unconfirmed" && (t.Phase != "Blocked" || store.StartupFailure(t.Reason) || t.RetryRepair || t.Reason == "interrupted"):
+		case t.Enabled && t.Reason != "termination_unconfirmed" && (t.Phase != "Blocked" || retryAvailable(t.TaskStatus) || t.Reason == "interrupted"):
 			controls = append(controls, "resume")
 		}
 		controls = append(controls, "cancel (permanent)")

@@ -145,6 +145,15 @@ func TestTaskRetryEvidence(t *testing.T) {
 	if !ok || !r.Coding || r.Run != 7 || r.Version != 4 || r.SHA != s.Revision {
 		t.Fatal(r)
 	}
+	s.Reason = store.StartupFetch
+	if _, ok := startupRetry(s); ok {
+		t.Fatal("missing fetch evidence")
+	}
+	s.FetchCategory = "transport"
+	if r, ok := startupRetry(s); !ok || !r.Coding || r.SHA != s.Revision {
+		t.Fatal(r)
+	}
+	s.Reason, s.FetchCategory = store.StartupSession, ""
 	s.PullRequest, s.Role = 1, "Reviewer"
 	if _, ok := startupRetry(s); ok {
 		t.Fatal("missing head")

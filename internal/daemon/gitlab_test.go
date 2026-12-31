@@ -32,7 +32,7 @@ import (
 type labFixture struct {
 	mu                                             sync.Mutex
 	t                                              *testing.T
-	remote, base, head, finding                    string
+	remote, base, previous, head, finding          string
 	approved, merged, reply, pushedOnly, pendingCI bool
 	recoverReview, conflict, revoke, revoked       bool
 	revocation                                     string
@@ -113,12 +113,26 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case "personal_access_tokens/self":
 		send(fmt.Sprintf(`{"user_id":%d,"active":true,"scopes":["api","%s"]}`, id, scope))
+	case "repository/merge_base":
+		refs := r.URL.Query()["refs[]"]
+		if len(refs) != 2 || refs[0] != f.previous || refs[1] != f.base || role != "Coder" {
+			f.t.Error("incorrect merge base request")
+			w.WriteHeader(400)
+			return
+		}
+		if f.revocation == "fetch" {
+			send(`{"id":"` + fixtureGit(r.Context(), f.t, f.remote, "merge-base", refs[0], refs[1]) + `"}`)
+			return
+		}
+		send(fmt.Sprintf(`{"id":%q}`, f.previous))
 	case "repository/branches/main":
 		send(`{"name":"main","commit":{"id":"` + f.base + `"}}`)
 	case "repository/branches/topic":
 		send(`{"name":"topic","commit":{"id":"` + f.head + `"}}`)
 	case "issues":
 		send("[" + issue + "]")
+	case "issues/42/links":
+		send("[]")
 	case "issues/42":
 		send(issue)
 	case "issues/42/notes":
@@ -318,6 +332,11 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 			}
 		}
 		run("commit", "--allow-empty", "-m", p.purpose)
+		if p.purpose == "implement" && f.revocation == "advance" {
+			f.mu.Lock()
+			f.previous, f.base = f.base, strings.Repeat("b", 40)
+			f.mu.Unlock()
+		}
 		run("push", osOrigin(p.Env)+"/team/sub/demo.git", "HEAD:refs/heads/topic")
 		if got := fixtureGit(ctx, t, f.remote, "log", "-1", "--format=%an|%cn", "topic"); got != "Alex|alex Batonic Coder" {
 			t.Fatal(got)
@@ -390,7 +409,7 @@ func TestGitLabForeground(t *testing.T) {
 	seed := mainSeed(t)
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
+	for _, mode := range []string{"fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			f := &labFixture{t: t, approved: true, recoverReview: mode == "recover", revoke: mode == "revoke" || mode == "close-reopen" || mode == "label-503" || strings.HasPrefix(mode, "nested-"), revocation: mode}
@@ -503,6 +522,9 @@ func TestGitLabForeground(t *testing.T) {
 					return result(task)
 				}
 				d.lab.launch = func(d dispatcher, ctx context.Context, task store.Task, purpose, path string) (coder, error) {
+					if mode == "fetch" && phase == "fetch failure" {
+						return transientStart(d)(ctx, task)
+					}
 					starts++
 					if mode == "repair_startup" && purpose == "repair" && starts == 3 {
 						return failedOpen{}, nil
@@ -562,6 +584,12 @@ func TestGitLabForeground(t *testing.T) {
 					issue = 42
 				}
 				res, err := d.run(ctx, issue, resume)
+				if phase == "fetch failure" {
+					if err != nil || len(res) != 1 || res[0].Reason != store.StartupFetch {
+						t.Fatal(res, err)
+					}
+					return res[0]
+				}
 				if phase == "rejected" {
 					if err == nil || len(res) != 0 {
 						t.Fatal("accepted invalid recovery", res)
@@ -572,6 +600,20 @@ func TestGitLabForeground(t *testing.T) {
 					t.Fatalf("expected %s, got %+v %v", phase, res, err)
 				}
 				return res[0]
+			}
+			if mode == "fetch" {
+				pass("fetch failure")
+				resume = failedStartup(t, home, store.StartupFetch)
+				f.mu.Lock()
+				f.previous, f.base = f.base, advanceRemote(t, remote, f.base)
+				f.mu.Unlock()
+				pass("Reviewing")
+				pass("rejected")
+				task, err := openOfflineStore(t, home).Task(ctx, p.ID, 42)
+				if err != nil || task.BaselineSHA != f.base || task.Turns != 1 || starts != 1 {
+					t.Fatal(task, err)
+				}
+				return
 			}
 			if mode == "crash" || mode == "receipt" || mode == "recovery-close" {
 				pass("lost MR")

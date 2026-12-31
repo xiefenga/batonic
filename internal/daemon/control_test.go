@@ -846,6 +846,12 @@ func TestResumeBeforeFirstPrompt(t *testing.T) {
 			wrong.SHA = strings.Repeat("9", 40)
 			rejectStartup(t, d, wrong)
 			if phase == "Coding" {
+				waiting := d
+				waiting.source = &dependencySource{offlineSource: src, links: map[int64][]int64{42: {41}}}
+				out, err := waiting.run(ctx, 42, request)
+				if err != nil || len(out) != 1 || out[0].Phase != "Waiting" || out[0].Reason != "awaiting merge #41" {
+					t.Fatal(out, err)
+				}
 				start := d.start
 				d.start = func(ctx context.Context, run store.Task) (coder, error) {
 					peer, err := start(ctx, run)

@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"github.com/rivo/uniseg"
+	"github.com/xiefenga/batonic/internal/ipc"
 	"github.com/xiefenga/batonic/internal/store"
 )
 
@@ -55,14 +56,14 @@ func TestDashboardRefresh(t *testing.T) {
 			t.Fatalf("%q missing %q in %q", keys, want, frame)
 		}
 	}
-	check("", "0 running  1 blocked")
-	check("", "01:00")
-	check("jj", "! Blocked")
+	check("", "1 attention  1 waiting  1 unverified")
+	check("", "! Needs attention")
+	check("jj", "01:00")
 	if d.views[0].top != 1 {
 		t.Fatal("scroll")
 	}
 	d.apply(u)
-	check("", "three")
+	check("", "two")
 	if d.views[0].top != 1 {
 		t.Fatal("lost scroll")
 	}
@@ -71,11 +72,11 @@ func TestDashboardRefresh(t *testing.T) {
 	check(" ", "Connecting")
 	d.apply(update{failed: true})
 	check("", "Stale")
-	check("", "three")
+	check("", "two")
 	u.data.Tasks = u.data.Tasks[1:]
 	d.apply(u)
 	check("", "Live")
-	check("", "! Blocked")
+	check("k", "! Needs attention")
 	check("\r", "permission")
 	if got := d.frame(80, 22); !strings.Contains(got, "abc") || strings.Contains(got, "\x1b]") {
 		t.Fatal(got)
@@ -203,7 +204,7 @@ func TestControlGuidance(t *testing.T) {
 func (d *dashboard) frame(w, h int) string { return strings.Join(d.lines(w, h), "\n") }
 
 func overview() update {
-	return update{online: true, at: time.Unix(36000, 0), active: []string{"first", "second"}, data: store.Dashboard{
+	return update{online: true, at: time.Unix(36000, 0), Activity: ipc.Activity{Active: []string{"first", "second"}}, data: store.Dashboard{
 		Projects: []store.ProjectStatus{{ID: 1, Host: "github.com", Repository: "org/工具e\u0301"}, {ID: 2, Host: "gitlab.com", Repository: "org/工具e\u0301"}},
 		Tasks: []store.TaskStatus{
 			{ID: 1, ProjectID: 1, Issue: 117, Host: "github.com", Repository: "org/工具e\u0301", Phase: "RunningReview", Role: "Reviewer", Agent: "Codex", Activity: "first", RunID: 116, StartedAt: 35874, Status: "running", PullRequest: 118, CIState: "passed", HeadSHA: "af2dfe62"},
@@ -218,8 +219,9 @@ func overview() update {
 func TestOverviewFrames(t *testing.T) {
 	d := dashboard{}
 	d.apply(overview())
+	d.views[0].id = 1
 	full := d.lines(120, 32)
-	for _, want := range []string{"All projects", "2 running  1 blocked  1 waiting  1 ready", "P1 github.com", "P2 gitlab.com", "⠋ Reviewing", "⠼ Coding", "!112", "01:00:01", "Approved", "Coder ended", "Reviewer started", "af2dfe6"} {
+	for _, want := range []string{"All projects", "1 attention  2 running  1 waiting  1 ready", "P1 github.com", "P2 gitlab.com", "⠋ Reviewing", "⠼ Coding", "!112", "01:00:01", "Approved", "Coder ended", "Reviewer started", "af2dfe6"} {
 		if !strings.Contains(strings.Join(full, "\n"), want) {
 			t.Fatal(want, full)
 		}
@@ -237,7 +239,7 @@ func TestOverviewFrames(t *testing.T) {
 		if strings.Contains(lines[3], "REVIEW") != (width == 120) || strings.Contains(lines[3], "PR/MR") != (width >= 100) {
 			t.Fatal(lines[3])
 		}
-		if width >= 80 && (!strings.Contains(lines[4], "02:06") || !strings.Contains(lines[23], "q Quit")) {
+		if width >= 80 && (!strings.Contains(lines[5], "02:06") || !strings.Contains(lines[23], "q Quit")) {
 			t.Fatal(lines)
 		}
 	}
@@ -246,7 +248,7 @@ func TestOverviewFrames(t *testing.T) {
 	}
 	for i, g := range []rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏") {
 		d.tick = i
-		if !strings.Contains(d.lines(120, 32)[4], string(g)+" Reviewing") {
+		if !strings.Contains(d.lines(120, 32)[5], string(g)+" Reviewing") {
 			t.Fatal(i)
 		}
 	}
@@ -285,7 +287,7 @@ func TestOverviewEvidence(t *testing.T) {
 			d.apply(u)
 			u.failed = true
 		case "saved":
-			u.active = nil
+			u.Active = nil
 		case "paused":
 			task.Paused = true
 		case "cancelled":
@@ -420,9 +422,9 @@ func TestRecoveryOverview(t *testing.T) {
 		reason, label, guidance string
 		paused                  bool
 	}{
-		{"authorization", "! Blocked", "reason authorization", false},
-		{"termination_unconfirmed", "Ⅱ Paused", "Manual recovery", true},
-		{"interrupted", "! Blocked", "--resume-session 116.7@", false},
+		{"authorization", "! Needs attention", "reason authorization", false},
+		{"termination_unconfirmed", "! Needs attention", "Manual recovery", true},
+		{"interrupted", "! Needs attention", "--resume-session 116.7@", false},
 	} {
 		u := overview()
 		task := &u.data.Tasks[0]
@@ -454,6 +456,7 @@ func TestASCIIDashboardPreservesValues(t *testing.T) {
 		task.ReviewerSession = "review→✓"
 		d := dashboard{theme: terminalTheme()}
 		d.apply(u)
+		d.views[0].id = 1
 		check := func(want ...string) {
 			t.Helper()
 			frame := d.frame(120, 32)
@@ -471,7 +474,7 @@ func TestASCIIDashboardPreservesValues(t *testing.T) {
 
 func TestRunningFilterUsesRecordedStatus(t *testing.T) {
 	u := overview()
-	u.data.Runs = []store.RunStatus{{ID: 116, Status: "running"}, {ID: 88, Status: "running"}, {ID: 87, Status: "verified"}}
+	u.data.Runs = []store.RunStatus{{ID: 116, TaskID: 1, Role: "Reviewer", Status: "running"}, {ID: 88, Status: "running"}, {ID: 87, Status: "verified"}}
 	d := dashboard{}
 	d.apply(u)
 	for _, k := range "3/running\r" {
@@ -500,18 +503,19 @@ func TestTaskColumnFrames(t *testing.T) {
 			tasks[3].RunID, tasks[3].Agent, tasks[3].EndedAt = 99, "codex", 35999
 			tasks[3].Title = "Waiting for checks"
 			// Account for the project prefix and place a wide grapheme across the cut.
-			cells := map[int]int{120: 40, 100: 31, 80: 29}[width]
+			cells := map[int]int{120: 38, 100: 29, 80: 27}[width]
 			prefix := strings.Repeat("a", cells-3-uniseg.StringWidth(mark)-1)
 			tasks[4].Title = prefix + "zoverflow"
 			tasks[0].Title = prefix + "👩‍💻 hidden-tail"
 			tasks[1].Title = strings.Repeat("b", cells-6) + "工e\u0301"
 			d.tick = 0
+			d.views[0].id = 1
 			d.apply(u)
 			lines := d.lines(width, 32)
 			plain := func(i int) string { return sgr.ReplaceAllString(lines[i], "") }
 			header := plain(3)
 			phaseAt, clientAt := strings.Index(header, "PHASE"), strings.Index(header, "CLIENT")
-			if phaseAt != 10+cells+2 || clientAt != phaseAt+16 {
+			if phaseAt != 10+cells+2 || clientAt != phaseAt+18 {
 				t.Fatalf("unexpected columns %q", header)
 			}
 			check := func(i, col int, want string) {
@@ -522,21 +526,21 @@ func TestTaskColumnFrames(t *testing.T) {
 					t.Fatalf("width %d ascii %t: want %q at %d in %q", width, ascii, want, col, row)
 				}
 			}
-			check(4, 0, d.ui("▸ ")+"#117    P1 "+prefix+mark+"   "+spinner+" Reviewing")
-			check(5, 10, "P2 "+tasks[1].Title+"  "+coder+" Coding")
-			check(6, 10, "P2 Short ")
+			check(5, 0, d.ui("▸ ")+"#117    P1 "+prefix+mark+"   "+spinner+" Reviewing")
+			check(6, 10, "P2 "+tasks[1].Title+"  "+coder+" Coding")
+			check(4, 10, "P2 Short ")
 			check(7, phaseAt, d.ui("◷ Waiting CI"))
 			check(8, 10, "P1 "+prefix+"z"+mark+"  "+d.ui("✓ Ready"))
-			for i, name := range []string{"Claude Code", "Pi", "Local 7", "Codex", dash} {
+			for i, name := range []string{"Local 7", "Claude Code", "Pi", "Codex", dash} {
 				check(i+4, clientAt, name+" ")
 			}
 			d.tick++
 			lines = d.animate(lines, width)
-			check(4, phaseAt-3, "   "+next+" Reviewing")
-			check(4, clientAt, "Claude Code ")
+			check(5, phaseAt-3, "   "+next+" Reviewing")
+			check(5, clientAt, "Claude Code ")
 			d.apply(u)
 			lines = d.lines(width, 32)
-			check(4, clientAt, "Claude Code ")
+			check(5, clientAt, "Claude Code ")
 		}
 	}
 }
@@ -552,7 +556,7 @@ func TestTaskTitleFilterAndDetails(t *testing.T) {
 		d.key(key)
 	}
 	frame := d.frame(60, 24)
-	if len(d.rows) != 1 || !strings.Contains(frame, "P1 Expose run history…  ⠋") ||
+	if len(d.rows) != 1 || !strings.Contains(frame, "P1 Expose run histo…  ⠋") ||
 		strings.Contains(frame, "CLIENT") || !strings.Contains(frame, "Reviewer / Claude Code") {
 		t.Fatal(frame)
 	}
@@ -561,4 +565,65 @@ func TestTaskTitleFilterAndDetails(t *testing.T) {
 	if !strings.Contains(details, task.Title) || !strings.Contains(details, "Claude Code") {
 		t.Fatal(details)
 	}
+}
+
+func TestBetweenTurnFrames(t *testing.T) {
+	for _, label := range []string{"Reviewing", "Coding", "Repairing"} {
+		u := overview()
+		u.data.Tasks = u.data.Tasks[:1]
+		task := &u.data.Tasks[0]
+		if label != "Reviewing" {
+			task.Phase, task.Role = label, "Coder"
+		}
+		u.data.Runs = []store.RunStatus{{ID: task.RunID, TaskID: task.ID, Role: task.Role, Status: "running"}, {ID: task.RunID - 1, TaskID: task.ID, Role: task.Role, Status: "running"}}
+		d := dashboard{}
+		ids := []string{task.Activity}
+		for _, step := range []struct {
+			sample     ipc.Activity
+			phase, run string
+			moves      bool
+		}{
+			{ipc.Activity{Active: ids}, label, "Active", true},
+			{ipc.Activity{Verifying: ids}, "Verifying", "Verifying", false},
+			{ipc.Activity{Waiting: ids}, label, label, false},
+			{ipc.Activity{Active: ids}, label, "Active", true},
+			{ipc.Activity{Verifying: []string{"other-generation"}}, "Unverified", "Unverified", false},
+			{ipc.Activity{}, "Unverified", "Unverified", false},
+		} {
+			u.Activity = step.sample
+			d.apply(u)
+			d.tab = 0
+			for _, width := range []int{24, 40, 80, 120} {
+				lines := d.lines(width, 24)
+				if !strings.Contains(lines[4], step.phase) || uniseg.StringWidth(lines[4]) != width || d.moving != step.moves {
+					t.Fatal(label, width, lines[4], d.moving)
+				}
+			}
+			d.detail = true
+			if frame := d.frame(100, 24); !strings.Contains(strings.ToLower(frame), strings.ToLower(step.phase)) || strings.Contains(frame, "waiting for next turn") != (step.sample.Waiting != nil) {
+				t.Fatal(frame)
+			}
+			d.detail = false
+			d.tab = 2
+			lines := d.lines(40, 24)
+			if !strings.Contains(lines[4], step.run) || !strings.Contains(lines[5], "Unverified") {
+				t.Fatal(lines)
+			}
+		}
+	}
+}
+
+func TestExpiredActivityResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &timedScreen{}
+		err := runDashboard(t.Context(), s, dashboard{}, func(context.Context) update {
+			u := overview()
+			u.at = time.Now().Add(-4 * time.Second)
+			u.Activity = ipc.Activity{Verifying: []string{"first"}, Waiting: []string{"second"}}
+			return u
+		})
+		if err != nil || !strings.Contains(s.String(), "Stale") || !strings.Contains(s.String(), "Unverified") || strings.Contains(s.String(), "Verifying") {
+			t.Fatal(err, s.String())
+		}
+	})
 }
