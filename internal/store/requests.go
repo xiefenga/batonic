@@ -76,7 +76,7 @@ func (s *Store) FinishRetry(ctx context.Context, t Task, verify bool) (Task, err
 
 // AdvanceRead spends one early wake without changing the attempt or owner.
 func (s *Store) AdvanceRead(ctx context.Context, r Retry, now time.Time) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE read_retries SET advanced=1,due=? WHERE task_id=? AND version=? AND head=? AND attempt=? AND due=? AND advanced=0 AND project_id IN (SELECT project_id FROM enabled_projects)`, now.UnixNano(), r.TaskID, r.Version, r.Head, r.Attempt, r.Due.UnixNano())
+	res, err := s.db.ExecContext(ctx, `UPDATE read_retries SET advanced=1,due=min(due,?) WHERE provider_until<=? AND task_id=? AND version=? AND head=? AND attempt=? AND due=? AND advanced=0 AND project_id IN (SELECT project_id FROM enabled_projects)`, now.UnixNano(), now.UnixNano(), r.TaskID, r.Version, r.Head, r.Attempt, r.Due.UnixNano())
 	if err != nil {
 		return err
 	}
@@ -112,3 +112,24 @@ func verified(ctx context.Context, db reader, t Task) bool {
 
 // Verified reports whether the last run completed on the linked revision.
 func (s *Store) Verified(ctx context.Context, t Task) bool { return verified(ctx, s.db, t) }
+
+// Older schedules store only the later of two deadlines. Keep the entire
+// wait for those rows, as the provider portion cannot be reconstructed.
+func migrateProviderDeadlines(ctx context.Context, tx *sql.Tx) error {
+	for _, schedule := range []struct{ table, deadline string }{
+		{"read_retries", "due"}, {"fetch_failures", "due*1000000"},
+	} {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name='provider_until')", schedule.table).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE "+schedule.table+" ADD COLUMN provider_until INTEGER NOT NULL DEFAULT 0; UPDATE "+schedule.table+" SET provider_until="+schedule.deadline); err != nil {
+			return err
+		}
+	}
+	_, err := tx.ExecContext(ctx, "PRAGMA user_version=20")
+	return err
+}

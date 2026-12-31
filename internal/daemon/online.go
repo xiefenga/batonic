@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/xiefenga/batonic/internal/ipc"
+	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
 )
 
@@ -21,6 +22,8 @@ func (d dispatcher) retryStep(ctx context.Context, t store.Task) string {
 	}
 	if t.Turns == 0 && t.SessionID == "" && !r.Observed && !r.Uncertain {
 		switch {
+		case t.Reason == store.StartupFetch && d.fetchTime().UnixNano() < t.FetchProviderUntil:
+			return ""
 		case t.Reason == store.StartupFetch && r.Exited && t.FetchDue > 0 && t.FetchAttempt < d.cfg.Execution.MaxRetries:
 			return "fetch"
 		case t.Reason == store.StartupFetch && (!r.Exited || t.FetchDue > 0 || t.FetchCategory == "transport" && t.FetchAttempt >= d.cfg.Execution.MaxRetries):
@@ -93,14 +96,18 @@ func (s *scheduler) requestRetry(ctx context.Context, db *store.Store, c ipc.Con
 	}
 	q := s.projects[c.Project]
 	if saved.Attempt > 0 {
-		if saved.Advanced || !s.now().Before(saved.Due) {
+		now := s.now()
+		if saved.Advanced {
 			return ipc.RetryResult{Step: "check", Queued: true}, nil
 		}
-		if saved.Reason == "rate_limit" {
+		if saved.Reason == "rate_limit" && saved.ProviderUntil == 0 && now.Before(saved.Due) {
 			return refused, store.ErrStale
 		}
-		if err = db.AdvanceRead(ctx, saved, s.now()); err != nil {
+		if err = db.AdvanceRead(ctx, saved, now); err != nil {
 			return refused, err
+		}
+		if !now.Before(saved.Due) {
+			return ipc.RetryResult{Step: "check", Queued: true}, nil
 		}
 		if q != nil && q.wake[c.Issue] != nil {
 			select {
@@ -166,7 +173,17 @@ func (d dispatcher) dispatchRequest(ctx context.Context, t store.Task, attempt i
 	switch t.RetryStep {
 	case "verify":
 		rev, err := d.revision(ctx, t)
-		if err != nil || rev.Merged || rev.Closed || rev.Conflict || strings.EqualFold(rev.IssueState, "closed") || rev.HeadSHA != t.HeadSHA || rev.BaseSHA != t.BaselineSHA || !d.authorized(ctx, t) || !d.compatible(ctx, t) {
+		if !triggerRevoked(rev, err) && platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
+			return Result{}, retryRead{"revision", err}
+		}
+		if err != nil || rev.Merged || rev.Closed || rev.Conflict || strings.EqualFold(rev.IssueState, "closed") || rev.HeadSHA != t.HeadSHA || rev.BaseSHA != t.BaselineSHA {
+			return Result{}, store.ErrStale
+		}
+		allowed, err := d.authority(ctx, t)
+		if platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
+			return Result{}, retryRead{"trigger", err}
+		}
+		if err != nil || !allowed || !d.compatible(ctx, t) {
 			return Result{}, store.ErrStale
 		}
 		next, err := d.observations.commit(func() (store.Task, error) { return d.db.FinishRetry(ctx, t, true) })

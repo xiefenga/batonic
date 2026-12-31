@@ -61,6 +61,7 @@ PRAGMA user_version=2;`
 // Task is one durable task snapshot, including its most recent run.
 // Use the newly returned version after each successful operation.
 type Task struct {
+	FetchProviderUntil                           int64 // Provider lower bound in Unix nanoseconds.
 	RetryStep                                    string
 	RetryLimit                                   int
 	InitialSHA                                   string // Original implementation baseline, even after fetch retries.
@@ -85,6 +86,7 @@ type Task struct {
 // Outcome records a verified pull request or a fixed blocking reason.
 // Never pass agent responses, command output or diagnostic text.
 type Outcome struct {
+	FetchProviderUntil      int64
 	FetchDeferred           bool // A dependency stopped a reserved fetch before launch.
 	FetchCategory           string
 	FetchDue                int64
@@ -163,7 +165,7 @@ const taskQuery = `SELECT t.id,t.project_id,t.issue,t.coder_id,t.version,t.phase
  coalesce(r.session_id,''),coalesce(r.options,'{}'),coalesce(r.turns,0),coalesce(r.status='running' AND r.reason='authorization',0)
 , coalesce((SELECT digest FROM task_settings WHERE task_id=t.id),'')
  ,coalesce(f.category,''),coalesce(f.attempt,(SELECT coalesce(max(past.attempt+1),0) FROM fetch_failures past JOIN runs old ON old.id=past.run_id WHERE old.task_id=t.id AND past.category='transport')),
- CASE WHEN f.version=t.version THEN f.due ELSE 0 END,
+ CASE WHEN f.version=t.version THEN f.due ELSE 0 END,coalesce(f.provider_until,0),
  coalesce((SELECT baseline_sha FROM runs WHERE task_id=t.id AND purpose='implementation' ORDER BY id LIMIT 1),'')
 , coalesce((SELECT digest FROM coding_issues WHERE task_id=t.id),'')
 ,coalesce(q.step,''),coalesce(q.budget,0)
@@ -183,7 +185,7 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 		&task.ID, &task.ProjectID, &task.Issue, &task.CoderID, &task.Version, &task.Phase, &task.Paused, &task.Cancelled,
 		&task.Workspace, &task.Target, &task.Branch, &task.HeadSHA, &task.PullRequest, &task.Reason, &task.Pending,
 		&task.RepairRounds, &task.CIStarted, &task.CIState, &task.ReviewSHA, &task.IssueState, &task.RunWorkspace,
-		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest, &task.FetchCategory, &task.FetchAttempt, &task.FetchDue, &task.InitialSHA, &task.IssueDigest, &task.RetryStep, &task.RetryLimit)
+		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest, &task.FetchCategory, &task.FetchAttempt, &task.FetchDue, &task.FetchProviderUntil, &task.InitialSHA, &task.IssueDigest, &task.RetryStep, &task.RetryLimit)
 	if err != nil {
 		return Task{}, err
 	}
@@ -460,9 +462,9 @@ func (s *Store) Finish(ctx context.Context, t Task, result Outcome) (Task, error
 				}
 				// A dependency wait spends no retry. Carry forward the previous
 				// failure, respecting any control that invalidated its deadline.
-				err := tx.QueryRowContext(ctx, `SELECT category,attempt,CASE WHEN version=? THEN due ELSE 0 END
+				err := tx.QueryRowContext(ctx, `SELECT category,attempt,CASE WHEN version=? THEN due ELSE 0 END,provider_until
  FROM fetch_failures WHERE run_id=(SELECT max(id) FROM runs WHERE task_id=? AND id<?)`,
-					current.Version-1, current.ID, current.RunID).Scan(&result.FetchCategory, &current.FetchAttempt, &result.FetchDue)
+					current.Version-1, current.ID, current.RunID).Scan(&result.FetchCategory, &current.FetchAttempt, &result.FetchDue, &result.FetchProviderUntil)
 				if err != nil {
 					return err
 				}
@@ -473,10 +475,10 @@ func (s *Store) Finish(ctx context.Context, t Task, result Outcome) (Task, error
 			if _, err := tx.ExecContext(ctx, `INSERT INTO run_recovery(run_id,writer,exited) VALUES(?,?,1)`, current.RunID, s.writer); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO fetch_failures(run_id,version,category,attempt,due) VALUES(?,?,?,?,?)`, current.RunID, current.Version+1, result.FetchCategory, current.FetchAttempt, result.FetchDue); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO fetch_failures(run_id,version,category,attempt,due,provider_until) VALUES(?,?,?,?,?,?)`, current.RunID, current.Version+1, result.FetchCategory, current.FetchAttempt, result.FetchDue, result.FetchProviderUntil); err != nil {
 				return err
 			}
-			current.FetchCategory, current.FetchDue = result.FetchCategory, result.FetchDue
+			current.FetchCategory, current.FetchDue, current.FetchProviderUntil = result.FetchCategory, result.FetchDue, result.FetchProviderUntil
 		}
 		if current.Turns > 0 && (result.Reason == "agent" || result.Reason == "ambiguous" || result.Reason == "retry_exhausted" || result.Reason == "rate_limit") {
 			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO publication_effects VALUES(?)`, current.RunID); err != nil {

@@ -3,8 +3,11 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -286,5 +289,129 @@ func TestOnlineInterruptedPublication(t *testing.T) {
 	onlineRequest(t, s, d, enableRetry(t, d), "resume-publication", false)
 	if out, err := s.pass(ctx, d, 42, Resume{}); err != nil || len(out) != 1 || out[0].Phase != "Reviewing" || c.starts != 2 {
 		t.Fatal(out, err, c.starts)
+	}
+}
+
+func TestOnlineDueCheckReplay(t *testing.T) {
+	ctx := t.Context()
+	d, g, task := pollingTask(t)
+	blocked, err := d.db.Transition(ctx, task, "Blocked", "retry_exhausted", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := enableRetry(t, d)
+	s := newScheduler(1)
+	now := time.Unix(1800000000, 0)
+	s.now = func() time.Time { return now }
+	saved, _, err := s.plan(ctx, d, taskRetry(blocked), 0, retryRead{"revision", platform.ErrTransient})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = saved.Due
+	held := heldRevision{g, make(chan struct{}), make(chan struct{})}
+	d.remote = held
+	d.live = newLiveProjectPoll(slog.Default())
+	done := make(chan error, 1)
+	go func() { _, e := s.pass(ctx, d, 42, Resume{}); done <- e }()
+	receive(t, held.entered)
+	onlineRequest(t, s, d, key, "check", true)
+	close(held.release)
+	if err := receive(t, done); err != nil {
+		t.Fatal(err)
+	}
+	d = reopenPoll(t, d)
+	onlineRequest(t, newScheduler(1), d, key, "", false)
+	onlineRequest(t, newScheduler(1), d, controlKey(t, d, 42, "retry"), "verify", false)
+}
+
+func TestOnlineProviderDeadline(t *testing.T) {
+	for _, fetch := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fetch=%t", fetch), func(t *testing.T) {
+			ctx := t.Context()
+			now := time.Unix(1800000000, 123456)
+			hint := func(err error) error { return platform.WithRetryHint(err, http.Header{"Retry-After": {"10"}}, now) }
+			d, c := acceptanceFixture(t, "main")
+			d.now = func() time.Time { return now }
+			s := newScheduler(1)
+			s.now = d.now
+			step := "check"
+			if fetch {
+				step = "fetch"
+				d.start = transientStart(d)
+				if _, err := d.run(ctx, 42, Resume{}); err != nil {
+					t.Fatal(err)
+				}
+				now = time.UnixMilli(recoveryTask(t, d).FetchDue)
+				d.source = &fetchReadFixture{offlineSource: c.source, issueError: hint(platform.ErrRateLimit)}
+				if _, err := d.run(ctx, 42, Resume{}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				task, _, err := d.claimTask(ctx, 42)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := s.plan(ctx, d, taskRetry(task), 0, retryRead{"trigger", hint(platform.ErrTransient)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			d = reopenPoll(t, d)
+			key := enableRetry(t, d)
+			s = newScheduler(1)
+			s.now = d.now
+			now = now.Add(10*time.Second - time.Nanosecond)
+			onlineRequest(t, s, d, key, "", false)
+			now = now.Add(time.Nanosecond)
+			onlineRequest(t, s, d, key, step, false)
+		})
+	}
+}
+
+func TestOnlineVerificationBackoff(t *testing.T) {
+	ctx := t.Context()
+	d, g, task := pollingTask(t)
+	if _, err := d.db.Transition(ctx, task, "Blocked", "retry_exhausted", ""); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1800000000, 0)
+	d.cfg.Execution.MaxRetries = 2
+	s := newScheduler(1)
+	s.now = func() time.Time { return now }
+	onlineRequest(t, s, d, enableRetry(t, d), "verify", false)
+	limited := platform.WithRetryHint(platform.ErrRateLimit, http.Header{"Retry-After": {"120"}}, now)
+	d.remote = &flakyRevision{gates: g, failures: []error{limited}}
+	src := &fetchReadFixture{offlineSource: d.source.(*offlineSource), issueError: platform.ErrTransient}
+	d.source = src
+	var delays []time.Duration
+	s.after = func(delay time.Duration) <-chan time.Time {
+		delays = append(delays, delay)
+		now = now.Add(delay)
+		if len(delays) == 2 {
+			src.issueError = nil
+		}
+		ch := make(chan time.Time)
+		close(ch)
+		return ch
+	}
+	out, err := s.pass(ctx, d, 42, Resume{})
+	if err != nil || len(out) != 1 || out[0].Phase != "Reviewing" || !slices.Equal(delays, []time.Duration{120 * time.Second, 2 * d.cfg.Execution.RetryInterval}) {
+		t.Fatal(out, err, delays)
+	}
+}
+
+func TestOnlineVerificationDenied(t *testing.T) {
+	ctx := t.Context()
+	d, _, task := pollingTask(t)
+	if _, err := d.db.Transition(ctx, task, "Blocked", "retry_exhausted", ""); err != nil {
+		t.Fatal(err)
+	}
+	s := newScheduler(1)
+	onlineRequest(t, s, d, enableRetry(t, d), "verify", false)
+	d.source.(*offlineSource).revoked = true
+	if _, err := s.pass(ctx, d, 42, Resume{}); !errors.Is(err, store.ErrStale) {
+		t.Fatal(err)
+	}
+	if got := recoveryTask(t, d); got.Phase != "Blocked" || got.RetryStep != "" || got.RunID != task.RunID {
+		t.Fatal(got)
 	}
 }

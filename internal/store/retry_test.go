@@ -101,7 +101,58 @@ func TestMigrateWorkerSchedule(t *testing.T) {
 	}
 	db = openStore(t, home)
 	r, err := db.ReadRetry(ctx, Retry{ProjectID: task.ProjectID, Issue: 42, TaskID: task.ID, Version: task.Version})
-	if err != nil || r.Attempt != 1 || !r.Worker || r.Advanced || r.Due.UnixNano() != 9000 {
+	if err != nil || r.Attempt != 1 || !r.Worker || r.Advanced || r.ProviderUntil != 9000 || r.Due.UnixNano() != 9000 {
 		t.Fatal(r, err)
+	}
+}
+
+func TestRetryRevisionUpgrade(t *testing.T) {
+	for _, layout := range []string{"main", "retry17", "retry18"} {
+		t.Run(layout, func(t *testing.T) {
+			ctx, home := t.Context(), t.TempDir()
+			db := openStore(t, home)
+			task := trackedPR(t, db)
+			setup := "DROP TRIGGER reset_revision_status; DROP TABLE revision_status;"
+			if layout == "main" {
+				setup = `DROP TRIGGER retire_request; DROP TABLE retry_requests;
+ ALTER TABLE read_retries DROP COLUMN budget;
+ ALTER TABLE read_retries DROP COLUMN worker;
+ ALTER TABLE read_retries DROP COLUMN advanced;`
+			} else {
+				if _, err := db.db.ExecContext(ctx, "INSERT INTO retry_requests VALUES(?,?, 'verify', 2)", task.ID, task.Version); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if layout == "retry18" {
+				setup += "PRAGMA user_version=18;"
+			} else {
+				setup += `ALTER TABLE read_retries DROP COLUMN provider_until;
+ ALTER TABLE fetch_failures DROP COLUMN provider_until;
+ PRAGMA user_version=17;`
+			}
+			if _, err := db.db.ExecContext(ctx, setup); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				rows, err := ReadStatus(ctx, home, false, 42)
+				if err != nil || len(rows) != 1 || rows[0].Version != task.Version {
+					t.Fatal(rows, err)
+				}
+				db = openStore(t, home)
+				got, err := db.Task(ctx, task.ProjectID, 42)
+				if err != nil || got.Version != task.Version || layout != "main" && (got.RetryStep != "verify" || got.RetryLimit != 2) {
+					t.Fatal(got, err)
+				}
+				if _, err := db.ReadRetry(ctx, Retry{ProjectID: task.ProjectID, Issue: 42, TaskID: task.ID, Version: task.Version}); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
 	}
 }

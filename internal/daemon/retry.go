@@ -29,6 +29,13 @@ func workerRetry(t store.Task) store.Retry {
 	return key
 }
 
+func providerUntil(cause error) int64 {
+	if hint := platform.RetryAt(cause); !hint.IsZero() {
+		return hint.UnixNano()
+	}
+	return 0
+}
+
 func (d dispatcher) readDelay(now time.Time, attempt int, cause error) time.Duration {
 	return max(retryDelay(d.cfg.Execution.RetryInterval, attempt), platform.RetryAt(cause).Sub(now))
 }
@@ -39,6 +46,7 @@ func (s *scheduler) plan(ctx context.Context, d dispatcher, key store.Retry, att
 	key.Limit = d.cfg.Execution.MaxRetries
 	key.Attempt = attempt + 1
 	key.Due = now.Add(delay)
+	key.ProviderUntil = providerUntil(read.cause)
 	key.Stage = read.stage
 	key.Reason = "temporary"
 	switch {

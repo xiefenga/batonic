@@ -67,7 +67,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 19
+const currentSchemaVersion = 20
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -274,6 +274,11 @@ PRAGMA user_version=11;`); err != nil {
 	case 18:
 		if err := migrateRequests(ctx, tx); err != nil {
 			return fmt.Errorf("migrate online retry: %w", err)
+		}
+		fallthrough
+	case 19:
+		if err := migrateProviderDeadlines(ctx, tx); err != nil {
+			return fmt.Errorf("migrate provider deadlines: %w", err)
 		}
 	case currentSchemaVersion:
 	default:
