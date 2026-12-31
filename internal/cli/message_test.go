@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"math/rand/v2"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -45,7 +46,7 @@ func TestMessageStdin(t *testing.T) {
 	defer cancel()
 	home := t.TempDir()
 	t.Setenv("BATONIC_HOME", home)
-	t.Chdir(t.TempDir())
+	t.Chdir(testCheckout(t))
 	path, err := filepath.Abs(".")
 	if err != nil {
 		t.Fatal(err)
@@ -82,6 +83,11 @@ func TestMessageStdin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sub := filepath.Join(path, "sub")
+	if err = os.Mkdir(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(sub)
 	old := controlEndpoint
 	controlEndpoint = ipc.Isolated(rand.Uint64())
 	defer func() { controlEndpoint = old }()
@@ -130,9 +136,32 @@ func TestMessageStdin(t *testing.T) {
 			t.Fatal("command still waiting for EOF after cancellation")
 		}
 	})
+	if !controlEndpoint.SupportsMessages(ctx, home) || controlEndpoint.SupportsMessages(ctx, home+"-other") {
+		t.Error("wrong message capability")
+	}
+	lock, err := acquirePollingLock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	var status bytes.Buffer
+	if err := Execute(ctx, []string{"task", "show", "148"}, "dev", &status, io.Discard); err != nil || !strings.Contains(status.String(), "message") {
+		t.Error(status.String(), err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte("execution:\n  max_turns: 1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	status.Reset()
+	if err := Execute(ctx, []string{"task", "show", "148"}, "dev", &status, io.Discard); err != nil || strings.Contains(status.String(), "message") {
+		t.Error("message advertised at turn limit", status.String(), err)
+	}
+	if err := os.Remove(filepath.Join(home, "config.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
 	var out bytes.Buffer
 	root := newRoot("dev", &out, &out)
-	root.SetArgs([]string{"task", "message", "148", "--stdin"})
+	root.SetArgs([]string{"task", "message", "148", "--stdin", "--project", sub})
 	root.SetIn(strings.NewReader(secret))
 	err = root.ExecuteContext(ctx)
 	cancel()

@@ -21,7 +21,7 @@ CREATE TRIGGER IF NOT EXISTS sync_progress AFTER INSERT ON task_events
  BEGIN
  UPDATE task_events SET fact='Syncing' WHERE id=new.id;
  END;
-PRAGMA user_version=21;`
+PRAGMA user_version=22;`
 
 // BeginSync reserves a single Coder run for the verified pair. Use the
 // existing writer phase for controls, session binding and exit supervision.

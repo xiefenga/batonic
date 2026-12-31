@@ -67,7 +67,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 21
+const currentSchemaVersion = 22
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -80,14 +80,15 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	// Preview databases shared version numbers. Read only installed fields
 	// and replay idempotent migrations from the first missing feature.
 	if version >= 17 && version <= currentSchemaVersion {
-		var revision, messages, requests, deadlines, syncs bool
+		var revision, messages, requests, deadlines, inputs, syncs bool
 		if err := tx.QueryRowContext(ctx, `SELECT
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status'),
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages'),
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='retry_requests'),
  EXISTS(SELECT 1 FROM pragma_table_info('read_retries') WHERE name='provider_until') AND
  EXISTS(SELECT 1 FROM pragma_table_info('fetch_failures') WHERE name='provider_until'),
- EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='target_syncs')`).Scan(&revision, &messages, &requests, &deadlines, &syncs); err != nil {
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_inputs'),
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='target_syncs')`).Scan(&revision, &messages, &requests, &deadlines, &inputs, &syncs); err != nil {
 			return 0, err
 		}
 		switch {
@@ -99,8 +100,10 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 			return 18, nil
 		case version >= 20 && !deadlines:
 			return 19, nil
-		case version >= 21 && !syncs:
+		case version >= 21 && !inputs:
 			return 20, nil
+		case version >= 22 && !syncs:
+			return 21, nil
 		}
 	}
 	if version == 14 || version == 15 {
@@ -284,6 +287,16 @@ PRAGMA user_version=11;`); err != nil {
 		}
 		fallthrough
 	case 20:
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS review_inputs (
+ run_id INTEGER NOT NULL REFERENCES runs(id),
+ digest TEXT NOT NULL,
+ PRIMARY KEY(run_id,digest)
+ ) STRICT;
+ PRAGMA user_version=21;`); err != nil {
+			return fmt.Errorf("migrate review inputs: %w", err)
+		}
+		fallthrough
+	case 21:
 		if _, err := tx.ExecContext(ctx, syncSchema); err != nil {
 			return fmt.Errorf("migrate target syncs: %w", err)
 		}

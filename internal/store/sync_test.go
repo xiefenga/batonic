@@ -54,7 +54,7 @@ func TestSyncReservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The original sync preview used v18 before private messages landed.
-	if _, err := db.db.ExecContext(ctx, dropRetryPreview+"DROP TRIGGER expire_run_messages; DROP TRIGGER expire_task_messages; DROP TABLE task_messages; PRAGMA user_version=18;"); err != nil {
+	if _, err := db.db.ExecContext(ctx, dropRetryPreview+"DROP TABLE review_inputs; DROP TRIGGER expire_run_messages; DROP TRIGGER expire_task_messages; DROP TABLE task_messages; PRAGMA user_version=18;"); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {
@@ -98,18 +98,39 @@ func TestSyncRequiresExitProof(t *testing.T) {
 }
 
 func TestSyncPreviewUpgrade(t *testing.T) {
-	for _, layout := range []string{"18-messages", "18-sync", "18-retry", "19-sync", "19-other", "20-retry"} {
+	for _, layout := range []string{"18-messages", "18-sync", "18-retry", "19-sync", "19-other", "20-retry", "21-sync", "21-review", "22-review"} {
 		t.Run(layout, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			db := openStore(t, home)
 			task := trackedPR(t, db)
+			review := strings.HasSuffix(layout, "-review")
+			session := "original"
+			if review {
+				ok := mustTask(t)
+				session = "reviewer"
+				task = ok(db.BeginRun(ctx, task, "review", "codex", t.TempDir()))
+				task = ok(db.SaveSession(ctx, task, session, nil))
+				var err error
+				task, _, err = db.ReserveReviewTurn(ctx, task, "finding")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.ConfirmExit(ctx, task); err != nil {
+					t.Fatal(err)
+				}
+				task = ok(db.EndRun(ctx, task, "", "review_missing"))
+			}
 			r := platform.Revision{HeadSHA: task.HeadSHA, TargetSHA: "tip", Conflict: true, Verdict: "CHANGES_REQUESTED"}
 			if err := db.ObserveStatus(ctx, task, 16, r, &platform.CI{HeadSHA: task.HeadSHA, State: "failed"}); err != nil {
 				t.Fatal(err)
 			}
 			setup := ""
-			if !strings.HasSuffix(layout, "-retry") {
+			retryState := strings.HasSuffix(layout, "-retry") || layout == "21-sync" || review
+			if !retryState {
 				setup = dropRetryPreview
+			}
+			if !review {
+				setup += "DROP TABLE review_inputs;"
 			}
 			syncPreview := strings.HasSuffix(layout, "-sync")
 			if syncPreview {
@@ -120,20 +141,20 @@ func TestSyncPreviewUpgrade(t *testing.T) {
 			if layout == "18-sync" || layout == "18-retry" {
 				setup += "DROP TRIGGER expire_run_messages; DROP TRIGGER expire_task_messages; DROP TABLE task_messages;"
 			} else {
-				setup += "INSERT INTO task_messages SELECT 'known',id,5,'binding',x'1234','queued' FROM runs;"
+				setup += "INSERT INTO task_messages SELECT 'known',id,5,'binding',x'1234','queued' FROM runs WHERE role='Coder';"
 			}
 			if layout == "18-retry" {
 				// This preview predated revision_status.
 				setup += "DROP TRIGGER reset_revision_status; DROP TABLE revision_status;"
 			}
-			if strings.HasSuffix(layout, "-retry") {
+			if retryState {
 				setup += `INSERT INTO retry_requests SELECT id,version,'repair',2 FROM tasks;
 INSERT INTO read_retries SELECT project_id,issue,id,version,head_sha,'baseline','temporary',2,500,3,1,1,450 FROM tasks;`
 			}
 			if _, err := db.db.ExecContext(ctx, setup+"PRAGMA user_version="+layout[:2]); err != nil {
 				t.Fatal(err)
 			}
-			for range 2 {
+			for i := range 3 {
 				if err := db.Close(); err != nil {
 					t.Fatal(err)
 				}
@@ -141,26 +162,37 @@ INSERT INTO read_retries SELECT project_id,issue,id,version,head_sha,'baseline',
 				if err != nil || len(rows) != 1 || rows[0].Version != task.Version || rows[0].Review != "changes requested" || rows[0].CIState != "failed" || (rows[0].Mergeability == "conflict") != (layout != "18-retry") {
 					t.Fatal(rows, err)
 				}
+				if i == 2 {
+					break
+				}
 				db = openStore(t, home)
 				var version int
 				if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != currentSchemaVersion {
 					t.Fatal(version, err)
 				}
 				saved, err := db.Task(ctx, task.ProjectID, task.Issue)
-				if err != nil || saved.Version != task.Version || saved.SessionID != "original" || (saved.SyncTarget == "target" && saved.SyncCombined) != syncPreview {
+				if err != nil || saved.Version != task.Version || saved.SessionID != session || (saved.SyncTarget == "target" && saved.SyncCombined) != syncPreview {
 					t.Fatal(saved, err)
+				}
+				history, err := db.ReviewInputs(ctx, saved)
+				if err != nil || history["finding"] != review {
+					t.Fatal(history, err)
 				}
 				query := "SELECT count(*) FROM task_messages WHERE state='queued' AND body=x'1234'"
 				if layout == "18-sync" || layout == "18-retry" {
 					query = "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='task_messages'"
 				}
-				if strings.HasSuffix(layout, "-retry") {
+				if retryState {
 					retry, err := db.ReadRetry(ctx, Retry{ProjectID: task.ProjectID, Issue: task.Issue, TaskID: task.ID, Version: task.Version, Head: task.HeadSHA})
 					if err != nil || saved.RetryStep != "repair" || saved.RetryLimit != 2 || retry.ProviderUntil != 450 || retry.Due.UnixNano() != 500 {
 						t.Fatal(retry, saved, err)
 					}
 				}
 				var count int
+				const installed = "SELECT count(*) FROM sqlite_schema WHERE (type='table' AND name='target_syncs') OR (type='trigger' AND name='sync_progress')"
+				if err := db.db.QueryRowContext(ctx, installed).Scan(&count); err != nil || count != 2 {
+					t.Fatal(count, err)
+				}
 				if syncPreview {
 					const pair = "SELECT count(*) FROM target_syncs WHERE run_id=? AND task_id=? AND source='source' AND target='target' AND combined=1"
 					if err := db.db.QueryRowContext(ctx, pair, task.RunID, task.ID).Scan(&count); err != nil || count != 1 {

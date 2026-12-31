@@ -48,11 +48,15 @@ func gitLabDispatcher(ctx context.Context, db *store.Store, p store.GitLabProjec
 		return dispatcher{}, err
 	}
 	lab := &gitLabSource{launch: dispatcher.launchGitLab, Reader: reader, project: p, db: db}
-	d := dispatcher{lab: lab, db: db, home: home, cfg: cfg, source: lab, p: project{
-		ID: p.ID, Path: p.Path, Host: p.Host, Repository: p.Repository, RepositoryID: p.ProjectID,
-		CoderID: p.Coder.ID, ReviewerID: p.Reviewer.ID}}
+	d := dispatcher{lab: lab, db: db, home: home, cfg: cfg, source: lab, p: gitLabProject(p)}
 	d.credentials = tokenCheck(p, "Coder", token)
 	return d, nil
+}
+
+func gitLabProject(p store.GitLabProject) project {
+	return project{
+		ID: p.ID, Path: p.Path, Host: p.Host, Repository: p.Repository, RepositoryID: p.ProjectID,
+		CoderID: p.Coder.ID, ReviewerID: p.Reviewer.ID}
 }
 
 func tokenCheck(p store.GitLabProject, role, token string) func() bool {
@@ -135,6 +139,7 @@ func (s *gitLabSource) revision(ctx context.Context, t store.Task) (platform.Rev
 	if err != nil {
 		return r, err
 	}
+	r.OwnerInputs = evidence.OwnerInputs
 	r.ReviewObserved = evidence.Observed == round
 	r.Verdict = evidence.Verdict(round, reviewer)
 	r.OpenThreads = len(evidence.Notes)
@@ -151,6 +156,8 @@ func (d dispatcher) launchGitLab(ctx context.Context, t store.Task, purpose, pat
 	}
 	return d.lab.guard.d.startAgent(ctx, t, purpose, path, env, env.Env, func(dir, ref string) error { return env.Fetch(ctx, dir, t.Target, ref) })
 }
+
+var errLateVerdict = errors.New("review verdict arrived before launch")
 
 var errReviewPreparation = errors.New("cannot verify GitLab review preparation")
 
@@ -203,7 +210,13 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 			}
 		} else {
 			r, err := d.revision(ctx, t)
-			if err != nil || strings.EqualFold(r.IssueState, "closed") || r.Merged || r.Closed || r.Conflict || r.BaseSHA != t.BaselineSHA || r.Verdict != "" {
+			if err != nil || strings.EqualFold(r.IssueState, "closed") || r.Merged || r.Closed || r.Conflict || r.BaseSHA != t.BaselineSHA || r.HeadSHA != t.HeadSHA {
+				return nil, gitLabSetupError(ctx, gitlab.ErrPullRequestUncertain)
+			}
+			if t.Reviewed && formalVerdict(r) {
+				return nil, gitLabSetupError(ctx, errLateVerdict)
+			}
+			if r.Verdict != "" {
 				return nil, gitLabSetupError(ctx, gitlab.ErrPullRequestUncertain)
 			}
 		}

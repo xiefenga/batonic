@@ -369,8 +369,25 @@ func (s *Store) StartTurn(ctx context.Context, t Task) (Task, error) {
 
 // ReserveTurn consumes queued context in the same transaction as the turn.
 func (s *Store) ReserveTurn(ctx context.Context, t Task) (Task, Instruction, error) {
+	return s.reserveTurn(ctx, t, nil)
+}
+
+// ReserveReviewTurn records review inputs in the same reservation as private context.
+func (s *Store) ReserveReviewTurn(ctx context.Context, t Task, inputs platform.ReviewInputs) (Task, Instruction, error) {
+	return s.reserveTurn(ctx, t, &inputs)
+}
+
+func (s *Store) reserveTurn(ctx context.Context, t Task, inputs *platform.ReviewInputs) (Task, Instruction, error) {
 	var instruction Instruction
 	next, err := s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
+		if inputs != nil {
+			if current.Phase != "RunningReview" {
+				return ErrStale
+			}
+			if err := saveReviewInputs(ctx, tx, *current, *inputs); err != nil {
+				return err
+			}
+		}
 		if !s.owns(current) || current.Revoked || current.SessionID == "" {
 			return ErrStale
 		}

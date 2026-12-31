@@ -103,6 +103,25 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 		}
 		return db.QueueMessage(ctx, r, m.Instruction)
 	})
+	// Status must not open the keychain or contact the provider. Use the
+	// accepted registration for local checks. Submission still uses load.
+	preview := func(_ context.Context, id int64, path string) (dispatcher, error) {
+		p, _ := s.snapshot(id)
+		d := dispatcher{db: db, home: home, cfg: p.cfg, policy: s.policy(db, id, path, p.cfg)}
+		switch {
+		case p.github.ID == id && p.github.Path == path:
+			d.p, d.registration = githubProject(p.github), &p.github
+		case p.gitlab.ID == id && p.gitlab.Path == path:
+			d.p, d.lab = gitLabProject(p.gitlab), &gitLabSource{project: p.gitlab}
+		default:
+			return dispatcher{}, store.ErrStale
+		}
+		return d, nil
+	}
+	server.SetRetryCheck(home, func(ctx context.Context, c ipc.Control) bool {
+		r, err := s.retryAdmission(ctx, db, c, preview, true)
+		return err == nil && !r.Queued
+	})
 	server.SetRetry(home, func(ctx context.Context, c ipc.Control) (ipc.RetryResult, error) {
 		return s.requestRetry(ctx, db, c, load)
 	})

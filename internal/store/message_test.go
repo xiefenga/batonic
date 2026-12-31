@@ -29,6 +29,15 @@ func TestMessageLifecycle(t *testing.T) {
 			if err != nil || r.Role != "Coder" || r.Revision != baseline {
 				t.Fatal(r, err)
 			}
+			selected := TaskStatus{ProjectID: r.Project, Issue: r.Issue, ID: r.Task, RunID: r.Run, Version: r.Version}
+			if MessageAvailable(ctx, home, selected, 1) || !MessageAvailable(ctx, home, selected, 2) {
+				t.Fatal("incorrect remaining turn check")
+			}
+			stale := selected
+			stale.Version++
+			if MessageAvailable(ctx, home, stale, 2) {
+				t.Fatal("accepted changed version")
+			}
 			m := Instruction{strings.Repeat("1", 32), "private message do not log"}
 			for _, change := range []func(*Recipient){func(r *Recipient) { r.Role = "Reviewer" }, func(r *Recipient) { r.Revision = head }, func(r *Recipient) { r.Version++ }, func(r *Recipient) { r.Binding = "" }} {
 				wrong := r
@@ -39,6 +48,9 @@ func TestMessageLifecycle(t *testing.T) {
 			}
 			if err = db.QueueMessage(ctx, r, m); err != nil {
 				t.Fatal(err)
+			}
+			if MessageAvailable(ctx, home, selected, 2) {
+				t.Fatal("occupied message slot advertised")
 			}
 			if !errors.Is(db.QueueMessage(ctx, r, m), ErrStale) {
 				t.Fatal("duplicate queued")
@@ -121,7 +133,7 @@ func TestMessageMigrationFromVersion17(t *testing.T) {
 			if layout == "message-preview" {
 				setup = "DROP TRIGGER reset_revision_status; DROP TABLE revision_status;"
 			}
-			if _, err := db.db.ExecContext(ctx, setup+"PRAGMA user_version=17;"); err != nil {
+			if _, err := db.db.ExecContext(ctx, setup+"DROP TABLE review_inputs; PRAGMA user_version=17;"); err != nil {
 				t.Fatal(err)
 			}
 			if err := db.Close(); err != nil {

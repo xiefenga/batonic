@@ -114,6 +114,29 @@ func (s *Store) messageCipher() (cipher.AEAD, error) {
 	return cipher.NewGCMWithRandomNonce(block)
 }
 
+const messageRun = `FROM runs WHERE id=? AND role=? AND status='running' AND ended_at IS NULL
+ AND purpose IN ('implementation','retry_coding','review','retry_review','retry_fresh_review')
+ AND EXISTS(SELECT 1 FROM enabled_projects WHERE project_id=?)`
+
+// MessageAvailable checks the selected continuation without reserving its slot.
+// A message consumes the slot even though queuing it leaves the version unchanged.
+func MessageAvailable(ctx context.Context, home string, selected TaskStatus, maxTurns int) bool {
+	var available bool
+	err := readSnapshot(ctx, home, func(tx *sql.Tx, version int) error {
+		if version != currentSchemaVersion {
+			return ErrStale
+		}
+		t, err := readTask(ctx, tx, selected.ProjectID, selected.Issue)
+		if err != nil || t.ID != selected.ID || t.RunID != selected.RunID || t.Version != selected.Version || !t.canMessage() || t.Turns >= maxTurns {
+			return ErrStale
+		}
+		return tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 `+messageRun+`
+            AND NOT EXISTS(SELECT 1 FROM task_messages WHERE run_id=runs.id AND version=?))`,
+			t.RunID, t.Recipient().Role, t.ProjectID, t.Version).Scan(&available)
+	})
+	return err == nil && available
+}
+
 // QueueMessage permits one instruction per continuation, without changing the writer's version.
 func (s *Store) QueueMessage(ctx context.Context, r Recipient, m Instruction) error {
 	if !m.Valid() || !privateStorage(s.home) {
@@ -135,9 +158,7 @@ func (s *Store) QueueMessage(ctx context.Context, r Recipient, m Instruction) er
 	body := a.Seal(nil, nil, []byte(m.Text), []byte(m.ID+r.Binding))
 	var id string
 	err = tx.QueryRowContext(ctx, `INSERT INTO task_messages(id,run_id,version,binding,body,state)
- SELECT ?,id,?,?,?,'queued' FROM runs WHERE id=? AND role=? AND status='running' AND ended_at IS NULL
- AND purpose IN ('implementation','retry_coding','review','retry_review','retry_fresh_review')
- AND EXISTS(SELECT 1 FROM enabled_projects WHERE project_id=?) RETURNING id`, m.ID, r.Version, r.Binding, body, r.Run, r.Role, r.Project).Scan(&id)
+ SELECT ?,id,?,?,?,'queued' `+messageRun+` RETURNING id`, m.ID, r.Version, r.Binding, body, r.Run, r.Role, r.Project).Scan(&id)
 	if err != nil {
 		return ErrStale
 	}
