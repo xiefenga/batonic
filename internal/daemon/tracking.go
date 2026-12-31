@@ -158,16 +158,19 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 		if !platform.Retryable(ciErr) {
 			return r, ci, ciErr
 		}
+		// A failed read is not evidence of a check. Preserve the discovery
+		// clock during confirmation, startup refresh and pending dispatch.
+		if t.Reason == "repair_limit" || t.Grant != "" {
+			if attempt < d.cfg.Execution.MaxRetries {
+				return r, ci, retryRead{"ci", ciErr}
+			}
+			return r, ci, ciErr
+		}
 		ci = platform.CI{HeadSHA: t.HeadSHA, State: "infrastructure"}
 	}
 	// Runner outages do not delay an independent first review.
 	if ci.State == "infrastructure" && (r.Verdict != "" || t.Reviewed || ciErr != nil) && attempt < d.cfg.Execution.MaxRetries {
 		return r, ci, retryRead{"ci", ciErr}
-	}
-	// A blocked refresh must preserve discovery history even after the last
-	// retry. A failed request is not an observed infrastructure failure.
-	if ciErr != nil && (t.Reason == "repair_limit" || t.Grant != "" && t.Reason != "") {
-		return r, platform.CI{}, ciErr
 	}
 	if errors.Is(ciErr, platform.ErrRateLimit) {
 		return r, ci, ciErr
@@ -278,15 +281,10 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		digest := ""
 		if err == nil {
 			allowed, authErr := d.authority(ctx, t)
-			if authErr != nil && platform.Retryable(authErr) {
-				if attempt < d.cfg.Execution.MaxRetries {
-					return Result{}, retryRead{"trigger", authErr}
-				}
-				if t.Grant != "" {
-					return result(t), nil
-				}
+			if authErr != nil {
+				return d.grantTriggerFailure(ctx, t, r, ci, authErr, attempt)
 			}
-			if authErr == nil && allowed && d.compatible(ctx, t) {
+			if allowed && d.compatible(ctx, t) {
 				digest = d.repairSnapshot(t, r, ci)
 			}
 		}
@@ -326,6 +324,9 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 			b, e := d.transition(ctx, t, "Blocked", "base_changed", r.IssueState)
 			return result(b), e
 		}
+		if err != nil && t.Grant != "" && !retryCI && platform.Retryable(err) {
+			return d.grantTriggerFailure(ctx, t, r, ci, err, attempt)
+		}
 		if err == nil && !allowed {
 			return d.blockAuthorization(ctx, t, r.IssueState)
 		}
@@ -342,7 +343,7 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		return Result{}, ctx.Err()
 	}
 	if err != nil {
-		if t.Phase == "Blocked" {
+		if t.Phase == "Blocked" || t.Grant != "" && platform.Retryable(err) {
 			return result(t), nil
 		}
 		b, e := d.transition(ctx, t, "Blocked", failureReason(err), "")

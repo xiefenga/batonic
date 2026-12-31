@@ -226,6 +226,11 @@ func (d dispatcher) process(ctx context.Context, item *candidate, attempt int) (
 		out, err := d.pollTask(ctx, t, attempt)
 		// Withdraw stale confirmations during backoff. Bind both live and
 		// foreground retries to the version returned by this exact write.
+		var changed grantRetry
+		if errors.As(err, &changed) {
+			item.tracked = &changed.task
+			return out, changed.retryRead
+		}
 		var retry retryRead
 		if t.RepairOffer != "" && errors.As(err, &retry) {
 			next, e := d.offerRepair(ctx, t, "", "")

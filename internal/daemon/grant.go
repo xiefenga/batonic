@@ -50,7 +50,13 @@ func (d dispatcher) checkGrant(ctx context.Context, t store.Task) error {
 		return store.ErrStale
 	}
 	ok, authErr := d.authority(ctx, t)
-	if authErr != nil || !d.compatible(ctx, t) {
+	if authErr != nil {
+		if _, e := d.withdrawChangedGrant(ctx, t, r, ci, authErr); e != nil {
+			return e
+		}
+		return store.ErrStale
+	}
+	if !d.compatible(ctx, t) {
 		return store.ErrStale
 	}
 	digest := ""
@@ -68,4 +74,36 @@ func (d dispatcher) checkGrant(ctx context.Context, t store.Task) error {
 
 func (d dispatcher) offerRepair(ctx context.Context, t store.Task, digest, state string) (store.Task, error) {
 	return d.observations.commit(func() (store.Task, error) { return d.db.OfferRepair(ctx, t, digest, state) })
+}
+
+// A trigger failure cannot authorize a new offer. Keep an existing grant
+// only when the independently verified revision and checks still match.
+func (d dispatcher) withdrawChangedGrant(ctx context.Context, t store.Task, r platform.Revision, ci platform.CI, cause error) (store.Task, error) {
+	if t.Grant != "" && platform.Retryable(cause) && d.repairSnapshot(t, r, ci) == t.Grant {
+		return t, nil
+	}
+	state := ""
+	if ci.HeadSHA == t.HeadSHA {
+		state = ci.State
+	}
+	return d.offerRepair(ctx, t, "", state)
+}
+
+// grantRetry binds the scheduler's retry to the exact withdrawal transaction.
+type grantRetry struct {
+	retryRead
+	task store.Task
+}
+
+func (r grantRetry) Unwrap() error { return r.retryRead }
+
+func (d dispatcher) grantTriggerFailure(ctx context.Context, t store.Task, r platform.Revision, ci platform.CI, cause error, attempt int) (Result, error) {
+	next, err := d.withdrawChangedGrant(ctx, t, r, ci, cause)
+	if err != nil {
+		return Result{}, err
+	}
+	if platform.Retryable(cause) && attempt < d.cfg.Execution.MaxRetries {
+		return Result{}, grantRetry{retryRead{"trigger", cause}, next}
+	}
+	return result(next), nil
 }

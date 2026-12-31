@@ -405,3 +405,100 @@ func TestMessageCannotGrantRepair(t *testing.T) {
 		t.Fatal(next, err)
 	}
 }
+
+func TestGrantDispatchCIOutage(t *testing.T) {
+	d, g := absentOffer(t)
+	ctx := t.Context()
+	task := recoveryTask(t, d)
+	pending, err := d.db.GrantRepair(ctx, task, task.RepairOffer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.remote = failedCI{g, platform.HTTPFailure(503, nil)}
+	d.cfg.Execution.MaxRetries = 1
+	s := newScheduler(1)
+	waits := 0
+	s.after = func(time.Duration) <-chan time.Time {
+		waits++
+		ch := make(chan time.Time)
+		close(ch)
+		return ch
+	}
+	if _, err = s.pass(ctx, d, 42, Resume{}); err != nil {
+		t.Fatal(err)
+	}
+	task = recoveryTask(t, d)
+	if waits != 1 || task.Grant != pending.Grant || task.CIState != "absent" || task.RepairRounds != 0 {
+		t.Fatal(waits, task)
+	}
+	if saved, err := d.db.ReadRetry(ctx, taskRetry(task)); err != nil || saved.Stage != "" {
+		t.Fatal(saved, err)
+	}
+	d.remote = g
+	var queued store.Task
+	d.queueRun = func(run store.Task) { queued = run }
+	if _, err = d.track(ctx, task, 0); err != nil || queued.Grant != pending.Grant {
+		t.Fatal(queued, err)
+	}
+}
+
+func TestGrantCIChangeWithFailedTrigger(t *testing.T) {
+	for _, scenario := range []string{"poll", "confirmation", "dispatch", "startup"} {
+		t.Run(scenario, func(t *testing.T) {
+			d, g := absentOffer(t)
+			ctx := t.Context()
+			task := recoveryTask(t, d)
+			if scenario == "dispatch" || scenario == "startup" {
+				var err error
+				task, err = d.db.GrantRepair(ctx, task, task.RepairOffer)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if scenario == "startup" {
+					run, err := d.db.BeginRun(ctx, task, "repair", d.cfg.Coding.Agent, task.Workspace)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err = d.db.ConfirmStartupExit(ctx, run, store.StartupResumeSession); err != nil {
+						t.Fatal(err)
+					}
+					task, err = d.db.EndRun(ctx, run, "", store.StartupResumeSession)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			src := d.source
+			d.source = failedAuthority{src, platform.HTTPFailure(503, nil)}
+			d.cfg.Execution.MaxRetries = 1
+			g.ci.State = "pending"
+			switch scenario {
+			case "confirmation", "startup":
+				if !errors.Is(d.checkGrant(ctx, task), store.ErrStale) {
+					t.Fatal("accepted changed findings")
+				}
+			default:
+				d.live = newLiveProjectPoll(slog.New(slog.DiscardHandler))
+				if _, err := newScheduler(1).pass(ctx, d, 42, Resume{}); err != nil {
+					t.Fatal(err)
+				}
+				saved, err := d.db.ReadRetry(ctx, taskRetry(recoveryTask(t, d)))
+				if err != nil || saved.Stage != "trigger" || saved.Attempt != 1 {
+					t.Fatal(saved, err)
+				}
+			}
+			task = recoveryTask(t, d)
+			if task.Grant != "" || task.RepairOffer != "" || task.CIState != "pending" || task.RepairRounds != 0 {
+				t.Fatal(task)
+			}
+			d.source = src
+			g.ci.State = "absent"
+			if _, err := d.track(ctx, task, 1); err != nil {
+				t.Fatal(err)
+			}
+			if task = recoveryTask(t, d); task.RepairOffer != "" || task.CIState != "empty" {
+				t.Fatal(task)
+			}
+		})
+	}
+}

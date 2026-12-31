@@ -16,15 +16,19 @@ func TestGrantRequiresConfirmedExit(t *testing.T) {
 
 func TestGrantUpgrades(t *testing.T) {
 	const noMessages = "DROP TRIGGER expire_run_messages; DROP TRIGGER expire_task_messages; DROP TABLE task_messages;"
-	const noGrants = "DROP TABLE repair_offers; DROP TABLE repair_grants;"
+	const noGrants = "DROP TABLE paused_grant_runs; DROP TABLE repair_offers; DROP TABLE repair_grants;"
+	const noRequests = "DROP TRIGGER retire_request; DROP TABLE retry_requests;"
 	const grant = `INSERT INTO repair_grants(task_id,version,head,snapshot,round,retired)
  SELECT id,1,'head','snapshot',1,1 FROM tasks;`
 	for _, tc := range []struct {
 		name, setup string
 		grants      int
 	}{
+		{"online retry", noGrants + "PRAGMA user_version=20;", 0},
+		{"grant preview with messages", noRequests + grant + "PRAGMA user_version=20;", 1},
 		{"revision status", noMessages + noGrants + "PRAGMA user_version=17;", 0},
-		{"messages", noGrants + "PRAGMA user_version=18;", 0},
+		{"messages", noGrants + `INSERT INTO task_messages(id,run_id,version,binding,state)
+ SELECT 'receipt',id,1,'binding','delivered' FROM runs LIMIT 1; PRAGMA user_version=18;`, 0},
 		{"grant preview 17", noMessages + grant + "DROP TRIGGER reset_revision_status; DROP TABLE revision_status; PRAGMA user_version=17;", 1},
 		{"grant preview 18", noMessages + grant + "PRAGMA user_version=18;", 1},
 		{"grant preview 19", noMessages + grant + "PRAGMA user_version=19;", 1},
@@ -45,6 +49,12 @@ func TestGrantUpgrades(t *testing.T) {
 					t.Fatal(rows, err)
 				}
 				s = openStore(t, home)
+				if tc.name == "messages" {
+					var state string
+					if err := s.db.QueryRowContext(ctx, "SELECT state FROM task_messages WHERE id='receipt'").Scan(&state); err != nil || state != "delivered" {
+						t.Fatal(state, err)
+					}
+				}
 				if err := s.Close(); err != nil {
 					t.Fatal(err)
 				}
