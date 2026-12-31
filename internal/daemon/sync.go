@@ -30,6 +30,9 @@ func (d dispatcher) refreshSyncEvidence(ctx context.Context, t store.Task, r pla
 		}
 		d.recordStatus(ctx, t, r, nil, &ci)
 	}
+	if !d.authorized(ctx, t) {
+		return syncEvidence{}, "authorization"
+	}
 	return d.syncEvidence(ctx, t, r, ci)
 }
 
@@ -48,7 +51,7 @@ func (d dispatcher) syncEvidence(ctx context.Context, t store.Task, r platform.R
 	if r.BaseSHA != t.BaselineSHA || !r.Conflict || e.target == "" || e.target == t.BaselineSHA || e.target == t.HeadSHA {
 		return e, "merge_conflict"
 	}
-	if t.Branch == "" || t.Branch == t.Target || !strings.EqualFold(r.IssueState, "open") || !d.authorized(ctx, t) {
+	if t.Branch == "" || t.Branch == t.Target || !strings.EqualFold(r.IssueState, "open") {
 		return e, "authorization"
 	}
 	if t.Reviewed && e.verdict == "" {
@@ -77,7 +80,7 @@ func (d dispatcher) syncEvidence(ctx context.Context, t store.Task, r platform.R
 	return e, ""
 }
 
-func (d dispatcher) syncConflict(ctx context.Context, t store.Task, r platform.Revision, ci platform.CI) (Result, error) {
+func (d dispatcher) syncConflict(ctx context.Context, t store.Task, r platform.Revision, ci platform.CI, attempt int) (Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
 	defer cancel()
 	block := func(reason string) (Result, error) {
@@ -86,6 +89,16 @@ func (d dispatcher) syncConflict(ctx context.Context, t store.Task, r platform.R
 		}
 		b, err := d.transition(ctx, t, "Blocked", reason, r.IssueState)
 		return result(b), err
+	}
+	allowed, err := d.authority(ctx, t)
+	if platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
+		return Result{}, retryRead{"trigger", err}
+	}
+	if err != nil && !errors.Is(err, platform.ErrTriggerRevoked) {
+		return block(failureReason(err))
+	}
+	if !allowed {
+		return d.blockAuthorization(ctx, t, r.IssueState)
 	}
 	e, why := d.syncEvidence(ctx, t, r, ci)
 	if why != "" {

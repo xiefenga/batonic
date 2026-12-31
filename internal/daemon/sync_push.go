@@ -18,8 +18,6 @@ func (d dispatcher) pushCommit(ctx context.Context, t store.Task, sha string, al
 	if workspace.CheckRemoteProxies(ctx, t.Workspace) != nil || t.Branch == t.Target {
 		return errWorkspace
 	}
-	var values []string
-	remote := "https://github.com/" + d.p.Repository + ".git"
 	if d.lab != nil {
 		p := d.lab.project
 		token, err := p.Token("Coder").Get()
@@ -31,29 +29,27 @@ func (d dispatcher) pushCommit(ctx context.Context, t store.Task, sha string, al
 			return err
 		}
 		defer func() { _ = env.Close() }()
-		values = env.Env
-		remote = p.Host + "/" + p.Repository + ".git"
-	} else {
-		if d.registration == nil {
-			return errRevoked
-		}
-		id, tokens, _, err := identity(*d.registration, github.Coder)
-		if err != nil {
-			return err
-		}
-		id.AllowToken = allow
-		exe, err := os.Executable()
-		if err != nil {
-			return err
-		}
-		env, err := id.Start(ctx, exe, environment(nil), tokens)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = env.Close() }()
-		values = env.Env
+		remote := p.Host + "/" + p.Repository + ".git"
+		cmd := exec.CommandContext(ctx, "git", "-c", "core.hooksPath=/dev/null", "push", "--no-follow-tags", "--recurse-submodules=no", remote, sha+":refs/heads/"+t.Branch)
+		cmd.Env, cmd.Dir = env.Env, t.Workspace
+		return agent.RunFetch(cmd)
 	}
-	cmd := exec.CommandContext(ctx, "git", "-c", "core.hooksPath=/dev/null", "push", "--no-follow-tags", "--recurse-submodules=no", remote, sha+":refs/heads/"+t.Branch)
-	cmd.Env, cmd.Dir = values, t.Workspace
-	return agent.RunFetch(cmd)
+	if d.registration == nil {
+		return errRevoked
+	}
+	id, tokens, _, err := identity(*d.registration, github.Coder)
+	if err != nil {
+		return err
+	}
+	id.AllowToken = allow
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	env, err := id.Start(ctx, exe, environment(nil), tokens)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = env.Close() }()
+	return env.Push(ctx, t.Workspace, d.p.Repository, t.Branch, sha)
 }
