@@ -153,3 +153,29 @@ func (s *Server) SetRetry(home string, apply func(context.Context, Control) (Ret
 		return &result, nil
 	}
 }
+
+func retryProbe(cmd string) (Control, bool) {
+	raw, ok := strings.CutPrefix(cmd, "can-")
+	if !ok {
+		return Control{}, false
+	}
+	c, valid := parseCommand(raw)
+	return c, valid && c.Action == "retry"
+}
+
+// CanRetry probes the exact task without requesting admission.
+func (e Endpoint) CanRetry(ctx context.Context, home string, c Control) bool {
+	if c.Action != "retry" {
+		return false
+	}
+	_, err := e.Call(ctx, "can-"+c.command(home))
+	return err == nil
+}
+
+// SetRetryCheck binds a read-only eligibility check to this daemon's home.
+func (s *Server) SetRetryCheck(home string, check func(context.Context, Control) bool) {
+	s.canRetry = func(ctx context.Context, cmd string) bool {
+		c, ok := retryProbe(cmd)
+		return ok && cmd == "can-"+c.command(home) && check(ctx, c)
+	}
+}
