@@ -98,6 +98,12 @@ stateDiagram-v2
     Done --> [*]
 ```
 
+The daemon's optional Merger consumes an explicit confirmation bound to a task version, repository, PR/MR, branches and head SHA. Status and submission use the same pure decision. Recheck the registration, live authorization, controls, writer activity, managed non-draft change, independent approval, required checks, discussions, conflicts and target rules immediately before submission. Exclude operations that can merge additional changes. Disabled workflow CI never waives platform requirements.
+
+Confirmation pins the method (default `squash`) and queue choice in the durable intent. Verify both at preview and submission. GitHub direct merges specify the method and queued merges require a matching active queue rule. GitLab direct merges and trains specify the squash option and reject conflicting project settings. Unknown policy blocks submission.
+
+Persist intent before dispatch and exclude new runs while the outcome is unknown or queued. After a restart, inspect pending and queued intents by registered project and original target, including paused or cancelled tasks. Even if a direct request timed out or an enqueue receipt was lost, read the original PR or MR and verify the repository, Coder, branches and head SHA. An open change, a missing queue entry or an inconclusive read cannot justify replay. Require definitive rejection and a new confirmation before retrying. Queue admission leaves the task in `AwaitingMerge`. Only remote confirmation for the tracked head advances it to `Done`. Record issue state separately.
+
 The diagram shows the usual paths. Recovery determines the phase from current facts. A merged PR rules out further repairs even if the local phase still says Coding or Reviewing. Pause and cancellation are independent controls that take precedence over automatic execution. Waiting for remote results or a merge and entering a blocked state all release execution slots.
 
 ### Claiming work, isolating changes and finding the PR
@@ -212,6 +218,9 @@ repair:
 ci:
   mode: auto
   timeout: 30m
+merge:
+  mode: manual
+  method: squash
 execution:
   timeout: 60m
   max_turns: 10
@@ -235,9 +244,13 @@ ci:
 | Scope | Supported settings |
 |---|---|
 | Global only | Agent registration, `command`, `args`, `env`, `config_options`, platform instances and host aliases, global concurrency, workspace root, log level and retention, global prompt files |
-| Global defaults with project overrides | Per-project concurrency, polling interval, cleanup policy, trigger labels, agents and optional models for both roles, re-review strategy, repair limit, CI mode and timeout, execution limits and retry parameters |
+| Global defaults with project overrides | Per-project concurrency, polling interval, cleanup policy, trigger labels, agents and optional models for both roles, re-review strategy, repair limit, CI mode and timeout, merge mode and method, execution limits and retry parameters |
 | Project registration | Local path, instance, remote project, owner and bot bindings. Instance aliases identify repositories only. They cannot authorize new credential destinations |
 | System credential store | GitHub App keys and GitLab tokens per project and role. SQLite stores references only |
+
+A single merge confirmation uses two authenticated requests bound to the same Batonic home. The daemon keeps the exact operation in memory for up to two minutes. It consumes the ticket before dispatch, and a restart invalidates unused tickets. The client cannot supply the method or queue choice. The daemon rechecks trusted settings and live requirements before writing. Each daemon poll checks outstanding requests against the platform, including after restart. It uses the original receipt when available and never resubmits. A definitive rejection releases the reservation. Unknown outcomes keep it pending. Merge submission requires a running daemon.
+
+Task consent and one-time confirmation use separate tickets. SQLite records the consent revision independently of credential generation. Existing and new tasks without an override inherit the local project settings, with global defaults for omitted fields. An explicit task opt-out blocks inherited automation. A task opt-in covers future revisions of the same change, target and method. Each head must pass fresh verification through the shared queue. Withdrawal is persisted before attempting native removal. An uncertain outcome retains the reservation for manual verification and prevents a repeat write after restart.
 
 Validate unknown fields, scopes, ranges and agent references on load. Report the source of effective settings. Resolve relative workspace roots against the global home. Reloaded scheduling settings can take effect at the next dispatch. Existing tasks record choices affecting session continuity and the global prompt version to avoid switching engines mid-task. Recheck rotated credentials and tighter permissions before the next use. Stale snapshots cannot grant additional access.
 
@@ -261,10 +274,22 @@ Validate unknown fields, scopes, ranges and agent references on load. Report the
 
 ## Crash recovery and consistency
 
+The daemon records a managed Reviewer submission attempt before credential release or proxy forwarding. The possible-write marker survives a crash even if the caller never receives a response. SQLite charges a focused retry and its prompt together against the same task, change and head. An explicit fresh GitLab review can settle a previous possible approval only after verified withdrawal. See [submission recovery](polling.md#reconcile-a-missing-review-submission).
+
 Persist task state changes, action IDs and pending work together in a short transaction. Keep remote calls and process execution outside transactions. Recheck the task version, current SHA and control flags before dispatch. Repeated input can trigger another check but must never repeat a confirmed action.
 
 After restart or wake, load unfinished tasks, inspect surviving processes, workspaces and sessions, then refresh issues, PRs, discussions, approvals and CI. A timeout leaves the remote outcome uncertain. Check for existing PRs, commits or reviews before deciding to continue, wait or request human intervention. External writes cannot be committed atomically with SQLite. Pause if side effects remain uncertain.
 
-A project and issue number identify one task across closures, reopenings and trigger changes. Losing the sole owner, a required authorized label or the selected target stops dispatch. An unexpected head, unverified target movement or confirmed merge conflict also blocks writes. A linked GitHub PR can follow a verified fast-forward without changing the coding baseline. Preserve the trees and recheck native facts before any new turn. See [polling and recovery](polling.md) for retry and late-result rules.
+A project and issue number identify one task across closures, reopenings and trigger changes. Losing the sole owner, a required authorized label or the selected target stops dispatch. An unexpected head or unverified target movement blocks writes. A confirmed conflict on a linked change can reserve one sync per verified source and target SHA pair. The scheduler uses the existing Coder slot and session. SQLite records the pair and run together. The first prompt charges a repair round only for combined fixes. The original coding baseline stays fixed. After the agent exits, the supervisor checks both ancestors and the current remote tips before a single Coder push. Preserve both trees on uncertainty. See [polling and recovery](polling.md).
 
-Track review, CI and merge conflicts independently for each project, PR or MR, head and target. Display evidence is separate from the task version. Failed reads mark the affected signal unknown and preserve findings for verification. A confirmed clearance allows a recurrence to surface again. A new head discards previous findings. Polling and restart do not duplicate dispatch or interrupt permission requests. Once dispatch gates pass, the original Coder session receives review findings and failed checks in one round. Conflicts stop dispatch. Infrastructure errors do not trigger code repairs.
+Track review, CI and merge conflicts independently for each project, PR or MR, head and target. Display evidence is separate from the task version. Failed reads mark the affected signal unknown and preserve findings for verification. A confirmed clearance allows a recurrence to surface again. A new head discards previous findings. Polling and restart do not duplicate dispatch or interrupt permission requests. Once dispatch gates pass, the original Coder session receives review findings and failed checks in one round. Conflicts stop ordinary repairs and require separate sync admission. Infrastructure errors do not trigger code repairs.
+
+### Waiting merge requests
+
+A waiting request records the explicitly confirmed task version, identity, Merger credential generation, PR or MR, source and target revisions, method and queue choice. Readiness alone creates no request. Repeated observations of unchanged passing CI and merge readiness preserve a confirmation. A task version change or Merger credential rotation invalidates it. The daemon skips observations pending a retry. Reservation consumes the request and copies its authorization into the pending intent in one transaction. A one-time confirmation remains distinct from inherited or task-specific consent. The daemon checks the applicable policy again after reservation and refuses automatic requests when no consent checker is installed.
+
+Before dispatch, the scheduler reserves the host, numeric repository ID and target branch. Unrelated targets can proceed without waiting for an agent slot. After restart, reconcile the original intent even if task controls or the head changed. Only a durably verified merge or rejection releases that target. A missing receipt or queue entry leaves the outcome uncertain.
+
+Refresh tracked changes on the target, including after external advances. Check dependencies in issue order, prefer the native queue and never change the confirmed operation. Recheck readiness and the target tip before writing. Conflict recovery uses the original Coder session. A replacement head requires fresh review, CI and authorization.
+
+Withdrawal compares the exact stored request and task version. It removes the waiting request and advances the task version in one transaction, invalidating any copy already loaded by the scheduler. If submission wins the race, recovery follows the original target even after a pause or retarget. Only provider evidence can settle that write.

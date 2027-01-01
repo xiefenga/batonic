@@ -520,7 +520,7 @@ type grantReadFailure struct {
 	ciErr error
 }
 
-func (f grantReadFailure) ObserveCI(context.Context, string, string) (platform.CI, error) {
+func (f grantReadFailure) ObserveCI(context.Context, string, string, string) (platform.CI, error) {
 	return f.ci, f.ciErr
 }
 
@@ -596,5 +596,54 @@ func TestGrantLegacySnapshot(t *testing.T) {
 	d.queueRun = func(run store.Task) { queued = run }
 	if _, err = d.track(t.Context(), task, 0); err != nil || queued.Grant != full {
 		t.Fatal(queued, err)
+	}
+}
+
+func TestResumeAfterOfferWithdrawal(t *testing.T) {
+	d, g := exhausted(t)
+	old := controlKey(t, d, 42, "grant-repair")
+	g.ci.State = "pending"
+	reviewPass(t, d, "Blocked")
+	before := recoveryTask(t, d)
+	if before.RepairOffer != "" || before.CIState != "pending" || before.Reason != "repair_limit" {
+		t.Fatal(before)
+	}
+	for _, action := range []string{"pause", "resume"} {
+		if err := applyGrant(t, d, controlKey(t, d, 42, action)); err != nil {
+			t.Fatal(action, err)
+		}
+		if applyGrant(t, d, controlKey(t, d, 42, "grant-repair")) == nil {
+			t.Fatal("grant accepted without offer")
+		}
+	}
+	if applyGrant(t, d, old) == nil {
+		t.Fatal("withdrawn confirmation accepted")
+	}
+	after := recoveryTask(t, d)
+	if after.Paused || after.Phase != "Blocked" || after.Reason != "repair_limit" || after.RepairRounds != before.RepairRounds || after.Grant != "" || after.RepairOffer != "" {
+		t.Fatal(after)
+	}
+	g.ci.State = "passed"
+	reviewPass(t, d, "Blocked")
+	if task := recoveryTask(t, d); task.RepairOffer == "" || task.Grant != "" {
+		t.Fatal(task)
+	}
+}
+
+func TestGrantCheckOrder(t *testing.T) {
+	d, g := exhausted(t)
+	g.ci.Checks = []platform.CICheck{{ID: 2, Name: "unit", Conclusion: "failure"}, {ID: 1, Name: "lint", Conclusion: "success"}}
+	reviewPass(t, d, "Blocked")
+	task := recoveryTask(t, d)
+	if task.RepairOffer == "" || g.ci.Checks[0].ID != 2 {
+		t.Fatal("missing offer or provider order changed")
+	}
+	g.ci.Checks[0], g.ci.Checks[1] = g.ci.Checks[1], g.ci.Checks[0]
+	if grantCIChanged(task, g.ci) || d.checkGrant(t.Context(), task) != nil {
+		t.Fatal("reordered checks withdrew offer")
+	}
+	g.ci.Checks[1].ID++
+	if !grantCIChanged(task, g.ci) || d.checkGrant(t.Context(), task) == nil {
+		t.Fatal("replacement check accepted")
 	}
 }

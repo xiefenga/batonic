@@ -168,13 +168,17 @@ func TestTaskLinksAndResume(t *testing.T) {
 	u := controlSnapshot()
 	task := u.data.Tasks[0]
 	task.Paused = true
-	task.Reason = "repair_limit"
-	if got := u.controlsFor(task); len(got) != 1 || got[0].key != 'x' {
-		t.Fatal(got)
+	for _, reason := range []string{"termination_unconfirmed", "review_missing"} {
+		task.Reason = reason
+		if got := u.controlsFor(task); len(got) != 1 || got[0].key != 'x' {
+			t.Fatal(reason, got)
+		}
 	}
-	task.Reason = "interrupted"
-	if got := u.controlsFor(task); len(got) != 2 || got[0].control.Action != "resume" {
-		t.Fatal(got)
+	for _, reason := range []string{"repair_limit", "interrupted"} {
+		task.Reason = reason
+		if got := u.controlsFor(task); len(got) != 2 || got[0].control.Action != "resume" || got[1].key != 'x' {
+			t.Fatal(reason, got)
+		}
 	}
 	task.PullRequest = 0
 	if link, _ := taskLink(task); link != "https://github.com/org/repo/issues/148" {

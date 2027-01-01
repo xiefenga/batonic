@@ -23,8 +23,13 @@ type turnGuard struct {
 	run           store.Task
 	turn          atomic.Pointer[store.Task]
 	revoked       atomic.Bool
+	discussionMu  sync.Mutex
+	blocker       *store.Task
+	pendingNote   bool
+	notes         map[[32]byte]bool
 	publicationMu sync.Mutex
 	publishedHead string
+	resumeTarget  string
 	stopped       bool
 }
 
@@ -138,6 +143,23 @@ func (g *turnGuard) allowToken(ctx context.Context) bool {
 		if err != nil {
 			return g.deny(ctx, err)
 		}
+		if g.resumeTarget != "" {
+			if r.TargetSHA != g.resumeTarget {
+				return false
+			}
+			if r.Conflict {
+				// The remote can still report a conflict until the resolved merge
+				// is pushed. Require a clean descendant of both pinned commits.
+				tree := d.tree(t.Issue)
+				local, e := tree.Inspect(ctx, t.BaselineSHA)
+				if e != nil || local.Branch != t.Branch || r.HeadSHA != t.HeadSHA ||
+					!tree.Advances(ctx, t.HeadSHA, local.SHA) || !tree.Advances(ctx, g.resumeTarget, local.SHA) ||
+					!d.repairRefs(ctx, *t, g.resumeTarget) {
+					return false
+				}
+				r.Conflict = false
+			}
+		}
 		if r.Merged || r.Closed || r.Conflict || r.BaseSHA != t.BaselineSHA || t.Phase == "RunningReview" && r.Verdict != "" {
 			return false
 		}
@@ -158,6 +180,9 @@ func (g *turnGuard) allowToken(ctx context.Context) bool {
 	}
 	if !d.compatible(ctx, *t) {
 		return g.deny(ctx, ctx.Err())
+	}
+	if d.db.RecordWriteAccess(ctx, *t) != nil {
+		return false
 	}
 	return !g.revoked.Load() && d.active(ctx, *t) && g.turn.Load() == t
 }
@@ -229,4 +254,49 @@ func (g *turnGuard) revision(ctx context.Context, t store.Task) (platform.Revisi
 		}
 	}
 	return r, err
+}
+
+// beginSubmission pins both phases of credential release to the same turn.
+// A slow request cannot borrow the authority of the following prompt.
+func (g *turnGuard) beginSubmission(ctx context.Context) func(context.Context) bool {
+	t := g.turn.Load()
+	if t == nil || g.revoked.Load() || t.Phase != "RunningReview" || g.d.db.RecordSubmission(ctx, *t, g.d.p.ReviewerID, false) != nil {
+		return nil
+	}
+	return func(request context.Context) bool {
+		return g.turn.Load() == t && !g.revoked.Load() && g.d.db.RecordSubmission(request, *t, g.d.p.ReviewerID, true) == nil && g.turn.Load() == t && !g.revoked.Load()
+	}
+}
+
+// A confirmed blocker keeps the durable approval fence. Only this live
+// prompt can add distinct notes behind it. A missing callback leaves the
+// request pending and prevents another handoff, including after restart.
+func (g *turnGuard) beginDiscussion(ctx context.Context, key [32]byte) func(bool) {
+	g.discussionMu.Lock()
+	defer g.discussionMu.Unlock()
+	t := g.turn.Load()
+	if t == nil || g.revoked.Load() || t.Phase != "RunningReview" || g.pendingNote || g.notes[key] {
+		return nil
+	}
+	if g.blocker != t && g.d.db.BeginDiscussion(ctx, *t) != nil {
+		return nil
+	}
+	if g.notes == nil {
+		g.notes = make(map[[32]byte]bool)
+	}
+	g.notes[key], g.pendingNote = true, true
+	return func(blocking bool) {
+		g.discussionMu.Lock()
+		defer g.discussionMu.Unlock()
+		if g.turn.Load() != t || g.revoked.Load() {
+			return
+		}
+		if blocking {
+			g.blocker = t
+		}
+		if g.blocker == nil && g.d.db.ConfirmOptionalDiscussion(ctx, *t) != nil {
+			return
+		}
+		g.pendingNote = false
+	}
 }

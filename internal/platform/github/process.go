@@ -27,6 +27,8 @@ type ProcessIdentity struct {
 	Binding               Binding
 	Repository, BotLogin  string
 	OwnerName, OwnerEmail string
+	// Submission records a rejected attempt or a possible Reviewer write.
+	Submission func(context.Context) func(context.Context) bool
 	// AllowToken revalidates follow-up work before every credential release.
 	AllowToken func(context.Context) bool
 	// Authorize rechecks the run before releasing a managed credential.
@@ -140,6 +142,14 @@ func (id ProcessIdentity) start(ctx context.Context, executable, git, gh string,
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
+			scope := r.Header.Get("X-Batonic-Scope")
+			if scope == "rejected" {
+				if id.Submission != nil {
+					id.Submission(r.Context())
+				}
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 			issue := tokens.Token
 			write := true
 			if id.Authorize != nil {
@@ -149,8 +159,16 @@ func (id ProcessIdentity) start(ctx context.Context, executable, git, gh string,
 					w.WriteHeader(http.StatusForbidden)
 					return
 				}
-				if !write {
-					issue = tokens.PollingToken
+			}
+			if !write || id.Submission != nil && scope == "read" {
+				issue = tokens.PollingToken
+			}
+			var release func(context.Context) bool
+			if write && id.Submission != nil && scope != "read" {
+				release = id.Submission(r.Context())
+				if release == nil {
+					w.WriteHeader(http.StatusForbidden)
+					return
 				}
 			}
 			token, err := issue(r.Context())
@@ -159,6 +177,10 @@ func (id ProcessIdentity) start(ctx context.Context, executable, git, gh string,
 				return
 			}
 			if write && id.AllowToken != nil && !id.AllowToken(r.Context()) {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			if release != nil && !release(r.Context()) {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
@@ -259,5 +281,19 @@ func (p *ProcessEnv) Fetch(ctx context.Context, dir, repo, target, ref string) e
 		"https://github.com/"+repo+".git", "refs/heads/"+target+":"+ref)
 	cmd.Dir = dir
 	cmd.Env = p.Env
+	return agent.RunFetch(cmd)
+}
+
+// Push publishes one verified commit through the isolated Git helper.
+func (p *ProcessEnv) Push(ctx context.Context, dir, repo, branch, sha string) error {
+	if _, err := repoName(repo); err != nil {
+		return err
+	}
+	if !regexp.MustCompile("^[0-9a-f]{40}$").MatchString(sha) || branch == "" || strings.ContainsAny(branch, ":*") {
+		return errors.New("invalid sync refspec")
+	}
+	cmd := exec.CommandContext(ctx, filepath.Join(p.dir, toolName("git")), "-c", "core.hooksPath=/dev/null",
+		"push", "--no-follow-tags", "--recurse-submodules=no", "https://github.com/"+repo+".git", sha+":refs/heads/"+branch)
+	cmd.Dir, cmd.Env = dir, p.Env
 	return agent.RunFetch(cmd)
 }

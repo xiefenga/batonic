@@ -15,7 +15,7 @@ import (
 type tracking interface {
 	VerifyTarget(context.Context, string, string, string, string, string) error
 	ObservePullRequest(context.Context, string, int64, int64, int64, string, string) (platform.Revision, error)
-	ObserveCI(context.Context, string, string) (platform.CI, error)
+	ObserveCI(context.Context, string, string, string) (platform.CI, error)
 }
 
 // Follow-up checks cannot requeue the running writer. Retry only the read
@@ -84,11 +84,18 @@ func (d dispatcher) readRevision(ctx context.Context, t store.Task) (platform.Re
 	return r, nil
 }
 
+func (d dispatcher) pollCI(ctx context.Context, t store.Task) (platform.CI, error) {
+	if d.lab != nil {
+		return d.lab.PollCI(ctx, labPull(t))
+	}
+	return d.ci(ctx, t)
+}
+
 func (d dispatcher) ci(ctx context.Context, t store.Task) (platform.CI, error) {
 	if d.lab != nil {
 		return d.lab.ObserveCI(ctx, labPull(t))
 	}
-	return d.remote.ObserveCI(ctx, d.p.Repository, t.HeadSHA)
+	return d.remote.ObserveCI(ctx, d.p.Repository, t.HeadSHA, t.Target)
 }
 
 // Status is best effort. Projection failures must never affect dispatch.
@@ -113,6 +120,10 @@ func (d dispatcher) recordStatus(ctx context.Context, t store.Task, r platform.R
 	})
 }
 
+func (d dispatcher) recheckCI(t store.Task) bool {
+	return d.lab == nil && t.Phase == "Blocked" && t.Reason == "ci_infrastructure" && d.cfg.CI.Mode != "disabled"
+}
+
 // Retry reads only. A failed or ambiguous remote write is never replayed.
 func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (platform.Revision, platform.CI, error) {
 	if err := ctx.Err(); err != nil {
@@ -124,10 +135,10 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 	go func() {
 		defer close(done)
 		if d.cfg.CI.Mode != "disabled" {
-			if d.lab != nil && t.Phase != "Repairing" {
-				ci, ciErr = d.lab.PollCI(ctx, labPull(t))
-			} else {
+			if t.Phase == "Repairing" {
 				ci, ciErr = d.ci(ctx, t)
+			} else {
+				ci, ciErr = d.pollCI(ctx, t)
 			}
 		}
 	}()
@@ -141,7 +152,9 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 	} else {
 		d.recordStatus(ctx, t, r, err, &ci)
 	}
-	if err == nil && (r.Merged || r.Closed || r.Conflict || strings.EqualFold(r.IssueState, "closed") || r.HeadSHA != t.HeadSHA || r.BaseSHA != t.BaselineSHA) {
+	// A reported CI outage is still a complete observation for a conflict.
+	// Only failed reads need scheduler backoff before sync admission.
+	if err == nil && (r.Merged || r.Closed || r.Conflict && ciErr == nil || strings.EqualFold(r.IssueState, "closed") || r.HeadSHA != t.HeadSHA || r.BaseSHA != t.BaselineSHA) {
 		return r, ci, nil
 	}
 	if err != nil {
@@ -169,7 +182,7 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 		ci = platform.CI{HeadSHA: t.HeadSHA, State: "infrastructure"}
 	}
 	// Runner outages do not delay an independent first review.
-	if ci.State == "infrastructure" && (r.Verdict != "" || t.Reviewed || ciErr != nil) && attempt < d.cfg.Execution.MaxRetries {
+	if !d.recheckCI(t) && ci.State == "infrastructure" && (r.Verdict != "" || t.Reviewed || ciErr != nil) && attempt < d.cfg.Execution.MaxRetries {
 		return r, ci, retryRead{"ci", ciErr}
 	}
 	if errors.Is(ciErr, platform.ErrRateLimit) {
@@ -237,7 +250,7 @@ func triggerRevoked(r platform.Revision, err error) bool {
 
 // Persist confirmed revocation even when the observation deadline expires.
 func (d dispatcher) blockAuthorization(ctx context.Context, t store.Task, state string) (Result, error) {
-	if t.Phase == "Blocked" && t.Reason != "uncertain" {
+	if t.Phase == "Blocked" && t.Reason != "uncertain" && t.Reason != "merge_conflict" && !d.recheckCI(t) {
 		return result(t), nil
 	}
 	return d.blockObservation(ctx, t, "authorization", state)
@@ -252,6 +265,10 @@ func (d dispatcher) blockObservation(ctx context.Context, t store.Task, reason, 
 
 func (d dispatcher) transition(ctx context.Context, t store.Task, phase, reason, state string) (store.Task, error) {
 	return d.observations.commit(func() (store.Task, error) { return d.db.Transition(ctx, t, phase, reason, state) })
+}
+
+func formalVerdict(r platform.Revision) bool {
+	return r.Verdict == "APPROVED" || r.Verdict == "CHANGES_REQUESTED"
 }
 
 func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Result, error) {
@@ -321,10 +338,12 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	if triggerRevoked(r, err) && (err != nil || !r.Merged && (!r.Closed || t.Phase == "Blocked" || ctx.Err() != nil)) {
 		return d.blockAuthorization(ctx, t, r.IssueState)
 	}
+	var read retryRead
+	retryCI := errors.As(err, &read)
 	// GitLab verifies the linked MR and live target before looking up
 	// review receipts or approvals. A failed supplemental read cannot
 	// defer a confirmed write stop until a potentially clean retry.
-	if err != nil && d.lab != nil && r.Conflict && r.HeadSHA == t.HeadSHA && r.TargetSHA != "" && t.Phase != "Blocked" {
+	if err != nil && !retryCI && d.lab != nil && r.Conflict && r.HeadSHA == t.HeadSHA && r.TargetSHA != "" && t.Phase != "Blocked" {
 		return d.blockObservation(ctx, t, "merge_conflict", r.IssueState)
 	}
 	if errors.Is(err, github.ErrMergeabilityPending) {
@@ -335,11 +354,16 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		// from this incomplete snapshot may authorize a writer.
 		return result(t), nil
 	}
-	var read retryRead
-	retryCI := errors.As(err, &read)
+
+	if retryCI && r.Conflict {
+		if t.Phase == "Blocked" && t.Reason != "merge_conflict" {
+			return result(t), nil
+		}
+		return Result{}, read
+	}
 	stage := "revision"
 	var allowed bool
-	if (err == nil || retryCI) && !r.Merged && !r.Closed && t.Phase != "Blocked" && r.HeadSHA == t.HeadSHA && r.BaseSHA == t.BaselineSHA && !r.Conflict {
+	if (err == nil || retryCI) && !r.Merged && !r.Closed && (t.Phase != "Blocked" || d.recheckCI(t)) && r.HeadSHA == t.HeadSHA && r.BaseSHA == t.BaselineSHA && !r.Conflict {
 		stage = "trigger"
 		allowed, err = d.authority(ctx, t)
 		if errors.Is(err, platform.ErrTargetChanged) {
@@ -371,13 +395,35 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		b, e := d.transition(ctx, t, "Blocked", failureReason(err), "")
 		return result(b), e
 	}
-	if r.HeadSHA != t.HeadSHA && t.Phase != "Blocked" {
+	if r.HeadSHA != t.HeadSHA && (t.Phase != "Blocked" || d.recheckCI(t) && !r.Closed && r.HeadSHA != "") {
 		b, e := d.transition(ctx, t, "Blocked", "head_changed", r.IssueState)
 		return result(b), e
 	}
 	if d.lab == nil && t.Phase == "Blocked" && t.Reason == "uncertain" && !r.Conflict && !r.Merged && !r.Closed &&
 		r.HeadSHA == t.HeadSHA && r.TargetSHA != t.BaselineSHA && r.Verdict == "" && t.ReviewSHA == "" && t.RepairRounds == 0 {
 		return d.recoverFirstReview(ctx, t, r.TargetSHA)
+	}
+	if t.Phase == "Blocked" && t.Reason == "review_missing" && formalVerdict(r) && !r.Conflict && !r.Merged && !r.Closed &&
+		r.HeadSHA == t.HeadSHA && r.BaseSHA == t.BaselineSHA && d.compatible(ctx, t) && d.authorized(ctx, t) {
+		next, e := d.db.AcceptLateReview(ctx, t)
+		if !errors.Is(e, store.ErrStale) {
+			return result(next), e
+		}
+	}
+	if !r.Merged && !r.Closed && r.Conflict && (t.Phase != "Blocked" || t.Reason == "merge_conflict") {
+		return d.syncConflict(ctx, t, r, ci, attempt)
+	}
+	if d.recheckCI(t) && !r.Merged && !r.Closed && r.HeadSHA == t.HeadSHA && r.BaseSHA == t.BaselineSHA {
+		if r.Conflict {
+			b, e := d.transition(ctx, t, "Blocked", "merge_conflict", r.IssueState)
+			return result(b), e
+		}
+		if allowed && ci.HeadSHA == t.HeadSHA && (ci.State == "passed" || ci.State == "failed") {
+			t, err = d.transition(ctx, t, "Reviewing", "", r.IssueState)
+			if err != nil {
+				return Result{}, err
+			}
+		}
 	}
 	if r.Merged || r.Closed || t.Phase == "Blocked" {
 		return d.terminal(ctx, t, r)
@@ -453,7 +499,7 @@ func (d dispatcher) terminal(ctx context.Context, t store.Task, r platform.Revis
 	switch {
 	case r.Merged && r.HeadSHA == t.HeadSHA:
 		t, err = d.db.Transition(ctx, t, "Done", "", r.IssueState)
-	case r.Closed && t.Phase != "Blocked":
+	case r.Closed && (t.Phase != "Blocked" || d.lab == nil && t.Reason == "ci_infrastructure"):
 		t, err = d.db.Transition(ctx, t, "Blocked", "closed_unmerged", r.IssueState)
 	}
 	if err != nil {

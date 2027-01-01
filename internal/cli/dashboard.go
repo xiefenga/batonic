@@ -14,6 +14,7 @@ import (
 )
 
 type update struct {
+	mergeEnabled             map[int64]bool
 	data                     store.Dashboard
 	online, failed, controls bool
 	ipc.Activity
@@ -27,9 +28,9 @@ type cursor struct {
 }
 
 type dashboard struct {
-	home, notice       string
-	confirm, request   *taskAction
-	confirmReady, busy bool
+	home, notice              string
+	confirm, request, preview *taskAction
+	confirmReady, busy        bool
 	update
 	theme
 	now                                time.Time
@@ -90,6 +91,10 @@ func (d *dashboard) key(k rune) bool {
 	if k == 3 {
 		return true
 	}
+	if d.preview != nil && k != 'm' && k != 'a' && k != 'y' {
+		d.preview = nil
+		d.notice = "Preview cancelled."
+	}
 	if d.confirm != nil {
 		if k == 'q' {
 			return true
@@ -118,13 +123,13 @@ func (d *dashboard) key(k rune) bool {
 		return false
 	}
 	switch k {
-	case 'p', 'x', 'o', 'g':
+	case 'p', 'x', 'o', 'g', 'm', 'a':
 		if !d.help {
 			for _, a := range d.actions() {
 				if k != a.key {
 					continue
 				}
-				if a.url != "" {
+				if a.url != "" || (a.key == 'm' || a.key == 'a') {
 					d.request = &a
 				} else {
 					d.confirm = &a
@@ -158,7 +163,7 @@ func (d *dashboard) key(k rune) bool {
 		d.detail = false
 		d.editing = true
 		v.filter = ""
-	case 'a':
+	case 'A':
 		d.all = !d.all
 	case ' ':
 		d.frozen = !d.frozen
@@ -187,8 +192,10 @@ const dashboardHelp = `1 Tasks   2 Projects   3 Runs
 Up/down or k/j   Move or scroll
 Enter   Details     Esc   Back / clear filter
 /   Filter this view, Enter to apply
-a   Include or hide finished tasks
+A   Include or hide finished tasks
 Space   Freeze or resume display
+a   Preview task auto-merge opt-in or withdrawal, y confirms, Esc cancels
+m   Preview merge when available, y confirms once, Esc cancels
 ?   Toggle help     q   Quit
 ● Active daemon prompt   ◷ Verifying platform evidence
 ? Unverified record   ! Needs input or attention
@@ -252,9 +259,9 @@ func (d *dashboard) footer(w int) string {
 	keys := []string{"↑ Prev", "↓ Next", "↵ Details", "/ Filter"}
 	if d.tab == 0 {
 		if d.all {
-			keys = append(keys, "a Open")
+			keys = append(keys, "A Open")
 		} else {
-			keys = append(keys, "a All")
+			keys = append(keys, "A All")
 		}
 	}
 	if d.frozen {
@@ -345,7 +352,15 @@ func (d *dashboard) lines(width, height int) []string {
 	d.animated = d.animated[:0]
 	count := d.table()
 	d.selectRow()
-	if d.confirm != nil && !slices.Contains(d.actions(), *d.confirm) {
+	if d.preview != nil {
+		view := *d
+		view.busy = false
+		if !slices.Contains(view.actions(), *d.preview) {
+			d.preview = nil
+			d.notice = "Stale selection: preview cancelled."
+		}
+	}
+	if d.confirm != nil && !slices.Contains(d.actions(), d.confirm.snapshot()) {
 		d.confirm = nil
 		d.notice = "Stale selection: no control sent."
 		d.offset = 0

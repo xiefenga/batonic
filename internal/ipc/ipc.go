@@ -44,9 +44,10 @@ type Response struct {
 
 // Activity contains mutually exclusive opaque run IDs for a single status sample.
 type Activity struct {
-	Active    []string `json:",omitempty"`
-	Verifying []string `json:",omitempty"`
-	Waiting   []string `json:",omitempty"`
+	Recovering []string `json:",omitempty"`
+	Active     []string `json:",omitempty"`
+	Verifying  []string `json:",omitempty"`
+	Waiting    []string `json:",omitempty"`
 }
 
 func validCommand(cmd string) bool {
@@ -73,7 +74,7 @@ func (r Response) valid(cmd string) bool {
 		return false
 	}
 	seen := make(map[string]bool)
-	for _, ids := range [][]string{r.Active, r.Verifying, r.Waiting} {
+	for _, ids := range [][]string{r.Active, r.Verifying, r.Waiting, r.Recovering} {
 		if len(ids)+len(seen) > maxRows || cmd != "status" && ids != nil {
 			return false
 		}
@@ -151,6 +152,8 @@ func (e Endpoint) Call(ctx context.Context, cmd string) (Response, error) {
 
 // Server owns the listener and all accepted connections.
 type Server struct {
+	autoMerge       func(context.Context, MergeTarget) (MergeResult, MergeSubmit)
+	merge           func(context.Context, []byte) MergeResult
 	messagesCommand string
 	message         func(context.Context, []byte) string
 	canRetry        func(context.Context, string) bool
@@ -198,23 +201,39 @@ func (s *Server) Serve(ctx context.Context, stop context.CancelFunc, db *store.S
 		wg.Go(func() {
 			defer func() { <-slots }()
 			defer func() { _ = c.Close() }()
-			request, cancel := context.WithTimeout(ctx, timeout)
+			request, cancel := context.WithTimeout(ctx, mergeTimeout)
+			initial := time.AfterFunc(timeout, cancel)
+			defer initial.Stop()
 			defer cancel()
 			if !c.authenticate(request) {
 				return
 			}
-			s.handle(request, c, stop, db, enabled)
+			line, err := readLine(c, 6*store.MessageLimit+1024)
+			if err != nil || request.Err() != nil {
+				return
+			}
+			if s.merge != nil && bytes.HasPrefix(line, []byte("merge ")) {
+				if !initial.Stop() {
+					return
+				}
+				result := s.merge(request, line)
+				if data, err := json.Marshal(result); err == nil {
+					_, _ = c.Write(append(data, '\n'))
+				}
+				return
+			}
+			s.handle(request, c, stop, db, enabled, line)
 		})
 	}
 }
 
-func (s *Server) handle(ctx context.Context, c io.ReadWriter, stop context.CancelFunc, db *store.Store, enabled int) {
-	line, err := readLine(c, 6*store.MessageLimit+1024)
-	if err == nil && ctx.Err() == nil && s.message != nil && bytes.HasPrefix(line, []byte("message ")) {
+func (s *Server) handle(ctx context.Context, c io.ReadWriter, stop context.CancelFunc, db *store.Store, enabled int, line []byte) {
+	var err error
+	if ctx.Err() == nil && s.message != nil && bytes.HasPrefix(line, []byte("message ")) {
 		_, _ = io.WriteString(c, s.message(ctx, line)+"\n")
 		return
 	}
-	if err != nil || len(line) >= 160 || !bytes.HasPrefix(line, []byte("v1 ")) || ctx.Err() != nil {
+	if len(line) >= 160 || !bytes.HasPrefix(line, []byte("v1 ")) || ctx.Err() != nil {
 		return
 	}
 	cmd := string(line[3:])

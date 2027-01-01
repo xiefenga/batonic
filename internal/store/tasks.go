@@ -83,6 +83,8 @@ type Task struct {
 	CIState, ReviewSHA, IssueState, RunWorkspace string
 	Reviewed                                     bool
 	Pending, Paused, Cancelled, Revoked          bool
+	SyncTarget                                   string
+	SyncCombined                                 bool
 	writer                                       string
 }
 
@@ -171,9 +173,10 @@ const taskQuery = `SELECT coalesce((SELECT snapshot FROM repair_offers WHERE tas
  CASE WHEN f.version=t.version THEN f.due ELSE 0 END,coalesce(f.provider_until,0),
  coalesce((SELECT baseline_sha FROM runs WHERE task_id=t.id AND purpose='implementation' ORDER BY id LIMIT 1),'')
 , coalesce((SELECT digest FROM coding_issues WHERE task_id=t.id),'')
-,coalesce(q.step,''),coalesce(q.budget,0)
+,coalesce(q.step,''),coalesce(q.budget,0),coalesce(sy.target,''),coalesce(sy.combined,0)
  FROM tasks t LEFT JOIN retry_requests q ON q.task_id=t.id AND q.version=t.version LEFT JOIN pending_actions a ON a.task_id=t.id
  LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE task_id=t.id)
+ LEFT JOIN target_syncs sy ON sy.run_id=r.id
  LEFT JOIN fetch_failures f ON f.run_id=r.id
 `
 
@@ -188,7 +191,7 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 		&task.RepairOffer, &task.Grant, &task.ID, &task.ProjectID, &task.Issue, &task.CoderID, &task.Version, &task.Phase, &task.Paused, &task.Cancelled,
 		&task.Workspace, &task.Target, &task.Branch, &task.HeadSHA, &task.PullRequest, &task.Reason, &task.Pending,
 		&task.RepairRounds, &task.CIStarted, &task.CIState, &task.ReviewSHA, &task.IssueState, &task.RunWorkspace,
-		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest, &task.FetchCategory, &task.FetchAttempt, &task.FetchDue, &task.FetchProviderUntil, &task.InitialSHA, &task.IssueDigest, &task.RetryStep, &task.RetryLimit)
+		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest, &task.FetchCategory, &task.FetchAttempt, &task.FetchDue, &task.FetchProviderUntil, &task.InitialSHA, &task.IssueDigest, &task.RetryStep, &task.RetryLimit, &task.SyncTarget, &task.SyncCombined)
 	if err != nil {
 		return Task{}, err
 	}
@@ -370,9 +373,38 @@ func (s *Store) StartTurn(ctx context.Context, t Task) (Task, error) {
 
 // ReserveTurn consumes queued context in the same transaction as the turn.
 func (s *Store) ReserveTurn(ctx context.Context, t Task) (Task, Instruction, error) {
+	return s.reserveTurn(ctx, t, nil, nil)
+}
+
+// ReserveReviewTurn records review inputs in the same reservation as private context.
+func (s *Store) ReserveReviewTurn(ctx context.Context, t Task, inputs platform.ReviewInputs) (Task, Instruction, error) {
+	return s.reserveTurn(ctx, t, &inputs, nil)
+}
+
+func (s *Store) reserveTurn(ctx context.Context, t Task, inputs *platform.ReviewInputs, reserve func(*sql.Tx, Task) error) (Task, Instruction, error) {
 	var instruction Instruction
 	next, err := s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
+		if reserve != nil {
+			if err := reserve(tx, *current); err != nil {
+				return err
+			}
+		} else if current.Phase == "RunningReview" {
+			if err := checkReviewSubmission(ctx, tx, *current, false); err != nil {
+				return err
+			}
+		}
+		if inputs != nil {
+			if current.Phase != "RunningReview" {
+				return ErrStale
+			}
+			if err := saveReviewInputs(ctx, tx, *current, *inputs); err != nil {
+				return err
+			}
+		}
 		if !s.owns(current) || current.Revoked || current.SessionID == "" {
+			return ErrStale
+		}
+		if current.SyncTarget != "" && current.Turns != 0 {
 			return ErrStale
 		}
 		if current.Turns > 0 {
@@ -385,7 +417,32 @@ func (s *Store) ReserveTurn(ctx context.Context, t Task) (Task, Instruction, err
 		if current.Turns == 0 {
 			switch current.Phase {
 			case "Repairing":
-				current.RepairRounds++
+				var resumed bool
+				if err := tx.QueryRowContext(ctx, "SELECT purpose='resume_repair' FROM runs WHERE id=?", current.RunID).Scan(&resumed); err != nil {
+					return err
+				}
+				if resumed {
+					var moved bool
+					if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM run_owners o
+ WHERE o.run_id=? AND o.target<>coalesce((SELECT tip FROM github_targets WHERE task_id=?),?))`,
+						current.RunID, current.ID, current.BaselineSHA).Scan(&moved); err != nil {
+						return err
+					}
+					if moved {
+						return ErrStale
+					}
+				} else {
+					// The verified target may advance while ACP opens. Pin it
+					// when charging the round, never on a continuation.
+					if _, err := tx.ExecContext(ctx, `UPDATE run_owners SET target=coalesce(
+ (SELECT tip FROM github_targets WHERE task_id=?),?) WHERE run_id=? AND writer=?`,
+						current.ID, current.BaselineSHA, current.RunID, s.writer); err != nil {
+						return err
+					}
+					if current.SyncTarget == "" || current.SyncCombined {
+						current.RepairRounds++
+					}
+				}
 				if current.Grant != "" {
 					var id int64
 					if err := tx.QueryRowContext(ctx, `UPDATE repair_grants SET used_by=? WHERE task_id=? AND snapshot=? AND head=? AND round=?
@@ -397,6 +454,9 @@ func (s *Store) ReserveTurn(ctx context.Context, t Task) (Task, Instruction, err
 			case "RunningReview":
 				current.ReviewSHA, current.Reviewed = current.HeadSHA, true
 			}
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE run_owners SET activity=unixepoch() WHERE run_id=? AND writer=?", current.RunID, s.writer); err != nil {
+			return err
 		}
 		return tx.QueryRowContext(ctx, `UPDATE runs SET turns=turns+1 WHERE id=? RETURNING turns`, current.RunID).Scan(&current.Turns)
 	})
@@ -430,6 +490,14 @@ func (s *Store) SetControls(ctx context.Context, t Task, paused, cancelled bool)
 					return err
 				}
 				current.Phase, current.Reason = "Reviewing", ""
+			}
+		}
+		if paused || cancelled {
+			if _, err := tx.ExecContext(ctx, markWithdrawal+" AND task_id=?", current.ID); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM waiting_merges WHERE task_id=? AND auto_revision IS NOT NULL", current.ID); err != nil {
+				return err
 			}
 		}
 		current.Paused, current.Cancelled = paused, cancelled
@@ -618,6 +686,7 @@ func (s *Store) ResumeCoding(ctx context.Context, t Task) (Task, error) {
  WHERE id=? AND task_id=? AND role='Coder' AND purpose IN ('implementation','retry_coding','resume_coding')
  AND status='blocked' AND reason='interrupted' AND ended_at IS NOT NULL AND turns>0
  AND EXISTS(SELECT 1 FROM run_recovery x WHERE x.run_id=runs.id AND x.writer=runs.writer AND x.exited)
+ AND NOT EXISTS(SELECT 1 FROM run_owners o WHERE o.run_id=runs.id AND o.orphan AND o.write_access)
  AND baseline_sha=? AND pull_request=0 ON CONFLICT DO NOTHING RETURNING id`, s.writer, c.RunID, c.ID, c.BaselineSHA).Scan(&c.RunID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrStale
@@ -769,7 +838,8 @@ func (s *Store) RecoverPublication(ctx context.Context, t Task, branch, head, di
 		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND task_id=? AND status='blocked' AND ended_at IS NOT NULL
  AND purpose IN ('implementation','retry_coding','resume_coding') AND reason=? AND (head_sha='' OR head_sha=?)
  AND coalesce((SELECT tip FROM github_targets WHERE task_id=?),?)=?
- AND (? > 0 OR NOT EXISTS(SELECT 1 FROM publication_effects WHERE run_id=?))
+ AND (? > 0 OR (NOT EXISTS(SELECT 1 FROM publication_effects WHERE run_id=?)
+ AND NOT EXISTS(SELECT 1 FROM run_owners o WHERE o.run_id=runs.id AND o.orphan AND o.write_access)))
  AND NOT EXISTS(SELECT 1 FROM runs WHERE task_id=? AND ended_at IS NULL))`, c.RunID, c.ID, c.Reason, head, c.ID, c.BaselineSHA, tip, pr, c.RunID, c.ID).Scan(&ok)
 		if err != nil || !ok {
 			return ErrStale

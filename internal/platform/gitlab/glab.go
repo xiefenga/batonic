@@ -1,8 +1,11 @@
 package gitlab
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -68,6 +71,18 @@ func (p *ProcessEnv) configureProxy(ctx context.Context, origin *url.URL, b Bind
 			return
 		}
 		apiWrite := api && r.Method != http.MethodGet && r.Method != http.MethodHead
+		note := apiWrite && p.run != nil && p.run.Review != nil && r.Method == http.MethodPost && p.run.Discussion != nil && strings.HasSuffix(r.URL.EscapedPath(), "/discussions")
+		var key [32]byte
+		if note {
+			// Keep only a fingerprint of the request in the live prompt.
+			data, err := io.ReadAll(io.LimitReader(r.Body, (1<<20)+1))
+			if err != nil || len(data) > 1<<20 {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(data))
+			key = sha256.Sum256(append([]byte(r.URL.Query().Encode()+"\x00"), data...))
+		}
 		if p.run != nil && (apiWrite || git && strings.Contains(r.RequestURI, "git-receive-pack")) {
 			if !p.run.Authorize(r.Context()) {
 				w.WriteHeader(http.StatusForbidden)
@@ -80,8 +95,13 @@ func (p *ProcessEnv) configureProxy(ctx context.Context, origin *url.URL, b Bind
 				prefix = fmt.Sprintf("%s/%d", prefix, p.run.PullRequest)
 			}
 			if s := p.run.Review; s != nil {
+				if r.Method == http.MethodPost && r.RequestURI == prefix+"/approve" && p.run.Submission != nil {
+					p.run.Submission(r.Context())
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
 				if r.Method == http.MethodPost && r.RequestURI == prefix+"/approve?sha="+s.round.HeadSHA {
-					if s.Approve(r.Context()) != nil {
+					if s.approve(r.Context(), p.run.Submission) != nil {
 						w.WriteHeader(http.StatusConflict)
 						return
 					}
@@ -94,6 +114,26 @@ func (p *ProcessEnv) configureProxy(ctx context.Context, origin *url.URL, b Bind
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
+		}
+		if note {
+			confirm := p.run.Discussion(r.Context(), key)
+			if confirm == nil {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			// Inspect only this response, before the client can start an approval.
+			discussionProxy := proxy
+			discussionProxy.ModifyResponse = func(resp *http.Response) error {
+				if err := proxy.ModifyResponse(resp); err != nil {
+					return err
+				}
+				if blocking, ok := p.run.Review.discussionResponse(resp); ok {
+					confirm(blocking)
+				}
+				return nil
+			}
+			discussionProxy.ServeHTTP(w, r)
+			return
 		}
 		proxy.ServeHTTP(w, r)
 	})}
@@ -128,4 +168,28 @@ func allowedWrite(r *http.Request, prefix, purpose string) bool {
 	default:
 		return false
 	}
+}
+
+// discussionResponse preserves the upstream body for glab. Incomplete,
+// oversized or unattributable responses leave the write fenced.
+func (s *ReviewSession) discussionResponse(resp *http.Response) (blocking, confirmed bool) {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		return false, false
+	}
+	const limit = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(data), resp.Body), resp.Body}
+	var d discussion
+	if err != nil || len(data) > limit || json.Unmarshal(data, &d) != nil || d.ID == "" || len(d.Notes) != 1 {
+		return false, false
+	}
+	n := d.Notes[0]
+	if n.ID <= 0 || n.System == nil || *n.System || n.Author.ID != s.reviewer || n.Position == nil || n.Position.Head != s.round.HeadSHA {
+		return false, false
+	}
+	blocking, err = blockingFinding(n.Body, len(n.Suggestions) > 0)
+	return blocking, err == nil
 }

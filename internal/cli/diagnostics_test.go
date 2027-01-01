@@ -36,11 +36,12 @@ func TestSensitiveDiagnostics(t *testing.T) {
 		if err := execute(t.Context(), []string{value}, "dev", &out, &stderr, log); err == nil {
 			t.Fatal("expected invalid arguments")
 		}
+		log.Warn("daemon.previous_shutdown_unrecorded", "process", value)
 		log.Debug(value, "token", value, "url", value, "payload", value, "task_id", value, "hint", value, slog.Group(value, "run_id", uint64(1)))
 		if out.Len() != 0 || strings.Contains(stderr.String(), value) {
 			t.Fatalf("unsafe output stdout=%q stderr=%q", out.String(), stderr.String())
 		}
-		for _, event := range []string{"event=cli.execute", "event=cli.invalid_arguments"} {
+		for _, event := range []string{"event=daemon.previous_shutdown_unrecorded", "event=cli.execute", "event=cli.invalid_arguments"} {
 			if !strings.Contains(stderr.String(), event) {
 				t.Errorf("missing %q in %q", event, stderr.String())
 			}

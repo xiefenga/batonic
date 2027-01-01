@@ -15,17 +15,20 @@ import (
 // RunID is zero if no run has started.
 type TaskStatus struct {
 	GrantStatus
+	LastActivity                                          int64
+	ResumeRepair                                          bool
+	MergeState                                            string
 	FetchCategory                                         string
 	FetchDue                                              int64 // Automatic retry time in Unix milliseconds.
 	FetchProviderUntil                                    int64 // Provider lower bound in Unix nanoseconds.
 	FetchAttempt                                          int
 	Mergeability                                          string
 	ReviewUnknown, CIUnknown, MergeUnknown                bool
-	Title, Review                                         string
+	Title, Review, CIDetail                               string
 	Passed, Total                                         int
 	HasFailure                                            bool
 	Events                                                []StatusEvent
-	HeadSHA, Activity                                     string
+	HeadSHA, Target, Activity                             string
 	ID, ProjectID, EndedAt                                int64
 	Host, Repository, Phase, CIState, Reason              string
 	Issue, PullRequest, RepairRounds                      int64
@@ -114,6 +117,23 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 		join += " LEFT JOIN revision_status e ON e.task_id=t.id"
 		freshness = "coalesce(e.mergeability,''),coalesce(e.review_unknown,0),coalesce(e.ci_unknown,0),coalesce(e.merge_unknown,0)"
 	}
+	mergeState := "''"
+	if version >= 25 {
+		join += " LEFT JOIN merge_intents mi ON mi.task_id=t.id"
+		mergeState = "CASE WHEN mi.state IN ('pending','queued') OR (mi.head=t.head_sha AND mi.target=t.target AND mi.pull_request=t.pull_request AND mi.branch=t.branch) THEN mi.state ELSE '' END"
+	}
+	if version >= 26 {
+		join += " LEFT JOIN waiting_merges wm ON wm.task_id=t.id AND wm.version=t.version"
+		mergeState = "CASE WHEN wm.task_id IS NOT NULL THEN 'waiting' ELSE " + mergeState + " END"
+	}
+	if version >= 27 {
+		join += " LEFT JOIN merge_withdrawals mw ON mw.task_id=mi.task_id AND mw.version=mi.version"
+		mergeState = "CASE WHEN mw.task_id IS NOT NULL AND mi.state IN ('pending','queued') THEN 'withdrawal unconfirmed' WHEN mw.task_id IS NOT NULL AND mi.state='merged' THEN 'already merged' WHEN mw.task_id IS NOT NULL AND mi.state='rejected' AND wm.task_id IS NULL THEN 'withdrawn' ELSE " + mergeState + " END"
+	}
+	detail := "''"
+	if version >= 24 {
+		detail = "CASE WHEN d.head=t.head_sha AND d.ci<>'' THEN d.ci_detail ELSE '' END"
+	}
 	fetch, fetchJoin := "'',0,0,0", ""
 	if version >= 15 {
 		// Retry previews can already have the separate deadline. For older
@@ -131,11 +151,16 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 		fetchJoin = " LEFT JOIN fetch_failures f ON f.run_id=r.id"
 		fetch = `coalesce(f.category,''),CASE WHEN f.version=t.version THEN f.due ELSE 0 END,coalesce(f.attempt,0),` + deadline
 	}
+	activity := "coalesce(r.started_at,0),0"
+	if version >= 28 {
+		activity = `coalesce(o.activity,r.started_at,0),coalesce(t.reason='interrupted' AND r.purpose IN ('repair','retry_repair','resume_repair') AND (r.turns>0 OR r.purpose='resume_repair') AND r.session_id<>'' AND r.baseline_sha=t.head_sha AND o.run_id IS NOT NULL AND NOT o.write_access AND NOT o.revoked AND EXISTS(SELECT 1 FROM run_recovery x WHERE x.run_id=r.id AND x.writer=r.writer AND x.exited),0)`
+		fetchJoin += " LEFT JOIN run_owners o ON o.run_id=r.id AND o.writer=r.writer"
+	}
 	rows, err := db.QueryContext(ctx, `
- SELECT `+grantFields(version)+`,`+freshness+`,`+fetch+`,t.id,t.project_id,coalesce(r.ended_at,0),p.host,p.repository,b.project_id IS NOT NULL,t.issue,t.phase,t.pull_request,
- `+fields+`,t.repair_rounds,t.reason,t.paused,t.cancelled,
+ SELECT `+grantFields(version)+`,`+mergeState+`,`+freshness+`,`+activity+`,`+fetch+`,t.id,t.project_id,coalesce(r.ended_at,0),p.host,p.repository,b.project_id IS NOT NULL,t.issue,CASE WHEN r.purpose='sync' AND t.phase='Repairing' THEN 'Syncing' ELSE t.phase END,t.pull_request,
+ `+fields+`,`+detail+`,t.repair_rounds,t.reason,t.paused,t.cancelled,
  `+recoveryFlags+`, coalesce(r.purpose IN ('retry_coding','retry_review','retry_fresh_review','retry_repair'),0),
- t.head_sha,CASE WHEN ?3 AND r.status='running' AND r.reason!='authorization' THEN r.writer ELSE '' END,t.version,coalesce(r.baseline_sha,''),coalesce(r.id,0),coalesce(r.role,''),coalesce(r.agent,''),coalesce(r.status,''),coalesce(r.started_at,0),
+ t.head_sha,t.target,CASE WHEN (r.status='running' OR r.status='blocked') AND r.reason!='authorization' THEN r.writer ELSE '' END,t.version,coalesce(r.baseline_sha,''),coalesce(r.id,0),coalesce(r.role,''),coalesce(r.agent,''),coalesce(r.status,''),coalesce(r.started_at,0),
  CASE WHEN ?3 THEN t.workspace ELSE '' END,
  CASE WHEN ?3 THEN coalesce((SELECT session_id FROM runs
  WHERE task_id=t.id AND role='Coder' AND session_id<>'' ORDER BY id DESC LIMIT 1),'') ELSE '' END,
@@ -154,9 +179,9 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 	for rows.Next() {
 		var t TaskStatus
 		var writer, events string
-		if err := rows.Scan(&t.CanGrant, &t.GrantPending, &t.Grants, &t.GrantsUsed, &t.Mergeability, &t.ReviewUnknown, &t.CIUnknown, &t.MergeUnknown, &t.FetchCategory, &t.FetchDue, &t.FetchAttempt, &t.FetchProviderUntil, &t.ID, &t.ProjectID, &t.EndedAt, &t.Host, &t.Repository, &t.GitLab, &t.Issue, &t.Phase, &t.PullRequest,
-			&t.Title, &t.Review, &t.Passed, &t.Total, &t.HasFailure, &t.CIState, &events, &t.RepairRounds, &t.Reason, &t.Paused, &t.Cancelled,
-			&t.RetryRepair, &t.ResumeSession, &t.RetryRun, &t.HeadSHA, &writer, &t.Version, &t.Revision, &t.RunID, &t.Role, &t.Agent, &t.Status, &t.StartedAt, &t.Workspace, &t.CoderSession, &t.ReviewerSession); err != nil {
+		if err := rows.Scan(&t.CanGrant, &t.GrantPending, &t.Grants, &t.GrantsUsed, &t.MergeState, &t.Mergeability, &t.ReviewUnknown, &t.CIUnknown, &t.MergeUnknown, &t.LastActivity, &t.ResumeRepair, &t.FetchCategory, &t.FetchDue, &t.FetchAttempt, &t.FetchProviderUntil, &t.ID, &t.ProjectID, &t.EndedAt, &t.Host, &t.Repository, &t.GitLab, &t.Issue, &t.Phase, &t.PullRequest,
+			&t.Title, &t.Review, &t.Passed, &t.Total, &t.HasFailure, &t.CIState, &events, &t.CIDetail, &t.RepairRounds, &t.Reason, &t.Paused, &t.Cancelled,
+			&t.RetryRepair, &t.ResumeSession, &t.RetryRun, &t.HeadSHA, &t.Target, &writer, &t.Version, &t.Revision, &t.RunID, &t.Role, &t.Agent, &t.Status, &t.StartedAt, &t.Workspace, &t.CoderSession, &t.ReviewerSession); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(events), &t.Events); err != nil {

@@ -54,7 +54,7 @@ func (a api) verifyInstallation(ctx context.Context, app App, keyPEM []byte, rep
 	if err != nil {
 		return Binding{}, err
 	}
-	if app.Host != "github.com" || (app.Role != Coder && app.Role != Reviewer) || app.OwnerID <= 0 || app.AppID <= 0 || app.BotID <= 0 {
+	if app.Host != "github.com" || (app.Role != Coder && app.Role != Reviewer && app.Role != mergerRole) || app.OwnerID <= 0 || app.AppID <= 0 || app.BotID <= 0 {
 		return Binding{}, errors.New("invalid GitHub App registration")
 	}
 	key, err := parseKey(keyPEM)

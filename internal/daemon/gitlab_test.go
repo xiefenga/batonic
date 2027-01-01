@@ -37,9 +37,20 @@ type labFixture struct {
 	remote, base, previous, head, finding          string
 	approved, merged, reply, pushedOnly, pendingCI bool
 	recoverReview, conflict, revoke, revoked       bool
+	noteBody                                       string
+	ownerNote                                      bool
 	revocation                                     string
 	revokedReads                                   int
 	approvals, withdrawals, ciReads, failReads     int
+	discussions                                    int
+}
+
+func (f *labFixture) blocker(line string) string {
+	return fmt.Sprintf(`{"id":"thread%s","notes":[{"id":%s,"author":{"id":3},"system":false,"resolvable":true,"resolved":false,"position":{"head_sha":"%s","new_line":%s},"body":"Blocking: bug on line %s"}]}`, line, line, f.finding, line, line)
+}
+
+func (f *labFixture) optionalNote() string {
+	return `{"id":"thread","notes":[{"id":10,"author":{"id":3},"system":false,"resolvable":true,"resolved":false,"position":{"head_sha":"` + f.finding + `"},"body":"Optional: simplify this"}]}`
 }
 
 func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -69,6 +80,9 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		cmd.Stdin, cmd.Stdout = r.Body, w
 		if err := cmd.Run(); err != nil {
 			f.t.Error(err)
+		} else if f.revocation == "sync" && f.previous != "" && service == "receive-pack" && r.Method == "POST" {
+			f.head = fixtureGit(r.Context(), f.t, f.remote, "rev-parse", "topic")
+			f.previous = ""
 		}
 		return
 	}
@@ -94,9 +108,9 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.revokedReads++
 		// The guard reads the issue twice. Recovery first checks authority.
 		switch {
-		case f.revocation == "close-reopen", f.revocation == "nested-close" && f.revokedReads == 2, f.revocation == "recovery-close" && f.revokedReads == 3:
+		case f.revocation == "sync-close" && f.revokedReads == 4, f.revocation == "close-reopen", f.revocation == "nested-close" && f.revokedReads == 2, f.revocation == "recovery-close" && f.revokedReads == 3:
 			issue = strings.Replace(issue, "opened", "closed", 1)
-		case f.revocation == "revoke", f.revocation == "label-503", f.revocation == "nested-label" && f.revokedReads == 2:
+		case f.revocation == "sync-label" && f.revokedReads == 4, f.revocation == "revoke", f.revocation == "label-503", f.revocation == "nested-label" && f.revokedReads == 2:
 			issue = strings.Replace(issue, `"labels":["implement"]`, `"labels":[]`, 1)
 		case f.revocation == "nested-assignee" && f.revokedReads == 2:
 			issue = strings.Replace(issue, `"id":1,"username":"alex"`, `"id":9,"username":"other"`, 1)
@@ -106,7 +120,7 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if f.merged {
 		state = "merged"
 	}
-	mr := fmt.Sprintf(`{"id":73,"iid":7,"project_id":41,"source_project_id":41,"target_project_id":41,"source_branch":"topic","target_branch":"main","author":{"id":2},"sha":%q,"state":%q,"has_conflicts":%t,"merge_user":{"id":1,"username":"alex"}}`, f.head, state, f.mergeConflict)
+	mr := fmt.Sprintf(`{"id":73,"iid":7,"project_id":41,"source_project_id":41,"target_project_id":41,"source_branch":"topic","target_branch":"main","author":{"id":2},"sha":%q,"state":%q,"has_conflicts":%t,"merge_user":{"id":1,"username":"alex"}}`, f.head, state, f.mergeConflict || f.revocation == "sync" && f.previous != "")
 	if f.checking {
 		mr = `{"detailed_merge_status":"checking",` + mr[1:]
 	}
@@ -211,7 +225,7 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.approvals++
 		f.approved = true
 		if f.recoverReview {
-			if f.approvals == 1 {
+			if f.approvals == 1 && f.revocation == "recover" {
 				send(`{}`)
 				return
 			}
@@ -224,8 +238,27 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if role != "Reviewer" {
 				f.t.Error("wrong finding actor")
 			}
+			f.discussions++
+			if f.revocation == "unknown-note" {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 			f.finding = f.head
+			if f.revocation == "blockers" {
+				send(f.blocker(r.URL.Query().Get("line")))
+				return
+			}
+			if f.revocation == "optional" {
+				send(f.optionalNote())
+				return
+			}
 			send("{}")
+		} else if f.finding != "" && f.revocation == "blockers" {
+			send("[" + f.blocker("12") + "," + f.blocker("35") + "]")
+		} else if f.finding != "" && f.revocation == "optional" {
+			send("[" + f.optionalNote() + "]")
+		} else if f.ownerNote {
+			send(`[{"id":"result","notes":[{"id":11,"author":{"id":1},"system":false,"resolvable":false,"body":"Host tests passed` + f.noteBody + `"}]}]`)
 		} else if f.finding == "" {
 			send("[]")
 		} else {
@@ -327,6 +360,16 @@ func (p *labPeer) post(ctx context.Context, path string) error {
 
 func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 	f, t := p.f, p.f.t
+	if p.task.SyncTarget != "" {
+		if !strings.Contains(text, "MR !7") || !strings.Contains(text, p.task.SyncTarget) || !strings.Contains(text, "failed checks") {
+			t.Fatal(text)
+		}
+		if p.post(ctx, "/7/discussions/thread/notes") == nil {
+			t.Fatal("sync agent had write access")
+		}
+		fixtureGit(ctx, t, p.ref.Workspace, "merge", "--no-edit", "--no-ff", p.task.SyncTarget)
+		return agent.Turn{StopReason: "end_turn"}, nil
+	}
 	if !strings.Contains(text, "glab api") || strings.Contains(text, "GitHub") || strings.Contains(text, "fixture-") {
 		t.Fatal("unsafe prompt")
 	}
@@ -400,6 +443,36 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 			}
 			return agent.Turn{StopReason: "end_turn"}, nil
 		}
+		if f.revocation == "blockers" {
+			for _, line := range []string{"12", "35"} {
+				path := "/7/discussions?line=" + line
+				if err := p.post(ctx, path); err != nil {
+					t.Fatal(err)
+				}
+				if p.post(ctx, path) == nil || p.post(ctx, "/7/approve?sha="+p.task.HeadSHA) == nil {
+					t.Fatal("duplicate note or approval after blocker")
+				}
+			}
+			return agent.Turn{StopReason: "end_turn"}, nil
+		}
+		if f.revocation == "optional" || f.revocation == "unknown-note" {
+			err := p.post(ctx, "/7/discussions")
+			if f.revocation == "unknown-note" {
+				if err == nil || p.post(ctx, "/7/approve?sha="+p.task.HeadSHA) == nil {
+					t.Fatal("uncertain note permitted approval")
+				}
+				return agent.Turn{StopReason: "end_turn"}, nil
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if f.revocation == "submission" && !strings.Contains(text, "outstanding submission") {
+			if p.post(ctx, "/7/approve") == nil {
+				t.Fatal("accepted unpinned approval")
+			}
+			return agent.Turn{StopReason: "end_turn"}, nil
+		}
 		if p.post(ctx, "/7/approve?sha="+strings.Repeat("a", 40)) == nil {
 			t.Fatal("accepted stale approval")
 		}
@@ -411,6 +484,15 @@ func (p *labPeer) Prompt(ctx context.Context, text string) (agent.Turn, error) {
 		f.mu.Lock()
 		firstApproval := f.recoverReview && p.task.RepairRounds > 0 && f.approvals == 1
 		f.mu.Unlock()
+		if firstApproval && f.revocation != "recover" {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if f.revocation == "approval-error" {
+				return agent.Turn{}, errors.New("prompt failed after approval")
+			}
+			return agent.Turn{StopReason: "cancelled"}, nil
+		}
 		if firstApproval {
 			if err == nil || p.post(ctx, "/7/"+path) == nil {
 				t.Fatal("accepted ambiguous approval or retry")
@@ -434,10 +516,10 @@ func TestGitLabForeground(t *testing.T) {
 	seed := mainSeed(t)
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"conflict_read_error", "conflict_receipt_error", "moved_target", "target_guard", "blocked_review_refresh", "conflict_during_ci", "edit", "legacy", "fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "grant", "disabled", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
+	for _, mode := range []string{"sync", "sync-close", "sync-label", "conflict_read_error", "conflict_receipt_error", "moved_target", "target_guard", "blocked_review_refresh", "conflict_during_ci", "edit", "legacy", "fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "grant", "disabled", "submission", "blockers", "approval-error", "approval-stop", "optional", "unknown-note", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "resolved", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
-			f := &labFixture{t: t, approved: true, recoverReview: mode == "recover", revoke: mode == "revoke" || mode == "close-reopen" || mode == "label-503" || strings.HasPrefix(mode, "nested-"), revocation: mode}
+			f := &labFixture{t: t, approved: true, recoverReview: mode == "recover" || mode == "approval-error" || mode == "approval-stop", revoke: mode == "revoke" || mode == "close-reopen" || mode == "label-503" || strings.HasPrefix(mode, "nested-"), revocation: mode}
 			action, stage, _ := strings.Cut(mode, "/")
 			control := action == "pause" || action == "cancel"
 			f.approved = stage != "start"
@@ -489,7 +571,8 @@ func TestGitLabForeground(t *testing.T) {
 				t.Fatal(err)
 			}
 			cfg.GitLab.Trigger.Labels = []string{"implement"}
-			if mode == "missing" || mode == "startup" || mode == "disabled" {
+			submission := mode == "blockers" || mode == "submission" || mode == "optional" || mode == "unknown-note"
+			if mode == "missing" || mode == "startup" || mode == "disabled" || submission {
 				cfg.CI.Mode = "disabled"
 			}
 			if mode == "missing" || mode == "startup" {
@@ -507,6 +590,9 @@ func TestGitLabForeground(t *testing.T) {
 				cfg.Repair.MaxRounds = 0
 			}
 			cfg.Execution.MaxTurns = 2
+			if mode == "missing" {
+				cfg.Execution.MaxTurns = 10
+			}
 			cfg.Execution.MaxRetries = 1
 			cfg.Execution.RetryInterval = time.Millisecond
 			if f.recoverReview {
@@ -515,8 +601,9 @@ func TestGitLabForeground(t *testing.T) {
 			starts := 0
 			var resume Resume
 			var reviewPath string
-			seedImplementation := mode == "conflict_read_error" || mode == "moved_target" || mode == "target_guard" || mode == "blocked_review_refresh" || control || f.revoke || mode == "disabled" || mode == "missing" ||
-				mode == "startup" || mode == "retry_limit" || mode == "unpushed"
+			syncRevocation := mode == "sync-label" || mode == "sync-close"
+			seedImplementation := syncRevocation || mode == "conflict_read_error" || mode == "moved_target" || mode == "target_guard" || mode == "blocked_review_refresh" || control || f.revoke || mode == "disabled" || submission || mode == "missing" ||
+				mode == "startup" || mode == "retry_limit" || mode == "unpushed" || mode == "resolved"
 			pass := func(phase string) Result {
 				t.Helper()
 				db, err := store.Open(ctx, home)
@@ -559,6 +646,12 @@ func TestGitLabForeground(t *testing.T) {
 						f.conflictDuringCI = true
 						f.mu.Unlock()
 					}
+					if mode == "missing" && starts == 3 {
+						// A native change request arrives after reservation, during preparation.
+						f.mu.Lock()
+						f.conflict = true
+						f.mu.Unlock()
+					}
 					if mode == "repair_startup" && purpose == "repair" && starts == 3 {
 						return failedOpen{}, nil
 					}
@@ -596,7 +689,7 @@ func TestGitLabForeground(t *testing.T) {
 						reviewPath = path
 						id = fmt.Sprintf("review-%d", task.RunID)
 					}
-					return &labPeer{env, f, agent.Reference{Role: role, Agent: task.Agent, Workspace: path, ID: id}, task, purpose, mode == "disabled"}, nil
+					return &labPeer{env, f, agent.Reference{Role: role, Agent: task.Agent, Workspace: path, ID: id}, task, purpose, mode == "disabled" || submission}, nil
 				}
 				if phase == "legacy" {
 					c := &offlineCoder{t: t, remote: f.remote, source: &offlineSource{baseline: f.base, target: "main"}}
@@ -827,6 +920,48 @@ func TestGitLabForeground(t *testing.T) {
 				}
 				return
 			}
+			if syncRevocation {
+				db := openOfflineStore(t, home)
+				original, err := db.Task(ctx, p.ID, 42)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.mu.Lock()
+				f.approved, f.conflict, f.mergeConflict = false, true, true
+				f.previous, f.base = f.base, advanceRemote(t, remote, f.base)
+				// The first revision reads the issue twice, then authority
+				// reads it once. Revoke only on the next revision read.
+				f.revoked = true
+				f.mu.Unlock()
+				for range 2 {
+					got := pass("Blocked")
+					f.mu.Lock()
+					f.revoked = false
+					reads := f.revokedReads
+					f.mu.Unlock()
+					if got.Reason != "authorization" || got.Rounds != 0 || starts != 0 || reads < 4 {
+						t.Fatal(got, starts, reads)
+					}
+					saved, err := db.Task(ctx, p.ID, 42)
+					if err != nil || saved.RunID != original.RunID || saved.Reason != "authorization" || mode == "sync-close" && saved.IssueState != "closed" {
+						t.Fatal(saved, err)
+					}
+				}
+				return
+			}
+			if mode == "sync" {
+				f.mu.Lock()
+				old := f.head
+				f.approved, f.conflict = false, true
+				f.previous, f.base = f.base, advanceRemote(t, remote, f.base)
+				f.mu.Unlock()
+				pass("Reviewing")
+				task, err := openOfflineStore(t, home).Task(ctx, p.ID, 42)
+				if err != nil || task.HeadSHA == old || task.HeadSHA != f.head || task.RepairRounds != 1 || starts != 2 || acceptanceGit(t, remote, "rev-parse", "main") != f.base {
+					t.Fatal(task, err)
+				}
+				return
+			}
 			if control {
 				db, err := store.Open(ctx, home)
 				if err != nil {
@@ -888,6 +1023,29 @@ func TestGitLabForeground(t *testing.T) {
 				}
 				return
 			}
+			if mode == "blockers" {
+				if r := pass("Reviewing"); r.Verdict != "CHANGES_REQUESTED" || f.discussions != 2 || f.approvals != 0 || starts != 1 || r.Rounds != 0 {
+					t.Fatal(r, starts, f.discussions, f.approvals)
+				}
+				return
+			}
+			if mode == "unknown-note" {
+				if r := pass("Blocked"); r.Reason != "review_submission_uncertain" || f.discussions != 1 || f.approvals != 0 || starts != 1 {
+					t.Fatal(r, starts, f.discussions, f.approvals)
+				}
+				pass("Blocked")
+				return
+			}
+			if submission {
+				if r := pass("Reviewing"); r.Verdict != "APPROVED" || r.Rounds != 0 || f.approvals != 1 || starts != 1 {
+					t.Fatal(r, starts, f.approvals)
+				}
+				if mode == "optional" && f.discussions != 1 {
+					t.Fatal(f.discussions)
+				}
+				pass("AwaitingMerge")
+				return
+			}
 			if mode == "disabled" {
 				if r := pass("Reviewing"); r.Verdict != "APPROVED" || r.CI != "disabled" {
 					t.Fatal(r)
@@ -926,6 +1084,55 @@ func TestGitLabForeground(t *testing.T) {
 				if r := pass("Blocked"); r.Reason != "review_missing" || r.CI != "disabled" || f.ciReads != 0 || f.approvals != 0 {
 					t.Fatal(r)
 				}
+				missingRun := func(turns int) Resume {
+					t.Helper()
+					db, err := store.Open(ctx, home)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() { _ = db.Close() }()
+					task, err := db.Task(ctx, p.ID, 42)
+					if err != nil || task.Turns != turns || task.Reason != "review_missing" {
+						t.Fatal(task, err)
+					}
+					return Resume{Run: task.RunID, SHA: task.HeadSHA}
+				}
+				resume = missingRun(2)
+				pass("rejected")
+				f.mu.Lock()
+				f.ownerNote = true
+				base := f.base
+				f.base = strings.Repeat("a", 40)
+				f.mu.Unlock()
+				pass("rejected")
+				f.mu.Lock()
+				f.base = base
+				f.approved = true
+				f.mu.Unlock()
+				pass("rejected")
+				f.mu.Lock()
+				f.approved = false
+				f.mu.Unlock()
+				if out := pass("Blocked"); out.Reason != "review_missing" || starts != 2 || f.withdrawals != 1 || f.approvals != 0 {
+					t.Fatal(out, starts)
+				}
+				pass("rejected")
+				resume = missingRun(1)
+				pass("rejected")
+				f.mu.Lock()
+				f.ownerNote = false
+				f.mu.Unlock()
+				pass("rejected")
+				f.mu.Lock()
+				f.ownerNote = true
+				f.noteBody = "Updated result"
+				f.mu.Unlock()
+				pass("Reviewing")
+				current, err := openOfflineStore(t, home).Task(ctx, p.ID, 42)
+				if err != nil || current.Turns != 0 || current.RepairRounds != 0 || starts != 3 || f.approvals != 0 || f.withdrawals != 1 {
+					t.Fatal(current, err, starts)
+				}
+				pass("rejected")
 				return
 			}
 			if r := pass("Reviewing"); r.Verdict != "CHANGES_REQUESTED" || r.CI != "failed" {
@@ -974,6 +1181,36 @@ func TestGitLabForeground(t *testing.T) {
 					t.Fatal(r, starts)
 				}
 				pass("rejected")
+				return
+			}
+			if mode == "resolved" {
+				db := openOfflineStore(t, home)
+				d, err := gitLabDispatcher(ctx, db, p, home, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				task := recoveryTask(t, d)
+				task.Phase, task.RepairRounds = "Repairing", 1
+				f.mu.Lock()
+				f.mergeConflict = true
+				f.mu.Unlock()
+				plan := followup{purpose: "repair", path: task.Workspace, tree: d.tree(42), resumeTarget: task.BaselineSHA}
+				if _, why := d.beforeTurn(ctx, task, &plan); why != "merge_conflict" {
+					t.Fatal(why)
+				}
+				admin := fixtureGit(ctx, t, task.Workspace, "rev-parse", "--absolute-git-dir")
+				if err := os.WriteFile(filepath.Join(admin, "MERGE_HEAD"), []byte(task.BaselineSHA+"\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if _, why := d.beforeTurn(ctx, task, &plan); why != "" {
+					t.Fatal(why)
+				}
+				f.mu.Lock()
+				f.approved = true
+				f.mu.Unlock()
+				if _, why := d.beforeTurn(ctx, task, &plan); why == "" {
+					t.Fatal("accepted conflicting review signals")
+				}
 				return
 			}
 			if mode == "unpushed" {
@@ -1047,6 +1284,15 @@ func TestGitLabForeground(t *testing.T) {
 				pass("rejected")
 				f.mu.Lock()
 				f.conflict = false
+				f.approved = false
+				f.mu.Unlock()
+				pass("rejected")
+				unchanged, err := store.ReadStatus(ctx, home, false, 42)
+				if err != nil || len(unchanged) != 1 || unchanged[0].RunID != run || unchanged[0].Reason != "uncertain" {
+					t.Fatal(unchanged, err)
+				}
+				f.mu.Lock()
+				f.approved = true
 				f.mu.Unlock()
 				if starts != 4 || f.withdrawals != 1 || f.approvals != 1 {
 					t.Fatal("premature write or launch")
@@ -1132,6 +1378,8 @@ func TestSilentReviewer(t *testing.T) {
 				}
 			}
 			result = `{"sessionId":"review-only"}`
+		case "session/load":
+			result = `{}`
 		case "session/prompt":
 			fmt.Println(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"review-only","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"APPROVED"}}}}`)
 			result = `{"stopReason":"end_turn"}`

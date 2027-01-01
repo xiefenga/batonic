@@ -70,7 +70,9 @@ func (d dispatcher) unprompted(t store.Task, p store.Recovery) bool {
 	if p.Baseline != t.HeadSHA {
 		return false
 	}
-	if p.IsRepair() {
+	// A resume_repair inherits an earlier prompt even when this run has
+	// zero turns. Only its scoped repair continuation can resume it.
+	if p.Purpose == "repair" || p.Purpose == "retry_repair" {
 		return p.Role == "Coder" && t.Agent == d.cfg.Coding.Agent && t.RunWorkspace == t.Workspace
 	}
 	return p.Role == "Reviewer" && !t.Reviewed && t.Agent == d.cfg.Review.Agent && (p.Purpose == "review" || p.Purpose == "retry_review" || p.Purpose == "retry_fresh_review")

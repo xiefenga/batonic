@@ -316,7 +316,7 @@ type incompleteApproval struct{ *gates }
 func (f incompleteApproval) ObservePullRequest(context.Context, string, int64, int64, int64, string, string) (platform.Revision, error) {
 	return f.r, platform.ErrTransient
 }
-func (f incompleteApproval) ObserveCI(context.Context, string, string) (platform.CI, error) {
+func (f incompleteApproval) ObserveCI(context.Context, string, string, string) (platform.CI, error) {
 	return f.ci, platform.ErrTransient
 }
 

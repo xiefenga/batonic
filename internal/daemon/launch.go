@@ -102,10 +102,16 @@ func (d dispatcher) launchRun(ctx context.Context, t store.Task, id github.Proce
 	}
 	guard := &turnGuard{d: d, run: t}
 	id.Authorize = func(request context.Context) (bool, bool) {
+		if t.SyncTarget != "" {
+			return ctx.Err() == nil && t.Phase == "Repairing" && d.compatible(request, t), false
+		}
 		writing := guard.turn.Load() != nil
 		return ctx.Err() == nil && (writing || purpose == "implement" && d.compatible(request, t)), writing
 	}
 	id.AllowToken = guard.allowToken
+	if purpose == "review" {
+		id.Submission = guard.beginSubmission
+	}
 	env, err := id.Start(ctx, exe, environment(d.cfg.Agents[t.Agent].Env), tokens)
 	if err != nil {
 		return nil, errors.Join(errBeforeLaunch, err)
@@ -139,6 +145,7 @@ func (d dispatcher) startAgent(ctx context.Context, t store.Task, purpose, path 
 	if err != nil {
 		return nil, err
 	}
+	command.RecordTree = func(key string) error { return d.db.RecordTree(ctx, t, key) }
 	server, err := agent.Start(ctx, command)
 	if err != nil {
 		return nil, err
@@ -192,7 +199,14 @@ func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, pat
 	}
 	tree := d.tree(t.Issue)
 	rev := workspace.Revision{SHA: t.HeadSHA, Branch: t.Branch}
-	if purpose == "implement" && t.HeadSHA == "" {
+	if purpose == "repair" && t.SyncTarget != "" {
+		if err := tree.FetchSync(ctx, path, rev, t.BaselineSHA, t.SyncTarget, fetch); err != nil {
+			if errors.Is(err, agent.ErrTerminationUnconfirmed) {
+				return nil, err
+			}
+			return nil, errors.Join(errWorkspace, err)
+		}
+	} else if purpose == "implement" && t.HeadSHA == "" {
 		rev = workspace.Revision{SHA: t.BaselineSHA}
 		prepared, err := tree.FetchCodingBaseline(ctx, rev.SHA, func(dir, ref string) error {
 			if err := ctx.Err(); err != nil {
@@ -236,6 +250,23 @@ func (d dispatcher) workspaceEnv(ctx context.Context, t store.Task, purpose, pat
 		}
 	} else if purpose != "repair" && purpose != "implement" {
 		return nil, errWorkspace
+	}
+	if purpose == "repair" {
+		proof, e := d.db.Recovery(ctx, t)
+		if e != nil {
+			return nil, coderSetupError(ctx, e)
+		}
+		if proof.Purpose == "resume_repair" {
+			tip, e := d.db.GitHubTarget(ctx, t)
+			if e != nil {
+				return nil, coderSetupError(ctx, e)
+			}
+			bare, admin, e := tree.ResumeDirectories(ctx, path, rev, tip)
+			if e != nil {
+				return nil, coderSetupError(ctx, e)
+			}
+			return append(env, "BATONIC_MANAGED_GIT_DIR="+bare, "BATONIC_CODER_GIT_DIR="+admin), nil
+		}
 	}
 	return preparedCoderEnv(ctx, tree, path, rev, env)
 }

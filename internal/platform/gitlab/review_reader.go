@@ -179,16 +179,30 @@ func (s *ReviewSession) write(ctx context.Context, approve bool) error {
 // because a turn ended. A successful SHA-guarded write and a separate active
 // approval read are both required. Never retry ambiguous writes automatically.
 func (s *ReviewSession) Approve(ctx context.Context) error {
+	return s.approve(ctx, nil)
+}
+
+func (s *ReviewSession) approve(ctx context.Context, submission func(context.Context) func(context.Context) bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.attempted {
 		return errReview
+	}
+	var release func(context.Context) bool
+	if submission != nil {
+		release = submission(ctx)
+		if release == nil {
+			return errReview
+		}
 	}
 	ids, err := s.approvals(ctx)
 	if err != nil {
 		return err
 	}
 	if slices.Contains(ids, s.reviewer) {
+		return errReview
+	}
+	if release != nil && !release(ctx) {
 		return errReview
 	}
 	s.attempted = true
@@ -306,6 +320,14 @@ func (s *ReviewSession) signals(ctx context.Context, e *ReviewEvidence) error {
 			return errReview
 		}
 		seen[thread.ID] = true
+		root := thread.Notes[0]
+		if root.Position == nil || root.Position.Head == s.round.HeadSHA {
+			for _, note := range thread.Notes {
+				if note.Author.ID == s.reader.binding.OwnerID && note.ID > 0 && note.System != nil && !*note.System && (note.Position == nil || note.Position.Head == s.round.HeadSHA) {
+					e.OwnerInputs.Add(fmt.Sprint(note.ID), note.Body)
+				}
+			}
+		}
 		n := thread.Notes[0] // Replies cannot turn an unrelated thread into a finding.
 		if n.Resolvable == nil {
 			return errReview

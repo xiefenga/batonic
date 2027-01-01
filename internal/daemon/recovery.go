@@ -14,13 +14,14 @@ import (
 	"github.com/xiefenga/batonic/internal/workspace"
 )
 
-// Only the supervisor with the original process group or job handle can
-// certify exit. A restart never signals or adopts a numeric PID.
+// Normal completion requires the original supervisor to reap the tree.
+// Restart probes run separately under the polling lock.
 func (d dispatcher) closeRun(ctx context.Context, t store.Task, server coder, reason string) error {
 	err := server.Close()
 	// Do not publish a standalone exit proof before persisting a permission
 	// block. A crash in that gap would let recovery advance a stopped turn.
-	if workflow.WriteStopped(reason) && (err == nil || errors.Is(err, errEnvironmentCleanup)) {
+	refresh := t.SyncTarget != "" && t.Turns == 0 && reason == "merge_conflict"
+	if workflow.WriteStopped(reason) && !refresh && (err == nil || errors.Is(err, errEnvironmentCleanup)) {
 		// Seal authorization loss before certifying exit, including during
 		// a pause. The helper may already have recorded the same denial.
 		if reason == "authorization" && err == nil {
@@ -165,8 +166,8 @@ func (d dispatcher) inspectRun(ctx context.Context, t store.Task, r store.Recove
 	if t.Workspace != t.RunWorkspace || local.Branch == "" || local.Branch == t.Target || t.Branch != "" && t.Branch != local.Branch {
 		return local, false
 	}
-	if r.IsRepair() {
-		return local, (t.HeadSHA == r.Baseline || t.HeadSHA == local.SHA) && tree.Advances(ctx, r.Baseline, local.SHA)
+	if r.UpdatesBranch() {
+		return local, (t.HeadSHA == r.Baseline || t.HeadSHA == local.SHA) && tree.Advances(ctx, r.Baseline, local.SHA) && (t.SyncTarget == "" || tree.Advances(ctx, t.SyncTarget, local.SHA))
 	}
 	if interruptedPublication(t, r) {
 		return local, d.validContinuation(ctx, t, local) && tree.Advances(ctx, t.BaselineSHA, local.SHA)
@@ -175,7 +176,11 @@ func (d dispatcher) inspectRun(ctx context.Context, t store.Task, r store.Recove
 }
 
 func (d dispatcher) exactRun(ctx context.Context, t store.Task, r store.Recovery) bool {
-	return t.Turns > 0 && d.exactBinding(ctx, t, r)
+	// A reserved continuation inherits the already charged repair even if
+	// its supervisor exited before the first prompt. Never extend this to
+	// an unstarted original repair or an uncertified writer.
+	continued := r.Exited && r.Purpose == "resume_repair" && r.Baseline == t.HeadSHA
+	return (t.Turns > 0 || continued) && d.exactBinding(ctx, t, r)
 }
 
 // Observation may confirm a previous prompt even if the continuation never ran a turn.
@@ -187,7 +192,9 @@ func (d dispatcher) exactBinding(ctx context.Context, t store.Task, r store.Reco
 	switch r.Purpose {
 	case "implementation", "retry_coding", "resume_coding":
 		return r.Role == "Coder" && t.Agent == d.cfg.Coding.Agent && r.Baseline == t.BaselineSHA
-	case "repair", "retry_repair":
+	case "sync":
+		return r.Role == "Coder" && t.Agent == d.cfg.Coding.Agent && t.SyncTarget != "" && t.PullRequest > 0
+	case "repair", "retry_repair", "resume_repair":
 		return r.Role == "Coder" && t.Agent == d.cfg.Coding.Agent && t.RepairRounds > 0 && t.PullRequest > 0
 	case "review", "fresh_review", "resume_review", "retry_review", "retry_fresh_review":
 		return r.Role == "Reviewer" && t.Agent == d.cfg.Review.Agent && t.Reviewed && r.Baseline == t.HeadSHA && t.PullRequest > 0
@@ -199,7 +206,7 @@ func (d dispatcher) exactBinding(ctx context.Context, t store.Task, r store.Reco
 // to repeat the prompt or create a pull request.
 func (d dispatcher) recoverHead(ctx context.Context, t store.Task, r store.Recovery, local workspace.Revision, clean bool) (store.Task, error) {
 	if t.PullRequest > 0 {
-		if clean && r.IsRepair() {
+		if clean && r.UpdatesBranch() {
 			t.HeadSHA = local.SHA
 		}
 		return t, nil
@@ -223,6 +230,10 @@ func (d dispatcher) recoverHead(ctx context.Context, t store.Task, r store.Recov
 }
 
 func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recovery) (Result, error) {
+	if id := t.ActivityID(); d.activities != nil && id != "" {
+		d.activities.Store(id, func() runActivity { return recovering })
+		defer d.clearActivity(id)
+	}
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.Execution.Timeout)
 	defer cancel()
 	if !d.registered(ctx) || t.CoderID != d.p.CoderID {
@@ -260,7 +271,7 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 		// A local repair may never have reached the platform. GitHub can
 		// return the saved head and GitLab rejects the mismatched candidate.
 		// Only a confirmed merge can settle the run at the saved head.
-		if !matched && run.IsRepair() && expected.HeadSHA != t.HeadSHA {
+		if !matched && run.UpdatesBranch() && expected.HeadSHA != t.HeadSHA {
 			saved := t
 			saved.Phase = "Reviewing"
 			prior, e := d.revision(ctx, saved)
@@ -274,7 +285,7 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 			o.IssueState, o.Verdict = rev.IssueState, rev.Verdict
 			if d.cfg.CI.Mode != "disabled" && !rev.Merged && !rev.Closed {
 				if ci, e := d.ci(ctx, expected); e == nil && ci.HeadSHA == expected.HeadSHA {
-					o.CI = ci.State
+					o.CI, o.CIDetail = ci.State, ci.Detail
 					o.Passed, o.Total, o.HasFailure = ci.Passed, ci.Total, ci.HasFailure
 				}
 			}
@@ -326,9 +337,12 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 	if o.HeadSHA == "" && expected.HeadSHA != t.HeadSHA {
 		o.CI, o.Verdict = "", ""
 	}
+	if o.Reason == "uncertain" && (t.Reason == "review_submission_limit" || t.Reason == "review_submission_uncertain") {
+		o.Reason = t.Reason
+	}
 	// With no verified effect, keep the exact interrupted session eligible
 	// for explicit resume. Resume rechecks authorization, trees and platform.
-	if t.Reason == "interrupted" && (o.Reason == "uncertain" || o.Reason == "workspace") && (o.HeadSHA == "" || interruptedPublication(t, run) && expected.PullRequest == 0) && !o.Merged {
+	if t.Reason == "interrupted" && (o.Reason == "uncertain" || o.Reason == "workspace" || run.IsRepair() && o.Reason == "merge_conflict") && (o.HeadSHA == "" || interruptedPublication(t, run) && expected.PullRequest == 0) && !o.Merged {
 		o.Reason = "interrupted"
 	}
 	policy := d.observations

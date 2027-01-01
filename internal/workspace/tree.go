@@ -98,7 +98,7 @@ func (t Tree) removalPath(ctx context.Context, rev Revision) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := t.verifyWorktree(ctx, path, rev, true); err != nil {
+	if err := t.verifyWorktree(ctx, path, rev, true, ""); err != nil {
 		return "", err
 	}
 	return path, nil

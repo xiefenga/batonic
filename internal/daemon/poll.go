@@ -30,6 +30,7 @@ type source interface {
 
 // Result contains only safe metadata for a single observed issue.
 type Result struct {
+	observedVersion                    int64
 	Issue, PullRequest, InterruptedRun int64
 	Phase, Reason                      string
 	CI, Verdict, IssueState, Cleanup   string
@@ -37,8 +38,9 @@ type Result struct {
 }
 
 // Resume identifies a run and its expected revision. A positive Version
-// binds a zero-turn recovery to the current task snapshot.
+// binds a recovery request to the current task snapshot.
 type Resume struct {
+	ContinueRepair          bool
 	Run, Version            int64
 	SHA, Branch             string
 	Coding, Repair, Session bool
@@ -105,6 +107,7 @@ type dispatcher struct {
 	// Live observations stop at the execution boundary and return the
 	// persisted snapshot for fresh validation when a slot opens.
 	queueRun     func(store.Task)
+	pushSync     func(context.Context, store.Task, string, func(context.Context) bool) error
 	now          func() time.Time
 	observations *observationPolicy
 	policy       func(context.Context, map[string][32]byte) bool
@@ -149,6 +152,28 @@ func (s *scheduler) scan(ctx context.Context, d dispatcher, number int64, items 
 		return nil, store.ErrStale
 	}
 	d.observations = accepted.observations
+	seen := make(map[int64]bool)
+	for _, item := range items {
+		seen[item.issue.Number] = true
+	}
+	// Reconcile interrupted work before a potentially slow discovery request.
+	// Preserve the original deduplication set even if a run advances.
+	var recovered []Result
+	var recoveryErr error
+	if d.live != nil && !d.live.startupChecked {
+		d.live.startupChecked = true
+		var interrupted []candidate
+		remaining := items[:0]
+		for _, item := range items {
+			if t := item.tracked; t != nil && (t.Phase == "Repairing" || t.Phase == "Coding" || t.Phase == "RunningReview" || t.Reason == "interrupted" || t.Reason == terminationUnconfirmed || t.Reason == "uncertain") {
+				interrupted = append(interrupted, item)
+			} else {
+				remaining = append(remaining, item)
+			}
+		}
+		items = remaining
+		recovered, recoveryErr = d.live.observe(ctx, s, d, interrupted)
+	}
 	// Run known tasks during discovery backoff. Keep their issue numbers
 	// in the deduplication set even if they finish before the scan.
 	var jobs []*job
@@ -158,10 +183,6 @@ func (s *scheduler) scan(ctx context.Context, d dispatcher, number int64, items 
 		submitted = len(items)
 	})
 	if scanErr == nil {
-		seen := make(map[int64]bool)
-		for _, item := range items {
-			seen[item.issue.Number] = true
-		}
 		for _, i := range issues {
 			if seen[i.Number] || !i.Eligible {
 				_ = d.db.SaveTitle(ctx, d.p.ID, i.Number, i.Title)
@@ -175,11 +196,11 @@ func (s *scheduler) scan(ctx context.Context, d dispatcher, number int64, items 
 	}
 	if submitted == 0 {
 		results, err := s.schedule(ctx, d, items)
-		return results, errors.Join(err, scanErr)
+		return append(recovered, results...), errors.Join(recoveryErr, err, scanErr)
 	}
 	jobs = append(jobs, s.admit(ctx, d, items[submitted:])...)
 	results, err := s.wait(ctx, d.p.ID, jobs)
-	return results, errors.Join(err, scanErr)
+	return append(recovered, results...), errors.Join(recoveryErr, err, scanErr)
 }
 
 func (d dispatcher) process(ctx context.Context, item *candidate, attempt int) (Result, error) {
@@ -197,6 +218,9 @@ func (d dispatcher) process(ctx context.Context, item *candidate, attempt int) (
 		}
 		if r.Reauthorize {
 			return d.reauthorizeChange(ctx, t, r)
+		}
+		if r.ContinueRepair {
+			return d.resumeRepair(ctx, t, r)
 		}
 		if r.Branch != "" && r.Coding && r.Version > 0 {
 			return d.resumePublication(ctx, t, r)
@@ -262,7 +286,11 @@ func result(t store.Task) Result {
 	if t.Phase == "Blocked" && t.Reason == "interrupted" && (t.Reviewed && t.RunWorkspace != t.Workspace || t.PullRequest == 0 && t.SessionID != "") {
 		interrupted = t.RunID
 	}
-	return Result{InterruptedRun: interrupted, Issue: t.Issue, PullRequest: t.PullRequest, Phase: store.DisplayPhase(t.Phase, t.Reason), Reason: t.Reason, Rounds: t.RepairRounds}
+	r := Result{InterruptedRun: interrupted, Issue: t.Issue, PullRequest: t.PullRequest, Phase: store.DisplayPhase(t.Phase, t.Reason), Reason: t.Reason, Rounds: t.RepairRounds}
+	if t.Phase == "AwaitingMerge" {
+		r.observedVersion = t.Version
+	}
+	return r
 }
 
 func (d dispatcher) claim(ctx context.Context, item *candidate) (Result, error) {

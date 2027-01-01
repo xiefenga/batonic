@@ -16,10 +16,11 @@ import (
 // Only the project's polling goroutine touches jobs. Completion channels
 // allow a pass to collect finished runs without waiting for slower siblings.
 type liveProjectPoll struct {
-	discoveryDue time.Time
-	jobs         map[int64]*job
-	retries      map[int64]readRetry
-	log          *slog.Logger
+	startupChecked bool
+	discoveryDue   time.Time
+	jobs           map[int64]*job
+	retries        map[int64]readRetry
+	log            *slog.Logger
 }
 
 type readRetry struct {
@@ -78,6 +79,8 @@ func (p *liveProjectPoll) observe(ctx context.Context, s *scheduler, d dispatche
 		r, err := p.finishRead(ctx, s, d, read)
 		if err != nil {
 			errs = append(errs, err)
+			// Retain display state, but never dispatch from a failed read.
+			r.observedVersion = 0
 		}
 		results[read.index] = r
 	}

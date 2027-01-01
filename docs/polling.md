@@ -2,7 +2,7 @@
 
 [Registration](registration.md) · [Roadmap](roadmap.md) · [简体中文](zh/polling.md)
 
-Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. Schema version 14 adds a digest of the coding issue identity and content. Version 15 records initial fetch failures. Version 16 adds durable platform read retries and preserves schedules from retry previews of versions 14 and 15. Older builds cannot open the upgraded database. Read-only status can still inspect versions 11 through 15 without upgrading them.
+Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. Schema version 14 adds a digest of the coding issue identity and content. Version 15 records initial fetch failures. Version 16 adds durable platform read retries and preserves schedules from retry previews of versions 14 and 15. Version 17 tracks revision evidence. Version 18 adds private task messages. Version 19 adds online retries. Version 20 records provider deadlines. Version 21 records review input digests. Version 22 records target syncs. Version 23 records review submissions. Version 24 adds CI details. Version 25 adds optional Merger registrations and merge intents after the retry and provider deadline migrations. Version 26 stores waiting merge requests and their authorization. Version 27 records task consent and withdrawal attempts. Version 28 stores process ownership, activity and daemon starts. Migration cannot reconstruct missing exit evidence. Version 29 stores task-specific repair offers, grants and their usage. Older builds cannot open the upgraded database. Read-only status can still inspect versions 11 through 28 without upgrading them.
 
 ```sh
 batonic project poll ./checkout --issue 42
@@ -45,7 +45,17 @@ Use `batonic status` during polling. Diagnostics go to stderr. For `daemon.poll_
 
 Run a normal poll or start the foreground daemon. Each pass checks saved claims and runs even if the issue has disappeared from the trigger list. A claim with no run can start once after fresh authorization. For an interrupted run, Batonic checks the original role, session, managed paths and clean commits. It rechecks the target, linked PR or MR, review, CI and merge state independently. A push alone leaves the task blocked. A verified repair keeps its original round count.
 
-Only the original supervisor can record that the process tree exited. On macOS, Linux and Windows, a missing exit record (including for older in-flight runs) leaves the task blocked with `termination_unconfirmed`. Batonic never signals a saved PID on restart. Polling continues to check remote facts and can report a merge while retaining the trees. Inspect the original process and worktrees before intervening. Startup retry cannot clear this block.
+Under the account lock, startup checks interrupted runs before project preparation or discovery. Each new agent records the writer instance, run, target and process group (macOS/Linux) or named kill-on-close job (Windows). Batonic checks the entire group or job without signalling any saved PID. A missing leader, timeout, lost IPC or conflict cannot certify exit. Unix supervision covers processes that remain in the managed group. Do not use agents that detach helpers.
+
+A surviving group, reused group ID, failed probe or missing ownership record (including older runs) leaves `termination_unconfirmed`. Preserve the tree. Check the original manager, account and descendants independently. Stop verified survivors through their owner, then restart polling to repeat the probe. Never kill by saved PID, edit SQLite or launch another writer. If proof is unavailable, retain the quarantine and inspect the work and remote history manually. Other tasks may proceed.
+
+After exit confirmation run an ordinary poll to reconcile publications. For an interrupted repair, stop polling and inspect `batonic status --once --issue 42`, the recorded Coder tree, index, unstaged and untracked files, merge state and remote effects. Only if all edits belong to this repair and no write is outstanding, use the exact confirmation shown for the current run, task version and source head. For example:
+
+```sh
+batonic project poll ./checkout --issue 42 --resume-repair 31.18@89abcdef0123456789abcdef0123456789abcdef
+```
+
+This reserves one `resume_repair` run in the original session and round. It rechecks registration, permissions, trigger, controls, settings, review, CI, both refs and the managed branch. It accepts a resolved merge staged against the pinned target and preserves other edits. Unmerged index entries, a lost session, changed refs or possible publication after write access block continuation. Inspect late effects with ordinary polling. The command cannot override quarantine.
 
 GitHub requires a formal verdict from the registered Reviewer on the exact head. GitLab also requires a saved receipt for that Reviewer, MR, run and head to verify approval. A retained approval alone cannot advance the task. If a write remains uncertain, poll again to check for late evidence. Recovery never repeats a prompt or creates another PR or MR.
 
@@ -109,7 +119,7 @@ At claim time Batonic saves a digest covering the registration, workspace root, 
 
 Press Enter on a task in the dashboard or run `batonic status --once --issue 42` for a snapshot. Both show the applicable control commands. You can also run these commands in a separate terminal.
 
-Run any of these examples from the registered checkout or a subdirectory. From elsewhere, pass `--project PATH`. Batonic never picks a project by issue number alone.
+Run any of these examples from the registered checkout or a subdirectory. From elsewhere, pass `--project PATH`. These commands resolve the project from the checkout.
 
 ```sh
 batonic task show 42
@@ -148,7 +158,9 @@ Use `resume` to clear a pause first. Retry can repeat safe startup, restore a sa
 
 When an enabled task reaches `repair_limit`, poll again to verify the current review and CI failures. If a repair is still warranted and process exit is confirmed, use the displayed key with `batonic task grant-repair 1.42.7.15 --live` or press `g` in the dashboard. Omit `--live` when polling is stopped. Check the project, issue, PR/MR, head, repairs used and proposed round. Press `y` to authorize that round alone. Press `n` or Escape to decline.
 
-The grant survives restart. After a lost reply check status and history before acting. Batonic rechecks the snapshot before dispatch. Changed findings, a new head, pause or cancellation invalidate unused authorization. A certified startup retry can use the same grant. Only reservation of the first repair prompt spends it. Resume, retry and messages cannot add rounds. Further repairs beyond the configured limit require fresh confirmation. Only a human decides whether to merge.
+If CI becomes pending and the offer disappears, you can still resume a paused task with `batonic task resume 42` or the dashboard. Resume allows polling to continue. The repair limit stays in place until you confirm a fresh offer.
+
+The grant survives restart. After a lost reply check status and history before acting. Batonic rechecks the snapshot before dispatch. Changed findings, a new head, pause or cancellation invalidate unused authorization. A certified startup retry can use the same grant. Only reservation of the first repair prompt spends it. Resume, retry and messages cannot add rounds. Further repairs beyond the configured limit require fresh confirmation. A repair grant does not authorize a merge or change existing merge settings.
 
 Pause and cancel persist across restarts and work even for disabled projects. Batonic removes queued work and requests shutdown of running work. The writer remains reserved until the process tree exits. Success acknowledges the recorded request. Recheck status, especially after a timeout. For `termination_unconfirmed`, inspect the original processes and worktrees manually. Cancellation is permanent and preserves branches and uncommitted edits. Completed and cancelled tasks reject further controls.
 
@@ -262,11 +274,25 @@ The default view lists unfinished tasks across registered projects. The single s
 
 Use `--all` to include completed and cancelled tasks. Use `--issue 42` to see every matching task, including finished work, across repositories. Check the repository before copying the workspace path or session ID. For a Codex thread, copy the exact ID beside `Coder session` or `Reviewer session`. Each role shows its latest saved ID even if a newer run has no ID yet.
 
-With interactive stdin and stdout, the dashboard opens on Tasks and refreshes every two seconds. Use `1`, `2` and `3` for Tasks, saved project polling preferences and the latest 100 runs. `--issue` filters tasks and runs before the history limit. Move with arrows or `j` and `k`, press Enter for details and Esc to return. Press `/` to filter the current view, Enter to apply and Esc to clear. Use `a` to toggle finished tasks, Space to freeze or resume display refresh, `?` for help and `q` to quit. Freezing the display leaves the daemon running.
+With interactive stdin and stdout, the dashboard opens on Tasks and refreshes every two seconds. Use `1`, `2` and `3` for Tasks, saved project polling preferences and the latest 100 runs. `--issue` filters tasks and runs before the history limit. Move with arrows or `j` and `k`, press Enter for details and Esc to return. Press `/` to filter the current view, Enter to apply and Esc to clear. Use `a` to preview task auto-merge consent or withdrawal and `A` to toggle finished tasks, Space to freeze or resume display refresh, `?` for help and `q` to quit. Freezing the display leaves the daemon running.
+
+The default `merge.mode` is `manual`. Press Enter or run `batonic status --once --issue 42` to see the linked PR or MR. Merge on the platform and wait for Batonic to observe the result.
+
+To allow individual confirmations, set `merge: {mode: confirm}` in the Batonic home’s `config.yaml` or `projects/<project-id>/config.yaml`. The project setting wins. Reload the daemon after editing. Repository files cannot grant permission. This setting alone never triggers a merge.
+
+Before enabling automatic merging, run `batonic status --once` and review existing tasks. A global setting affects every project that inherits it. For one project, set `merge: {mode: auto, method: squash}` in the Batonic home’s `projects/<project-id>/config.yaml`. The project overrides each field independently. The method defaults to `squash`. You can also select `merge` or `rebase`. Unsupported platform or target methods block submission. GitLab does not support `rebase` here. On daemon startup or reload, both existing and new tasks inherit the settings. Ready changes may enter the queue immediately. Repository content, prompts, labels and agents cannot authorize merging.
+
+For one task, press `a` or run `batonic task auto-merge 42`. Check the project, task, change, target, method and current policy before confirming. In the terminal or dashboard, wait for the complete preview before pressing `y`. Buffered input cancels confirmation. A task opt-in applies even under `manual` or `confirm`. It covers future revisions of the same change with the same target and method. Each head needs fresh verification of current approval, required checks, protections, credentials and the absence of active writers. Refresh and select again if the request is ambiguous or the preview has expired.
+
+Press `a` again or run `batonic task auto-merge 42 --off` to keep the task off even under inherited `auto`. Switching a project to manual stops inherited automation only. Pausing a task, disabling a project or withdrawing consent stops pending local automation and requests removal of matching native entries. Changing task consent preserves separately confirmed one-time requests. A completed merge cannot be undone. If status shows `withdrawal unconfirmed`, check the PR or MR on the platform immediately. The platform may still merge if credentials are unavailable, an entry was replaced or a response was lost. Restarting does not repeat an uncertain cancellation.
+
+With a compatible live daemon and a [registered Merger](registration.md#optional-merger-registration), select the task and press `m` or run `batonic task merge 42` in an interactive terminal. The merge command requires a unique issue match across all projects, regardless of the current directory. If multiple projects match, select the task in the dashboard. Check the project, PR or MR URL, full source SHA, target branch, method (default `squash`), checks and queue choice. Use `j` and `k` to scroll in the dashboard. Press `y` to confirm once or Esc to cancel. Preview again if the selection, revision or target changes. Both controls cancel if a key is already buffered when the full preview becomes visible. Redirected input or output cannot confirm.
+
+Ready means you can inspect a proposal. Waiting means the daemon saved your request for a future poll. Queued means the platform accepted a queue entry. Merging awaits a result. A refusal requires a fresh preview after addressing the reason. If a response is lost, check status and the platform before retrying. Only platform confirmation establishes completion. Issue closure is separate.
 
 Select a task and press `?` for available actions. Press `o` to open the linked PR or MR in your browser, or the issue if no change is linked. With a fresh snapshot and a compatible daemon for the same Batonic home, press `p` to pause or resume, or `x` to cancel permanently. Review the project, task, role, revision, reason and effect. Scroll with `j` if needed, then press `y` to confirm or Esc to go back. Freezing disables task changes. Quitting leaves the daemon running.
 
-Queued means the dashboard is checking the request. Completed confirms the daemon recorded the control. Check status for process shutdown. A stale selection or refusal requires a fresh check. If the outcome is unknown, verify it before retrying. The dashboard never resends automatically. Live retry, messaging and extra repair rounds are unavailable. See task details for applicable foreground recovery commands.
+For pause, resume and cancel, Queued means the dashboard is checking the request. Completed confirms the daemon recorded the control. Check status for process shutdown. A stale selection or refusal requires a fresh check. If the outcome is unknown, verify it before retrying. The dashboard never resends automatically. Live retry, messaging and extra repair rounds are unavailable. See task details for applicable foreground recovery commands.
 
 Tasks and `--once` put decisions (`Needs input`, such as missing review evidence or an exhausted repair budget) and technical problems (`Needs attention`, such as permissions or unconfirmed process exit) first. Confirmed runs follow, then waiting, unverified and paused tasks, then merge candidates and any visible finished work. Counts reflect the filter. Selection follows the task across group changes. Details include recent events and recovery guidance. Text snapshots retain recorded phases and reason codes. Cancelled tasks stay visible under `Needs attention` until process exit is confirmed. If checks disappear, CI shows `Empty` until the workflow confirms absence or observes new checks.
 
@@ -288,7 +314,7 @@ While CI is pending, `5/7` means five successes among seven eligible units in th
 
 Set `BATONIC_REDUCED_MOTION=1` for static markers or `NO_COLOR=1` for plain text. The dashboard uses terminal background defaults unless `COLORFGBG` identifies a light or dark background.
 
-Use `--once` or redirect stdin or stdout to print one text snapshot without contacting the daemon. Both modes read the existing database without creating or migrating it. Viewing snapshots requires no credentials and does not contact a remote, trigger polling or start agents. A confirmed resume can check remote authorization and allow polling to continue.
+Text snapshots and history request a local daemon sample and remain available offline. A matching writer and run can show a live prompt or recovery in progress. Unmatched running records are stale or unverified. The last confirmed UTC activity is the recorded start, agent launch, prompt reservation or repair credential check. It cannot establish ongoing work. Both modes read the existing database without creating or migrating it. Viewing snapshots requires no credentials and does not contact a remote, trigger polling or start agents. A confirmed resume can check remote authorization and allow polling to continue.
 
 ## Codex ACP
 
@@ -367,9 +393,35 @@ batonic project poll ./checkout --issue 42 --retry-repair 31.16@89abcdef01234567
 
 Batonic checks registration, issue triggers, target, revision and native evidence again. A retry reserves a new run once, preserves the failed record and starts a new process with the initial prompt for that revision. Poll normally afterward. Stop on stale arguments, an existing verdict for a review retry, uncertain writes, unconfirmed exit or missing required sessions. Runs with a saved session or reserved prompt cannot use startup retry. See the separate recovery commands below.
 
+## Reconcile a missing review submission
+
+A completed turn or a recommendation cannot establish a verdict. Batonic checks the registered Reviewer’s native evidence on the exact revision. A late verdict ends reconciliation without another submission. On GitLab, approval still requires a matching receipt and active bot approval. Blocking discussions and change requests remain independent signals.
+
+When the managed helper rejects a submission before handing off a write, Batonic checks two complete snapshots for absence. It then asks the same verified Reviewer session to check prior submissions, identity, base and head and finish only the outstanding decision. Each revision allows at most two such retries, subject to `execution.max_retries` and the remaining `execution.max_turns`. Restarting does not reset the count. Review retries consume no repair rounds.
+
+If GitHub released a write token or the GitLab proxy may have forwarded a submission, empty reads cannot prove failure. Batonic performs bounded read-only checks. For **Needs input** with `review_submission_uncertain`, inspect the exact-head verdict and poll again. Never repeat an uncertain write. For `review_submission_limit`, check the managed tools, bot identity and native evidence before intervening. Ordinary turns without a submission attempt follow the normal review policy.
+
+## Continue a review without a verdict
+
+On the same PR or MR head, the Reviewer gets an initial prompt and one continuation on unchanged evidence. After two completed turns without a native verdict, Batonic releases the slot and shows `review_missing` under Needs input. A smaller `execution.max_turns` wins. New evidence before a prompt starts a new pair within the original run limit (default 10). ACP text never counts as a verdict.
+
+Batonic remembers fingerprints of nonempty GitHub PR conversation comments and GitLab MR discussion notes by the registered owner’s numeric ID. It hashes each comment ID and trimmed body. New comments and unseen edits count. Timestamps, ordering, deletions, repeated content on the same ID, system notes and discussions pinned to other heads do not. Ordinary polls check for a late exact-head verdict before any further work.
+
+For a completed Reviewer run with `review.session: resume`, check the remote writes and post new evidence, such as host test results. Use the latest run ID from `batonic status --once --issue 42` and the full head SHA.
+
+```sh
+batonic project poll ./checkout --issue 42 --resume-review <run-id>@<full-head-sha>
+```
+
+For older runs without saved inputs, run this command **before** posting the new result. The first call records the current conversation and stays blocked. Post a distinct result and run the same command again.
+
+Batonic requires recorded process exit, the saved Reviewer session, a clean review tree, valid authorization and the verified revision. It preserves the original run and allows one ordinary review prompt in a new run. A confirmed local submission failure uses the separate retry budget above, even when new evidence arrives. Replaying the command or the same evidence cannot start another turn. A late approval or change request returns the task to ordinary gate checks without a prompt. If an upgraded run has an unconfirmed review submission or a pending GitLab discussion write, even new evidence cannot start another prompt. Conflicting or uncertain writes require separate investigation.
+
 ## Recover an uncertain GitLab review
 
 A successful approval or withdrawal can return an approvals object without an MR ID. Batonic checks the authenticated Reviewer’s action and numeric membership, then independently reads the approval list and verifies the same open MR and head. Aggregate approval alone cannot prove who approved a revision. Batonic never automatically retries an uncertain POST.
+
+A confirmed non-blocking discussion on the current head leaves approval available. After a confirmed blocker, the Reviewer can post distinct findings in the same turn. Duplicate requests and approval are blocked. An unconfirmed discussion prevents another submission. After a possible approval write, including when the agent exits or the turn is interrupted, fresh recovery requires the registered Reviewer’s retained approval to be visible for withdrawal. If it is missing, keep polling the original run.
 
 If a completed Reviewer run is blocked as `uncertain`, inspect `batonic status --issue 42`, confirm the Reviewer has stopped and check the MR for outstanding writes. With `review.session: fresh`, use the latest blocked Reviewer run ID and the unchanged full MR head SHA once.
 
@@ -425,7 +477,11 @@ Use a simple branch name with ASCII letters, digits, underscores, dots, slashes 
 
 Batonic uses one task per project and issue number. Before pickup, a reopened issue or a reapplied label can qualify through the usual assignment, label history and actor checks. Batonic blocks new work if the registered owner is no longer the sole assignee, a required label disappears, authorization fails or the issue closes. Reopening or restoring a label does not clear that block or create a second writer. Changes between observations may be invisible. A completed task stays complete.
 
-Keep the selected target, including any explicit non-default branch. An unexpected head, unverified target change or confirmed merge conflict stops dispatch. Verified fast-forwards are allowed before publication and for linked GitHub PRs. GitHub reports conflicts through `mergeable`. GitLab uses `has_conflicts` or a `conflict` value in `detailed_merge_status` when available. Batonic does not rebase or discard edits.
+Keep the selected target, including an explicit non-default branch. GitHub reports conflicts through `mergeable`. GitLab uses `has_conflicts` or `conflict` in `detailed_merge_status`. Normal polling rechecks new conflicts and tasks blocked by `merge_conflict`. An unexpected head, unverified target advance, missing writer exit proof, changed ownership, lost session or dirty tree prevents automatic recovery. Inspect the reason with `batonic status --once --issue 42`. Preserve any local work.
+
+During `Syncing`, Batonic fetches the verified target and asks the original Coder to merge that commit locally, address current review requests and failed checks together, run project checks and commit. Each source and target SHA pair gets at most one attempt. A conflict alone costs no repair round. Combined fixes cost one, and an exhausted limit blocks either case. If the target moves before the prompt, polling can refresh the pair. If it moves after local edits, inspect the saved work.
+
+Only the Coder bot can publish the verified descendant to the existing feature branch. Branch synchronization never force pushes, writes to the target or merges the PR/MR. After an uncertain push, compare the remote head with the local commit and let polling reconcile it. Do not repeat the push. Review and CI restart on the new head.
 
 For issue discovery, pending claims and tracked observations, temporary network failures, HTTP 408, 429, 500, 502, 503 and 504 can trigger up to `execution.max_retries` additional attempts. GitHub also signals limits with GraphQL `RATE_LIMITED` or a 403 with zero remaining requests or a retry header. The delay starts at `execution.retry_interval` and doubles up to 16 times that interval. Backoff holds no run slot and consumes no repair round. After exhaustion, inspect the scan error or blocked task. Permission denials and identity changes require intervention.
 
@@ -443,7 +499,7 @@ Paused and cancelled tasks cannot dispatch or accept late work. A timeout does n
 
 The GitHub [embedded template](../internal/prompt/templates/coding.md) can be replaced by `prompts/coding.md` under the global Batonic home. The Go template receives `.Repository`, `.Issue`, `.Target` and `.Continuation`. Both renderings must be nonempty. Agent options and explicit environment values belong in the global configuration. Keep secrets out of templates. The managed Git and gh helpers use scoped App credentials.
 
-A session is saved before the first prompt. Automatic implementation continuation is limited by `execution.max_turns` and requires a clean, unchanged detached baseline with no matching PR. Uncertain writes stop the writer. A subsequent poll can confirm a late PR for the recorded branch and SHA without starting another writer. Preserve blocked worktrees for inspection. `Reviewing` means the PR is being tracked for review and CI. Batonic never merges it.
+A session is saved before the first prompt. Automatic implementation continuation is limited by `execution.max_turns` and requires a clean, unchanged detached baseline with no matching PR. Uncertain writes stop the writer. A subsequent poll can confirm a late PR for the recorded branch and SHA without starting another writer. Preserve blocked worktrees for inspection. `Reviewing` means the PR is being tracked for review and CI. Running `batonic project poll` manually never submits a merge. In `confirm` mode, the daemon processes your confirmed request during a later poll. When project policy or task consent permits automatic merging, the daemon queues eligible changes during polling. The daemon verifies the exact revision and platform requirements again before submission. A queue entry or timeout requires remote reconciliation before another submission.
 
 ## Review and repair
 
@@ -460,3 +516,9 @@ Global GitHub templates `prompts/review.md` and `prompts/repair.md` can override
 Poll again even if the issue is closed. Batonic tracks the PR or MR independently, records a confirmed merge as `Done` and reports the issue's actual state. A non-default target can leave the issue open. Closing the PR or MR without merging blocks the task. Batonic does not close issues.
 
 With the default `workspace.cleanup: on_merge`, cleanup requires a merge attributed to a GitHub User or a GitLab merge user verified by numeric ID through the human user filter, an unchanged head and verified clean managed trees. This actor type cannot prove that branch protections enforce human-only merges. Dirty or unverifiable trees are retained. The developer checkout and local branches are preserved. Set `workspace.cleanup: never` to retain managed trees.
+
+## Waiting for a merge
+
+The daemon processes explicitly authorized requests during polling. Reaching `AwaitingMerge` alone never requests a merge. After #166 merges into main, the next poll refreshes all tracked changes before #177 can proceed. If #181 conflicts, syncing its branch invalidates the previous confirmation. Pausing, cancelling, revoking authorization or changing the target prevents a waiting request from dispatching. If a submitted request loses its receipt, check the original change on the platform before considering another submission.
+
+Withdrawing a waiting request prevents submission. If the provider already received the request, check its native queue and merge status. A missing queue entry alone cannot confirm removal.

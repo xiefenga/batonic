@@ -42,6 +42,20 @@ func (t terminal) size() (int, int, error) {
 
 var readConsoleInput = windows.NewLazySystemDLL("kernel32.dll").NewProc("ReadConsoleInputW")
 
+func (t terminal) pendingInput() (bool, error) {
+	// Ignore lingering key-up and focus events. Fail closed on a busy console.
+	for range 128 {
+		result, err := windows.WaitForSingleObject(windows.Handle(t.in.Fd()), 0)
+		if err != nil || result != windows.WAIT_OBJECT_0 {
+			return result != uint32(windows.WAIT_TIMEOUT), err
+		}
+		if key, err := t.read(0); err != nil || key != 0 {
+			return true, err
+		}
+	}
+	return true, nil
+}
+
 func (t terminal) read(timeoutMS int) (rune, error) {
 	h := windows.Handle(t.in.Fd())
 	result, err := windows.WaitForSingleObject(h, uint32(timeoutMS))

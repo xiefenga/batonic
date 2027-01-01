@@ -58,7 +58,7 @@ govulncheck ./...
 2. The Coder works in a separate Git worktree, tests and pushes the change, then opens a GitHub pull request (PR) or GitLab merge request (MR). It adds `Closes #42` where supported.
 3. A separate Reviewer bot checks the exact head commit. Batonic tracks optional CI in parallel and verifies the result through the platform API. Agents can respond in their own words.
 4. When review or CI calls for changes, the original Coder session reads the threads and job logs, fixes the code and updates the same branch. The Reviewer resumes its own session by default. Each new head needs fresh checks.
-5. Batonic waits for a human merge and reports whether the issue closed. Repository approval and merge rules still apply.
+5. By default, you merge on the platform. With [confirmation enabled](docs/polling.md), press `m` in the dashboard or run `batonic task merge 42` to review and confirm one revision. For automatic merging, review the [scope and effect on existing tasks](docs/polling.md) before opting in a project or pressing `a` for a single task. Batonic reports whether the issue closed. Repository approval and merge rules still apply.
 
 The workflow is fixed. Configuration controls which agent runs each role, re-review behavior, CI and execution limits.
 

@@ -18,7 +18,25 @@ CREATE TABLE IF NOT EXISTS repair_grants(
  PRIMARY KEY(task_id,version)
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS pending_grant ON repair_grants(task_id) WHERE used_by IS NULL AND retired=0;
-PRAGMA user_version=21;`
+CREATE TABLE IF NOT EXISTS paused_grant_runs(run_id INTEGER PRIMARY KEY REFERENCES runs(id)) STRICT;
+PRAGMA user_version=29;`
+
+// A run ID alone proves neither consent nor the authorized snapshot.
+// Keep those preview records separate from grants that can be spent.
+func migrateGrants(ctx context.Context, tx *sql.Tx) error {
+	var idsOnly bool
+	if err := tx.QueryRowContext(ctx, `SELECT count(*)=1 AND max(name)='run_id'
+ FROM pragma_table_info('repair_grants')`).Scan(&idsOnly); err != nil {
+		return err
+	}
+	if idsOnly {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE repair_grants RENAME TO preview_repair_grants"); err != nil {
+			return err
+		}
+	}
+	_, err := tx.ExecContext(ctx, grantSchema)
+	return err
+}
 
 // Only sealControlled can certify a pre-launch pause. Keep that proof
 // distinct from an exit certificate for a process that actually started.
@@ -120,11 +138,22 @@ type GrantStatus struct {
 }
 
 func grantFields(version int) string {
-	if version < 21 {
+	if version < 29 {
 		return "0,0,0,0"
 	}
 	return `EXISTS(SELECT 1 FROM repair_offers o JOIN enabled_projects p0 ON p0.project_id=t.project_id WHERE o.task_id=t.id),
  EXISTS(SELECT 1 FROM repair_grants g WHERE g.task_id=t.id AND retired=0 AND used_by IS NULL),
  (SELECT count(*) FROM repair_grants g WHERE g.task_id=t.id),
  (SELECT count(used_by) FROM repair_grants g WHERE g.task_id=t.id)`
+}
+
+// SpentRepairGrant returns the snapshot consumed by the interrupted round.
+// A chain of resume_repair entries still belongs to the original charged run.
+func (s *Store) SpentRepairGrant(ctx context.Context, t Task) (string, error) {
+	var snapshot string
+	err := s.db.QueryRowContext(ctx, `SELECT coalesce((SELECT snapshot FROM repair_grants
+ WHERE task_id=? AND head=? AND round=? AND used_by=(
+ SELECT max(id) FROM runs WHERE task_id=? AND id<=? AND purpose<>'resume_repair'
+ )), '')`, t.ID, t.HeadSHA, t.RepairRounds, t.ID, t.RunID).Scan(&snapshot)
+	return snapshot, err
 }

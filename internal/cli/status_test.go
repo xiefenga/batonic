@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xiefenga/batonic/internal/ipc"
 	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
 )
@@ -55,13 +56,13 @@ func TestStatusCommand(t *testing.T) {
 func TestFormatStatus(t *testing.T) {
 	tasks := []store.TaskStatus{
 		{Host: "github.com", Repository: "org/repo", Issue: 42, Phase: "Blocked",
-			PullRequest: 7, CIState: "failed", RepairRounds: 1, Reason: "permission",
+			PullRequest: 7, CIState: "failed", CIDetail: "Windows cancelled, optional, ignored", RepairRounds: 1, Reason: "permission",
 			RunID: 10, Role: "Reviewer", Agent: "codex", Status: "blocked", StartedAt: 1,
 			Workspace: "/work", CoderSession: "thread-123", ReviewerSession: "thread-456"},
 		{Host: "gitlab.com", Repository: "group/project", Issue: 42, GitLab: true, PullRequest: 8, Phase: "Reviewing"},
 	}
 	summary := formatStatus(tasks, false, 0)
-	for _, want := range []string{"Local snapshot", "github.com/org/repo#42", "Blocked", "PR #7", "CI failed", "repairs 1", "reason permission", "Run 10  Reviewer  codex  blocked  started 1970-01-01T00:00:01Z", "MR !8", "No runs recorded"} {
+	for _, want := range []string{"Local snapshot", "github.com/org/repo#42", "Blocked", "PR #7", "CI failed", "Windows cancelled, optional, ignored", "repairs 1", "reason permission", "Run 10  Reviewer  codex  blocked  started 1970-01-01T00:00:01Z", "MR !8", "No runs recorded"} {
 		if !strings.Contains(summary, want) {
 			t.Errorf("missing %q in %s", want, summary)
 		}
@@ -87,6 +88,8 @@ func TestHistoryGuidance(t *testing.T) {
 		{"repair_unverified", "Do not repeat", false},
 		{"permission", "bot permissions", true},
 		{"session", "Never substitute", false},
+		{"review_submission_limit", "retries exhausted", false},
+		{"review_submission_uncertain", "Do not repeat", true},
 		{"review_missing", "formal verdict", false},
 		{"review_missing", "blocking discussions", true},
 		{"retry_exhausted", "do not consume", false},
@@ -258,5 +261,44 @@ func TestDefaultStatusDuringTransitions(t *testing.T) {
 				assertViews("1 waiting", "Verifying")
 			}
 		})
+	}
+}
+
+func TestRecoveryActivity(t *testing.T) {
+	entry := store.HistoryEntry{ID: 42, Activity: "opaque", Status: "running", LastActivity: 123}
+	for _, tc := range []struct {
+		sample ipc.Activity
+		want   string
+	}{
+		{ipc.Activity{Active: []string{"opaque"}}, "live prompt"},
+		{ipc.Activity{Active: []string{"foreign"}}, "stale or unverified"},
+		{ipc.Activity{Recovering: []string{"opaque"}}, "recovering"},
+	} {
+		got := formatHistory([]store.HistoryEntry{entry}, tc.sample)
+		if !strings.Contains(got, tc.want) || !strings.Contains(got, "1970-01-01T00:02:03Z") || strings.Contains(got, "opaque") {
+			t.Fatal(got)
+		}
+	}
+	request, err := parseRecovery("resume-repair", "42.3@"+strings.Repeat("a", 40), 11)
+	if err != nil || !request.ContinueRepair || request.Run != 42 || request.Version != 3 {
+		t.Fatal(request, err)
+	}
+	if _, err = parseRecovery("resume-repair", "42@"+strings.Repeat("a", 40), 11); err == nil {
+		t.Fatal("unscoped resume")
+	}
+}
+
+func TestTaskDetailsShowChangeLink(t *testing.T) {
+	for _, tc := range []struct {
+		gitlab     bool
+		host, want string
+	}{
+		{false, "github.com", "https://github.com/org/repo/pull/12"},
+		{true, "https://gitlab.example", "https://gitlab.example/org/repo/-/merge_requests/12"},
+	} {
+		task := store.TaskStatus{ID: 1, Issue: 42, Repository: "org/repo", Host: tc.host, GitLab: tc.gitlab, PullRequest: 12}
+		if got := formatStatus([]store.TaskStatus{task}, false, 42); !strings.Contains(got, "Change: "+tc.want) {
+			t.Errorf("missing %s in %s", tc.want, got)
+		}
 	}
 }

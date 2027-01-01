@@ -36,6 +36,7 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	s := newScheduler(cfg.Scheduler.Global)
+	s.installAutoMerge(NewMergeService)
 	s.settings, err = readSettings(ctx, db, home, paths, cfg)
 	if err != nil {
 		return err
@@ -118,12 +119,17 @@ func Serve(ctx context.Context, db *store.Store, home string, cfg config.Setting
 		}
 		return d, nil
 	}
+	merges := mergeControls{db: db, home: home, scheduler: s, prepare: NewMergeService}
+	server.SetMerge(home, merges.preview)
 	server.SetRetryCheck(home, func(ctx context.Context, c ipc.Control) bool {
 		r, err := s.retryAdmission(ctx, db, c, preview, true)
 		return err == nil && !r.Queued
 	})
 	server.SetRetry(home, func(ctx context.Context, c ipc.Control) (ipc.RetryResult, error) {
 		return s.requestRetry(ctx, db, c, load)
+	})
+	server.SetAutoMerge(func(ctx context.Context, m ipc.MergeTarget) (ipc.MergeResult, ipc.MergeSubmit) {
+		return s.previewAutoMerge(ctx, db, home, m)
 	})
 	server.SetControl(home, func(request context.Context, c ipc.Control) error {
 		return s.control(request, db, c, load)
@@ -139,6 +145,7 @@ type runActivity uint8
 const (
 	inactive runActivity = iota
 	prompting
+	recovering
 	verifying
 	waiting
 )
@@ -148,6 +155,8 @@ func sampleActivity(activities *sync.Map, limit int) ipc.Activity {
 	activities.Range(func(key, value any) bool {
 		id := key.(string)
 		switch value.(func() runActivity)() {
+		case recovering:
+			sample.Recovering = append(sample.Recovering, id)
 		case prompting:
 			sample.Active = append(sample.Active, id)
 		case verifying:
@@ -225,6 +234,13 @@ func (s *scheduler) pollProject(ctx context.Context, id int64, path string, inte
 			delay = d.cfg.Scheduler.Poll
 			var results []Result
 			results, err = s.pass(ctx, d, 0, Resume{})
+			// Discovery and tracking errors can accompany successful reads.
+			// pollMerges checks freshness separately for each issue.
+			// Retry merge work on the next poll without delaying
+			// discovery or unrelated issues when the Merger is unavailable.
+			if mergeErr := s.pollMerges(ctx, d, results, NewMergeService); mergeErr != nil && ctx.Err() == nil {
+				log.Warn("daemon.merge_reconciliation_failed", "project_id", uint64(id))
+			}
 			for _, r := range results {
 				if r.Phase == "Blocked" {
 					log.Warn("daemon.task_blocked", "project_id", uint64(id))

@@ -34,7 +34,8 @@ func revisionJSON(reviews, threads string) string {
 		"baseRefOid":"%[1]s","baseRef":{"target":{"oid":"%[1]s"}},"baseRepository":{"databaseId":5},
 		"headRefOid":"%[2]s","headRef":{"target":{"oid":"%[2]s"}},"headRepository":{"databaseId":5},
 		"reviews":{"nodes":[%[3]s],"pageInfo":{"hasNextPage":false,"endCursor":"r"}},
-		"reviewThreads":{"nodes":[%[4]s],"pageInfo":{"hasNextPage":false,"endCursor":"t"}}
+		"comments":{"nodes":[],"pageInfo":{"hasNextPage": false}},
+  "reviewThreads":{"nodes":[%[4]s],"pageInfo":{"hasNextPage":false,"endCursor":"t"}}
 	}}}}`, reviewBaseSHA, workspaceSHA, reviews, threads)
 }
 
@@ -386,5 +387,42 @@ func TestPendingMergeabilityCompletesReviewPages(t *testing.T) {
 	facts, ok := IncompleteEvidence(err)
 	if !errors.Is(err, ErrMergeabilityPending) || got != (Revision{}) || !ok || !facts.MergeUnknown || !facts.ReviewObserved || facts.Verdict != "CHANGES_REQUESTED" || facts.HeadSHA != workspaceSHA {
 		t.Fatal(got, err, facts)
+	}
+}
+
+func TestReviewConversation(t *testing.T) {
+	first := strings.Replace(revisionJSON("", ""), `"comments":{"nodes":[],"pageInfo":{"hasNextPage": false}}`, `"comments":{"nodes":[{"id":"1","body":"bot","author":{"databaseId":3}}],"pageInfo":{"hasNextPage":true,"endCursor":"c"}}`, 1)
+	second := strings.Replace(revisionJSON("", ""), `"comments":{"nodes":[]`, `"comments":{"nodes":[{"id":"2","body":" host passed ","author":{"databaseId":1}}]`, 1)
+	got, err := observe(t, reviewStep{"", "", first}, reviewStep{"-", "-", second})
+	var want platform.ReviewInputs
+	want.Add("2", "host passed")
+	if err != nil || got.OwnerInputs != want || got.Verdict != "" {
+		t.Fatal(got, err)
+	}
+}
+
+func TestLargeReviewConversation(t *testing.T) {
+	const size = 55 << 10
+	var comments []string
+	for i := range 20 {
+		comments = append(comments, fmt.Sprintf(`{"id":"log-%d","body":"%s","author":{"databaseId":3}}`, i, strings.Repeat("x", size)))
+	}
+	page := strings.Replace(revisionJSON(reviewJSON("approved", "APPROVED", 1), ""), `"comments":{"nodes":[]`, `"comments":{"nodes":[`+strings.Join(comments, ",")+`]`, 1)
+	if len(page) <= 1<<20 {
+		t.Fatal("expected a response larger than 1 MiB")
+	}
+	got, err := observe(t, reviewStep{response: page})
+	if err != nil || got.Verdict != "APPROVED" || got.OwnerInputs != "" {
+		t.Fatal(got, err)
+	}
+}
+
+func TestOtherGraphQLReadsRetainLimit(t *testing.T) {
+	page := `{"body":"` + strings.Repeat("x", 1<<20) + `"}`
+	api := mockAPI(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, page) })
+	var headers http.Header
+	var result map[string]string
+	if err := api.requestWithHeaders(t.Context(), http.MethodPost, "/graphql", "", nil, &result, &headers); err == nil {
+		t.Fatal("oversized unrelated GraphQL response accepted")
 	}
 }

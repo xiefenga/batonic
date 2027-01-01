@@ -43,3 +43,21 @@ func TestCancellationTerminalInput(t *testing.T) {
 		})
 	}
 }
+
+func TestPendingMergeInput(t *testing.T) {
+	in, out, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close(); _ = out.Close() }()
+	term := terminal{in: in}
+	if pending, err := term.pendingInput(); pending || err != nil {
+		t.Fatal(pending, err)
+	}
+	if _, err := out.WriteString("y\n"); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := term.pendingInput(); !pending || err != nil {
+		t.Fatal(pending, err)
+	}
+}

@@ -1,13 +1,26 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/xiefenga/batonic/internal/platform"
 	"github.com/xiefenga/batonic/internal/store"
 	"github.com/xiefenga/batonic/internal/workflow"
 )
+
+// Check enumeration order is not evidence. Keep the provider's display
+// order untouched while comparing full snapshots and partial CI reads.
+func grantCI(ci platform.CI) platform.CI {
+	ci.Checks = slices.Clone(ci.Checks)
+	slices.SortFunc(ci.Checks, func(a, b platform.CICheck) int {
+		return cmp.Or(cmp.Compare(a.ProviderID, b.ProviderID), cmp.Compare(a.ID, b.ID),
+			cmp.Compare(a.Name, b.Name), cmp.Compare(a.Requirement, b.Requirement), cmp.Compare(a.Conclusion, b.Conclusion))
+	})
+	return ci
+}
 
 // Bind only durable task identity and provider facts. Versions change during
 // admission, and a startup retry gets a new run ID on the same revision.
@@ -24,6 +37,7 @@ func (d dispatcher) repairSnapshot(t store.Task, r platform.Revision, ci platfor
 	if d.evaluate(t, r, ci.HeadSHA, t.CIStarted == 0, true).Reason != "repair_limit" {
 		return ""
 	}
+	ci = grantCI(ci)
 	full := platform.EvidenceDigest(t.ID, t.ProjectID, t.Issue, t.PullRequest, t.Branch, t.Target, t.RepairRounds, t.SettingsDigest,
 		d.p.ReviewerID, d.cfg.CI, d.cfg.Repair, r.HeadSHA, r.BaseSHA, r.TargetSHA, r.Verdict, r.Evidence, ci)
 	// Earlier offers and grants used only the full digest. Revalidate them
@@ -55,7 +69,7 @@ func grantCIChanged(t store.Task, ci platform.CI) bool {
 		// Legacy grants cannot establish that failed checks are identical.
 		return ci.State == "failed"
 	}
-	return digest != platform.EvidenceDigest(ci)
+	return digest != platform.EvidenceDigest(grantCI(ci))
 }
 
 func (d dispatcher) grantRepair(ctx context.Context, t store.Task) error {
