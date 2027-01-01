@@ -66,6 +66,7 @@ type Task struct {
 	FetchProviderUntil                           int64 // Provider lower bound in Unix nanoseconds.
 	RetryStep                                    string
 	RetryLimit                                   int
+	RepairOffer, Grant                           string
 	InitialSHA                                   string // Original implementation baseline, even after fetch retries.
 	FetchCategory                                string
 	FetchAttempt                                 int
@@ -162,7 +163,7 @@ func (s *Store) Task(ctx context.Context, projectID, issue int64) (Task, error) 
 	return readTask(ctx, s.db, projectID, issue)
 }
 
-const taskQuery = `SELECT t.id,t.project_id,t.issue,t.coder_id,t.version,t.phase,t.paused,t.cancelled,
+const taskQuery = `SELECT coalesce((SELECT snapshot FROM repair_offers WHERE task_id=t.id),''),coalesce((SELECT snapshot FROM repair_grants WHERE task_id=t.id AND retired=0 AND used_by IS NULL),''),t.id,t.project_id,t.issue,t.coder_id,t.version,t.phase,t.paused,t.cancelled,
  t.workspace,t.target,t.branch,t.head_sha,t.pull_request,t.reason,coalesce(a.kind='implement',0),
  t.repair_rounds,t.ci_started,t.ci_state,t.review_sha,t.issue_state,coalesce(r.workspace,''),
  coalesce(r.id,0),coalesce(r.writer,''),coalesce(r.agent,''),coalesce((SELECT baseline_sha FROM runs WHERE task_id=t.id AND purpose IN ('implementation','retry_coding') ORDER BY id DESC LIMIT 1),''),
@@ -187,7 +188,7 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 	var task Task
 	var options string
 	err := row.Scan(
-		&task.ID, &task.ProjectID, &task.Issue, &task.CoderID, &task.Version, &task.Phase, &task.Paused, &task.Cancelled,
+		&task.RepairOffer, &task.Grant, &task.ID, &task.ProjectID, &task.Issue, &task.CoderID, &task.Version, &task.Phase, &task.Paused, &task.Cancelled,
 		&task.Workspace, &task.Target, &task.Branch, &task.HeadSHA, &task.PullRequest, &task.Reason, &task.Pending,
 		&task.RepairRounds, &task.CIStarted, &task.CIState, &task.ReviewSHA, &task.IssueState, &task.RunWorkspace,
 		&task.RunID, &task.writer, &task.Agent, &task.BaselineSHA, &task.SessionID, &options, &task.Turns, &task.Revoked, &task.SettingsDigest, &task.FetchCategory, &task.FetchAttempt, &task.FetchDue, &task.FetchProviderUntil, &task.InitialSHA, &task.IssueDigest, &task.RetryStep, &task.RetryLimit, &task.SyncTarget, &task.SyncCombined)
@@ -222,6 +223,9 @@ func (s *Store) change(ctx context.Context, expected Task, apply func(*sql.Tx, *
 		if errors.Is(err, errUnchanged) {
 			return expected, tx.Commit()
 		}
+		return Task{}, err
+	}
+	if err := updateGrant(ctx, tx, &task); err != nil {
 		return Task{}, err
 	}
 	err = tx.QueryRowContext(ctx, `UPDATE tasks SET version=version+1,phase=?,paused=?,cancelled=?,workspace=?,target=?,branch=?,head_sha=?,pull_request=?,reason=?,
@@ -439,6 +443,14 @@ func (s *Store) reserveTurn(ctx context.Context, t Task, inputs *platform.Review
 						current.RepairRounds++
 					}
 				}
+				if current.Grant != "" {
+					var id int64
+					if err := tx.QueryRowContext(ctx, `UPDATE repair_grants SET used_by=? WHERE task_id=? AND snapshot=? AND head=? AND round=?
+ AND retired=0 AND used_by IS NULL RETURNING task_id`, current.RunID, current.ID, current.Grant, current.HeadSHA, current.RepairRounds).Scan(&id); err != nil {
+						return err
+					}
+					current.Grant = ""
+				}
 			case "RunningReview":
 				current.ReviewSHA, current.Reviewed = current.HeadSHA, true
 			}
@@ -460,6 +472,25 @@ func (s *Store) SetControls(ctx context.Context, t Task, paused, cancelled bool)
 	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
 		if current.Phase == "Done" || paused && cancelled || !cancelled && (current.Paused == paused || !paused && (current.running() || current.Reason == "termination_unconfirmed")) {
 			return ErrStale
+		}
+		// Pause invalidates the grant now. Remember the reservation across
+		// restart until the supervisor certifies that the writer exited.
+		if paused && current.Phase == "Repairing" && current.Grant != "" && current.Turns == 0 {
+			if _, err := tx.ExecContext(ctx, "INSERT INTO paused_grant_runs VALUES(?)", current.RunID); err != nil {
+				return err
+			}
+		}
+		if paused && current.Phase == "Blocked" && current.Grant != "" {
+			proof, err := readRecovery(ctx, tx, *current)
+			if err != nil {
+				return err
+			}
+			if proof.Exited && proof.IsRepair() && !proof.Observed && !proof.Uncertain && current.Turns == 0 {
+				if err = retireReservation(ctx, tx, *current); err != nil {
+					return err
+				}
+				current.Phase, current.Reason = "Reviewing", ""
+			}
 		}
 		if paused || cancelled {
 			if _, err := tx.ExecContext(ctx, markWithdrawal+" AND task_id=?", current.ID); err != nil {
@@ -737,6 +768,21 @@ func sealControlled(ctx context.Context, tx *sql.Tx, c Task, proof Recovery, rea
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE runs SET purpose=?,status=?,reason=?,ended_at=unixepoch(),head_sha=? WHERE id=? AND status='running'`, purpose, status, reason, c.HeadSHA, c.RunID); err != nil {
 		return Task{}, err
+	}
+	if c.Paused && !c.Revoked && c.Turns == 0 && proof.IsRepair() && proof.Exited && !proof.Observed && proof.Baseline == c.HeadSHA && (StartupFailure(reason) || reason == "interrupted") {
+		var granted bool
+		if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM paused_grant_runs WHERE run_id=?)", c.RunID).Scan(&granted); err != nil {
+			return Task{}, err
+		}
+		if granted {
+			if err = retireReservation(ctx, tx, c); err != nil {
+				return Task{}, err
+			}
+			c.Phase, c.Reason = "Reviewing", ""
+			if err = track(ctx, tx, c); err != nil {
+				return Task{}, err
+			}
+		}
 	}
 	if err = tx.QueryRowContext(ctx, `UPDATE tasks SET phase=?,reason=?,version=version+1 WHERE id=? RETURNING version`, c.Phase, c.Reason, c.ID).Scan(&c.Version); err != nil {
 		return Task{}, err

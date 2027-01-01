@@ -135,13 +135,18 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 	go func() {
 		defer close(done)
 		if d.cfg.CI.Mode != "disabled" {
-			ci, ciErr = d.pollCI(ctx, t)
+			if t.Phase == "Repairing" {
+				ci, ciErr = d.ci(ctx, t)
+			} else {
+				ci, ciErr = d.pollCI(ctx, t)
+			}
 		}
 	}()
 	r, err := d.readRevision(ctx, t)
 	<-done
 	if ciErr != nil {
-		d.recordStatus(ctx, t, r, err, &platform.CI{})
+		ci = platform.CI{}
+		d.recordStatus(ctx, t, r, err, &ci)
 	} else if d.cfg.CI.Mode == "disabled" {
 		d.recordStatus(ctx, t, r, err, &platform.CI{HeadSHA: t.HeadSHA, State: "disabled"})
 	} else {
@@ -164,6 +169,14 @@ func (d dispatcher) observe(ctx context.Context, t store.Task, attempt int) (pla
 	}
 	if ciErr != nil {
 		if !platform.Retryable(ciErr) {
+			return r, ci, ciErr
+		}
+		// A failed read is not evidence of a check. Preserve the discovery
+		// clock during confirmation, startup refresh and pending dispatch.
+		if t.Reason == "repair_limit" || t.Grant != "" {
+			if attempt < d.cfg.Execution.MaxRetries {
+				return r, ci, retryRead{"ci", ciErr}
+			}
 			return r, ci, ciErr
 		}
 		ci = platform.CI{HeadSHA: t.HeadSHA, State: "infrastructure"}
@@ -262,7 +275,64 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	if t.Paused || t.Cancelled {
 		return result(t), nil
 	}
-	r, ci, err := d.observe(ctx, t, attempt)
+	observed := t
+	refresh := t.Phase == "Blocked" && (t.Reason == "repair_limit" || t.Grant != "")
+	if refresh {
+		observed.Phase = "Repairing"
+	}
+	r, ci, err := d.observe(ctx, observed, attempt)
+	if err != nil && (refresh || t.Grant != "") && !triggerRevoked(r, err) && grantCIChanged(t, ci) {
+		// Commit discovery and retire incompatible authorization before
+		// scheduling another read against the resulting task version.
+		next, e := d.offerRepair(ctx, t, "", ci.State)
+		if e != nil {
+			return Result{}, e
+		}
+		if attempt < d.cfg.Execution.MaxRetries {
+			var read retryRead
+			switch {
+			case errors.As(err, &read):
+			case errors.Is(err, github.ErrMergeabilityPending):
+				read = retryRead{"mergeability", err}
+			case platform.Retryable(err):
+				read = retryRead{"revision", err}
+			default:
+				return result(next), nil
+			}
+			return Result{}, grantRetry{read, next}
+		}
+		return result(next), nil
+	}
+	if refresh && !r.Merged {
+		if err != nil {
+			var retry retryRead
+			if errors.As(err, &retry) {
+				return Result{}, retry
+			}
+			if platform.Retryable(err) && attempt < d.cfg.Execution.MaxRetries {
+				return Result{}, retryRead{"revision", err}
+			}
+			if t.Grant != "" && !triggerRevoked(r, err) {
+				return result(t), nil
+			}
+			ci = platform.CI{}
+		}
+		digest := ""
+		if err == nil {
+			allowed, authErr := d.authority(ctx, t)
+			if authErr != nil {
+				return d.grantTriggerFailure(ctx, t, r, ci, authErr, attempt)
+			}
+			if allowed && d.compatible(ctx, t) {
+				digest = d.repairSnapshot(t, r, ci)
+			}
+		}
+		if t.Grant != "" && digest == t.Grant {
+			return result(t), nil
+		}
+		next, e := d.offerRepair(ctx, t, digest, ci.State)
+		return result(next), e
+	}
 	// A complete terminal observation can settle the PR. An uncertain
 	// block must also survive a later reopening of both issue and PR.
 	if triggerRevoked(r, err) && (err != nil || !r.Merged && (!r.Closed || t.Phase == "Blocked" || ctx.Err() != nil)) {
@@ -300,6 +370,9 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 			b, e := d.transition(ctx, t, "Blocked", "base_changed", r.IssueState)
 			return result(b), e
 		}
+		if err != nil && t.Grant != "" && !retryCI && platform.Retryable(err) {
+			return d.grantTriggerFailure(ctx, t, r, ci, err, attempt)
+		}
 		if err == nil && !allowed {
 			return d.blockAuthorization(ctx, t, r.IssueState)
 		}
@@ -316,7 +389,7 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 		return Result{}, ctx.Err()
 	}
 	if err != nil {
-		if t.Phase == "Blocked" {
+		if t.Phase == "Blocked" || t.Grant != "" && platform.Retryable(err) {
 			return result(t), nil
 		}
 		b, e := d.transition(ctx, t, "Blocked", failureReason(err), "")
@@ -364,6 +437,14 @@ func (d dispatcher) track(ctx context.Context, t store.Task, attempt int) (Resul
 	}
 	step := d.evaluate(t, r, ci.HeadSHA, first, allowed)
 	var next store.Task
+	if t.Grant != "" || step.Reason == "repair_limit" {
+		digest := d.repairSnapshot(t, r, ci)
+		if digest == "" || digest != t.Grant {
+			next, err = d.offerRepair(ctx, t, digest, ci.State)
+			return result(next), err
+		}
+		step.Action = workflow.Repair
+	}
 	switch step.Action {
 	case workflow.Review, workflow.Repair:
 		if t.Phase == "AwaitingMerge" {

@@ -77,6 +77,9 @@ func (t terminal) read(timeoutMS int) (rune, error) {
 	if event.Kind != 1 || event.Pressed == 0 {
 		return 0, nil
 	}
+	if (event.Char == 'y' || event.Char == 'Y') && event.Modifiers&3 != 0 {
+		return 27, nil
+	} // Left or right Alt.
 	switch event.Key {
 	case 0x25, 0x26:
 		return up, nil
@@ -84,4 +87,8 @@ func (t terminal) read(timeoutMS int) (rune, error) {
 		return down, nil
 	}
 	return rune(event.Char), nil
+}
+
+func (t terminal) readGrant(timeoutMS int) (rune, error) {
+	return t.read(timeoutMS)
 }

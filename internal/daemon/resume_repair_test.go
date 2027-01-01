@@ -13,12 +13,16 @@ import (
 )
 
 func TestInterruptedRepair(t *testing.T) {
-	t.Run("immediate exit", func(t *testing.T) { interruptedRepair(t, false, false) })
-	t.Run("surviving child", func(t *testing.T) { interruptedRepair(t, true, false) })
-	t.Run("certified", func(t *testing.T) { interruptedRepair(t, false, true) })
+	t.Run("immediate exit", func(t *testing.T) { interruptedRepair(t, false, false, false) })
+	t.Run("surviving child", func(t *testing.T) { interruptedRepair(t, true, false, false) })
+	t.Run("certified", func(t *testing.T) { interruptedRepair(t, false, true, false) })
 }
 
-func interruptedRepair(t *testing.T, survivor, certified bool) {
+func TestInterruptedGrantedRepair(t *testing.T) {
+	interruptedRepair(t, false, false, true)
+}
+
+func interruptedRepair(t *testing.T, survivor, certified, granted bool) {
 	ctx := t.Context()
 	d, r := reviewFixture(t)
 	d.cfg.Repair.MaxRounds = 1
@@ -34,8 +38,21 @@ func interruptedRepair(t *testing.T, survivor, certified bool) {
 	review := ok(d.db.BeginRun(ctx, task, "review", d.cfg.Review.Agent, t.TempDir()))
 	review = ok(d.db.SaveSession(ctx, review, "review-A", nil))
 	review = ok(d.db.StartTurn(ctx, review))
+	if granted {
+		if err := d.db.ConfirmExit(ctx, review); err != nil {
+			t.Fatal(err)
+		}
+	}
 	task = ok(d.db.EndRun(ctx, review, task.HeadSHA, ""))
 	r.revision.Verdict = "CHANGES_REQUESTED"
+	if granted {
+		d.cfg.Repair.MaxRounds = 0
+		r.revision.Evidence, r.ci.Evidence = "review-1", "ci-1"
+		r.revision.TargetSHA = task.BaselineSHA
+		reviewPass(t, d, "Blocked")
+		task = recoveryTask(t, d)
+		task = ok(d.db.GrantRepair(ctx, task, task.RepairOffer))
+	}
 	active := ok(d.db.BeginRun(ctx, task, "repair", d.cfg.Coding.Agent, task.Workspace))
 	if err := d.db.RecordTree(ctx, active, "fixture"); err != nil {
 		t.Fatal(err)
@@ -185,11 +202,24 @@ func interruptedRepair(t *testing.T, survivor, certified bool) {
 		}
 		return p, nil
 	}
+	if granted {
+		r.revision.Evidence = "changed"
+		if _, err := d.resumeRepair(ctx, task, request); !errors.Is(err, store.ErrStale) {
+			t.Fatal("accepted changed evidence", err)
+		}
+		r.revision.Evidence = "review-1"
+	}
 	res, err := d.resumeRepair(ctx, task, request)
 	if err != nil || res.Phase != "Reviewing" || res.Reason != "" {
 		t.Fatal(res, err)
 	}
 	next := recoveryTask(t, d)
+	if granted {
+		history, err := store.ReadHistory(ctx, d.home, 42, 1)
+		if err != nil || len(history) != 1 || history[0].GrantsUsed != 1 || history[0].Grants != 1 || history[0].GrantPending {
+			t.Fatal(history, err)
+		}
+	}
 	if next.HeadSHA == task.HeadSHA || next.RunID == task.RunID || next.RepairRounds != 1 || next.SessionID != task.SessionID || next.Turns != 1 {
 		t.Fatal(next)
 	}

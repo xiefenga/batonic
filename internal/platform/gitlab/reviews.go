@@ -22,6 +22,7 @@ type ApprovalProof struct {
 // Note describes a discussion note. Finding marks a required fix, excluding
 // suggestions alone, ordinary comments and replies.
 type Note struct {
+	Evidence                      string
 	AuthorID                      int64
 	Resolvable, Resolved, Finding bool
 }

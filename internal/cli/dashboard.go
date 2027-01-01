@@ -123,7 +123,7 @@ func (d *dashboard) key(k rune) bool {
 		return false
 	}
 	switch k {
-	case 'p', 'x', 'o', 'm', 'a':
+	case 'p', 'x', 'o', 'g', 'm', 'a':
 		if !d.help {
 			for _, a := range d.actions() {
 				if k != a.key {

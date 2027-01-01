@@ -18,6 +18,7 @@ import (
 )
 
 type followup struct {
+	changedCI           string
 	purpose, name, path string
 	tree                workspace.Tree
 	prior               *agent.Reference
@@ -26,6 +27,7 @@ type followup struct {
 	sync                syncEvidence
 	findings            workflow.RepairContext
 	resumeTarget        string
+	resumeGrant         string
 	inputs              platform.ReviewInputs
 	continuation        bool
 }
@@ -197,7 +199,7 @@ func (d dispatcher) resumeReviewTask(ctx context.Context, t store.Task) (Result,
 }
 
 func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f followup) (store.Task, error) {
-	head, reason := d.prepareFollowup(ctx, active, f)
+	head, reason := d.prepareFollowup(ctx, active, &f)
 	beforeLaunch := reason != "" || head != ""
 	if !beforeLaunch {
 		server, err := d.follow(ctx, active, f.purpose, f.path)
@@ -213,7 +215,7 @@ func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f fol
 			if guard, ok := server.(*turnGuard); ok {
 				guard.resumeTarget = f.resumeTarget
 			}
-			head, reason = d.runFollowup(ctx, &active, f, server)
+			head, reason = d.runFollowup(ctx, &active, &f, server)
 		}
 	}
 	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -234,7 +236,18 @@ func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f fol
 			}
 		}
 	}
-	final, err := d.db.EndRun(finish, active, head, reason)
+	if beforeLaunch && reason == "repair_limit" && active.Grant != "" {
+		if err := d.db.ConfirmExit(finish, active); err != nil {
+			reason = terminationUnconfirmed
+		}
+	}
+	var final store.Task
+	var err error
+	if reason == "repair_limit" && active.Grant != "" {
+		final, err = d.db.EndChangedGrant(finish, active, f.changedCI)
+	} else {
+		final, err = d.db.EndRun(finish, active, head, reason)
+	}
 	if errors.Is(err, store.ErrStale) && active.RunID > 0 {
 		final, err = d.db.FinishStopped(finish, active, controlledReason(reason, launchReason, beforeLaunch), beforeLaunch)
 	}
@@ -278,7 +291,7 @@ func stopReason(err error) string {
 	}
 }
 
-func (d dispatcher) prepareFollowup(ctx context.Context, t store.Task, f followup) (string, string) {
+func (d dispatcher) prepareFollowup(ctx context.Context, t store.Task, f *followup) (string, string) {
 	if !d.compatible(ctx, t) {
 		return "", "configuration"
 	}
@@ -288,7 +301,7 @@ func (d dispatcher) prepareFollowup(ctx context.Context, t store.Task, f followu
 	// A fresh GitLab review checks retained approval and the exact MR
 	// in gitLabEnv before authorizing withdrawal.
 	if d.lab == nil || d.lab.freshRun != t.RunID {
-		if received, why := d.beforeTurn(ctx, t, &f); received {
+		if received, why := d.beforeTurn(ctx, t, f); received {
 			return t.HeadSHA, ""
 		} else if why != "" {
 			return "", why
@@ -303,7 +316,7 @@ func (d dispatcher) prepareFollowup(ctx context.Context, t store.Task, f followu
 	return "", ""
 }
 
-func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, server coder) (head, reason string) {
+func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f *followup, server coder) (head, reason string) {
 	closed := false
 	defer func() {
 		if closed {
@@ -361,7 +374,7 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 			return "", "review_submission_uncertain"
 		}
 		if sub.Attempted {
-			if received, why := d.reconcileSubmission(ctx, *t, f, sub); received {
+			if received, why := d.reconcileSubmission(ctx, *t, *f, sub); received {
 				return t.HeadSHA, ""
 			} else if why != "" {
 				return "", why
@@ -370,7 +383,7 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 	}
 	for t.Turns < d.cfg.Execution.MaxTurns && (!f.continuation || t.Turns == 0 || sub.Attempted) {
 		d.waitForTurn(ctx, *t)
-		if received, why := d.checkTurn(ctx, *t, &f, sub.Attempted); received {
+		if received, why := d.checkTurn(ctx, *t, f, sub.Attempted); received {
 			return t.HeadSHA, ""
 		} else if why != "" {
 			return "", why
@@ -442,12 +455,12 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f followup, 
 			return "", "review_submission_uncertain"
 		}
 		if sub.Attempted {
-			if received, why := d.reconcileSubmission(ctx, *t, f, sub); received {
+			if received, why := d.reconcileSubmission(ctx, *t, *f, sub); received {
 				return t.HeadSHA, ""
 			} else if why != "" {
 				return "", why
 			}
-		} else if received, why := d.beforeTurn(ctx, *t, &f); received {
+		} else if received, why := d.beforeTurn(ctx, *t, f); received {
 			return t.HeadSHA, ""
 		} else if why != "" {
 			return "", why
@@ -510,6 +523,9 @@ func (d dispatcher) checkTurn(ctx context.Context, t store.Task, f *followup, su
 		}
 		// Evaluate the existing round against the same pre-admission budget.
 		t.RepairRounds--
+		// Revalidate the spent snapshot only on this evaluation copy. The
+		// continuation must never reserve a new grant or increment usage.
+		t.Grant = f.resumeGrant
 		if r.Conflict && f.tree.ResolvedMerge(ctx, f.path, f.resumeTarget) {
 			r.Conflict = false
 		}
@@ -542,27 +558,31 @@ func (d dispatcher) checkTurn(ctx context.Context, t store.Task, f *followup, su
 		if r.Verdict != "APPROVED" && r.Verdict != "CHANGES_REQUESTED" {
 			return false, "review_missing"
 		}
-		var ciHead string
+		var ci platform.CI
 		if d.cfg.CI.Mode != "disabled" {
-			var ci platform.CI
 			if d.lab != nil && observed.Conflict {
 				ci, err = d.lab.PollCI(ctx, labPull(t))
 			} else {
 				ci, err = d.ci(ctx, t)
 			}
-			ciHead = ci.HeadSHA
 			if err != nil || ci.HeadSHA != t.HeadSHA {
 				return false, "uncertain"
 			}
 			// A changed result blocks admission.
 			d.recordStatus(ctx, t, observed, nil, &ci)
-			if ci.State != t.CIState {
+			if t.Grant == "" && ci.State != t.CIState {
 				return false, "uncertain"
 			}
 		}
 		f.findings = workflow.RepairContext{ChangesRequested: r.Verdict == "CHANGES_REQUESTED", Failed: d.cfg.CI.Mode != "disabled" && t.CIState == "failed"}
-		step := d.evaluate(t, r, ciHead, t.CIStarted == 0, true)
-		if step.Action != workflow.Repair {
+		step := d.evaluate(t, r, ci.HeadSHA, t.CIStarted == 0, true)
+		if t.Grant != "" {
+			digest := d.repairSnapshot(t, r, ci)
+			if digest != t.Grant {
+				f.changedCI = ci.State
+				return false, "repair_limit"
+			}
+		} else if step.Action != workflow.Repair {
 			if step.Reason != "" {
 				return false, step.Reason
 			}

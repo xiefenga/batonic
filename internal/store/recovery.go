@@ -66,6 +66,7 @@ type Recovery struct {
 	Role, Purpose, Baseline, Verdict string
 	PullRequest                      int64
 	Exited, Observed, Uncertain      bool
+	neverLaunched                    bool
 }
 
 // IsRepair identifies both original and explicitly retried repair runs.
@@ -94,9 +95,11 @@ func readRecovery(ctx context.Context, db reader, t Task) (Recovery, error) {
 	var r Recovery
 	err := db.QueryRowContext(ctx, `SELECT r.role,r.purpose,r.baseline_sha,r.pull_request,
  coalesce(x.exited,0),r.status='blocked' AND coalesce(x.observed,0),coalesce(x.verdict,''),
- `+uncertainRun+`
+ `+uncertainRun+`,
+ r.purpose='unstarted_repair' AND r.role='Coder' AND r.status='blocked' AND r.reason='not_launched'
+ AND r.ended_at IS NOT NULL AND r.turns=0 AND r.session_id='' AND r.head_sha=r.baseline_sha
  FROM runs r LEFT JOIN run_recovery x ON x.run_id=r.id AND x.writer=r.writer
- WHERE r.id=? AND r.task_id=? AND r.writer=?`, t.RunID, t.ID, t.writer).Scan(&r.Role, &r.Purpose, &r.Baseline, &r.PullRequest, &r.Exited, &r.Observed, &r.Verdict, &r.Uncertain)
+ WHERE r.id=? AND r.task_id=? AND r.writer=?`, t.RunID, t.ID, t.writer).Scan(&r.Role, &r.Purpose, &r.Baseline, &r.PullRequest, &r.Exited, &r.Observed, &r.Verdict, &r.Uncertain, &r.neverLaunched)
 	return r, err
 }
 

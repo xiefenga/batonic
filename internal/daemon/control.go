@@ -33,6 +33,21 @@ func (s *scheduler) control(ctx context.Context, db *store.Store, c ipc.Control,
 	}
 	switch c.Action {
 	case "pause", "cancel":
+	case "grant-repair":
+		if t.Paused || t.Phase != "Blocked" || t.Reason != "repair_limit" || t.RepairOffer == "" {
+			return store.ErrStale
+		}
+		paths, err := db.Enabled(ctx)
+		if err != nil || paths[c.Project] == "" {
+			return store.ErrStale
+		}
+		accepted, _ := s.snapshot(c.Project)
+		d, err := load(ctx, c.Project, paths[c.Project])
+		if err != nil || d.p.ID != t.ProjectID {
+			return store.ErrStale
+		}
+		d.observations = accepted.observations
+		return d.grantRepair(ctx, t)
 	case "resume":
 		if !t.Paused || t.Reason == terminationUnconfirmed {
 			return store.ErrStale
@@ -105,10 +120,10 @@ func (d dispatcher) canResume(ctx context.Context, t store.Task) bool {
 	}
 	if t.Phase == "Blocked" {
 		legacyRepair := t.Reason == "session" && t.PullRequest > 0 && t.RunWorkspace == t.Workspace && t.Turns == 0
-		if t.Reason != "interrupted" && !store.StartupFailure(t.Reason) && !legacyRepair {
+		if t.Reason != "repair_limit" && t.Reason != "interrupted" && !store.StartupFailure(t.Reason) && !legacyRepair {
 			return false
 		}
-		if t.RunWorkspace == t.Workspace && t.PullRequest > 0 && t.Reason != "interrupted" {
+		if t.RunWorkspace == t.Workspace && t.PullRequest > 0 && t.Reason != "repair_limit" && t.Reason != "interrupted" {
 			r, err := d.db.Recovery(ctx, t)
 			if err != nil || !r.IsRepair() || !r.Exited || r.Observed || t.SessionID != "" || t.Turns != 0 {
 				return false

@@ -70,6 +70,14 @@ func TestPipelineEvidence(t *testing.T) {
 				f["pipelines/2/jobs:2"] = `[{"id":2,"pipeline":{"id":2,"sha":"` + sha + `"},"status":"failed","allow_failure":false,"failure_reason":"` + tc.reason + `"}]`
 			}
 			ci, err := f.reader(t).ObserveCI(t.Context(), revision())
+			if tc.name == "script" {
+				key := "pipelines/2/jobs:2"
+				f[key] = strings.Replace(f[key], `"id":2`, `"id":9`, 1)
+				other, e := f.reader(t).ObserveCI(t.Context(), revision())
+				if e != nil || other.State != "failed" || other.Evidence == ci.Evidence {
+					t.Fatal("replacement job must change evidence", other, e)
+				}
+			}
 			if tc.name == "running" && (ci.Total != 2 || ci.Passed != 1) {
 				t.Fatal(ci, err)
 			}

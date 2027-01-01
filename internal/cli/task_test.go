@@ -266,3 +266,59 @@ func TestOfflineFetchRetryDeadline(t *testing.T) {
 		}
 	}
 }
+
+func TestResumeWithoutRepairOffer(t *testing.T) {
+	ctx := t.Context()
+	home, db, p, task := mergeCommandFixture(t)
+	if err := db.SetEnabled(ctx, p.Path, true); err != nil {
+		t.Fatal(err)
+	}
+	task, err := db.OfferRepair(ctx, task, "", "pending")
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err = db.SetControls(ctx, task, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := store.ReadDashboard(ctx, home, 42)
+	if err != nil || len(data.Tasks) != 1 || data.Tasks[0].CanGrant {
+		t.Fatal(data, err)
+	}
+	want := ipc.Control{Action: "resume", Project: task.ProjectID, Issue: 42, Task: task.ID, Version: task.Version}
+	t.Run("dashboard", func(t *testing.T) {
+		u := controlSnapshot()
+		u.data = data
+		d := dashboard{}
+		d.apply(u)
+		d.frame(110, 30)
+		d.key('g')
+		if d.confirm != nil || d.request != nil {
+			t.Fatal("grant available without offer")
+		}
+		d.key('p')
+		if d.confirm == nil || d.confirm.control != want {
+			t.Fatal(d.actionKeys())
+		}
+		d.frame(110, 30)
+		d.key('y')
+		if d.request == nil || d.request.control != want {
+			t.Fatal(d.request)
+		}
+	})
+	t.Run("status", func(t *testing.T) {
+		got := formatStatus(data.Tasks, false, 42)
+		if !strings.Contains(got, "batonic task resume ") || strings.Contains(got, "Manual recovery") || strings.Contains(got, "grant-repair") {
+			t.Fatal(got)
+		}
+	})
+	t.Run("issue", func(t *testing.T) {
+		peer := &taskPeer{probe: func() bool { return true }}
+		cmd := taskCommands(peer, nil)
+		cmd.SetArgs([]string{"resume", "42", "--live", "--project", p.Path})
+		cmd.SetOut(io.Discard)
+		if err := cmd.ExecuteContext(t.Context()); err != nil || len(peer.sent) != 1 || peer.sent[0] != want {
+			t.Fatal(err, peer.sent)
+		}
+	})
+}

@@ -516,7 +516,7 @@ func TestGitLabForeground(t *testing.T) {
 	seed := mainSeed(t)
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
-	for _, mode := range []string{"sync", "sync-close", "sync-label", "conflict_read_error", "conflict_receipt_error", "moved_target", "target_guard", "blocked_review_refresh", "conflict_during_ci", "edit", "legacy", "fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "disabled", "submission", "blockers", "approval-error", "approval-stop", "optional", "unknown-note", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "resolved", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
+	for _, mode := range []string{"sync", "sync-close", "sync-label", "conflict_read_error", "conflict_receipt_error", "moved_target", "target_guard", "blocked_review_refresh", "conflict_during_ci", "edit", "legacy", "fetch", "advance", "revoke", "close-reopen", "label-503", "recovery-close", "nested-close", "nested-label", "nested-assignee", "auto", "grant", "disabled", "submission", "blockers", "approval-error", "approval-stop", "optional", "unknown-note", "missing", "retry_limit", "recover", "startup", "crash", "receipt", "resolved", "unpushed", "repair_startup", "pause", "cancel", "pause/prepare", "cancel/prepare", "pause/withdraw", "cancel/withdraw", "pause/start", "cancel/start", "pause/withdrawn", "cancel/withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, home := t.Context(), t.TempDir()
 			f := &labFixture{t: t, approved: true, recoverReview: mode == "recover" || mode == "approval-error" || mode == "approval-stop", revoke: mode == "revoke" || mode == "close-reopen" || mode == "label-503" || strings.HasPrefix(mode, "nested-"), revocation: mode}
@@ -585,6 +585,9 @@ func TestGitLabForeground(t *testing.T) {
 					args = []string{"-test.run=^TestSilentReviewer$", "--", filepath.Join(t.TempDir(), "started"), "fail-session"}
 				}
 				cfg.Agents[cfg.Review.Agent] = config.Agent{Command: exe, Args: args}
+			}
+			if mode == "grant" {
+				cfg.Repair.MaxRounds = 0
 			}
 			cfg.Execution.MaxTurns = 2
 			if mode == "missing" {
@@ -717,6 +720,19 @@ func TestGitLabForeground(t *testing.T) {
 					}
 					if out := d.gitLabTask().implement(ctx, i, &task); out.PullRequest != 7 {
 						t.Fatal(out)
+					}
+					return Result{}
+				}
+				if phase == "grant" {
+					if err := db.SetEnabled(ctx, p.Path, true); err != nil {
+						t.Fatal(err)
+					}
+					task, e := db.Task(ctx, p.ID, 42)
+					if e != nil {
+						t.Fatal(e)
+					}
+					if err := d.grantRepair(ctx, task); err != nil {
+						t.Fatal(err)
 					}
 					return Result{}
 				}
@@ -1135,6 +1151,16 @@ func TestGitLabForeground(t *testing.T) {
 				saved, err := openOfflineStore(t, home).Task(ctx, p.ID, 42)
 				if err != nil || !f.mergeConflict || got.Rounds != 0 || saved.Turns != 0 || saved.RepairRounds != 0 || f.reply || starts != 3 {
 					t.Fatal(got, saved, err, starts)
+				}
+				return
+			}
+			if mode == "grant" {
+				if r := pass("Blocked"); r.Reason != "repair_limit" {
+					t.Fatal(r)
+				}
+				pass("grant")
+				if r := pass("Reviewing"); r.Rounds != 1 || !f.reply {
+					t.Fatal(r)
 				}
 				return
 			}

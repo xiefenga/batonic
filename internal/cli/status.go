@@ -148,6 +148,7 @@ func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool
 		fmt.Fprintf(out, "  %s%d", label, t.PullRequest)
 	}
 	fmt.Fprintf(out, "  CI %s  repairs %d", statusValue(t.CIState), t.RepairRounds)
+	out.WriteString(grantSummary(t.GrantStatus))
 	fmt.Fprintf(out, "  Review %s", d.ui(review(t)))
 	if t.Reason != "" {
 		fmt.Fprintf(out, "  reason %s", statusValue(t.Reason))
@@ -206,6 +207,9 @@ func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool
 			fmt.Fprintf(out, "  Control key %s (add --live with daemon, cancel is permanent)\n", key)
 			switch {
 			case !t.Paused:
+				if t.CanGrant {
+					fmt.Fprintf(out, "  batonic task grant-repair %s\n", key)
+				}
 				fmt.Fprintf(out, "  batonic task pause %s\n", key)
 			case !resumeAvailable(t):
 				out.WriteString("  Manual recovery required before resume.\n")
@@ -241,7 +245,7 @@ func startupRetry(t store.TaskStatus) bool {
 }
 
 func resumeAvailable(t store.TaskStatus) bool {
-	return t.Reason != "termination_unconfirmed" && (t.Phase != "Blocked" || startupRetry(t) || t.Reason == "interrupted")
+	return t.Reason != "termination_unconfirmed" && (t.Phase != "Blocked" || t.Reason == "repair_limit" || startupRetry(t) || t.Reason == "interrupted")
 }
 
 func fetchAdvice(category string) string {

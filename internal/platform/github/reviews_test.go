@@ -107,7 +107,10 @@ func TestReviewVerdicts(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := observe(t, reviewStep{response: revisionJSON(tc.reviews, unresolvedThread+","+resolvedThread)})
-			want := Revision{IssueTitle: "Updated title", ReviewObserved: true, HeadSHA: workspaceSHA, BaseSHA: reviewBaseSHA, TargetSHA: reviewBaseSHA, Verdict: tc.want, IssueState: "OPEN", OpenThreads: 1}
+			if len(got.Evidence) != 64 {
+				t.Fatal("missing review digest")
+			}
+			want := Revision{Evidence: got.Evidence, IssueTitle: "Updated title", ReviewObserved: true, HeadSHA: workspaceSHA, BaseSHA: reviewBaseSHA, TargetSHA: reviewBaseSHA, Verdict: tc.want, IssueState: "OPEN", OpenThreads: 1}
 			if err != nil || got != want {
 				t.Fatalf("result %+v, error %v", got, err)
 			}

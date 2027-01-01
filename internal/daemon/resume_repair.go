@@ -41,6 +41,10 @@ func (d dispatcher) resumeRepair(ctx context.Context, t store.Task, r Resume) (R
 		return Result{}, store.ErrStale
 	}
 	f.prepared, f.resumeTarget = true, tip
+	f.resumeGrant, err = d.db.SpentRepairGrant(ctx, t)
+	if err != nil {
+		return Result{}, err
+	}
 	f.messages.Initial = "Continue the interrupted repair in this session. Inspect existing edits, staged resolution and remote effects first. Preserve all work, resume unfinished tests and never repeat completed writes.\n" + f.messages.Initial
 	observed := t
 	observed.Phase = "Repairing"

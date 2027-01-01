@@ -40,6 +40,7 @@ func formatHistory(entries []store.HistoryEntry, samples ...ipc.Activity) string
 		}
 		seen[e.TaskID] = true
 		fmt.Fprintf(&out, "  Current local task %s  repair rounds %d", e.Phase, e.Rounds)
+		out.WriteString(grantSummary(e.GrantStatus))
 		if e.PullRequest > 0 {
 			label := "PR #"
 			if e.GitLab {

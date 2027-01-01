@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
+	"slices"
 
 	"github.com/xiefenga/batonic/internal/platform"
 )
@@ -44,10 +45,11 @@ func (r *Reader) observeCI(ctx context.Context, p PullRequest, allowConflict boo
 	if err != nil {
 		return blocked, err
 	}
+	failures := map[int64][]int64{}
 	states := map[string]bool{}
 	var passed, total int
 	for _, v := range list {
-		state, err := r.pipelineState(ctx, v)
+		state, err := r.pipelineState(ctx, v, failures)
 		if err != nil {
 			return blocked, err
 		}
@@ -96,6 +98,9 @@ func (r *Reader) observeCI(ctx context.Context, p PullRequest, allowConflict boo
 		return blocked, ErrPullRequestUncertain
 	}
 	result := CI{HeadSHA: p.HeadSHA, State: state}
+	if state == "failed" {
+		result.Evidence = platform.EvidenceDigest(list, failures)
+	}
 	if state == "pending" {
 		result.Passed, result.Total, result.HasFailure = passed, total, states["failed"]
 	}
@@ -149,7 +154,7 @@ func (r *Reader) pipelines(ctx context.Context, p PullRequest) (map[int64]pipeli
 	return result, nil
 }
 
-func (r *Reader) pipelineState(ctx context.Context, v pipeline) (string, error) {
+func (r *Reader) pipelineState(ctx context.Context, v pipeline, failures map[int64][]int64) (string, error) {
 	switch v.Status {
 	case "success":
 		return "passed", nil
@@ -193,10 +198,12 @@ func (r *Reader) pipelineState(ctx context.Context, v pipeline) (string, error) 
 		if job.Reason != "script_failure" {
 			return "infrastructure", nil
 		}
+		failures[v.ID] = append(failures[v.ID], job.ID)
 		failed = true
 	}
 	if !failed {
 		return "infrastructure", nil
 	}
+	slices.Sort(failures[v.ID])
 	return "failed", nil
 }

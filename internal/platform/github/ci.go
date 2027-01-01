@@ -1,10 +1,12 @@
 package github
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -149,8 +151,22 @@ func (s *TokenSource) ObserveCI(ctx context.Context, repo, sha, target string) (
 			result.Passed, result.Total = counts.passed, counts.total
 		}
 	}
+	if outcome == ciFailed {
+		sortEvidence(checks)
+		sortEvidence(statuses)
+		sortEvidence(runs)
+		result.Evidence = platform.EvidenceDigest(checks, statuses, runs)
+	}
 	result.State = [...]string{"empty", "passed", "failed", "pending", "infrastructure"}[outcome]
 	return result, nil
+}
+
+// Provider pagination order is not part of a repair authorization.
+func sortEvidence[T interface{ identity() ciRecord }](rows []T) {
+	slices.SortFunc(rows, func(a, b T) int {
+		x, y := a.identity(), b.identity()
+		return cmp.Or(cmp.Compare(x.ID, y.ID), cmp.Compare(x.Attempt, y.Attempt))
+	})
 }
 
 func (s *TokenSource) ciResult(ctx context.Context, base, sha string, checks []checkRun, statuses []commitStatus, runs []actionRun, counts *progress) (ciOutcome, error) {

@@ -20,7 +20,7 @@ type Control struct {
 func ParseControl(action, key string) (Control, error) {
 	c := Control{Action: action}
 	switch action {
-	case "pause", "resume", "cancel", "retry":
+	case "pause", "resume", "cancel", "retry", "grant-repair":
 	default:
 		return Control{}, errProtocol
 	}

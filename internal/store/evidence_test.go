@@ -332,7 +332,10 @@ func TestCIDetailUpgrade(t *testing.T) {
 				setup += submissionSchema + "INSERT INTO review_submissions SELECT id,16,1,0,1,1 FROM runs;"
 			case "review_inputs":
 				setup += "CREATE TABLE review_inputs(run_id INTEGER NOT NULL REFERENCES runs(id), digest TEXT NOT NULL, PRIMARY KEY(run_id,digest)) STRICT; INSERT INTO review_inputs SELECT id,'original' FROM runs;"
-			case "run_owners", "repair_grants":
+			case "repair_grants":
+				setup += "DROP TABLE repair_offers; DROP TABLE paused_grant_runs; DROP TABLE repair_grants;"
+				fallthrough
+			case "run_owners":
 				setup += "CREATE TABLE " + preview + " (run_id INTEGER REFERENCES runs(id)); INSERT INTO " + preview + " SELECT id FROM runs;"
 			}
 			if _, err := db.db.ExecContext(ctx, setup+"PRAGMA user_version="+layout[:2]); err != nil {
@@ -358,6 +361,16 @@ func TestCIDetailUpgrade(t *testing.T) {
 			var version int
 			if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != currentSchemaVersion {
 				t.Fatal(version, err)
+			}
+			if preview == "repair_grants" {
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				db = openStore(t, home)
+				if reopened := read(); reopened.GrantStatus != (GrantStatus{}) || after.GrantStatus != (GrantStatus{}) {
+					t.Fatal("run ID became authorization", reopened, after)
+				}
+				preview = "preview_repair_grants"
 			}
 			if preview != "" {
 				var count int

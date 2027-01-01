@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/xiefenga/batonic/internal/platform"
 )
 
 // ReviewSession belongs to a single serialized Reviewer run. Discard it on
@@ -350,7 +352,7 @@ func (s *ReviewSession) signals(ctx context.Context, e *ReviewEvidence) error {
 			return err
 		}
 		if blocking {
-			e.Notes = append(e.Notes, Note{AuthorID: n.Author.ID, Resolvable: true, Finding: true})
+			e.Notes = append(e.Notes, Note{Evidence: platform.EvidenceDigest(thread.ID, n), AuthorID: n.Author.ID, Resolvable: true, Finding: true})
 		}
 	}
 	if !s.requests {
@@ -427,6 +429,8 @@ func (s *ReviewSession) observe(ctx context.Context, allowConflict bool) (Review
 	if current, err := s.reader.readOpen(ctx, s.pull, allowConflict); err != nil || current != s.mrID {
 		return ReviewEvidence{}, ErrPullRequestUncertain
 	}
+	slices.SortFunc(e.Notes, func(a, b Note) int { return strings.Compare(a.Evidence, b.Evidence) })
+	slices.Sort(e.ActiveChangeRequests)
 	e.Approval = s.proof
 	return e, nil
 }
