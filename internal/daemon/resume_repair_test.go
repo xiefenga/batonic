@@ -105,6 +105,21 @@ func interruptedRepair(t *testing.T, survivor, certified bool) {
 	}
 	scheduler := newScheduler(1)
 	load := func(context.Context, int64, string) (dispatcher, error) { return d, nil }
+	if !survivor && !certified {
+		// This zero-turn continuation already inherits a prompted repair.
+		// Neither task show nor a submitted retry may invalidate its scoped command.
+		key := controlKey(t, d, 42, "retry")
+		for _, probe := range []bool{true, false} {
+			result, err := scheduler.retryAdmission(ctx, d.db, key, load, probe)
+			if !errors.Is(err, store.ErrStale) || result.Step != "" || result.Queued {
+				t.Errorf("retry probe=%t: got %+v, %v", probe, result, err)
+			}
+			got := recoveryTask(t, d)
+			if got.Version != key.Version || got.RetryStep != "" || got.RunID != reserved.RunID {
+				t.Fatalf("retry probe=%t changed continuation: version=%d step=%q", probe, got.Version, got.RetryStep)
+			}
+		}
+	}
 	if err := scheduler.control(ctx, d.db, controlKey(t, d, 42, "pause"), load); err != nil {
 		t.Fatal(err)
 	}
