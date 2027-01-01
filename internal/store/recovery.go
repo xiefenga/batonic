@@ -70,7 +70,7 @@ type Recovery struct {
 
 // IsRepair identifies both original and explicitly retried repair runs.
 func (r Recovery) IsRepair() bool {
-	return r.Purpose == "repair" || r.Purpose == "retry_repair"
+	return r.Purpose == "repair" || r.Purpose == "retry_repair" || r.Purpose == "resume_repair"
 }
 
 // UpdatesBranch includes syncs for push reconciliation only. A sync
@@ -251,6 +251,17 @@ func recoverControlled(ctx context.Context, tx *sql.Tx) error {
 			reason = "interrupted"
 		} else if !t.Revoked && (!StartupFailure(reason) || reason == StartupFetch || t.Turns != 0 || t.SessionID != "") {
 			continue
+		}
+		// A crash can also occur between ConfirmExit and FinishStopped.
+		// Exit proves the process stopped, not that its write settled.
+		res, err := tx.ExecContext(ctx, "UPDATE run_owners SET orphan=1 WHERE run_id=? AND writer=? AND write_access", t.RunID, t.writer)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n > 0 {
+			reason = "uncertain"
 		}
 		if _, err = sealControlled(ctx, tx, t, proof, reason, false); err != nil {
 			return err

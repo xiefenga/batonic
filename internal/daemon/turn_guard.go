@@ -29,6 +29,7 @@ type turnGuard struct {
 	notes         map[[32]byte]bool
 	publicationMu sync.Mutex
 	publishedHead string
+	resumeTarget  string
 	stopped       bool
 }
 
@@ -142,6 +143,23 @@ func (g *turnGuard) allowToken(ctx context.Context) bool {
 		if err != nil {
 			return g.deny(ctx, err)
 		}
+		if g.resumeTarget != "" {
+			if r.TargetSHA != g.resumeTarget {
+				return false
+			}
+			if r.Conflict {
+				// The remote can still report a conflict until the resolved merge
+				// is pushed. Require a clean descendant of both pinned commits.
+				tree := d.tree(t.Issue)
+				local, e := tree.Inspect(ctx, t.BaselineSHA)
+				if e != nil || local.Branch != t.Branch || r.HeadSHA != t.HeadSHA ||
+					!tree.Advances(ctx, t.HeadSHA, local.SHA) || !tree.Advances(ctx, g.resumeTarget, local.SHA) ||
+					!d.repairRefs(ctx, *t, g.resumeTarget) {
+					return false
+				}
+				r.Conflict = false
+			}
+		}
 		if r.Merged || r.Closed || r.Conflict || r.BaseSHA != t.BaselineSHA || t.Phase == "RunningReview" && r.Verdict != "" {
 			return false
 		}
@@ -162,6 +180,9 @@ func (g *turnGuard) allowToken(ctx context.Context) bool {
 	}
 	if !d.compatible(ctx, *t) {
 		return g.deny(ctx, ctx.Err())
+	}
+	if d.db.RecordWriteAccess(ctx, *t) != nil {
+		return false
 	}
 	return !g.revoked.Load() && d.active(ctx, *t) && g.turn.Load() == t
 }

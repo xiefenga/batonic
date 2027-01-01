@@ -145,6 +145,7 @@ type runActivity uint8
 const (
 	inactive runActivity = iota
 	prompting
+	recovering
 	verifying
 	waiting
 )
@@ -154,6 +155,8 @@ func sampleActivity(activities *sync.Map, limit int) ipc.Activity {
 	activities.Range(func(key, value any) bool {
 		id := key.(string)
 		switch value.(func() runActivity)() {
+		case recovering:
+			sample.Recovering = append(sample.Recovering, id)
 		case prompting:
 			sample.Active = append(sample.Active, id)
 		case verifying:

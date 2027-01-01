@@ -29,7 +29,7 @@ func diagnosticOptions(level slog.Leveler) *slog.HandlerOptions {
 				}
 			case slog.MessageKey:
 				switch a.Value.String() {
-				case "daemon.reloaded", "daemon.reload_failed", "daemon.start_failed", "daemon.started", "daemon.stopped", "daemon.poll_started", "daemon.log_failed",
+				case "daemon.previous_shutdown_unrecorded", "daemon.reloaded", "daemon.reload_failed", "daemon.start_failed", "daemon.started", "daemon.stopped", "daemon.poll_started", "daemon.log_failed",
 					"daemon.merge_reconciliation_failed", "daemon.poll_failed", "daemon.task_blocked", "daemon.gitlab_http", "cli.execute", "cli.output_failed", "cli.invalid_arguments":
 					return slog.String("event", a.Value.String())
 				}

@@ -25,6 +25,7 @@ type followup struct {
 	prepared            bool
 	sync                syncEvidence
 	findings            workflow.RepairContext
+	resumeTarget        string
 	inputs              platform.ReviewInputs
 	continuation        bool
 }
@@ -209,6 +210,9 @@ func (d dispatcher) finishFollowup(ctx context.Context, active store.Task, f fol
 			}
 			reason, beforeLaunch = failure.Reason, failure.BeforeLaunch
 		} else {
+			if guard, ok := server.(*turnGuard); ok {
+				guard.resumeTarget = f.resumeTarget
+			}
 			head, reason = d.runFollowup(ctx, &active, f, server)
 		}
 	}
@@ -458,6 +462,10 @@ func (f followup) clean(ctx context.Context, t store.Task) bool {
 	rev := workspace.Revision{SHA: t.HeadSHA}
 	if f.purpose == "repair" {
 		rev.Branch = t.Branch
+		if f.resumeTarget != "" {
+			_, _, err := f.tree.ResumeDirectories(ctx, f.path, rev, f.resumeTarget)
+			return err == nil
+		}
 	}
 	return f.tree.Verify(ctx, f.path, rev) == nil
 }
@@ -495,6 +503,17 @@ func (d dispatcher) checkTurn(ctx context.Context, t store.Task, f *followup, su
 		}
 		return false, ""
 	}
+	observed := r
+	if f.resumeTarget != "" {
+		if r.TargetSHA != f.resumeTarget || !d.repairRefs(ctx, t, f.resumeTarget) {
+			return false, "head_changed"
+		}
+		// Evaluate the existing round against the same pre-admission budget.
+		t.RepairRounds--
+		if r.Conflict && f.tree.ResolvedMerge(ctx, f.path, f.resumeTarget) {
+			r.Conflict = false
+		}
+	}
 	if r.Conflict {
 		return false, "merge_conflict"
 	}
@@ -525,13 +544,18 @@ func (d dispatcher) checkTurn(ctx context.Context, t store.Task, f *followup, su
 		}
 		var ciHead string
 		if d.cfg.CI.Mode != "disabled" {
-			ci, err := d.ci(ctx, t)
+			var ci platform.CI
+			if d.lab != nil && observed.Conflict {
+				ci, err = d.lab.PollCI(ctx, labPull(t))
+			} else {
+				ci, err = d.ci(ctx, t)
+			}
 			ciHead = ci.HeadSHA
 			if err != nil || ci.HeadSHA != t.HeadSHA {
 				return false, "uncertain"
 			}
 			// A changed result blocks admission.
-			d.recordStatus(ctx, t, r, nil, &ci)
+			d.recordStatus(ctx, t, observed, nil, &ci)
 			if ci.State != t.CIState {
 				return false, "uncertain"
 			}

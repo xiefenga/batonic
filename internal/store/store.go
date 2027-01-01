@@ -67,7 +67,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 27
+const currentSchemaVersion = 28
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -80,7 +80,7 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	// Preview databases shared version numbers. Read only installed fields
 	// and replay idempotent migrations from the first missing feature.
 	if version >= 17 && version <= currentSchemaVersion {
-		var revision, messages, requests, deadlines, inputs, syncs, submissions, detail, merger, waiting bool
+		var revision, messages, requests, deadlines, inputs, syncs, submissions, detail, merger, waiting, owners bool
 		if err := tx.QueryRowContext(ctx, `SELECT
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status'),
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages'),
@@ -94,7 +94,8 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
  (SELECT count(*)=2 FROM sqlite_schema WHERE type='table' AND name IN ('merge_intents','merger_bindings')),
  EXISTS(SELECT 1 FROM pragma_table_info('waiting_merges') WHERE name='generation') AND
  EXISTS(SELECT 1 FROM pragma_table_info('waiting_merges') WHERE name='auto_revision') AND
- EXISTS(SELECT 1 FROM pragma_table_info('merge_intents') WHERE name='auto_revision')`).Scan(&revision, &messages, &requests, &deadlines, &inputs, &syncs, &submissions, &detail, &merger, &waiting); err != nil {
+ EXISTS(SELECT 1 FROM pragma_table_info('merge_intents') WHERE name='auto_revision'),
+ (SELECT count(*)=2 FROM sqlite_schema WHERE type='table' AND name IN ('run_owners','daemon_starts'))`).Scan(&revision, &messages, &requests, &deadlines, &inputs, &syncs, &submissions, &detail, &merger, &waiting, &owners); err != nil {
 			return 0, err
 		}
 		switch {
@@ -118,6 +119,8 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 			return 24, nil
 		case version >= 26 && !waiting:
 			return 25, nil
+		case version >= 28 && !owners:
+			return 27, nil
 		}
 	}
 	if version == 14 || version == 15 {
@@ -380,6 +383,11 @@ PRAGMA user_version=24;`); err != nil {
 	case 26:
 		if _, err := tx.ExecContext(ctx, autoMergeSchema); err != nil {
 			return fmt.Errorf("migrate task merge consent: %w", err)
+		}
+		fallthrough
+	case 27:
+		if err := migrateOwnership(ctx, tx); err != nil {
+			return fmt.Errorf("migrate run ownership: %w", err)
 		}
 	case currentSchemaVersion:
 	default:

@@ -413,12 +413,38 @@ func (s *Store) reserveTurn(ctx context.Context, t Task, inputs *platform.Review
 		if current.Turns == 0 {
 			switch current.Phase {
 			case "Repairing":
-				if current.SyncTarget == "" || current.SyncCombined {
-					current.RepairRounds++
+				var resumed bool
+				if err := tx.QueryRowContext(ctx, "SELECT purpose='resume_repair' FROM runs WHERE id=?", current.RunID).Scan(&resumed); err != nil {
+					return err
+				}
+				if resumed {
+					var moved bool
+					if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM run_owners o
+ WHERE o.run_id=? AND o.target<>coalesce((SELECT tip FROM github_targets WHERE task_id=?),?))`,
+						current.RunID, current.ID, current.BaselineSHA).Scan(&moved); err != nil {
+						return err
+					}
+					if moved {
+						return ErrStale
+					}
+				} else {
+					// The verified target may advance while ACP opens. Pin it
+					// when charging the round, never on a continuation.
+					if _, err := tx.ExecContext(ctx, `UPDATE run_owners SET target=coalesce(
+ (SELECT tip FROM github_targets WHERE task_id=?),?) WHERE run_id=? AND writer=?`,
+						current.ID, current.BaselineSHA, current.RunID, s.writer); err != nil {
+						return err
+					}
+					if current.SyncTarget == "" || current.SyncCombined {
+						current.RepairRounds++
+					}
 				}
 			case "RunningReview":
 				current.ReviewSHA, current.Reviewed = current.HeadSHA, true
 			}
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE run_owners SET activity=unixepoch() WHERE run_id=? AND writer=?", current.RunID, s.writer); err != nil {
+			return err
 		}
 		return tx.QueryRowContext(ctx, `UPDATE runs SET turns=turns+1 WHERE id=? RETURNING turns`, current.RunID).Scan(&current.Turns)
 	})
@@ -629,6 +655,7 @@ func (s *Store) ResumeCoding(ctx context.Context, t Task) (Task, error) {
  WHERE id=? AND task_id=? AND role='Coder' AND purpose IN ('implementation','retry_coding','resume_coding')
  AND status='blocked' AND reason='interrupted' AND ended_at IS NOT NULL AND turns>0
  AND EXISTS(SELECT 1 FROM run_recovery x WHERE x.run_id=runs.id AND x.writer=runs.writer AND x.exited)
+ AND NOT EXISTS(SELECT 1 FROM run_owners o WHERE o.run_id=runs.id AND o.orphan AND o.write_access)
  AND baseline_sha=? AND pull_request=0 ON CONFLICT DO NOTHING RETURNING id`, s.writer, c.RunID, c.ID, c.BaselineSHA).Scan(&c.RunID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrStale
@@ -765,7 +792,8 @@ func (s *Store) RecoverPublication(ctx context.Context, t Task, branch, head, di
 		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND task_id=? AND status='blocked' AND ended_at IS NOT NULL
  AND purpose IN ('implementation','retry_coding','resume_coding') AND reason=? AND (head_sha='' OR head_sha=?)
  AND coalesce((SELECT tip FROM github_targets WHERE task_id=?),?)=?
- AND (? > 0 OR NOT EXISTS(SELECT 1 FROM publication_effects WHERE run_id=?))
+ AND (? > 0 OR (NOT EXISTS(SELECT 1 FROM publication_effects WHERE run_id=?)
+ AND NOT EXISTS(SELECT 1 FROM run_owners o WHERE o.run_id=runs.id AND o.orphan AND o.write_access)))
  AND NOT EXISTS(SELECT 1 FROM runs WHERE task_id=? AND ended_at IS NULL))`, c.RunID, c.ID, c.Reason, head, c.ID, c.BaselineSHA, tip, pr, c.RunID, c.ID).Scan(&ok)
 		if err != nil || !ok {
 			return ErrStale

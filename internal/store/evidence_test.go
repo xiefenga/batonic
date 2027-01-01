@@ -304,7 +304,7 @@ func TestCIDetailUpgrade(t *testing.T) {
 				}
 			}
 			save()
-			setup := "DROP TABLE pending_gitlab_discussions; DROP TABLE review_submissions; DROP TRIGGER sync_progress; DROP TABLE target_syncs; DROP TABLE review_inputs; DROP TRIGGER reset_ci_detail;"
+			setup := "DROP TABLE run_owners; DROP TABLE daemon_starts; DROP TABLE pending_gitlab_discussions; DROP TABLE review_submissions; DROP TRIGGER sync_progress; DROP TABLE target_syncs; DROP TABLE review_inputs; DROP TRIGGER reset_ci_detail;"
 			if layout[:2] < "20" {
 				setup += "DROP TRIGGER retire_request; DROP TABLE retry_requests; ALTER TABLE read_retries DROP COLUMN worker; ALTER TABLE read_retries DROP COLUMN budget; ALTER TABLE read_retries DROP COLUMN advanced; ALTER TABLE read_retries DROP COLUMN provider_until; ALTER TABLE fetch_failures DROP COLUMN provider_until;"
 			}

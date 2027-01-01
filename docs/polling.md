@@ -2,7 +2,7 @@
 
 [Registration](registration.md) · [Roadmap](roadmap.md) · [简体中文](zh/polling.md)
 
-Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. Schema version 14 adds a digest of the coding issue identity and content. Version 15 records initial fetch failures. Version 16 adds durable platform read retries and preserves schedules from retry previews of versions 14 and 15. Version 25 adds optional Merger registrations and merge intents after the retry and provider deadline migrations. Version 26 stores waiting merge requests and their authorization. Version 27 records task consent and withdrawal attempts. Older builds cannot open the upgraded database. Read-only status can still inspect versions 11 through 26 without upgrading them.
+Use only a trusted, registered checkout. This command can run local tools with your agent's permissions, push a branch, open a PR or MR, publish a review and push repairs. A worktree provides no operating system sandbox. Check target protections and human-only merge restrictions separately. Back up an existing database before upgrading. Migration preserves registrations and tasks. Schema version 14 adds a digest of the coding issue identity and content. Version 15 records initial fetch failures. Version 16 adds durable platform read retries and preserves schedules from retry previews of versions 14 and 15. Version 17 tracks revision evidence. Version 18 adds private task messages. Version 19 adds online retries. Version 20 records provider deadlines. Version 21 records review input digests. Version 22 records target syncs. Version 23 records review submissions. Version 24 adds CI details. Version 25 adds optional Merger registrations and merge intents after the retry and provider deadline migrations. Version 26 stores waiting merge requests and their authorization. Version 27 records task consent and withdrawal attempts. Version 28 stores process ownership, activity and daemon starts. Migration cannot reconstruct missing exit evidence. Older builds cannot open the upgraded database. Read-only status can still inspect versions 11 through 27 without upgrading them.
 
 ```sh
 batonic project poll ./checkout --issue 42
@@ -45,7 +45,17 @@ Use `batonic status` during polling. Diagnostics go to stderr. For `daemon.poll_
 
 Run a normal poll or start the foreground daemon. Each pass checks saved claims and runs even if the issue has disappeared from the trigger list. A claim with no run can start once after fresh authorization. For an interrupted run, Batonic checks the original role, session, managed paths and clean commits. It rechecks the target, linked PR or MR, review, CI and merge state independently. A push alone leaves the task blocked. A verified repair keeps its original round count.
 
-Only the original supervisor can record that the process tree exited. On macOS, Linux and Windows, a missing exit record (including for older in-flight runs) leaves the task blocked with `termination_unconfirmed`. Batonic never signals a saved PID on restart. Polling continues to check remote facts and can report a merge while retaining the trees. Inspect the original process and worktrees before intervening. Startup retry cannot clear this block.
+Under the account lock, startup checks interrupted runs before project preparation or discovery. Each new agent records the writer instance, run, target and process group (macOS/Linux) or named kill-on-close job (Windows). Batonic checks the entire group or job without signalling any saved PID. A missing leader, timeout, lost IPC or conflict cannot certify exit. Unix supervision covers processes that remain in the managed group. Do not use agents that detach helpers.
+
+A surviving group, reused group ID, failed probe or missing ownership record (including older runs) leaves `termination_unconfirmed`. Preserve the tree. Check the original manager, account and descendants independently. Stop verified survivors through their owner, then restart polling to repeat the probe. Never kill by saved PID, edit SQLite or launch another writer. If proof is unavailable, retain the quarantine and inspect the work and remote history manually. Other tasks may proceed.
+
+After exit confirmation run an ordinary poll to reconcile publications. For an interrupted repair, stop polling and inspect `batonic status --once --issue 42`, the recorded Coder tree, index, unstaged and untracked files, merge state and remote effects. Only if all edits belong to this repair and no write is outstanding, use the exact confirmation shown for the current run, task version and source head. For example:
+
+```sh
+batonic project poll ./checkout --issue 42 --resume-repair 31.18@89abcdef0123456789abcdef0123456789abcdef
+```
+
+This reserves one `resume_repair` run in the original session and round. It rechecks registration, permissions, trigger, controls, settings, review, CI, both refs and the managed branch. It accepts a resolved merge staged against the pinned target and preserves other edits. Unmerged index entries, a lost session, changed refs or possible publication after write access block continuation. Inspect late effects with ordinary polling. The command cannot override quarantine.
 
 GitHub requires a formal verdict from the registered Reviewer on the exact head. GitLab also requires a saved receipt for that Reviewer, MR, run and head to verify approval. A retained approval alone cannot advance the task. If a write remains uncertain, poll again to check for late evidence. Recovery never repeats a prompt or creates another PR or MR.
 
@@ -298,7 +308,7 @@ While CI is pending, `5/7` means five successes among seven eligible units in th
 
 Set `BATONIC_REDUCED_MOTION=1` for static markers or `NO_COLOR=1` for plain text. The dashboard uses terminal background defaults unless `COLORFGBG` identifies a light or dark background.
 
-Use `--once` or redirect stdin or stdout to print one text snapshot without contacting the daemon. Both modes read the existing database without creating or migrating it. Viewing snapshots requires no credentials and does not contact a remote, trigger polling or start agents. A confirmed resume can check remote authorization and allow polling to continue.
+Text snapshots and history request a local daemon sample and remain available offline. A matching writer and run can show a live prompt or recovery in progress. Unmatched running records are stale or unverified. The last confirmed UTC activity is the recorded start, agent launch, prompt reservation or repair credential check. It cannot establish ongoing work. Both modes read the existing database without creating or migrating it. Viewing snapshots requires no credentials and does not contact a remote, trigger polling or start agents. A confirmed resume can check remote authorization and allow polling to continue.
 
 ## Codex ACP
 

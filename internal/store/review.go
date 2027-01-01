@@ -210,6 +210,14 @@ func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace 
 			if current.Phase != "Blocked" || current.Reason != recovery || !current.Reviewed || current.SessionID == "" || current.Agent != agent || current.RunWorkspace != workspace {
 				return ErrStale
 			}
+			var unsafeOrphan bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM run_owners
+ WHERE run_id=? AND orphan AND (write_access OR revoked))`, current.RunID).Scan(&unsafeOrphan); err != nil {
+				return err
+			}
+			if unsafeOrphan {
+				return ErrStale
+			}
 			if inputs != nil {
 				if err := missingReview(ctx, tx, *current); err != nil {
 					return err

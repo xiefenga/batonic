@@ -28,6 +28,8 @@ func (d *dashboard) prompting(t store.TaskStatus) bool {
 
 func (d *dashboard) phase(t store.TaskStatus) phase {
 	switch {
+	case d.online && !d.failed && !d.resuming && t.Activity != "" && slices.Contains(d.Recovering, t.Activity):
+		return phase{"◷", "Recovering", "waiting", "Checking interrupted work against platform evidence", amber}
 	case t.Reason == "termination_unconfirmed":
 		return blockedPhase(t.Reason, t.GitLab)
 	case t.MergeState == "withdrawal unconfirmed":

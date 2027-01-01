@@ -44,9 +44,10 @@ type Response struct {
 
 // Activity contains mutually exclusive opaque run IDs for a single status sample.
 type Activity struct {
-	Active    []string `json:",omitempty"`
-	Verifying []string `json:",omitempty"`
-	Waiting   []string `json:",omitempty"`
+	Recovering []string `json:",omitempty"`
+	Active     []string `json:",omitempty"`
+	Verifying  []string `json:",omitempty"`
+	Waiting    []string `json:",omitempty"`
 }
 
 func validCommand(cmd string) bool {
@@ -73,7 +74,7 @@ func (r Response) valid(cmd string) bool {
 		return false
 	}
 	seen := make(map[string]bool)
-	for _, ids := range [][]string{r.Active, r.Verifying, r.Waiting} {
+	for _, ids := range [][]string{r.Active, r.Verifying, r.Waiting, r.Recovering} {
 		if len(ids)+len(seen) > maxRows || cmd != "status" && ids != nil {
 			return false
 		}

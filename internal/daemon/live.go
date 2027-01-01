@@ -16,10 +16,11 @@ import (
 // Only the project's polling goroutine touches jobs. Completion channels
 // allow a pass to collect finished runs without waiting for slower siblings.
 type liveProjectPoll struct {
-	discoveryDue time.Time
-	jobs         map[int64]*job
-	retries      map[int64]readRetry
-	log          *slog.Logger
+	startupChecked bool
+	discoveryDue   time.Time
+	jobs           map[int64]*job
+	retries        map[int64]readRetry
+	log            *slog.Logger
 }
 
 type readRetry struct {
