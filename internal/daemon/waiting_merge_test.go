@@ -154,7 +154,11 @@ func TestWaitingMergePass(t *testing.T) {
 }
 
 func waitingService(t *testing.T, d dispatcher) (MergeService, *waitingMerger) {
-	id := platform.MergeIdentity{Host: d.p.Host, Repository: d.p.Repository, RepositoryID: d.p.RepositoryID, OwnerID: 2, CoderID: d.p.CoderID, ReviewerID: d.p.ReviewerID, MergerID: 88}
+	return waitingServiceForOwner(t, d, 2)
+}
+
+func waitingServiceForOwner(t *testing.T, d dispatcher, owner int64) (MergeService, *waitingMerger) {
+	id := platform.MergeIdentity{Host: d.p.Host, Repository: d.p.Repository, RepositoryID: d.p.RepositoryID, OwnerID: owner, CoderID: d.p.CoderID, ReviewerID: d.p.ReviewerID, MergerID: 88}
 	writer := &waitingMerger{recoveryMerger: &recoveryMerger{t: t}}
 	if err := d.db.BindMerger(t.Context(), d.p.ID, id, store.MergerBinding{BotID: id.MergerID, Generation: "test"}, ""); err != nil {
 		t.Fatal(err)
@@ -407,6 +411,14 @@ func TestPollMergeConsentWithdrawal(t *testing.T) {
 		t.Fatal(err)
 	}
 	delete(d.live.retries, task.Issue)
+	if err := d.db.SetEnabled(ctx, d.p.Path, true); err != nil {
+		t.Fatal(err)
+	}
+	for i := int64(0); i < 3; i++ {
+		if err := d.db.SetAutoMergeConsent(ctx, task, i, "squash", i != 1); err != nil {
+			t.Fatal(err)
+		}
+	}
 	s.refreshAutoMerges = func(ctx context.Context, d dispatcher, results []Result) error {
 		if len(results) != 1 {
 			return store.ErrStale
@@ -527,5 +539,233 @@ func TestMergeRefreshFiltersIndividualReads(t *testing.T) {
 	close(d.observations.expired)
 	if err := s.pollMerges(t.Context(), d, results, NewMergeService); err != nil || calls != 1 {
 		t.Fatal("stale policy reached consent", err, calls)
+	}
+}
+
+func automaticFixture(t *testing.T, lab bool) (dispatcher, int64) {
+	t.Helper()
+	if !lab {
+		d, r := reviewFixture(t)
+		d.source = queueSource{r.source}
+		return d, 2
+	}
+	ctx, home := t.Context(), t.TempDir()
+	db, err := store.Open(ctx, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	p := offlineLabProject(t, "https://gitlab.example")
+	p.AllowHTTP = false
+	p.AllowAdvertisedOriginMismatch = false
+	p.ID, err = db.RegisterGitLab(ctx, p, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := &offlineSource{target: "main", baseline: fmt.Sprintf("%040x", 123)}
+	d := dispatcher{db: db, home: home, source: queueSource{source}, p: project{ID: p.ID, RepositoryID: p.ProjectID, Host: p.Host, Repository: p.Repository, Path: p.Path, CoderID: p.Coder.ID, ReviewerID: p.Reviewer.ID}}
+	task, claimed, err := db.Claim(ctx, p.ID, 42)
+	if err != nil || !claimed {
+		t.Fatal(err)
+	}
+	must := func(task store.Task, err error) store.Task {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return task
+	}
+	task = must(db.Begin(ctx, task, "codex", t.TempDir(), source.baseline, source.target))
+	task = must(db.SaveSession(ctx, task, "original", nil))
+	task = must(db.StartTurn(ctx, task))
+	must(db.Finish(ctx, task, store.Outcome{PullRequest: 7, Branch: "topic", HeadSHA: fmt.Sprintf("%040x", 456)}))
+	return d, p.OwnerID
+}
+
+func TestCombinedAutoQueue(t *testing.T) {
+	t.Run("GitHub", func(t *testing.T) { combinedAutoQueue(t, false) })
+	t.Run("GitLab", func(t *testing.T) { combinedAutoQueue(t, true) })
+}
+
+func combinedAutoQueue(t *testing.T, lab bool) {
+	for _, scenario := range []string{"manual", "confirm", "off", "disable", "project manual", "task opt-in", "late withdrawal", "inherited", "stale target", "changed head", "single confirmation", "confirm to auto", "direct to queue"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			d, owner := automaticFixture(t, lab)
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			task, err := d.db.Task(ctx, d.p.ID, 42)
+			check(err)
+			task, err = d.db.Transition(ctx, task, "AwaitingMerge", "", "")
+			check(err)
+			check(d.db.SetEnabled(ctx, d.p.Path, true))
+			service, writer := waitingServiceForOwner(t, d, owner)
+			s := newScheduler(1)
+			load := func(mode string) {
+				check(os.WriteFile(filepath.Join(d.home, "config.yaml"), []byte("merge: {mode: "+mode+"}"), 0600))
+				cfg, err := config.Load(d.home, d.p.ID)
+				check(err)
+				s.settings = map[int64]projectSettings{d.p.ID: {cfg: cfg, observations: &observationPolicy{expired: make(chan struct{})}}}
+			}
+			load("auto")
+			if scenario == "manual" || scenario == "confirm" {
+				load(scenario)
+			}
+			if scenario == "task opt-in" {
+				load("manual")
+				check(d.db.SetAutoMergeConsent(ctx, task, 0, "squash", true))
+			}
+			open := func(_ context.Context, _ *store.Store, _ string, _ int64, auth MergeAuthorization) (MergeService, error) {
+				client := service
+				client.reader = writer
+				if auth == nil {
+					client.Writer = nil
+					client.Observe = nil
+					return client, nil
+				}
+				client.current = func(ctx context.Context, current store.Task, w platform.MergeWrite) bool {
+					if scenario == "late withdrawal" && current.Version > task.Version {
+						if err := d.db.SetAutoMergeConsent(ctx, current, 0, "", false); err != nil {
+							t.Error(err)
+							return false
+						}
+					}
+					method, ok := auth(ctx, current)
+					return ok && method == w.Method
+				}
+				return client, nil
+			}
+			s.installAutoMerge(open)
+			queue := func(n int) {
+				t.Helper()
+				rows, err := d.db.WaitingMerges(ctx, d.p.ID, task.Target)
+				if err != nil || len(rows) != n {
+					t.Fatalf("want %d waiting, got %+v %v", n, rows, err)
+				}
+			}
+			if scenario == "single confirmation" || scenario == "confirm to auto" {
+				load("confirm")
+				c, err := service.Readiness(ctx, task)
+				check(err)
+				check(service.Enqueue(ctx, c, task.BaselineSHA))
+				if scenario == "single confirmation" {
+					check(d.db.SetAutoMergeConsent(ctx, task, 0, "", false))
+					check(s.refreshAutoMerges(ctx, d, []Result{result(task)}))
+					queue(1)
+					return
+				}
+				// Editing settings without accepting the reload cannot invalidate a confirmation.
+				check(os.WriteFile(filepath.Join(d.home, "config.yaml"), []byte("merge: {mode: auto}"), 0600))
+				check(s.refreshAutoMerges(ctx, d, []Result{result(task)}))
+				queue(1)
+				load("auto")
+			}
+			if scenario == "direct to queue" || scenario == "confirm to auto" {
+				if scenario == "direct to queue" {
+					check(s.refreshAutoMerges(ctx, d, []Result{result(task)}))
+					queue(1)
+					observe := service.Observe
+					service.Observe = func(ctx context.Context, current store.Task) (workflow.MergeEvidence, error) {
+						e, err := observe(ctx, current)
+						e.ConditionalQueue = true
+						return e, err
+					}
+				}
+				check(s.pollMerges(ctx, d, []Result{result(task)}, open))
+				queue(0)
+				check(s.pollMerges(ctx, d, []Result{result(task)}, open))
+				queue(0)
+				if len(writer.writes) != 0 {
+					t.Fatal("submitted stale operation")
+				}
+				current, err := d.db.Task(ctx, d.p.ID, task.Issue)
+				check(err)
+				check(s.refreshAutoMerges(ctx, d, []Result{result(current)}))
+				queue(1)
+				rows, err := d.db.WaitingMerges(ctx, d.p.ID, task.Target)
+				check(err)
+				if !rows[0].Automatic || rows[0].Write.Queue != (scenario == "direct to queue") || rows[0].Version == task.Version {
+					t.Fatal(rows)
+				}
+				return
+			}
+			if scenario == "stale target" {
+				observe := service.Observe
+				service.Observe = func(ctx context.Context, current store.Task) (workflow.MergeEvidence, error) {
+					e, err := observe(ctx, current)
+					e.TargetSHA = task.HeadSHA
+					return e, err
+				}
+				check(s.pollMerges(ctx, d, []Result{result(task)}, open))
+				queue(0)
+				if len(writer.writes) != 0 {
+					t.Fatal(writer.writes)
+				}
+				return
+			}
+			check(s.refreshAutoMerges(ctx, d, []Result{result(task)}))
+			if scenario == "manual" || scenario == "confirm" {
+				queue(0)
+				return
+			}
+			queue(1)
+			if scenario == "task opt-in" {
+				check(d.db.SetAutoMergeConsent(ctx, task, 1, "squash", true))
+				queue(1)
+			}
+			switch scenario {
+			case "off":
+				rows, err := d.db.WaitingMerges(ctx, d.p.ID, task.Target)
+				check(err)
+				check(d.db.SetAutoMergeConsent(ctx, task, 0, "", false))
+				if err := d.db.WaitForAutomaticMerge(ctx, task, rows[0].Write, task.BaselineSHA, "test", 0); !errors.Is(err, store.ErrStale) {
+					t.Fatal(err)
+				}
+			case "disable":
+				check(d.db.SetEnabled(ctx, d.p.Path, false))
+			case "changed head":
+				observe := service.Observe
+				service.Observe = func(ctx context.Context, current store.Task) (workflow.MergeEvidence, error) {
+					e, err := observe(ctx, current)
+					e.Change.HeadSHA = task.BaselineSHA
+					return e, err
+				}
+				check(s.pollMerges(ctx, d, []Result{result(task)}, open))
+				if len(writer.writes) != 0 {
+					t.Fatal("submitted a changed head")
+				}
+				return
+			case "project manual":
+				load("manual")
+			default:
+				err = s.pollMerges(ctx, d, []Result{result(task)}, open)
+				if scenario == "late withdrawal" {
+					if _, ok := MergeRefusalReason(err); !ok || len(writer.writes) != 0 {
+						t.Fatal(err, writer.writes)
+					}
+				} else {
+					if !errors.Is(err, ErrMergeUncertain) || len(writer.writes) != 1 {
+						t.Fatal(err, writer.writes)
+					}
+					current, err := d.db.Task(ctx, d.p.ID, task.Issue)
+					check(err)
+					check(s.pollMerges(ctx, d, []Result{result(current)}, open))
+					if len(writer.writes) != 1 {
+						t.Fatal("replayed")
+					}
+				}
+				queue(0)
+				return
+			}
+			check(s.pollMerges(ctx, d, nil, open))
+			queue(0)
+			if len(writer.writes) != 0 {
+				t.Fatal(writer.writes)
+			}
+		})
 	}
 }

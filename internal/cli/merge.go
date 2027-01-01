@@ -17,6 +17,13 @@ func mergeTarget(t store.TaskStatus) ipc.MergeTarget {
 }
 
 func mergePrompt(m ipc.MergeTarget, link string, r ipc.MergeResult) string {
+	if m.Consent != "" {
+		effect := "Enable automatic merging for this task and future revisions of this change. Each new head must pass checks and review."
+		if r.Decision == "off" {
+			effect = "Disable automatic merging for this task, including future revisions. Overrides inherited auto."
+		}
+		return fmt.Sprintf("Task scope P%d %s #%d (task %d v%d)\n%s\nHead %s\nTarget %s\nMethod %s\nInherited mode %s\n%s\n%s", m.Project, statusValue(project(m.Host, m.Repository)), m.Issue, m.Task, m.Version, statusValue(link), statusValue(m.Head), statusValue(m.Target), r.Method, r.Policy, statusValue(r.Checks), effect)
+	}
 	op := "Merge"
 	if r.Queue {
 		op = "Enqueue"
@@ -29,6 +36,16 @@ func mergeOutcome(r ipc.MergeResult, err error, submitted bool) string {
 		return "Preview unavailable. Check the running daemon and Batonic home."
 	}
 	switch r.State {
+	case "enabled":
+		return "Automatic merging enabled for this task, including future revisions. Each head requires fresh verification."
+	case "already-merged":
+		return "Automatic merging disabled. The change already merged."
+	case "removed":
+		return "Automatic merging disabled. The platform queue entry is no longer active."
+	case "removal-unconfirmed":
+		return "Automatic merging disabled locally. Removal is unconfirmed. Check the platform immediately."
+	case "disabled":
+		return "Automatic merging disabled for this task. Check the platform for any outstanding submission."
 	case "waiting":
 		return "Waiting in Batonic. The daemon will recheck this request before submission."
 	case "pending":
@@ -65,7 +82,9 @@ func uniqueChange(tasks []store.TaskStatus) (ipc.MergeTarget, string, error) {
 	return m, link, nil
 }
 
-func mergeCommand() *cobra.Command {
+func mergeCommand() *cobra.Command { return changeCommand(false) }
+func changeCommand(auto bool) *cobra.Command {
+	var off bool
 	cmd := &cobra.Command{Use: "merge ISSUE", Short: "Preview and confirm one PR or MR through the daemon", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		issue, err := strconv.ParseInt(args[0], 10, 64)
 		if err != nil || issue <= 0 || strconv.FormatInt(issue, 10) != args[0] {
@@ -81,16 +100,26 @@ func mergeCommand() *cobra.Command {
 			if err != nil {
 				return ipc.MergeTarget{}, "", registrationFailure("Cannot read status. Check BATONIC_HOME and database access.")
 			}
-			return uniqueChange(tasks)
+			m, link, err := uniqueChange(tasks)
+			if auto {
+				m.Consent = "on"
+				if off {
+					m.Consent = "off"
+				}
+			}
+			return m, link, err
 		}
 		m, link, err := read()
 		if err != nil {
 			return err
 		}
-		if !confirmEnabled(home, m.Project) {
+		if !auto && !confirmEnabled(home, m.Project) {
 			return registrationFailure("Confirmation disabled. Merge manually at " + statusValue(link) + " or check trusted merge.mode settings.")
 		}
 		term, ok := statusTerminal(cmd.InOrStdin(), cmd.OutOrStdout(), false)
+		if !ok && auto {
+			return registrationFailure("Use an interactive terminal to change automatic merge consent.")
+		}
 		if !ok {
 			return registrationFailure("Confirmation requires interactive input and output. Use a terminal or merge manually at " + statusValue(link))
 		}
@@ -107,19 +136,25 @@ func mergeCommand() *cobra.Command {
 			return err
 		}
 		current, _, err := read()
-		if err != nil || current != m || !confirmEnabled(home, m.Project) {
+		if err != nil || current != m || !auto && !confirmEnabled(home, m.Project) {
 			return registrationFailure("Selection or settings changed. Preview again.")
 		}
 		r, err = controlEndpoint.Merge(ctx, home, m, r.Ticket)
 		return printMergeResult(cmd, r, err, true)
 	}}
+	if auto {
+		cmd.Use = "auto-merge ISSUE"
+		cmd.Short = "Enable automatic merging for one task or withdraw consent with --off"
+		cmd.Flags().BoolVar(&off, "off", false, "Disable automatic merging even when inherited")
+		return cmd
+	}
 	cmd.SetHelpTemplate("Usage:\n  batonic task merge ISSUE\n\nRequires trusted merge.mode confirm, a running daemon and an interactive terminal. Review the exact change, then press y to confirm once or Esc to cancel. Use batonic status --once --issue N for read-only details.\n")
 	return cmd
 }
 
 func printMergeResult(cmd *cobra.Command, r ipc.MergeResult, err error, submitted bool) error {
 	text := mergeOutcome(r, err, submitted)
-	if err != nil || r.State != "waiting" && r.State != "queued" && r.State != "pending" && r.State != "merged" {
+	if err != nil || r.State != "waiting" && r.State != "queued" && r.State != "pending" && r.State != "merged" && r.State != "enabled" && r.State != "disabled" && r.State != "already-merged" && r.State != "removed" {
 		return registrationFailure(text)
 	}
 	_, err = fmt.Fprintln(cmd.OutOrStdout(), text)

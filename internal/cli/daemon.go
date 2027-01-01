@@ -71,7 +71,7 @@ func enableCommand(enabled bool) *cobra.Command {
 		action = "enable"
 	}
 	cmd := &cobra.Command{Use: action + " <path>", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		return withPollingStore(cmd, func(db *store.Store, _ string) error {
+		return withPollingStore(cmd, func(db *store.Store, home string) error {
 			ctx := cmd.Context()
 			root, _, err := checkoutRoot(ctx, args[0])
 			if err != nil {
@@ -79,6 +79,13 @@ func enableCommand(enabled bool) *cobra.Command {
 			}
 			if err := db.SetEnabled(ctx, root, enabled); err != nil {
 				return registrationFailure("Specify a trusted registered checkout and check database permissions.")
+			}
+			if !enabled {
+				for _, message := range daemon.DisableWithdrawals(ctx, db, home, root) {
+					if _, err = fmt.Fprintln(cmd.OutOrStdout(), message); err != nil {
+						return err
+					}
+				}
 			}
 			_, err = fmt.Fprintln(cmd.OutOrStdout(), "Daemon polling "+action+"d.")
 			return err

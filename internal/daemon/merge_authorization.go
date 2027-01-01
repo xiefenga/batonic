@@ -38,5 +38,5 @@ func (s *scheduler) confirmMergePolicy(ctx context.Context, home string, t store
 	if err != nil || cfg.Merge.Mode != "confirm" || !accepted.cfg.SamePolicy(cfg) {
 		return "", false
 	}
-	return "squash", true
+	return cfg.Merge.Method, true
 }

@@ -123,6 +123,10 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
 		join += " LEFT JOIN waiting_merges wm ON wm.task_id=t.id AND wm.version=t.version"
 		mergeState = "CASE WHEN wm.task_id IS NOT NULL THEN 'waiting' ELSE " + mergeState + " END"
 	}
+	if version >= 27 {
+		join += " LEFT JOIN merge_withdrawals mw ON mw.task_id=mi.task_id AND mw.version=mi.version"
+		mergeState = "CASE WHEN mw.task_id IS NOT NULL AND mi.state IN ('pending','queued') THEN 'withdrawal unconfirmed' WHEN mw.task_id IS NOT NULL AND mi.state='merged' THEN 'already merged' WHEN mw.task_id IS NOT NULL AND mi.state='rejected' AND wm.task_id IS NULL THEN 'withdrawn' ELSE " + mergeState + " END"
+	}
 	detail := "''"
 	if version >= 24 {
 		detail = "CASE WHEN d.head=t.head_sha AND d.ci<>'' THEN d.ci_detail ELSE '' END"

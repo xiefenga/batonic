@@ -435,6 +435,14 @@ func (s *Store) SetControls(ctx context.Context, t Task, paused, cancelled bool)
 		if current.Phase == "Done" || paused && cancelled || !cancelled && (current.Paused == paused || !paused && (current.running() || current.Reason == "termination_unconfirmed")) {
 			return ErrStale
 		}
+		if paused || cancelled {
+			if _, err := tx.ExecContext(ctx, markWithdrawal+" AND task_id=?", current.ID); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM waiting_merges WHERE task_id=? AND auto_revision IS NOT NULL", current.ID); err != nil {
+				return err
+			}
+		}
 		current.Paused, current.Cancelled = paused, cancelled
 		current.FetchDue = 0
 		if cancelled && current.Pending {

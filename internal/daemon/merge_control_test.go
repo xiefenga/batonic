@@ -63,6 +63,9 @@ func TestMergeControl(t *testing.T) {
 		t.Fatal(err)
 	}
 	server.SetMerge(d.home, c.preview)
+	server.SetAutoMerge(func(ctx context.Context, m ipc.MergeTarget) (ipc.MergeResult, ipc.MergeSubmit) {
+		return s.previewAutoMerge(ctx, d.db, d.home, m)
+	})
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(ctx, cancel, d.db, 1) }()
 	defer func() {
@@ -95,8 +98,34 @@ func TestMergeControl(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.mu.Lock()
-	s.settings = map[int64]projectSettings{d.p.ID: {cfg: cfg}}
+	s.settings = map[int64]projectSettings{d.p.ID: {cfg: cfg, observations: &observationPolicy{expired: make(chan struct{})}}}
 	s.mu.Unlock()
+	if err := d.db.SetEnabled(ctx, d.p.Path, true); err != nil {
+		t.Fatal(err)
+	}
+	consent := func(action, ticket, want string) string {
+		t.Helper()
+		a := m
+		a.Consent = action
+		r, err := endpoint.Merge(ctx, d.home, a, ticket)
+		if err != nil || r.State != want {
+			t.Fatal(action, want, r, err)
+		}
+		if want == "ready" && (r.Policy != "confirm" || r.Method != "squash" || r.Decision != action) {
+			t.Fatal("incorrect task preview", r)
+		}
+		return r.Ticket
+	}
+	consent("on", call("", "ready"), "refused")
+	call(consent("on", "", "ready"), "refused")
+	grant := consent("on", "", "ready")
+	consent("on", grant, "enabled")
+	consent("on", grant, "refused")
+	consent("off", consent("off", "", "ready"), "disabled")
+	choice, rev, err := d.db.AutoMergeConsent(ctx, task)
+	if err != nil || rev != 2 || !choice.Off || writer.writes.Load() != 0 {
+		t.Fatal("unsafe consent update", choice, rev, err)
+	}
 	live := c
 	live.prepare = NewMergeService
 	refusal, submit := live.preview(ctx, m)

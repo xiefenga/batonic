@@ -75,7 +75,11 @@ func (s *Store) waitForMerge(ctx context.Context, t Task, w platform.MergeWrite,
  AND NOT paused AND NOT cancelled AND pull_request=? AND branch=? AND head_sha=? AND target=?
  AND NOT EXISTS(SELECT 1 FROM runs WHERE task_id=? AND ended_at IS NULL)
  AND NOT EXISTS(SELECT 1 FROM merge_intents WHERE task_id=? AND state!='rejected')
- ON CONFLICT DO NOTHING`, id.Host, id.Repository, id.RepositoryID, id.OwnerID, id.CoderID, id.ReviewerID, id.MergerID, targetSHA, generation, w.Method, w.Queue, revision, t.ID, t.ProjectID, t.Issue, t.Version, t.CoderID, id.MergerID, generation, p.Number, p.Branch, p.HeadSHA, p.Target, t.ID, t.ID)
+ AND (? IS NULL OR (EXISTS(SELECT 1 FROM enabled_projects WHERE project_id=tasks.project_id)
+ AND coalesce((SELECT revision FROM task_merge_consent WHERE task_id=tasks.id),0)=?
+ AND NOT EXISTS(SELECT 1 FROM task_merge_consent c WHERE c.task_id=tasks.id AND
+ (c.enabled=0 OR c.pull_request<>tasks.pull_request OR c.target<>tasks.target OR c.method<>?))))
+ ON CONFLICT DO NOTHING`, id.Host, id.Repository, id.RepositoryID, id.OwnerID, id.CoderID, id.ReviewerID, id.MergerID, targetSHA, generation, w.Method, w.Queue, revision, t.ID, t.ProjectID, t.Issue, t.Version, t.CoderID, id.MergerID, generation, p.Number, p.Branch, p.HeadSHA, p.Target, t.ID, t.ID, revision, revision, w.Method)
 	if err != nil {
 		return err
 	}

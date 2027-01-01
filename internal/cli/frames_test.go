@@ -93,7 +93,7 @@ func TestTaskActionGroups(t *testing.T) {
 	}
 	d.key(27)
 	d.views[0].filter = ""
-	d.key('a')
+	d.key('A')
 	if got := d.table(); got != "3 input  1 attention  1 ready  1 done  1 cancelled" {
 		t.Fatal(got)
 	}
