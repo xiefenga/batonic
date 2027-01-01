@@ -93,7 +93,10 @@ func TestDashboardRefresh(t *testing.T) {
 	check("\x1b1", "No matches")
 	u.data.Tasks = append(u.data.Tasks, store.TaskStatus{ID: 8, Phase: "Done", Repository: "four"})
 	d.apply(u)
-	check("a", "four")
+	check("A", "four")
+	check("", "A Open")
+	check("A", "No matches")
+	check("A", "four")
 	check("/missing\r", "No matches")
 	check("\x1b", "four")
 	for _, size := range []int{0, 1, 6, 20, 60} {
@@ -110,6 +113,8 @@ type testScreen struct {
 func (s *testScreen) enter() (func() error, error) {
 	return func() error { s.restored = true; return nil }, nil
 }
+
+func (s *testScreen) pendingInput() (bool, error) { return false, nil }
 
 func (s *testScreen) size() (int, int, error) { return 80, 24, nil }
 

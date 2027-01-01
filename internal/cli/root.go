@@ -18,6 +18,8 @@ Usage:
   batonic help                       Show this message
   batonic version                    Print the build version
   batonic status [--once] [--all] [--issue N] Watch progress or print a snapshot
+  batonic task auto-merge ISSUE [--off]  Change task consent for future revisions
+  batonic task merge ISSUE           Preview and confirm one PR or MR
   batonic task message ISSUE TEXT    Queue private context for the next turn
   batonic task show|open|pause|resume|cancel|retry ISSUE [--project PATH]
   batonic project register <path>    Register a trusted GitHub checkout
@@ -28,7 +30,7 @@ Usage:
   batonic project disable <path>     Exclude a project from daemon polling
   batonic project poll <path>        Run one GitHub or GitLab foreground pass
 
-Foreground polling only. A human decides when to merge.
+Foreground polling only. Manual merging is the default.
 `
 
 var errInvalidArguments = errors.New("invalid arguments")

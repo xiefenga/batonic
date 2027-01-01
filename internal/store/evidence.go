@@ -139,6 +139,7 @@ func (s *Store) ObserveStatus(ctx context.Context, t Task, reviewer int64, r pla
 		switch ci.State {
 		case "disabled", "pending", "empty", "absent", "passed", "failed", "infrastructure":
 			checks = *ci
+			checks.Detail = DisplayTitle(ci.Detail)
 		}
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -151,12 +152,12 @@ func (s *Store) ObserveStatus(ctx context.Context, t Task, reviewer int64, r pla
 	var old TaskStatus
 	var tip string
 	var actor int64
-	err = tx.QueryRowContext(ctx, `SELECT coalesce(d.reviewer,0),coalesce(d.review,''),coalesce(d.ci,''),
+	err = tx.QueryRowContext(ctx, `SELECT coalesce(d.reviewer,0),coalesce(d.review,''),coalesce(d.ci,''),coalesce(d.ci_detail,''),
  coalesce(d.passed,0),coalesce(d.total,0),coalesce(d.failure,0),coalesce(e.tip,''),
  coalesce(e.mergeability,''),coalesce(e.review_unknown,0),coalesce(e.ci_unknown,0),coalesce(e.merge_unknown,0)
  FROM tasks t LEFT JOIN task_display d ON d.task_id=t.id LEFT JOIN revision_status e ON e.task_id=t.id
  WHERE t.id=? AND t.version=? AND t.project_id=? AND t.pull_request=? AND t.head_sha=? AND t.target=?`,
-		t.ID, t.Version, t.ProjectID, t.PullRequest, t.HeadSHA, t.Target).Scan(&actor, &old.Review, &old.CIState,
+		t.ID, t.Version, t.ProjectID, t.PullRequest, t.HeadSHA, t.Target).Scan(&actor, &old.Review, &old.CIState, &old.CIDetail,
 		&old.Passed, &old.Total, &old.HasFailure, &tip, &old.Mergeability, &old.ReviewUnknown, &old.CIUnknown, &old.MergeUnknown)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
@@ -182,7 +183,7 @@ func (s *Store) ObserveStatus(ctx context.Context, t Task, reviewer int64, r pla
 		ciUnknown = old.CIUnknown
 	}
 	if ci == nil || ciUnknown && (old.HasFailure || old.CIState == "failed" || old.CIState == "infrastructure") {
-		checks = platform.CI{State: old.CIState, Passed: old.Passed, Total: old.Total, HasFailure: old.HasFailure}
+		checks = platform.CI{State: old.CIState, Detail: old.CIDetail, Passed: old.Passed, Total: old.Total, HasFailure: old.HasFailure}
 	}
 	mergeUnknown := stale || r.HeadSHA == "" || r.MergeUnknown || r.Merged || r.Closed
 	merge := "clear"
@@ -196,7 +197,7 @@ func (s *Store) ObserveStatus(ctx context.Context, t Task, reviewer int64, r pla
 	}
 	if previousTip == tip && actor == reviewer && previous.Mergeability == merge &&
 		previous.ReviewUnknown == reviewUnknown && previous.CIUnknown == ciUnknown && previous.MergeUnknown == mergeUnknown &&
-		previous.Review == review && previous.CIState == checks.State && previous.Passed == checks.Passed &&
+		previous.Review == review && previous.CIState == checks.State && previous.CIDetail == checks.Detail && previous.Passed == checks.Passed &&
 		previous.Total == checks.Total && previous.HasFailure == checks.HasFailure {
 		return nil
 	}
@@ -210,8 +211,8 @@ func (s *Store) ObserveStatus(ctx context.Context, t Task, reviewer int64, r pla
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE task_display SET head=?,reviewer=?,review=?,ci=?,passed=?,total=?,failure=? WHERE task_id=?`,
-		t.HeadSHA, reviewer, review, checks.State, checks.Passed, checks.Total, checks.HasFailure, t.ID)
+	_, err = tx.ExecContext(ctx, `UPDATE task_display SET head=?,reviewer=?,review=?,ci=?,passed=?,total=?,failure=?,ci_detail=? WHERE task_id=?`,
+		t.HeadSHA, reviewer, review, checks.State, checks.Passed, checks.Total, checks.HasFailure, checks.Detail, t.ID)
 	if err != nil {
 		return err
 	}

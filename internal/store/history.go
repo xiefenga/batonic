@@ -25,7 +25,7 @@ func ReadHistory(ctx context.Context, home string, issue int64, limit int) ([]Hi
 	var entries []HistoryEntry
 	err := readSnapshot(ctx, home, func(tx *sql.Tx, version int) error {
 		activity := "r.started_at"
-		if version >= 23 {
+		if version >= 28 {
 			activity = "coalesce((SELECT activity FROM run_owners o WHERE o.run_id=r.id AND o.writer=r.writer),r.started_at)"
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT `+activity+`,r.writer,r.id,t.id,t.project_id,t.issue,t.pull_request,t.repair_rounds,

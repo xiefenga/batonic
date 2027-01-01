@@ -22,7 +22,32 @@ CREATE TABLE IF NOT EXISTS daemon_starts (
  started INTEGER NOT NULL DEFAULT (unixepoch()),
  stopped INTEGER
 ) STRICT;
-PRAGMA user_version=23;`
+PRAGMA user_version=28;`
+
+func migrateOwnership(ctx context.Context, tx *sql.Tx) error {
+	// The ID-only preview identifies a run but cannot establish ownership.
+	// Preserve its IDs without binding them to a writer or claiming activity.
+	var idsOnly bool
+	if err := tx.QueryRowContext(ctx, `SELECT count(*)=1 AND max(name)='run_id'
+ FROM pragma_table_info('run_owners')`).Scan(&idsOnly); err != nil {
+		return err
+	}
+	if idsOnly {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE run_owners RENAME TO preview_run_ids"); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, ownershipSchema); err != nil {
+		return err
+	}
+	if idsOnly {
+		_, err := tx.ExecContext(ctx, `INSERT INTO run_owners(run_id,writer,tree,target,activity)
+ SELECT run_id,'','','',0 FROM preview_run_ids;
+ DROP TABLE preview_run_ids;`)
+		return err
+	}
+	return nil
+}
 
 // RecordTree binds one supervisor's group or job to the reservation before
 // initialization. Losing the process before this commit leaves no exit proof.

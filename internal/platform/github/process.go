@@ -27,6 +27,8 @@ type ProcessIdentity struct {
 	Binding               Binding
 	Repository, BotLogin  string
 	OwnerName, OwnerEmail string
+	// Submission records a rejected attempt or a possible Reviewer write.
+	Submission func(context.Context) func(context.Context) bool
 	// AllowToken revalidates follow-up work before every credential release.
 	AllowToken func(context.Context) bool
 	// Authorize rechecks the run before releasing a managed credential.
@@ -140,6 +142,14 @@ func (id ProcessIdentity) start(ctx context.Context, executable, git, gh string,
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
+			scope := r.Header.Get("X-Batonic-Scope")
+			if scope == "rejected" {
+				if id.Submission != nil {
+					id.Submission(r.Context())
+				}
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 			issue := tokens.Token
 			write := true
 			if id.Authorize != nil {
@@ -149,8 +159,16 @@ func (id ProcessIdentity) start(ctx context.Context, executable, git, gh string,
 					w.WriteHeader(http.StatusForbidden)
 					return
 				}
-				if !write {
-					issue = tokens.PollingToken
+			}
+			if !write || id.Submission != nil && scope == "read" {
+				issue = tokens.PollingToken
+			}
+			var release func(context.Context) bool
+			if write && id.Submission != nil && scope != "read" {
+				release = id.Submission(r.Context())
+				if release == nil {
+					w.WriteHeader(http.StatusForbidden)
+					return
 				}
 			}
 			token, err := issue(r.Context())
@@ -159,6 +177,10 @@ func (id ProcessIdentity) start(ctx context.Context, executable, git, gh string,
 				return
 			}
 			if write && id.AllowToken != nil && !id.AllowToken(r.Context()) {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			if release != nil && !release(r.Context()) {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}

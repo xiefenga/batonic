@@ -177,16 +177,30 @@ func (s *ReviewSession) write(ctx context.Context, approve bool) error {
 // because a turn ended. A successful SHA-guarded write and a separate active
 // approval read are both required. Never retry ambiguous writes automatically.
 func (s *ReviewSession) Approve(ctx context.Context) error {
+	return s.approve(ctx, nil)
+}
+
+func (s *ReviewSession) approve(ctx context.Context, submission func(context.Context) func(context.Context) bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.attempted {
 		return errReview
+	}
+	var release func(context.Context) bool
+	if submission != nil {
+		release = submission(ctx)
+		if release == nil {
+			return errReview
+		}
 	}
 	ids, err := s.approvals(ctx)
 	if err != nil {
 		return err
 	}
 	if slices.Contains(ids, s.reviewer) {
+		return errReview
+	}
+	if release != nil && !release(ctx) {
 		return errReview
 	}
 	s.attempted = true

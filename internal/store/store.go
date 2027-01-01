@@ -67,7 +67,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 23
+const currentSchemaVersion = 28
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -80,16 +80,22 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	// Preview databases shared version numbers. Read only installed fields
 	// and replay idempotent migrations from the first missing feature.
 	if version >= 17 && version <= currentSchemaVersion {
-		var revision, messages, requests, deadlines, inputs, syncs, owners bool
+		var revision, messages, requests, deadlines, inputs, syncs, submissions, detail, merger, waiting, owners bool
 		if err := tx.QueryRowContext(ctx, `SELECT
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_status'),
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_messages'),
- EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='retry_requests'),
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='retry_requests') AND EXISTS(SELECT 1 FROM pragma_table_info('read_retries') WHERE name='worker'),
  EXISTS(SELECT 1 FROM pragma_table_info('read_retries') WHERE name='provider_until') AND
  EXISTS(SELECT 1 FROM pragma_table_info('fetch_failures') WHERE name='provider_until'),
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_inputs'),
  EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='target_syncs'),
- EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='run_owners')`).Scan(&revision, &messages, &requests, &deadlines, &inputs, &syncs, &owners); err != nil {
+ (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('review_submissions','pending_gitlab_discussions'))=2,
+ EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail'),
+ (SELECT count(*)=2 FROM sqlite_schema WHERE type='table' AND name IN ('merge_intents','merger_bindings')),
+ EXISTS(SELECT 1 FROM pragma_table_info('waiting_merges') WHERE name='generation') AND
+ EXISTS(SELECT 1 FROM pragma_table_info('waiting_merges') WHERE name='auto_revision') AND
+ EXISTS(SELECT 1 FROM pragma_table_info('merge_intents') WHERE name='auto_revision'),
+ (SELECT count(*)=2 FROM sqlite_schema WHERE type='table' AND name IN ('run_owners','daemon_starts'))`).Scan(&revision, &messages, &requests, &deadlines, &inputs, &syncs, &submissions, &detail, &merger, &waiting, &owners); err != nil {
 			return 0, err
 		}
 		switch {
@@ -105,8 +111,16 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 			return 20, nil
 		case version >= 22 && !syncs:
 			return 21, nil
-		case version >= 23 && !owners:
+		case version >= 23 && !submissions:
 			return 22, nil
+		case version >= 24 && !detail:
+			return 23, nil
+		case version >= 25 && !merger:
+			return 24, nil
+		case version >= 26 && !waiting:
+			return 25, nil
+		case version >= 28 && !owners:
+			return 27, nil
 		}
 	}
 	if version == 14 || version == 15 {
@@ -202,6 +216,11 @@ PRAGMA user_version=1;`)
 		}
 		fallthrough
 	case 7:
+		// The foreground migration rebuilds tasks. A newer binding trigger
+		// may still reference it during replay. Version 26 reinstalls it.
+		if _, err := tx.ExecContext(ctx, "DROP TRIGGER IF EXISTS expire_merger_generation"); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, foregroundSchema); err != nil {
 			return fmt.Errorf("migrate foreground tasks: %w", err)
 		}
@@ -305,7 +324,69 @@ PRAGMA user_version=11;`); err != nil {
 		}
 		fallthrough
 	case 22:
-		if _, err := tx.ExecContext(ctx, ownershipSchema); err != nil {
+		if _, err := tx.ExecContext(ctx, submissionSchema); err != nil {
+			return fmt.Errorf("migrate review submissions: %w", err)
+		}
+		fallthrough
+	case 23:
+		var exists bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_display') WHERE name='ci_detail')").Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := tx.ExecContext(ctx, "ALTER TABLE task_display ADD COLUMN ci_detail TEXT NOT NULL DEFAULT ''"); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `
+CREATE TRIGGER IF NOT EXISTS reset_ci_detail AFTER UPDATE OF head ON task_display
+ WHEN new.head='' AND new.ci_detail<>'' BEGIN
+ UPDATE task_display SET ci_detail='' WHERE task_id=new.task_id;
+END;
+PRAGMA user_version=24;`); err != nil {
+			return err
+		}
+		fallthrough
+	case 24:
+		if _, err := tx.ExecContext(ctx, mergeSchema); err != nil {
+			return fmt.Errorf("migrate merge intents: %w", err)
+		}
+		fallthrough
+	case 25:
+		var legacy bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='waiting_merges') AND NOT EXISTS(SELECT 1 FROM pragma_table_info('waiting_merges') WHERE name='generation')").Scan(&legacy); err != nil {
+			return err
+		}
+		if legacy {
+			// A preview request without a credential binding cannot authorize a write.
+			if _, err := tx.ExecContext(ctx, `UPDATE tasks SET version=version+1 WHERE id IN (SELECT task_id FROM waiting_merges);
+         ALTER TABLE waiting_merges ADD COLUMN generation TEXT NOT NULL DEFAULT '';`); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, waitingMergeSchema); err != nil {
+			return fmt.Errorf("migrate waiting merges: %w", err)
+		}
+		// NULL retains the semantics of earlier single-head confirmations.
+		for _, table := range []string{"waiting_merges", "merge_intents"} {
+			var present bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name='auto_revision')", table).Scan(&present); err != nil {
+				return err
+			}
+			if !present {
+				if _, err := tx.ExecContext(ctx, "ALTER TABLE "+table+" ADD COLUMN auto_revision INTEGER CHECK(auto_revision>=0)"); err != nil {
+					return err
+				}
+			}
+		}
+		fallthrough
+	case 26:
+		if _, err := tx.ExecContext(ctx, autoMergeSchema); err != nil {
+			return fmt.Errorf("migrate task merge consent: %w", err)
+		}
+		fallthrough
+	case 27:
+		if err := migrateOwnership(ctx, tx); err != nil {
 			return fmt.Errorf("migrate run ownership: %w", err)
 		}
 	case currentSchemaVersion:

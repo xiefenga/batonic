@@ -234,7 +234,7 @@ func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace 
 				if !seen.New(*inputs) {
 					return ErrStale
 				}
-				if err := checkReviewSubmission(ctx, tx, current.RunID); err != nil {
+				if err := checkReviewSubmission(ctx, tx, *current, true); err != nil {
 					return err
 				}
 			} else {
@@ -290,7 +290,7 @@ func (s *Store) beginRun(ctx context.Context, t Task, purpose, agent, workspace 
 func safeReason(reason string) bool {
 	switch reason {
 	case StartupFetch, StartupLaunch, StartupSession, StartupResumeLaunch, StartupResumeSession, "authorization", "workspace", "ambiguous", "agent", "turn_limit", "uncertain", "interrupted", "termination_unconfirmed", "configuration",
-		"review_missing", "review_dismissed", "review_conflict", "ci_timeout", "ci_infrastructure", "repair_limit",
+		"review_submission_limit", "review_submission_uncertain", "review_missing", "review_dismissed", "review_conflict", "ci_timeout", "ci_infrastructure", "repair_limit",
 		"sync_unverified", "rate_limit", "retry_exhausted", "merge_conflict", "head_changed", "closed_unmerged", "session", "permission", "base_changed", "repair_unverified", "authentication", "issue_closed":
 		return true
 	}
@@ -320,7 +320,7 @@ func (s *Store) EndRun(ctx context.Context, t Task, newHead, reason string) (Tas
 				return ErrStale
 			}
 			var resumed bool
-			if err := tx.QueryRowContext(ctx, "SELECT purpose='resume_review' FROM runs WHERE id=?", current.RunID).Scan(&resumed); err != nil {
+			if err := tx.QueryRowContext(ctx, "SELECT purpose='resume_review' AND baseline_sha=? FROM runs WHERE id=?", newHead, current.RunID).Scan(&resumed); err != nil {
 				return err
 			}
 			if !resumed {
@@ -356,6 +356,10 @@ func (s *Store) ObserveCI(ctx context.Context, t Task, state string) (Task, erro
 	return s.change(ctx, t, func(_ *sql.Tx, current *Task) error {
 		if !current.waiting() || current.Paused {
 			return ErrStale
+		}
+		// Repeating a complete observation must not expire a queued confirmation.
+		if current.Phase == "AwaitingMerge" && current.CIStarted != 0 && current.CIState == state && (state == "passed" || state == "absent") {
+			return errUnchanged
 		}
 		return current.observeCI(state)
 	})
@@ -402,12 +406,22 @@ func (s *Store) Transition(ctx context.Context, t Task, phase, reason, issueStat
 	default:
 		return Task{}, ErrStale
 	}
-	return s.change(ctx, t, func(_ *sql.Tx, current *Task) error {
+	return s.change(ctx, t, func(tx *sql.Tx, current *Task) error {
 		mergedWhileBlocked := current.Phase == "Blocked" && current.PullRequest > 0 && phase == "Done"
 		revoked := current.Phase == "Blocked" && current.Reason == "uncertain" && current.PullRequest > 0 && phase == "Blocked" && reason == "authorization"
 		unsafeSync := current.Phase == "Blocked" && current.Reason == "merge_conflict" && phase == "Blocked"
-		if current.Paused || !current.waiting() && !mergedWhileBlocked && !revoked && !unsafeSync {
+		ciRecheck := current.Phase == "Blocked" && current.Reason == "ci_infrastructure" && current.PullRequest > 0 &&
+			(phase == "Reviewing" || phase == "Blocked" && (reason == "authorization" || reason == "merge_conflict" || reason == "base_changed" || reason == "head_changed" || reason == "closed_unmerged"))
+		if current.Paused || !current.waiting() && !mergedWhileBlocked && !revoked && !unsafeSync && !ciRecheck {
 			return ErrStale
+		}
+		if phase == "AwaitingMerge" && current.Phase == phase && current.Reason == reason && (issueState == "" || current.IssueState == issueState) {
+			return errUnchanged
+		}
+		if phase == "Done" {
+			if _, err := tx.ExecContext(ctx, `UPDATE merge_intents SET state='merged' WHERE task_id=? AND pull_request=? AND target=? AND head=? AND branch=? AND state IN ('pending','queued')`, current.ID, current.PullRequest, current.Target, current.HeadSHA, current.Branch); err != nil {
+				return err
+			}
 		}
 		current.Phase, current.Reason = phase, reason
 		if issueState != "" {

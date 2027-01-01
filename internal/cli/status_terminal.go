@@ -8,6 +8,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/xiefenga/batonic/internal/ipc"
 )
 
 const (
@@ -40,7 +42,7 @@ func (t terminal) write(s string) error {
 
 // Keep at most one read in flight. Restore the screen before joining a
 // cancelled read, which can still be waiting on an IPC deadline.
-func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.Context) update) (err error) {
+func runDashboard(ctx context.Context, t mergeScreen, d dashboard, load func(context.Context) update) (err error) {
 	restore, err := t.enter()
 	if err != nil {
 		return err
@@ -48,11 +50,16 @@ func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.
 	ctx, cancel := context.WithCancel(ctx)
 	var pending chan update
 	var result chan string
+	var preview chan ipc.MergeResult
+	var cancelPreview context.CancelFunc
 	defer func() {
 		cancel()
 		err = errors.Join(err, t.write("\x1b[?25h\x1b[?1049l"), restore())
 		if pending != nil {
 			<-pending
+		}
+		if preview != nil {
+			<-preview
 		}
 		if result != nil {
 			<-result
@@ -69,6 +76,11 @@ func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.
 	dirty := true
 	for ctx.Err() == nil {
 		select {
+		case r := <-preview:
+			cancelPreview()
+			preview = nil
+			d.finishPreview(r)
+			dirty = true
 		case message := <-result:
 			result = nil
 			d.busy = false
@@ -117,6 +129,7 @@ func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.
 				previous = nil
 			}
 			w, h = width, height
+			wasReady := d.confirmReady
 			var lines []string
 			if !dirty && previous != nil && d.tab == 0 {
 				lines = d.animate(previous, w)
@@ -130,11 +143,28 @@ func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.
 					return err
 				}
 			}
+			// A key queued during readiness, drawing or scrolling must not
+			// authorize a merge before the final preview line is visible.
+			if !wasReady && d.confirmReady && d.confirm != nil && (d.confirm.key == 'm' || d.confirm.key == 'a') {
+				buffered, err := t.pendingInput()
+				if err != nil {
+					return err
+				}
+				if buffered {
+					d.notice = "Buffered input: merge cancelled. Preview again."
+					if d.confirm.key == 'a' {
+						d.notice = "Buffered input: consent unchanged. Preview again."
+					}
+					d.confirmKey(27)
+					dirty = true
+					continue
+				}
+			}
 			dirty = false
 		}
 		// Bound resize latency while idle. Wake on frame boundaries during motion.
 		wait := 200 * time.Millisecond
-		if pending != nil || result != nil {
+		if pending != nil || result != nil || preview != nil {
 			wait = 50 * time.Millisecond
 		}
 		if !d.frozen && !d.resuming && !d.failed && d.online {
@@ -157,11 +187,33 @@ func runDashboard(ctx context.Context, t screen, d dashboard, load func(context.
 			if d.key(key) {
 				return nil
 			}
+			if preview != nil && d.preview == nil {
+				cancelPreview()
+			}
 			if d.request != nil {
 				a := *d.request
 				d.request = nil
 				d.busy = true
+				if (a.key == 'm' || a.key == 'a') && a.preview.Ticket == "" {
+					d.preview = &a
+					d.notice = "Checking merge requirements. Esc cancels."
+					preview = make(chan ipc.MergeResult, 1)
+					previewCtx, stop := context.WithCancel(ctx)
+					cancelPreview = stop
+					go func(ch chan ipc.MergeResult, home string) {
+						r, err := controlEndpoint.Merge(previewCtx, home, a.target, "")
+						if err != nil {
+							r = ipc.MergeResult{State: "refused", Reason: mergeOutcome(r, err, false)}
+						}
+						ch <- r
+					}(preview, d.home)
+					dirty = true
+					continue
+				}
 				d.notice = "Queued locally: " + a.label
+				if a.key == 'm' || a.key == 'a' {
+					d.notice = "Submitting confirmed merge…"
+				}
 				result = make(chan string, 1)
 				go func(ch chan string, home string) { ch <- a.submit(ctx, home, load, controlEndpoint.Apply) }(result, d.home)
 			}

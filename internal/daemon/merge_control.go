@@ -1,0 +1,81 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+
+	"github.com/xiefenga/batonic/internal/ipc"
+	"github.com/xiefenga/batonic/internal/store"
+)
+
+func mergeFailure(err error) ipc.MergeResult {
+	if errors.Is(err, ErrMergeUncertain) {
+		return ipc.MergeResult{State: "uncertain"}
+	}
+	reason, ok := MergeRefusalReason(err)
+	if errors.Is(err, store.ErrStale) {
+		reason = "Task or settings changed. Refresh status and preview again."
+	} else if !ok {
+		reason = "Check the Merger registration, permissions and current project settings."
+	}
+	return ipc.MergeResult{State: "refused", Reason: reason}
+}
+
+type mergeFactory func(context.Context, *store.Store, string, int64, MergeAuthorization) (MergeService, error)
+
+type mergeControls struct {
+	db        *store.Store
+	home      string
+	scheduler *scheduler
+	prepare   mergeFactory
+}
+
+func (c mergeControls) current(ctx context.Context, m ipc.MergeTarget) (store.Task, MergeService, error) {
+	var none MergeService
+	t, err := c.db.Task(ctx, m.Project, m.Issue)
+	if err != nil {
+		return store.Task{}, none, store.ErrStale
+	}
+	if _, ok := c.scheduler.confirmMerge(ctx, c.home, m, t, false); !ok {
+		return store.Task{}, none, store.ErrStale
+	}
+	svc, err := c.prepare(ctx, c.db, c.home, m.Project, func(ctx context.Context, current store.Task) (string, bool) {
+		return c.scheduler.confirmMerge(ctx, c.home, m, current, false)
+	})
+	if err != nil {
+		return store.Task{}, none, err
+	}
+	if svc.Store != c.db || svc.Identity.Host != m.Host || svc.Identity.Repository != m.Repository || svc.Observe == nil || m.GitLab != (m.Host != "github.com") {
+		return store.Task{}, none, store.ErrStale
+	}
+	return t, svc, nil
+}
+
+func (c mergeControls) preview(ctx context.Context, m ipc.MergeTarget) (ipc.MergeResult, ipc.MergeSubmit) {
+	task, svc, err := c.current(ctx, m)
+	if err != nil {
+		return mergeFailure(err), nil
+	}
+	confirmation, err := svc.Readiness(ctx, task)
+	if err != nil {
+		return mergeFailure(err), nil
+	}
+	p := confirmation.Preview()
+	return ipc.MergeResult{State: "ready", Method: p.Method, Checks: p.Checks, Queue: p.Queue}, func(ctx context.Context) ipc.MergeResult {
+		current, fresh, err := c.current(ctx, m)
+		if err != nil {
+			return mergeFailure(err)
+		}
+		checked, err := fresh.Readiness(ctx, current)
+		if err != nil {
+			return mergeFailure(err)
+		}
+		if checked.write != confirmation.write || checked.generation != confirmation.generation {
+			return mergeFailure(store.ErrStale)
+		}
+		if err = fresh.Enqueue(ctx, confirmation, checked.targetSHA); err != nil {
+			return mergeFailure(err)
+		}
+		return ipc.MergeResult{State: "waiting"}
+	}
+}

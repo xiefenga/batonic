@@ -30,6 +30,7 @@ type source interface {
 
 // Result contains only safe metadata for a single observed issue.
 type Result struct {
+	observedVersion                    int64
 	Issue, PullRequest, InterruptedRun int64
 	Phase, Reason                      string
 	CI, Verdict, IssueState, Cleanup   string
@@ -269,7 +270,11 @@ func result(t store.Task) Result {
 	if t.Phase == "Blocked" && t.Reason == "interrupted" && (t.Reviewed && t.RunWorkspace != t.Workspace || t.PullRequest == 0 && t.SessionID != "") {
 		interrupted = t.RunID
 	}
-	return Result{InterruptedRun: interrupted, Issue: t.Issue, PullRequest: t.PullRequest, Phase: store.DisplayPhase(t.Phase, t.Reason), Reason: t.Reason, Rounds: t.RepairRounds}
+	r := Result{InterruptedRun: interrupted, Issue: t.Issue, PullRequest: t.PullRequest, Phase: store.DisplayPhase(t.Phase, t.Reason), Reason: t.Reason, Rounds: t.RepairRounds}
+	if t.Phase == "AwaitingMerge" {
+		r.observedVersion = t.Version
+	}
+	return r
 }
 
 func (d dispatcher) claim(ctx context.Context, item *candidate) (Result, error) {

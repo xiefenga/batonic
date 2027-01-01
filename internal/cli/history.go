@@ -75,6 +75,10 @@ func nextStep(reason string, paused, cancelled, lab bool) string {
 		return "Check native dependency support, visibility and service availability, then poll again."
 	case strings.HasPrefix(reason, "awaiting merge ") || strings.HasPrefix(reason, "wrong target ") || strings.HasPrefix(reason, "ambiguous changes ") || strings.HasPrefix(reason, "external dependency "):
 		return "Verify one linked change merged into the selected target. Correct the closing links or remove the native blocker after manual verification."
+	case reason == "review_submission_uncertain":
+		return "Check the registered Reviewer’s exact-head verdict and poll again. Do not repeat an uncertain submission."
+	case reason == "review_submission_limit":
+		return "Submission retries exhausted. Check the managed tools, Reviewer identity and exact-head verdict before any further action."
 	case reason == "uncertain" || reason == "ambiguous" || reason == "repair_unverified":
 		return "Write outcome unknown. Compare the branch, linked change and exact head on the platform. Do not repeat the write."
 	case reason == "authorization":

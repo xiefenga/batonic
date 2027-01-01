@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-// Role identifies one of a developer's two independent GitHub Apps.
+// Role identifies an independent GitHub App.
 type Role string
 
 const (
@@ -38,6 +38,9 @@ type Binding struct {
 }
 
 func (r Role) permissions(polling bool) map[string]string {
+	if r == mergerRole {
+		return map[string]string{"metadata": "read", "contents": "write", "pull_requests": "read"}
+	}
 	p := map[string]string{"metadata": "read", "contents": "read", "issues": "read", "pull_requests": "read", "checks": "read", "statuses": "read", "actions": "read"}
 	if !polling {
 		p["pull_requests"] = "write"
@@ -163,7 +166,7 @@ type appInfo struct {
 
 // LookupApp identifies an existing developer-owned App from its stored key.
 func LookupApp(ctx context.Context, ownerID, appID int64, role Role, keyPEM []byte) (App, error) {
-	if ownerID <= 0 || appID <= 0 || (role != Coder && role != Reviewer) {
+	if ownerID <= 0 || appID <= 0 || (role != Coder && role != Reviewer && role != mergerRole) {
 		return App{}, errors.New("invalid GitHub App identity")
 	}
 	key, err := parseKey(keyPEM)

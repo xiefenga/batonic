@@ -27,7 +27,7 @@ func (g *gates) VerifyTarget(_ context.Context, _, baseline, previous, recorded,
 	}
 	return nil
 }
-func (g *gates) ObserveCI(context.Context, string, string) (github.CI, error) {
+func (g *gates) ObserveCI(context.Context, string, string, string) (github.CI, error) {
 	g.calls++
 	return g.ci, nil
 }
@@ -144,6 +144,85 @@ func TestBlockedPollRetainsIndependentFindings(t *testing.T) {
 		task, err = d.db.Task(ctx, task.ProjectID, task.Issue)
 		if err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestRecheckCIBlock(t *testing.T) {
+	for _, tc := range []struct{ name, phase, reason string }{
+		{"target", "Blocked", "base_changed"},
+		{"approval", "AwaitingMerge", ""}, {"conflict", "Blocked", "merge_conflict"}, {"revoked", "Blocked", "authorization"}, {"stale", "Blocked", "ci_infrastructure"}, {"limit", "Blocked", "repair_limit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, g, task := pollingTask(t)
+			d.cfg.Execution.MaxRetries = 0
+			g.ci.State = "infrastructure"
+			reviewPass(t, d, "Blocked")
+			g.ci.State = "passed"
+			g.ci.Detail = "Windows cancelled, optional, ignored"
+			switch tc.name {
+			case "target":
+				d.source.(*offlineSource).issue.Body = "Target branch: next"
+			case "conflict":
+				g.r.Conflict = true
+				g.r.Verdict = "CHANGES_REQUESTED"
+			case "revoked":
+				d.source.(*offlineSource).revoked = true
+			case "stale":
+				g.ci.HeadSHA = task.BaselineSHA
+			case "limit":
+				g.r.Verdict = "CHANGES_REQUESTED"
+				d.cfg.Repair.MaxRounds = 0
+			}
+			for range 2 {
+				if got := reviewPass(t, d, tc.phase); got.Reason != tc.reason || got.Rounds != 0 {
+					t.Fatal(got)
+				}
+			}
+			if tc.name == "conflict" {
+				rows, err := store.ReadStatus(t.Context(), d.home, true, 42)
+				if err != nil || len(rows) != 1 || rows[0].Review != "changes requested" || rows[0].CIDetail != g.ci.Detail {
+					t.Fatal(rows, err)
+				}
+			}
+		})
+	}
+}
+
+func TestCIBlockSurvivesReopenedPull(t *testing.T) {
+	d, g, _ := pollingTask(t)
+	d.cfg.Execution.MaxRetries = 0
+	d.queueRun = func(store.Task) { t.Fatal("queued repair after closure") }
+	g.ci.State = "infrastructure"
+	if got := reviewPass(t, d, "Blocked"); got.Reason != "ci_infrastructure" {
+		t.Fatal(got)
+	}
+	g.r.Verdict = "CHANGES_REQUESTED"
+	for _, closed := range []bool{true, false, false} {
+		g.r.Closed = closed
+		if !closed {
+			g.ci.State = "passed"
+		}
+		if got := reviewPass(t, d, "Blocked"); got.Reason != "closed_unmerged" || got.Rounds != 0 {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestCIBlockSurvivesRestoredHead(t *testing.T) {
+	d, g, task := pollingTask(t)
+	d.cfg.Execution.MaxRetries = 0
+	d.queueRun = func(store.Task) { t.Fatal("queued repair after unexpected head") }
+	g.ci.State = "infrastructure"
+	if got := reviewPass(t, d, "Blocked"); got.Reason != "ci_infrastructure" {
+		t.Fatal(got)
+	}
+	g.ci.State = "passed"
+	g.r.Verdict = "CHANGES_REQUESTED"
+	for _, head := range []string{strings.Repeat("c", 40), task.HeadSHA, task.HeadSHA} {
+		g.r.HeadSHA = head
+		if got := reviewPass(t, d, "Blocked"); got.Reason != "head_changed" || got.Rounds != 0 {
+			t.Fatal(got)
 		}
 	}
 }

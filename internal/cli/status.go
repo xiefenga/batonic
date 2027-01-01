@@ -56,7 +56,13 @@ func statusCommand() *cobra.Command {
 					at := time.Now()
 					data, err := store.ReadDashboard(ctx, home, issue)
 					reply, ipcErr := controlEndpoint.Call(ctx, "status")
-					return update{data: data, online: ipcErr == nil, Activity: reply.Activity, failed: err != nil, at: at, controls: ipcErr == nil && controlEndpoint.SupportsControls(ctx, home)}
+					modes := make(map[int64]bool)
+					for _, p := range data.Projects {
+						if p.Enabled {
+							modes[p.ID] = confirmEnabled(home, p.ID)
+						}
+					}
+					return update{mergeEnabled: modes, data: data, online: ipcErr == nil, Activity: reply.Activity, failed: err != nil, at: at, controls: ipcErr == nil && controlEndpoint.SupportsControls(ctx, home)}
 				})
 			}
 			tasks, err := store.ReadStatus(cmd.Context(), home, all, issue)
@@ -74,7 +80,7 @@ func statusCommand() *cobra.Command {
 Watch local progress every 2s on interactive terminals. Use 1/2/3 for
 Tasks/Projects/Runs, ? for help and q to quit. Redirect either stream
 or use --once for a single text snapshot.
-Select a task and press ? for available controls.
+Select a task and press ? for controls. In confirm mode, m previews a merge.
 Space freezes the display. Only confirmed daemon prompts animate.
 Snapshots match live prompts using local daemon activity.
 
@@ -146,6 +152,12 @@ func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool
 	if t.Reason != "" {
 		fmt.Fprintf(out, "  reason %s", statusValue(t.Reason))
 	}
+	if t.CIDetail != "" {
+		fmt.Fprintf(out, "\n  CI checks: %s", statusValue(t.CIDetail))
+	}
+	if t.MergeState != "" {
+		fmt.Fprintf(out, "\n  Merge request status: %s", statusValue(t.MergeState))
+	}
 	if t.RunID == 0 {
 		out.WriteString("\n  No runs recorded\n")
 	} else {
@@ -170,6 +182,9 @@ func (d *dashboard) writeTask(out *strings.Builder, r dashboardRow, details bool
 		fmt.Fprintf(out, "  %s\n", action)
 	}
 	if details {
+		if link, _ := taskLink(t); t.PullRequest > 0 && link != "" {
+			fmt.Fprintf(out, "  Change: %s\n", statusValue(link))
+		}
 		fmt.Fprintf(out, "  Head: %s\n", statusValue(t.HeadSHA))
 		if events := d.events(t); len(events) > 1 {
 			fmt.Fprintln(out, strings.Join(events, "\n"))

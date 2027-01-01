@@ -30,8 +30,8 @@ type taskEndpoint interface {
 
 func taskCommands(endpoint taskEndpoint, open func(context.Context, string) error) *cobra.Command {
 	root := &cobra.Command{Use: "task", Short: "Inspect or control a registered task", RunE: func(*cobra.Command, []string) error { return errInvalidArguments }}
-	root.AddCommand(messageCommand())
-	root.SetHelpTemplate("Usage:\n  batonic task show|open|pause|resume|cancel|retry ISSUE [--project PATH]\n  batonic task message ISSUE TEXT|--stdin [--project PATH]\n  batonic task pause|resume|cancel|retry PROJECT.ISSUE.TASK.VERSION [--live]\n\nCancellation is permanent. Use cancel ISSUE --yes for noninteractive confirmation. Exact-key retry requires the daemon. Offline retry by issue number is limited to startup recovery.\n")
+	root.AddCommand(messageCommand(), mergeCommand(), changeCommand(true))
+	root.SetHelpTemplate("Usage:\n  batonic task show|open|pause|resume|cancel|retry ISSUE [--project PATH]\n  batonic task auto-merge ISSUE [--off] (interactive, running daemon required)\n  batonic task merge ISSUE (interactive, running daemon required)\n  batonic task message ISSUE TEXT|--stdin [--project PATH]\n  batonic task pause|resume|cancel|retry PROJECT.ISSUE.TASK.VERSION [--live]\n\nCancellation is permanent. Use cancel ISSUE --yes for noninteractive confirmation. Exact-key retry requires the daemon. Offline retry by issue number is limited to startup recovery.\n")
 	for _, action := range []string{"show", "open", "pause", "resume", "cancel", "retry"} {
 		var live, yes bool
 		var path string
@@ -84,11 +84,11 @@ func exactControl(cmd *cobra.Command, endpoint taskEndpoint, key string, live bo
 	if err != nil {
 		return registrationFailure("Copy the exact control key from 'batonic status --issue N'.")
 	}
+	home, err := config.Home()
+	if err != nil {
+		return registrationFailure("Check BATONIC_HOME.")
+	}
 	if live || c.Action == "retry" {
-		home, e := config.Home()
-		if e != nil {
-			return registrationFailure("Check BATONIC_HOME.")
-		}
 		if c.Action == "retry" {
 			return liveRetry(cmd, endpoint, home, c)
 		}
@@ -101,8 +101,40 @@ func exactControl(cmd *cobra.Command, endpoint taskEndpoint, key string, live bo
 	if err != nil {
 		return registrationFailure("Control not confirmed. Check 'batonic status --issue N' before retrying. Use --live with the daemon. Resume requires an enabled project and current authorization, revision and sessions. Safety blocks require manual recovery.")
 	}
-	_, err = fmt.Fprintln(cmd.OutOrStdout(), "Task control recorded. Check status for shutdown and any remaining blocks.")
+	_, err = fmt.Fprintln(cmd.OutOrStdout(), controlNotice(cmd.Context(), home, c, "Task control recorded. Check status for shutdown and any remaining blocks."))
 	return err
+}
+
+// Read the exact task after a successful control, including cancelled tasks
+// that no longer appear in the default dashboard.
+func controlNotice(ctx context.Context, home string, c ipc.Control, success string) string {
+	if c.Action != "pause" && c.Action != "cancel" {
+		return success
+	}
+	rows, err := store.ReadStatus(ctx, home, true, c.Issue)
+	if err != nil {
+		rows = nil
+	}
+	return withdrawalNotice(c, rows, success)
+}
+
+func withdrawalNotice(c ipc.Control, rows []store.TaskStatus, success string) string {
+	for _, t := range rows {
+		if t.ProjectID != c.Project || t.Issue != c.Issue || t.ID != c.Task {
+			continue
+		}
+		switch t.MergeState {
+		case "withdrawal unconfirmed":
+			return "Completed locally. Merge removal unconfirmed. Check the platform immediately."
+		case "already merged", "merged":
+			return "Completed locally. The change already merged."
+		case "withdrawn":
+			return "Completed locally. Automatic merge withdrawn."
+		default:
+			return success
+		}
+	}
+	return "Completed locally. Merge status unavailable. Check the platform."
 }
 
 func issueCommand(cmd *cobra.Command, endpoint taskEndpoint, open func(context.Context, string) error, path string, issue int64, live, yes bool) error {
@@ -126,7 +158,7 @@ func issueCommand(cmd *cobra.Command, endpoint taskEndpoint, open func(context.C
 		}
 		return nil
 	}
-	controls := taskControls(t, []store.ProjectStatus{p})
+	controls := taskControls(t, []store.ProjectStatus{p}, false)
 	retryKey := ipc.Control{Action: "retry", Project: t.ProjectID, Issue: t.Issue, Task: t.ID, Version: t.Version}
 	retryCandidate := p.Enabled && !t.Paused && !t.Cancelled && t.Phase != "Done"
 	var selected taskAction
@@ -208,7 +240,7 @@ func issueCommand(cmd *cobra.Command, endpoint taskEndpoint, open func(context.C
 	case err != nil:
 		return registrationFailure("Unknown outcome. Check task status before retrying.")
 	}
-	_, err = fmt.Fprintln(cmd.OutOrStdout(), "Task control recorded. Check status for shutdown and any remaining blocks.")
+	_, err = fmt.Fprintln(cmd.OutOrStdout(), controlNotice(ctx, home, selected.control, "Task control recorded. Check status for shutdown and any remaining blocks."))
 	return err
 }
 
@@ -219,6 +251,10 @@ func showTask(cmd *cobra.Command, t store.TaskStatus, p store.ProjectStatus, con
 	}
 	if available {
 		for _, a := range controls {
+			if a.key == 'a' {
+				names = append(names, "auto-merge")
+				continue
+			}
 			names = append(names, a.control.Action)
 		}
 	}

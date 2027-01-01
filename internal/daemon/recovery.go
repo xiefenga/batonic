@@ -285,7 +285,7 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 			o.IssueState, o.Verdict = rev.IssueState, rev.Verdict
 			if d.cfg.CI.Mode != "disabled" && !rev.Merged && !rev.Closed {
 				if ci, e := d.ci(ctx, expected); e == nil && ci.HeadSHA == expected.HeadSHA {
-					o.CI = ci.State
+					o.CI, o.CIDetail = ci.State, ci.Detail
 					o.Passed, o.Total, o.HasFailure = ci.Passed, ci.Total, ci.HasFailure
 				}
 			}
@@ -336,6 +336,9 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 	}
 	if o.HeadSHA == "" && expected.HeadSHA != t.HeadSHA {
 		o.CI, o.Verdict = "", ""
+	}
+	if o.Reason == "uncertain" && (t.Reason == "review_submission_limit" || t.Reason == "review_submission_uncertain") {
+		o.Reason = t.Reason
 	}
 	// With no verified effect, keep the exact interrupted session eligible
 	// for explicit resume. Resume rechecks authorization, trees and platform.

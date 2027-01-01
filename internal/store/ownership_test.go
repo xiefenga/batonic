@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -95,11 +96,13 @@ func TestOwnershipUpgrade(t *testing.T) {
  ALTER TABLE read_retries DROP COLUMN advanced;`
 	const review = "INSERT INTO review_inputs VALUES(1,'fixture');"
 	for name, setup := range map[string]string{
+		"ids18":       noOwners + "CREATE TABLE run_owners(run_id INTEGER REFERENCES runs(id)); INSERT INTO run_owners SELECT id FROM runs; PRAGMA user_version=18;",
 		"revision":    noMessages + noOwners + "PRAGMA user_version=17;",
 		"ownership17": noMessages + "DROP TRIGGER reset_revision_status; DROP TABLE revision_status; PRAGMA user_version=17;",
 		"ownership18": noMessages + "PRAGMA user_version=18;",
 		"ownership19": noRequests + "PRAGMA user_version=19;",
 		"main19":      noOwners + noDeadlines + "PRAGMA user_version=19;",
+		"ownership23": "DROP TABLE pending_gitlab_discussions; DROP TABLE review_submissions; INSERT INTO target_syncs SELECT id,task_id,'source','target',1 FROM runs; PRAGMA user_version=23;",
 		"ownership22": "PRAGMA user_version=22;",
 		"main22":      noOwners + review + "INSERT INTO target_syncs SELECT id,task_id,'source','target',1 FROM runs; PRAGMA user_version=22;",
 		"ownership21": "PRAGMA user_version=21;",
@@ -116,18 +119,19 @@ func TestOwnershipUpgrade(t *testing.T) {
 			if err := db.RecordTree(ctx, task, "group"); err != nil {
 				t.Fatal(err)
 			}
-			withMessages := name == "messages18" || name == "review19" || name == "ownership19" || name == "ownership21" || name == "ownership22" || strings.HasPrefix(name, "main")
+			withMessages := name == "messages18" || name == "review19" || name == "ownership19" || name == "ownership21" || name == "ownership22" || name == "ownership23" || strings.HasPrefix(name, "main")
 			if withMessages {
 				if _, err := db.db.ExecContext(ctx, `INSERT INTO task_messages VALUES
  ('first',?,1,'binding',NULL,'delivered'),('second',?,2,'binding',x'010203','queued')`, task.RunID, task.RunID); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if name != "main22" {
+			withSync := name == "main22" || name == "ownership23"
+			if !withSync {
 				setup = "DROP TRIGGER sync_progress; DROP TABLE target_syncs;" + setup
 			}
-			withReview := strings.HasPrefix(name, "review") || name == "main21" || name == "main22" || name == "ownership22"
-			if name == "ownership22" {
+			withReview := strings.HasPrefix(name, "review") || name == "main21" || withSync || name == "ownership22"
+			if name == "ownership22" || name == "ownership23" {
 				setup = review + setup
 			}
 			if !withReview {
@@ -151,7 +155,7 @@ func TestOwnershipUpgrade(t *testing.T) {
 				if err := db.db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('revision_status','task_messages','run_owners','daemon_starts','retry_requests','review_inputs','target_syncs')").Scan(&count); err != nil || count != 7 {
 					t.Fatal(count, err)
 				}
-				if name == "main22" {
+				if withSync {
 					var target string
 					if err := db.db.QueryRowContext(ctx, "SELECT target FROM target_syncs WHERE run_id=?", task.RunID).Scan(&target); err != nil || target != "target" {
 						t.Fatal("sync data lost", err)
@@ -172,7 +176,12 @@ func TestOwnershipUpgrade(t *testing.T) {
 						t.Fatal("message retention", err)
 					}
 				}
-				if err := db.RecoverOwners(ctx, func(key string) bool { return key == "group" }); err != nil {
+				if err := db.RecoverOwners(ctx, func(key string) bool {
+					if name == "ids18" {
+						t.Fatal("probed an unbound preview run")
+					}
+					return key == "group"
+				}); err != nil {
 					t.Fatal(err)
 				}
 				got := ok(db.Task(ctx, task.ProjectID, 42))
@@ -377,6 +386,58 @@ func TestCertifiedOrphanRevocation(t *testing.T) {
 		got := ok(db.Task(ctx, run.ProjectID, 42))
 		if got.Phase != "Blocked" || got.Reason != "authorization" || got.Version != run.Version+1 {
 			t.Fatal(got)
+		}
+	}
+}
+
+func TestOwnershipUpgradeFromMain27(t *testing.T) {
+	ctx, home := t.Context(), t.TempDir()
+	db := openStore(t, home)
+	task := mustTask(t)(db.Transition(ctx, trackedPR(t, db), "AwaitingMerge", "", ""))
+	write := waitingWrite(task)
+	if err := db.BindMerger(ctx, task.ProjectID, write.Identity, MergerBinding{BotID: write.Identity.MergerID, Generation: "original"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WaitForMerge(ctx, task, write, baseline, "original"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.ExecContext(ctx, "INSERT INTO enabled_projects VALUES(?)", task.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetAutoMergeConsent(ctx, task, 0, "squash", true); err != nil {
+		t.Fatal(err)
+	}
+	original, err := db.WaitingMerges(ctx, task.ProjectID, task.Target)
+	if err != nil || len(original) != 1 {
+		t.Fatal(original, err)
+	}
+	if _, err := db.db.ExecContext(ctx, "DROP TABLE run_owners; DROP TABLE daemon_starts; PRAGMA user_version=27;"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := ReadStatus(ctx, home, true, task.Issue)
+		if err != nil || len(rows) != 1 || rows[0].MergeState != "waiting" {
+			t.Fatal(rows, err)
+		}
+		db = openStore(t, home)
+		checkTask(t, db, task)
+		saved, err := db.WaitingMerges(ctx, task.ProjectID, task.Target)
+		if err != nil || !reflect.DeepEqual(saved, original) {
+			t.Fatal(saved, err)
+		}
+		choice, rev, err := db.AutoMergeConsent(ctx, task)
+		if err != nil || rev != 1 || choice.OptIn == nil || choice.OptIn.Method != "squash" {
+			t.Fatal(choice, rev, err)
+		}
+		var version int
+		if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != currentSchemaVersion {
+			t.Fatal(version, err)
+		}
+		if err := db.RecoverOwners(ctx, func(string) bool { t.Fatal("unexpected probe"); return false }); err != nil {
+			t.Fatal(err)
 		}
 	}
 }
