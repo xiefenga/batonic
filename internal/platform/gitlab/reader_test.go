@@ -316,3 +316,53 @@ func TestIncompleteLabelHistoryAfterRemoval(t *testing.T) {
 		}
 	}
 }
+
+func TestMergeByRegisteredCoder(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		personal bool
+		humans   string
+		want     string
+	}{
+		{"personal owner", true, `[{"id":7,"username":"alex"}]`, "User"},
+		{"different ID", true, `[{"id":8,"username":"alex"}]`, ""},
+		{"unverified", true, "[]", ""},
+		{"bot", false, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" {
+					t.Error("unexpected write")
+				}
+				switch r.URL.Path {
+				case "/api/v4/projects/1/merge_requests/3":
+					_, _ = fmt.Fprint(w, strings.NewReplacer(`"id":4}`, `"id":7}`, `"state":"opened"`, `"state":"merged","merge_user":{"id":7,"username":"alex"}`).Replace(fixtureMR))
+				case "/api/v4/projects/1/issues/2":
+					_, _ = fmt.Fprint(w, fixtureIssue)
+				case "/api/v4/users":
+					if !tc.personal || r.URL.Query().Get("humans") != "true" || r.URL.Query().Get("username") != "alex" {
+						t.Error("unexpected account lookup")
+					}
+					_, _ = fmt.Fprint(w, tc.humans)
+				default:
+					t.Error(r.URL.Path)
+				}
+			}))
+			defer server.Close()
+			b := Binding{Project: Project{Host: server.URL, Repository: "team/project", Owner: "alex", Personal: tc.personal}, ProjectID: 1, OwnerID: 7, Role: "Coder", Bot: Bot{ID: 7}}
+			if !tc.personal {
+				b.OwnerID = 8
+				b.Owner = "other"
+			}
+			r, err := NewReader(b, "fixture")
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.client.Transport = server.Client().Transport
+			rev, _, err := r.Revision(t.Context(), PullRequest{Number: 3, Target: "release", Branch: "fix/2", HeadSHA: fixtureSHA}, 2, 0)
+			if err != nil || !rev.Merged || rev.MergedByType != tc.want {
+				t.Fatal(rev, err)
+			}
+		})
+	}
+}

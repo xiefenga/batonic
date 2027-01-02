@@ -129,7 +129,13 @@ func (s *gitLabSource) pinnedRevision(ctx context.Context, t store.Task, p platf
 func (s *gitLabSource) revision(ctx context.Context, t store.Task) (platform.Revision, error) {
 	p := labPull(t)
 	r, id, err := s.pinnedRevision(ctx, t, p, s.project.Reviewer.ID)
-	if err != nil || r.Closed || r.Merged || s.project.Identity.Local() {
+	if err != nil || r.Closed || r.Merged {
+		return r, err
+	}
+	if s.project.Identity.Local() {
+		if t.Phase == "RunningReview" || t.Phase == "Blocked" && t.Reason == "review_missing" {
+			r.OwnerInputs, err = s.OwnerInputs(ctx, p)
+		}
 		return r, err
 	}
 	reviewer := s.project.Reviewer.ID

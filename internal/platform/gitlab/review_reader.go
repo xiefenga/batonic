@@ -308,26 +308,44 @@ func blockingFinding(body string, hasSuggestions bool) (bool, error) {
 	return blocking, nil
 }
 
-func (s *ReviewSession) signals(ctx context.Context, e *ReviewEvidence) error {
-	path := fmt.Sprintf("merge_requests/%d/", s.pull.Number)
-	threads, err := pages[discussion](ctx, s.reader, path+"discussions")
+// OwnerInputs reads owner discussion fingerprints without consulting approvals.
+func (r *Reader) OwnerInputs(ctx context.Context, p PullRequest) (platform.ReviewInputs, error) {
+	_, inputs, err := r.discussions(ctx, p)
+	return inputs, err
+}
+
+func (r *Reader) discussions(ctx context.Context, p PullRequest) ([]discussion, platform.ReviewInputs, error) {
+	var inputs platform.ReviewInputs
+	threads, err := pages[discussion](ctx, r, fmt.Sprintf("merge_requests/%d/discussions", p.Number))
 	if err != nil {
-		return fmt.Errorf("read GitLab discussions: %w", err)
+		return nil, "", fmt.Errorf("read GitLab discussions: %w", err)
 	}
 	seen := map[string]bool{}
 	for _, thread := range threads {
 		if thread.ID == "" || seen[thread.ID] || len(thread.Notes) == 0 {
-			return errReview
+			return nil, "", errReview
 		}
 		seen[thread.ID] = true
 		root := thread.Notes[0]
-		if root.Position == nil || root.Position.Head == s.round.HeadSHA {
+		if root.Position == nil || root.Position.Head == p.HeadSHA {
 			for _, note := range thread.Notes {
-				if note.Author.ID == s.reader.binding.OwnerID && note.ID > 0 && note.System != nil && !*note.System && (note.Position == nil || note.Position.Head == s.round.HeadSHA) {
-					e.OwnerInputs.Add(fmt.Sprint(note.ID), note.Body)
+				if note.Author.ID == r.binding.OwnerID && note.ID > 0 && note.System != nil && !*note.System && (note.Position == nil || note.Position.Head == p.HeadSHA) {
+					inputs.Add(fmt.Sprint(note.ID), note.Body)
 				}
 			}
 		}
+	}
+	return threads, inputs, nil
+}
+
+func (s *ReviewSession) signals(ctx context.Context, e *ReviewEvidence) error {
+	path := fmt.Sprintf("merge_requests/%d/", s.pull.Number)
+	threads, inputs, err := s.reader.discussions(ctx, s.pull)
+	if err != nil {
+		return err
+	}
+	e.OwnerInputs = inputs
+	for _, thread := range threads {
 		n := thread.Notes[0] // Replies cannot turn an unrelated thread into a finding.
 		if n.Resolvable == nil {
 			return errReview

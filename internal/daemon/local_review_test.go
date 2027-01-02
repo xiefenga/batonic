@@ -110,6 +110,11 @@ func TestLocalReviewLifecycle(t *testing.T) {
 }
 
 func TestLocalGitLabReview(t *testing.T) {
+	t.Run("fresh", func(t *testing.T) { localGitLabReview(t, false) })
+	t.Run("resume", func(t *testing.T) { localGitLabReview(t, true) })
+}
+
+func localGitLabReview(t *testing.T, resume bool) {
 	ctx := t.Context()
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
@@ -138,6 +143,9 @@ func TestLocalGitLabReview(t *testing.T) {
 	cfg.GitLab.Trigger.Labels = []string{"implement"}
 	cfg.CI.Mode = "required"
 	cfg.Review.Session = "fresh"
+	if resume {
+		cfg.Review.Session = "resume"
+	}
 	d, e := gitLabDispatcher(ctx, db, p, home, cfg)
 	if e != nil {
 		t.Fatal(e)
@@ -146,6 +154,7 @@ func TestLocalGitLabReview(t *testing.T) {
 	task := seedReview(ctx, t, d, c)
 	f.mu.Lock()
 	f.head = task.HeadSHA
+	f.earlierOwnerNote = resume
 	f.mu.Unlock()
 	if id, err := d.lab.retryRevision(ctx, task); err != nil || id <= 0 {
 		t.Fatal("local retry required native approval", id, err)
@@ -155,10 +164,50 @@ func TestLocalGitLabReview(t *testing.T) {
 	if _, err := d.lab.retryRevision(ctx, stale); err == nil {
 		t.Fatal("stale local retry")
 	}
+	starts := 0
 	d.follow = func(_ context.Context, run store.Task, purpose, path string) (coder, error) {
-		return localPeer{&offlineFollowup{offlineTracking: &offlineTracking{offlineCoder: c}, run: run, ref: agent.Reference{Agent: run.Agent, Workspace: path, Role: agent.Reviewer, ID: "local"}}}, nil
+		starts++
+		peer := &offlineFollowup{offlineTracking: &offlineTracking{offlineCoder: c}, run: run, ref: agent.Reference{Agent: run.Agent, Workspace: path, Role: agent.Reviewer, ID: "local", Options: map[string]string{}}}
+		if resume && starts == 1 {
+			return messagePeer{peer, func(context.Context, string) (agent.Turn, error) {
+				return agent.Turn{StopReason: "end_turn", Message: "malformed"}, nil
+			}}, nil
+		}
+		peer.restore = resume
+		return localPeer{peer}, nil
 	}
 	got, e := d.track(ctx, task, 0)
+	if resume {
+		if e != nil || got.Reason != "review_missing" {
+			t.Fatal(got, e)
+		}
+		blocked, err := db.Task(ctx, p.ID, 42)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = d.resumeReview(ctx, 42, blocked.RunID, blocked.HeadSHA); err == nil {
+			t.Fatal("resumed without new evidence")
+		}
+		f.mu.Lock()
+		f.ownerNote = true
+		f.mu.Unlock()
+		if _, err = d.resumeReview(ctx, 42, blocked.RunID, blocked.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		current, err := db.Task(ctx, p.ID, 42)
+		if err != nil || current.SessionID != blocked.SessionID || starts != 2 || current.Turns != 1 {
+			t.Fatal(current, err)
+		}
+		seen, err := db.ReviewInputs(ctx, current)
+		if err != nil || len(seen) != 3 || !seen[""] {
+			t.Fatal("expected two consumed fingerprints and the observation marker", err)
+		}
+		v, _, err := db.LocalReview(ctx, current)
+		if err != nil || v != "LOCAL_CHANGES" || f.approvals != 0 || f.withdrawals != 0 {
+			t.Fatal(v, err)
+		}
+		return
+	}
 	if e != nil || got.Verdict != "LOCAL_CHANGES" {
 		t.Fatal(got, e)
 	}

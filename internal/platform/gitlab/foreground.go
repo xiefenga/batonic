@@ -85,7 +85,7 @@ func (r *Reader) Revision(ctx context.Context, p PullRequest, issue, reviewer in
 	case "merged":
 		v.Merged = true
 		actor := m.MergeUser
-		if actor.ID > 0 && actor.Username != "" && actor.ID != reviewer && actor.ID != r.binding.Bot.ID && (actor.Bot == nil || !*actor.Bot) {
+		if actor.ID > 0 && actor.Username != "" && actor.ID != reviewer && (r.binding.Personal || actor.ID != r.binding.Bot.ID) && (actor.Bot == nil || !*actor.Bot) {
 			var humans []account
 			endpoint := r.binding.Host + "/api/v4/users?humans=true&username=" + url.QueryEscape(actor.Username)
 			if _, err := r.request(ctx, "GET", endpoint, r.token, &humans); err == nil && len(humans) == 1 && humans[0].ID == actor.ID && humans[0].Username == actor.Username && (humans[0].Bot == nil || !*humans[0].Bot) {
