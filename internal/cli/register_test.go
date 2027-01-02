@@ -131,7 +131,7 @@ func TestProjectRegistration(t *testing.T) {
 		defer func() { _ = db.Close() }()
 		return db.Find(t.Context(), path)
 	}
-	out, guide, err := run(t.Context())
+	out, guide, err := run(t.Context(), "--identity", "dual-bot")
 	if err == nil || out != "" || !strings.Contains(guide, "--coder-app 2") || !strings.Contains(guide, "--reviewer-app 3") || !strings.Contains(guide, "/installations/new") {
 		t.Fatal("missing recovery instructions")
 	}
@@ -159,11 +159,63 @@ func TestProjectRegistration(t *testing.T) {
 	if err != nil || p.OwnerID != 1 || p.RepositoryID != 44 || p.Coder.AppID != 2 || p.Reviewer.AppID != 3 || p.AuthorEmail != "alex@example.test" {
 		t.Fatal("missing verified identities")
 	}
+	t.Run("single-bot", func(t *testing.T) {
+		t.Setenv("BATONIC_HOME", t.TempDir())
+		for _, args := range [][]string{{"--identity", "single-bot", "--owner", "alex", "--coder-app", "2"}, nil} {
+			if _, guide, e := run(t.Context(), args...); e != nil || !strings.Contains(guide, "local review") || created != 2 {
+				t.Fatal(guide, e)
+			}
+		}
+		if _, _, e := run(t.Context(), "--reviewer-app", "3"); e == nil {
+			t.Fatal("unexpected Reviewer")
+		}
+	})
 	owner = 42
 	if _, _, err := run(t.Context()); err == nil {
 		t.Fatal("unexpected owner change accepted")
 	}
 	if _, _, err := run(t.Context(), "--coder-app", "9"); err == nil {
 		t.Fatal("unexpected App change accepted")
+	}
+}
+
+func TestDefaultPersonalRegistration(t *testing.T) {
+	dir, home := testCheckout(t), t.TempDir()
+	t.Setenv("BATONIC_HOME", home)
+	actor := int64(10)
+	s := registrationServices{personal: func(_ context.Context, repo string) (github.Binding, string, error) {
+		if repo != "alex/demo" {
+			t.Fatal(repo)
+		}
+		return github.Binding{Personal: true, Host: "github.com", Role: github.Coder, OwnerID: actor, BotID: actor, RepositoryID: 20}, "alex", nil
+	}}
+	run := func(flags ...string) error {
+		cmd := projectCommand(s)
+		cmd.SilenceErrors = true
+		cmd.SilenceUsage = true
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		cmd.SetErr(&buf)
+		cmd.SetArgs(append([]string{"register", dir}, flags...))
+		err := cmd.ExecuteContext(t.Context())
+		if err == nil && (!strings.Contains(buf.String(), "alex (ID 10)") || !strings.Contains(buf.String(), "local review")) {
+			t.Fatal(buf.String())
+		}
+		return err
+	}
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	if err := run("--identity", "personal"); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"--identity", "single-bot"}, {"--identity", "dual-bot"}, {"--identity", "personal", "--coder-app", "3"}, {"--identity", "other"}, {"--reviewer-app", "8"}} {
+		if run(args...) == nil {
+			t.Fatal(args)
+		}
+	}
+	actor++
+	if run() == nil {
+		t.Fatal("login drift")
 	}
 }

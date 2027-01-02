@@ -190,6 +190,17 @@ func TestCredentialIsolation(t *testing.T) {
 
 func TestManagedAttribution(t *testing.T) {
 	id := testIdentity()
+	checkManagedAttribution(t, id, "test-coder[bot] <3+test-coder[bot]@users.noreply.github.com>")
+}
+func TestPersonalAttribution(t *testing.T) {
+	id := testIdentity()
+	id.Binding = Binding{Personal: true, Host: "github.com", OwnerID: 7, BotID: 7, Role: Coder, RepositoryID: 5}
+	id.BotLogin = "owner"
+	checkManagedAttribution(t, id, "owner <7+owner@users.noreply.github.com>")
+}
+
+func checkManagedAttribution(t *testing.T, id ProcessIdentity, committer string) {
+	t.Helper()
 	env, _ := startProcess(t, t.Context(), id)
 	dir := t.TempDir()
 	git := func(path string, args ...string) string {
@@ -220,7 +231,7 @@ func TestManagedAttribution(t *testing.T) {
 	}
 	log := git(path, "log", "--format=fuller", "-2")
 	if strings.Count(log, "Author:     "+id.OwnerName+" <"+id.OwnerEmail+">") != 2 ||
-		strings.Count(log, "Commit:     test-coder[bot] <3+test-coder[bot]@users.noreply.github.com>") != 2 {
+		strings.Count(log, "Commit:     "+committer) != 2 {
 		t.Fatalf("unexpected identities: %s", log)
 	}
 	blame := git(path, "blame", "attribution.txt")

@@ -106,7 +106,7 @@ func taskStatuses(ctx context.Context, db *sql.Tx, version int, all bool, issue 
  LEFT JOIN project_apps v ON v.project_id=t.project_id AND v.role='Reviewer'`
 		// Display observations can precede ObserveCI. Disappearing checks
 		// remain inconclusive until the workflow confirms absence.
-		fields = `coalesce(d.title,''),CASE WHEN d.head=t.head_sha AND d.reviewer=coalesce(b.reviewer_id,v.bot_id) THEN d.review ELSE '' END,
+		fields = `coalesce(d.title,''),CASE WHEN d.head=t.head_sha AND d.reviewer=coalesce(b.reviewer_id,v.bot_id,0) THEN d.review ELSE '' END,
  coalesce(d.passed,0),coalesce(d.total,0),coalesce(d.failure,0),
  CASE WHEN d.head=t.head_sha AND d.ci='absent' AND t.ci_state!='absent' THEN 'empty'
       WHEN d.head=t.head_sha THEN d.ci ELSE t.ci_state END,

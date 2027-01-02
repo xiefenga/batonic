@@ -53,7 +53,7 @@ func (p *ProcessEnv) configureProxy(ctx context.Context, origin *url.URL, b Bind
 				r.Out.URL.Path = "/" + b.Repository + ".git" + strings.TrimPrefix(r.In.URL.Path, "/git")
 				return
 			}
-			r.Out.Header.Set("Private-Token", token)
+			b.authenticate(r.Out, token)
 		},
 		ModifyResponse: func(r *http.Response) error {
 			if r.StatusCode >= 300 && r.StatusCode < 400 {

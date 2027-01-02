@@ -44,18 +44,18 @@ Keep workflow decisions pure. Given the current state, observed facts and an eve
 
 Keep scheduling **inside `daemon`**. The scheduler owns global and per-project capacity, queues, timeouts, retries and backoff. The dispatcher coordinates persistence and execution. Separate these concerns within the package using files such as `scheduler.go`, `dispatcher.go` and `recovery.go`.
 
-Use native platform evidence for the current head SHA to determine outcomes. An ACP turn ending only indicates that the agent stopped processing a prompt. Never require structured agent output to advance a task. Review and optional CI progress independently. A human makes the merge decision.
+Verify publication and CI on the platform. Dual-bot requires native review on the current head. Personal and single-bot use a local receipt from the active independent Reviewer turn bound to the run and full SHA. Never use local review to authorize a merge. An ACP turn ending only indicates that the agent stopped processing a prompt. Only local review uses a constrained result. Keep Coder credentials out of local Reviewer processes. Review and optional CI progress independently. A human makes the merge decision.
 
 ### Platform rules
 
 - Use `PullRequest` internally. Preserve PR and MR in platform-specific output. Keep a single fixed workflow and share the ACP runtime across agents.
 - Name GitHub Apps and GitLab bot display names using `{username} Batonic {role}` with `Coder` or `Reviewer`. Match actors by numeric ID on the correct host.
-- For initial changes and repairs, use the human owner as Git author and the Coder bot as committer. Scope attribution to the managed process. Only the Coder bot pushes, opens PRs/MRs and replies to findings. Keep the Reviewer independent. Provide no identity switch or fallback to personal credentials.
-- Match PR/MR authors against the registered Coder bot ID. Verify the pusher from platform activity in integration tests. Git committer metadata alone cannot establish who authenticated a push.
-- Use two GitHub Apps. Scope installation tokens to the selected repository and role. Never pass App private keys to agents.
+- For initial changes and repairs, use the human owner as Git author and the registered Coder as committer. Scope attribution to the managed process. Only the registered Coder pushes, opens PRs/MRs and replies to findings. Keep the Reviewer independent. Default new registrations to personal. Keep existing modes and reject identity drift or credential fallback.
+- Match PR/MR authors against the registered Coder ID, issue link, repository, branch and head. Verify the pusher from platform activity in integration tests. Git committer metadata alone cannot establish who authenticated a push.
+- Use gh or glab for personal, one Coder bot for single-bot and separate Coder and Reviewer bots for dual-bot. Scope installation tokens to the selected repository and role. Never pass App private keys to agents.
 - Verify GitHub reviews by numeric reviewer ID, effective formal verdict and exact head SHA. Ignore aggregate `reviewDecision` and thread resolution as verdicts. A permitted actor can resolve threads after approval. Never widen Reviewer code access or start a repair solely for thread cleanup.
-- GitLab uses separate project bots. Verify approvals for the current revision and check blocking discussions and supported change requests. Keep GitLab-specific checks out of the GitHub path.
-- Report any unverified merge restrictions. Batonic never merges. Keep prompt overrides global only.
+- GitLab dual-bot uses separate project bots. Verify approvals for the current revision and check blocking discussions and supported change requests. Keep GitLab-specific checks out of the GitHub path.
+- Report any unverified merge restrictions. Only a separately authorized Merger may submit under existing native safeguards. Keep prompt overrides global only.
 
 ## Go conventions
 

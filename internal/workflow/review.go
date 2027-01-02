@@ -51,7 +51,7 @@ func (e Evaluation) Decide() Decision {
 		return Decision{Action: Review}
 	case "DISMISSED":
 		return Decision{Block, "review_dismissed"}
-	case "APPROVED", "CHANGES_REQUESTED":
+	case "APPROVED", "CHANGES_REQUESTED", "LOCAL_PASS", "LOCAL_CHANGES":
 	default:
 		return Decision{Block, "review_conflict"}
 	}
@@ -79,7 +79,7 @@ func (e Evaluation) Decide() Decision {
 	default:
 		return Decision{Block, "configuration"}
 	}
-	if failed || e.Verdict == "CHANGES_REQUESTED" {
+	if failed || e.Verdict == "CHANGES_REQUESTED" || e.Verdict == "LOCAL_CHANGES" {
 		if e.Rounds >= e.MaxRounds {
 			return Decision{Block, "repair_limit"}
 		}

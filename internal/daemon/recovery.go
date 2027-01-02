@@ -71,7 +71,7 @@ func (d dispatcher) launchFailure(ctx context.Context, t store.Task, err error, 
 	}
 	// GitLab review needs separate evidence that preparation did not
 	// attempt to withdraw an approval. GitHub setup makes no such writes.
-	safeSetup := d.lab == nil || t.Phase == "Coding" || t.Phase == "Repairing" ||
+	safeSetup := d.p.Local || d.lab == nil || t.Phase == "Coding" || t.Phase == "Repairing" ||
 		d.lab.run == t.RunID && d.lab.review.PreparedReadOnly()
 	unused := (errors.Is(err, errBeforeLaunch) || safeSetup && errors.Is(err, agent.ErrNotStarted)) && !stopped && !errors.Is(err, errBaselineFetch) && stopReason(err) == "agent"
 	return store.Outcome{Reason: reason, BeforeLaunch: unused}
@@ -330,7 +330,7 @@ func (d dispatcher) reconcile(ctx context.Context, t store.Task, run store.Recov
 	case matched && rev.BaseSHA != t.BaselineSHA:
 		o.Reason = "base_changed"
 	case matched:
-		if run.Role != "Reviewer" || rev.Verdict == "APPROVED" || rev.Verdict == "CHANGES_REQUESTED" {
+		if run.Role != "Reviewer" || rev.Verdict == "APPROVED" || rev.Verdict == "CHANGES_REQUESTED" || rev.Verdict == "LOCAL_PASS" || rev.Verdict == "LOCAL_CHANGES" {
 			o.Outcome = linked
 		}
 	}

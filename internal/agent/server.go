@@ -27,15 +27,17 @@ var ErrTerminationUnconfirmed = errors.New("cannot confirm ACP process tree term
 // Command specifies a server executable, its arguments, the managed working
 // directory and the complete child environment. A nil Env means no inheritance.
 type Command struct {
-	RecordTree func(string) error
-	Agent      string // Local registration name used for session continuity.
-	Role       Role
-	Path       string
-	Args       []string
-	Dir        string
-	Env        []string
-	Options    map[string]string // Required effective session settings.
-	MaxTurns   int               // Zero selects the default limit of ten prompts.
+	// LocalReview captures bounded result text only for an independent local Reviewer.
+	LocalReview bool
+	RecordTree  func(string) error
+	Agent       string // Local registration name used for session continuity.
+	Role        Role
+	Path        string
+	Args        []string
+	Dir         string
+	Env         []string
+	Options     map[string]string // Required effective session settings.
+	MaxTurns    int               // Zero selects the default limit of ten prompts.
 }
 
 // Server owns one process tree and ACP connection. Call Close before replacing it.
@@ -89,7 +91,7 @@ func Start(ctx context.Context, command Command) (*Server, error) {
 	// diagnostics may include entire frames, including invalid first lines.
 	lifetime, stop := context.WithCancel(ctx)
 	s := &Server{
-		options: maps.Clone(command.Options), maxTurns: command.MaxTurns,
+		session: sessionState{capture: command.LocalReview && command.Role == Reviewer}, options: maps.Clone(command.Options), maxTurns: command.MaxTurns,
 		binding: Reference{Agent: command.Agent, Role: command.Role, Workspace: command.Dir},
 		done:    make(chan struct{}), stop: stop,
 	}

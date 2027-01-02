@@ -5,6 +5,9 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
+
+	"github.com/xiefenga/batonic/internal/credential"
 
 	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/config"
@@ -37,7 +40,7 @@ type gitLabSource struct {
 }
 
 func gitLabDispatcher(ctx context.Context, db *store.Store, p store.GitLabProject, home string, cfg config.Settings) (dispatcher, error) {
-	token, err := p.Token("Coder").Get()
+	token, err := labCredential(ctx, p, "Coder")
 	if err != nil {
 		return dispatcher{}, err
 	}
@@ -51,19 +54,30 @@ func gitLabDispatcher(ctx context.Context, db *store.Store, p store.GitLabProjec
 	}
 	lab := &gitLabSource{launch: dispatcher.launchGitLab, Reader: reader, project: p, db: db}
 	d := dispatcher{lab: lab, db: db, home: home, cfg: cfg, source: lab, p: gitLabProject(p)}
-	d.credentials = tokenCheck(p, "Coder", token)
+	d.credentials = tokenCheck(ctx, p, "Coder", token)
 	return d, nil
 }
 
 func gitLabProject(p store.GitLabProject) project {
 	return project{
-		ID: p.ID, Path: p.Path, Host: p.Host, Repository: p.Repository, RepositoryID: p.ProjectID,
+		Local: p.Identity.Local(), ID: p.ID, Path: p.Path, Host: p.Host, Repository: p.Repository, RepositoryID: p.ProjectID,
 		CoderID: p.Coder.ID, ReviewerID: p.Reviewer.ID}
 }
 
-func tokenCheck(p store.GitLabProject, role, token string) func() bool {
+func labCredential(ctx context.Context, p store.GitLabProject, role string) (string, error) {
+	if p.Personal {
+		if role != "Coder" || !p.ValidOrigin() {
+			return "", agent.ErrAuthentication
+		}
+		return credential.LoginToken(ctx, "glab", strings.SplitN(p.Host, "://", 2)[1])
+	}
+	return p.Token(role).Get()
+}
+func tokenCheck(parent context.Context, p store.GitLabProject, role, token string) func() bool {
 	return func() bool {
-		current, err := p.Token(role).Get()
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
+		defer cancel()
+		current, err := labCredential(ctx, p, role)
 		return err == nil && token == current
 	}
 }
@@ -115,7 +129,7 @@ func (s *gitLabSource) pinnedRevision(ctx context.Context, t store.Task, p platf
 func (s *gitLabSource) revision(ctx context.Context, t store.Task) (platform.Revision, error) {
 	p := labPull(t)
 	r, id, err := s.pinnedRevision(ctx, t, p, s.project.Reviewer.ID)
-	if err != nil || r.Closed || r.Merged {
+	if err != nil || r.Closed || r.Merged || s.project.Identity.Local() {
 		return r, err
 	}
 	reviewer := s.project.Reviewer.ID
@@ -181,11 +195,11 @@ func (d dispatcher) gitLabEnv(ctx context.Context, t store.Task, purpose, path s
 	if purpose != "implement" && workspace.CheckRemoteProxies(ctx, path) != nil {
 		return nil, gitLabSetupError(ctx, errWorkspace)
 	}
-	token, err := p.Token(role).Get()
+	token, err := labCredential(ctx, p, role)
 	if err != nil {
 		return nil, errors.Join(errBeforeLaunch, err)
 	}
-	valid := tokenCheck(p, role, token)
+	valid := tokenCheck(ctx, p, role, token)
 	if role == "Reviewer" {
 		coderCurrent := d.credentials
 		d.credentials = func() bool { return coderCurrent() && valid() }
@@ -307,6 +321,9 @@ func (d dispatcher) gitLabTask() dispatcher {
 	lab := *d.lab
 	d.lab = &lab
 	d.follow = func(ctx context.Context, t store.Task, purpose, path string) (coder, error) {
+		if d.p.Local && purpose == "review" {
+			return d.launchLocal(ctx, t, path)
+		}
 		guard := &turnGuard{d: d, run: t}
 		lab.guard = guard
 		server, err := lab.launch(d, ctx, t, purpose, path)

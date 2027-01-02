@@ -32,6 +32,7 @@ const (
 // OwnerID identifies the developer who owns the App, not the organization
 // or personal account that installed it.
 type Binding struct {
+	Personal                                            bool
 	Host                                                string
 	Role                                                Role
 	OwnerID, AppID, BotID, InstallationID, RepositoryID int64
@@ -54,12 +55,14 @@ func (r Role) permissions(polling bool) map[string]string {
 // TokenSource holds an immutable project binding and separate in-memory
 // credentials for the agent and the read-only poller.
 type TokenSource struct {
-	api           api
-	now           func() time.Time
-	binding       Binding
-	key           *rsa.PrivateKey
-	gate          chan struct{}
-	agent, poller credential
+	personalRepo, personalLogin string
+	LocalReview                 bool
+	api                         api
+	now                         func() time.Time
+	binding                     Binding
+	key                         *rsa.PrivateKey
+	gate                        chan struct{}
+	agent, poller               credential
 }
 
 // String prevents accidental disclosure of cached tokens in diagnostics.
@@ -75,7 +78,7 @@ type credential struct {
 
 // NewTokenSource binds a GitHub.com App's PEM key to an existing registration.
 func NewTokenSource(binding Binding, keyPEM []byte) (*TokenSource, error) {
-	if binding.Host != "github.com" || (binding.Role != Coder && binding.Role != Reviewer) ||
+	if binding.Personal || binding.Host != "github.com" || (binding.Role != Coder && binding.Role != Reviewer) ||
 		binding.OwnerID <= 0 || binding.AppID <= 0 || binding.BotID <= 0 || binding.InstallationID <= 0 || binding.RepositoryID <= 0 {
 		return nil, errors.New("invalid GitHub App binding")
 	}
@@ -131,6 +134,9 @@ func (s *TokenSource) PollingToken(ctx context.Context) (string, error) {
 const renewalWindow = time.Minute
 
 func (s *TokenSource) get(ctx context.Context, polling bool) (string, error) {
+	if s.binding.Personal {
+		return s.personalToken(ctx)
+	}
 	select {
 	case s.gate <- struct{}{}:
 		defer func() { <-s.gate }()
@@ -246,6 +252,10 @@ type grant struct {
 func (s *TokenSource) VerifyCoder(ctx context.Context) error {
 	if s.binding.Role != Coder {
 		return errors.New("expected GitHub Coder")
+	}
+	if s.binding.Personal {
+		_, err := s.personalToken(ctx)
+		return err
 	}
 	_, err := s.installationJWT(ctx, Coder.permissions(false))
 	return err

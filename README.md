@@ -56,22 +56,26 @@ govulncheck ./...
 
 1. Register a trusted repository and enable polling. An authorized teammate assigns issue #42 to you and adds `batonic::implement`.
 2. The Coder works in a separate Git worktree, tests and pushes the change, then opens a GitHub pull request (PR) or GitLab merge request (MR). It adds `Closes #42` where supported.
-3. A separate Reviewer bot checks the exact head commit. Batonic tracks optional CI in parallel and verifies the result through the platform API. Agents can respond in their own words.
+3. An independent Reviewer checks the exact head commit locally or via native review. Batonic tracks optional CI in parallel.
 4. When review or CI calls for changes, the original Coder session reads the threads and job logs, fixes the code and updates the same branch. The Reviewer resumes its own session by default. Each new head needs fresh checks.
-5. By default, you merge on the platform. With [confirmation enabled](docs/polling.md), press `m` in the dashboard or run `batonic task merge 42` to review and confirm one revision. For automatic merging, review the [scope and effect on existing tasks](docs/polling.md) before opting in a project or pressing `a` for a single task. Batonic reports whether the issue closed. Repository approval and merge rules still apply.
+5. By default, you merge on the platform. In dual-bot mode with [confirmation enabled](docs/polling.md), press `m` in the dashboard or run `batonic task merge 42` to review and confirm one revision. For automatic merging, review the [scope and effect on existing tasks](docs/polling.md) before opting in a project or pressing `a` for a single task. Batonic reports whether the issue closed. Repository approval and merge rules still apply.
 
 The workflow is fixed. Configuration controls which agent runs each role, re-review behavior, CI and execution limits.
 
 ## Identities and validation
+
+From a trusted checkout, run `batonic project register .` after signing in with `gh` or `glab`. New projects default to **personal**. Your login commits, pushes and opens changes and may also have access to other repositories or permission to merge. Check protections before polling. Use `batonic project register . --identity single-bot --owner alex` for a dedicated Coder. Both modes use an independent local Reviewer without Coder credentials. A local pass does not approve a PR or MR. Merge on the platform.
+
+Use `batonic project register . --identity dual-bot --owner alex` for native review. Existing registrations stay dual-bot. See [setup and validation](docs/registration.md) for GitLab token input, trusted hosts and live checks.
 
 | Platform | Coder | Reviewer | Agent tools |
 |---|---|---|---|
 | GitHub | Dedicated Coder App | Independent Reviewer App with read-only code access | Git and `gh` |
 | GitLab | Project access token bot | Separate project access token bot | Git and `glab` |
 
-GitHub App names and GitLab bot display names follow `{username} Batonic {role}`, for example `alex Batonic Coder` and `alex Batonic Reviewer`. GitHub setup guides users through installing both Apps on selected repositories.
+GitHub App names and GitLab bot display names follow `{username} Batonic {role}`, for example `alex Batonic Coder` and `alex Batonic Reviewer`. Dual-bot GitHub setup guides users through installing both Apps on selected repositories.
 
-Both platforms use a fixed identity policy. The issue stays assigned to the human owner, who is the Git author of new changes and repairs. The Coder bot commits, pushes, opens the PR/MR and replies to findings. The independent Reviewer bot requests changes or approves. If bot authentication fails, work pauses. There is no personal-account mode.
+In dual-bot mode the following attribution applies. The issue stays assigned to the human owner, who is the Git author of new changes and repairs. The Coder bot commits, pushes, opens the PR/MR and replies to findings. The independent Reviewer bot requests changes or approves. If bot authentication fails, work pauses. Batonic never switches accounts on failure.
 
 In a [private GitHub sandbox](docs/decisions.md#private-sandbox-experiment), PR #4 showed both identities on two commits. Default `git blame` attributed both lines to the owner. GitHub recorded the Coder bot as the pusher and PR author. PR #3 separately verified review, repair and approval. The Coder resolved the thread after approval because the Reviewer lacked permission. Batonic repeated the attribution checks in [sandbox PR #5](docs/github-validation.md) using the GitHub adapter and a managed worktree. The GitLab run also verified both commits, blame, push activity and MR authorship. Signed commits and autonomous end-to-end runs still need testing.
 

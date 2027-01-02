@@ -28,6 +28,9 @@ func formatHistory(entries []store.HistoryEntry, samples ...ipc.Activity) string
 			end = time.Unix(e.Ended, 0).UTC().Format(time.RFC3339)
 		}
 		fmt.Fprintf(&out, "Run %d  task %d  project %d #%d  %s %s  %s  turns %d  start %s  end %s", e.ID, e.TaskID, e.ProjectID, e.Issue, e.Role, e.Purpose, runState(e.Status, e.Activity, e.Reason, sample), e.Turns, time.Unix(e.Started, 0).UTC().Format(time.RFC3339), end)
+		if e.LocalReview != "" {
+			fmt.Fprintf(&out, "  local review %s (no platform approval)", e.LocalReview)
+		}
 		if e.LastActivity > 0 {
 			fmt.Fprintf(&out, "  last confirmed activity %s", time.Unix(e.LastActivity, 0).UTC().Format(time.RFC3339))
 		}
@@ -83,9 +86,9 @@ func nextStep(reason string, paused, cancelled, lab bool) string {
 	case reason == "uncertain" || reason == "ambiguous" || reason == "repair_unverified":
 		return "Write outcome unknown. Compare the branch, linked change and exact head on the platform. Do not repeat the write."
 	case reason == "authorization":
-		return "Check the owner, trigger labels and registered bot permissions. For legacy blocks with an existing open change only, inspect project poll --help for --reauthorize-change."
+		return "Check the owner, trigger labels and registered personal or bot permissions. For legacy blocks with an existing open change only, inspect project poll --help for --reauthorize-change."
 	case reason == "permission" || reason == "authentication":
-		return "Check the owner, trigger labels and registered bot permissions. Keep the original role and credentials isolated."
+		return "Check the owner, trigger labels and registered personal or bot permissions. Keep the original role and credentials isolated."
 	case reason == "session" || reason == "interrupted":
 		return "Check the exact role, saved session and worktree. Use only a confirmed recovery option from 'batonic status --once --issue N'. Never substitute a session."
 	case store.StartupFailure(reason):
@@ -94,9 +97,9 @@ func nextStep(reason string, paused, cancelled, lab bool) string {
 		return "Check service availability and current-head CI. Read retries do not consume repair rounds."
 	case reason == "review_missing":
 		if lab {
-			return "Check the MR revision, approval and blocking discussions. For an exited inconclusive Reviewer, post new owner evidence and use --resume-review RUN_ID@SHA."
+			return "For local review, check the exact-head Reviewer response. For dual-bot, check the MR revision, approval and blocking discussions. For an exited inconclusive Reviewer, post new owner evidence and use --resume-review RUN_ID@SHA."
 		}
-		return "Check the formal verdict on the PR head. For an exited inconclusive Reviewer, post new owner evidence and use --resume-review RUN_ID@SHA."
+		return "For local review, check the exact-head Reviewer response. For dual-bot, check the formal verdict on the PR head. For an exited inconclusive Reviewer, post new owner evidence and use --resume-review RUN_ID@SHA."
 	case strings.HasPrefix(reason, "review_"):
 		if lab {
 			return "Check the MR revision, Reviewer approval and blocking discussions."

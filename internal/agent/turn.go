@@ -17,9 +17,10 @@ var (
 	ErrTurnLimit = errors.New("ACP turn limit reached")
 )
 
-// Turn describes protocol activity only. Even end_turn requires independent
-// platform evidence before the workflow can advance.
+// Turn reports protocol activity. Only a local Reviewer can supply bounded
+// message text. The dispatcher validates its binding separately.
 type Turn struct {
+	Message    string
 	StopReason acp.StopReason
 	Updates    int
 }
@@ -46,6 +47,7 @@ func (s *Server) Prompt(ctx context.Context, text string) (Turn, error) {
 	}
 	state.turns++
 	state.busy = true
+	state.message = ""
 	id := acp.SessionId(state.id)
 	before := state.updates
 	state.mu.Unlock()
@@ -67,6 +69,8 @@ func (s *Server) Prompt(ctx context.Context, text string) (Turn, error) {
 	}
 	state.mu.Lock()
 	state.busy = false
+	message := state.message
+	state.message = ""
 	if state.blocked == nil && (err != nil || response.StopReason == "") {
 		state.blocked = errors.New("ACP turn failed or was interrupted")
 	}
@@ -76,7 +80,7 @@ func (s *Server) Prompt(ctx context.Context, text string) (Turn, error) {
 	if blocked != nil {
 		return Turn{}, errors.Join(blocked, s.Close())
 	}
-	return Turn{StopReason: response.StopReason, Updates: updates}, nil
+	return Turn{Message: message, StopReason: response.StopReason, Updates: updates}, nil
 }
 
 // Give a live server time to handle session/cancel and permission replies.
@@ -131,8 +135,9 @@ func (state *sessionState) update(params json.RawMessage) error {
 	var n struct {
 		ID     string `json:"sessionId"`
 		Update struct {
-			Kind string `json:"sessionUpdate"`
-			Mode string `json:"currentModeId"`
+			Kind    string          `json:"sessionUpdate"`
+			Content json.RawMessage `json:"content"`
+			Mode    string          `json:"currentModeId"`
 			settings
 		} `json:"update"`
 	}
@@ -141,6 +146,14 @@ func (state *sessionState) update(params json.RawMessage) error {
 	}
 	state.id = n.ID
 	state.updates++
+	if state.capture && state.busy && n.Update.Kind == "agent_message_chunk" && len(state.message) <= 1024 {
+		var c struct{ Type, Text string }
+		if json.Unmarshal(n.Update.Content, &c) != nil || c.Type != "text" || len(state.message)+len(c.Text) > 1024 {
+			state.message = "\x00"
+		} else {
+			state.message += c.Text
+		}
+	}
 	if state.effective == nil {
 		return nil
 	}

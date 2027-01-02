@@ -106,3 +106,29 @@ func TestRollbackAndVersion(t *testing.T) {
 		t.Fatal("accepted newer schema")
 	}
 }
+
+func TestIdentityUpgrade(t *testing.T) {
+	ctx, home := t.Context(), t.TempDir()
+	s := openStore(t, home)
+	task := trackedPR(t, s)
+	path := t.TempDir()
+	if _, e := s.db.ExecContext(ctx, `DROP TABLE project_identity; DROP TABLE local_reviews;
+ INSERT INTO projects VALUES(2,?,'https://gitlab.example','team/sub/demo',41,1,'alex','Alex','alex@example.org');
+ INSERT INTO gitlab_bots VALUES(2,2,'project_41_bot_a','a@example.org',3,'project_41_bot_b','b@example.org','original',0,0,'');
+ PRAGMA user_version=29;`, path); e != nil {
+		t.Fatal(e)
+	}
+	if e := s.Close(); e != nil {
+		t.Fatal(e)
+	}
+	s = openStore(t, home)
+	var fk, n int
+	if e := s.db.QueryRowContext(ctx, "SELECT (SELECT foreign_keys FROM pragma_foreign_keys),count(*) FROM project_identity WHERE mode='dual-bot'").Scan(&fk, &n); e != nil || fk != 1 || n != 2 {
+		t.Fatal(e, fk, n)
+	}
+	checkTracked(t, s, task.ProjectID, task)
+	p, e := s.FindGitLab(ctx, path)
+	if e != nil || p.Identity.Mode() != DualBot || p.Reviewer.ID != 3 {
+		t.Fatal(p, e)
+	}
+}

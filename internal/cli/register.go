@@ -29,6 +29,7 @@ type projectRegistry interface {
 }
 
 type registrationServices struct {
+	personal   func(context.Context, string) (github.Binding, string, error)
 	lookupPath func(string) (string, error)
 	owner      func(context.Context, string) (int64, error)
 	create     func(context.Context, github.Registration, func(string) error, func(context.Context, github.App, []byte) error) (github.App, error)
@@ -37,6 +38,8 @@ type registrationServices struct {
 }
 
 type registerOptions struct {
+	mode            string
+	botFlags        bool
 	owner, suffix   string
 	coder, reviewer int64
 	public          bool
@@ -44,12 +47,13 @@ type registerOptions struct {
 
 func newProjectCommand() *cobra.Command {
 	return projectCommand(registrationServices{
-		lookupPath: exec.LookPath, owner: github.LookupOwner, create: github.RegisterApp, lookup: github.LookupApp, verify: verifyRole,
+		personal: github.Personal, lookupPath: exec.LookPath, owner: github.LookupOwner, create: github.RegisterApp, lookup: github.LookupApp, verify: verifyRole,
 	})
 }
 
 func projectCommand(s registrationServices) *cobra.Command {
 	var options registerOptions
+	var lab func(*cobra.Command, []string, string, bool) error
 	project := &cobra.Command{Use: "project", Short: "Manage trusted local projects", RunE: func(cmd *cobra.Command, args []string) error {
 		if len(args) > 0 {
 			return errInvalidArguments
@@ -58,7 +62,7 @@ func projectCommand(s registrationServices) *cobra.Command {
 	}}
 	project.SetHelpTemplate("Usage:\n  batonic project register <path> [flags]\n  batonic project register-gitlab <path> --host <origin> --owner <username>\n  batonic project register-merger <path> [--app-id ID]\n  batonic project enable <path>\n  batonic project disable <path>\n  batonic project poll <path> [--issue number]\n\nRegister only trusted checkouts. This does not start polling.\n\n{{.LocalFlags.FlagUsages}}")
 	register := &cobra.Command{
-		Use: "register <path>", Short: "Verify and register a trusted GitHub checkout",
+		Use: "register <path>", Short: "Verify and register a trusted GitHub or GitLab checkout",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) != 1 {
 				return registrationFailure("Specify one trusted checkout with 'batonic project register <path>'.")
@@ -69,6 +73,23 @@ func projectCommand(s registrationServices) *cobra.Command {
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			options.botFlags = cmd.Flags().Changed("coder-app") || cmd.Flags().Changed("reviewer-app") || cmd.Flags().Changed("public-apps") || cmd.Flags().Changed("app-suffix")
+			if cmd.Flags().Changed("identity") && options.mode == "" {
+				return registrationFailure("Specify personal, single-bot or dual-bot.")
+			}
+			_, git, e := checkoutRoot(cmd.Context(), args[0])
+			if e != nil {
+				return e
+			}
+			if cmd.Flags().Changed("host") || strings.HasPrefix(git("remote", "get-url", "--all", git("remote")), "https://gitlab.com/") {
+				if options.botFlags {
+					return registrationFailure("GitHub App flags cannot be used with GitLab.")
+				}
+				return lab(cmd, args, options.mode, true)
+			}
+			if cmd.Flags().Changed("allow-http") || cmd.Flags().Changed("allow-advertised-origin-mismatch") || cmd.Flags().Changed("ca-file") {
+				return registrationFailure("Specify the GitLab --host for transport settings.")
+			}
 			return s.runRegistration(cmd, args[0], options)
 		},
 	}
@@ -76,11 +97,13 @@ func projectCommand(s registrationServices) *cobra.Command {
 		return registrationFailure("Check registration flags with 'batonic project register --help'.")
 	})
 	flags := register.Flags()
-	flags.StringVar(&options.owner, "owner", "", "Personal GitHub login (defaults to github.username)")
+	flags.StringVar(&options.mode, "identity", "", "personal (new default), single-bot or dual-bot")
+	flags.StringVar(&options.owner, "owner", "", "Owner login (GitHub Apps default to github.username)")
 	flags.Int64Var(&options.coder, "coder-app", 0, "Reuse the Coder App ID and its stored key")
 	flags.Int64Var(&options.reviewer, "reviewer-app", 0, "Reuse the Reviewer App ID and its stored key")
 	flags.StringVar(&options.suffix, "app-suffix", "", "Append up to eight letters or digits to new App names")
 	flags.BoolVar(&options.public, "public-apps", false, "Allow new Apps to be installed outside the owner's account")
+	lab = gitLabFlags(register)
 	project.AddCommand(register, mergerCommand(), gitLabCommand(), pollCommand(), enableCommand(true), enableCommand(false))
 	return project
 }
@@ -122,6 +145,41 @@ func (s registrationServices) register(ctx context.Context, db projectRegistry, 
 	if err != nil {
 		return 0, registrationFailure("Check global and project config.yaml settings under the Batonic home.")
 	}
+	mode := store.Identity(o.mode)
+	if mode == "" {
+		switch {
+		case old.ID != 0:
+			mode = old.Identity.Mode()
+		case o.botFlags:
+			mode = store.DualBot
+		default:
+			mode = store.Personal
+		}
+	}
+	if old.ID != 0 && old.Identity.Mode() != mode || mode == store.Personal && o.botFlags || mode == store.SingleBot && o.reviewer != 0 || !mode.Local() && mode != store.DualBot {
+		return 0, registrationFailure("Check --identity and App flags. Existing project identities cannot change.")
+	}
+	if mode == store.Personal {
+		if o.owner == "" {
+			o.owner = cfg.GitHub.Username
+		}
+		b, login, e := s.personal(ctx, c.repository)
+		if e != nil || !b.Personal || b.OwnerID != b.BotID || o.owner != "" && !strings.EqualFold(o.owner, login) {
+			return 0, registrationFailure("Check gh auth login on github.com, the selected account and repository push permission.")
+		}
+		p := store.Project{Identity: mode, ID: old.ID, Path: c.path, Host: b.Host, OwnerID: b.OwnerID, OwnerLogin: login, Repository: c.repository, RepositoryID: b.RepositoryID, AuthorName: c.name, AuthorEmail: c.email, Coder: store.App{BotID: b.BotID, BotLogin: login}}
+		if old.ID != 0 && p != old {
+			return 0, registrationFailure("GitHub login, repository or Git author changed. Restore the registered identity.")
+		}
+		if err := explainIdentity(guide, mode, login, b.BotID); err != nil {
+			return 0, err
+		}
+		id, e := db.Register(ctx, p)
+		if e != nil {
+			return 0, registrationFailure("Check the existing registration and batonic.db permissions.")
+		}
+		return id, nil
+	}
 	if err := checkTools(cfg, s.lookupPath); err != nil {
 		return 0, err
 	}
@@ -143,20 +201,23 @@ func (s registrationServices) register(ctx context.Context, db projectRegistry, 
 		return 0, registrationFailure("Set --owner to your personal GitHub login or configure github.username.")
 	}
 	account, _, _ := strings.Cut(c.repository, "/")
-	if !o.public && (o.coder == 0 || o.reviewer == 0) && !strings.EqualFold(o.owner, account) {
+	if !o.public && (o.coder == 0 || mode == store.DualBot && o.reviewer == 0) && !strings.EqualFold(o.owner, account) {
 		return 0, registrationFailure("For another account's repository, reuse installed Apps or explicitly allow new public Apps with --public-apps.")
 	}
 	ownerID, err := s.owner(ctx, o.owner)
 	if err != nil || ownerID <= 0 || old.ID != 0 && old.OwnerID != ownerID {
 		return 0, registrationFailure("Verify the personal GitHub login, numeric owner and GitHub API access.")
 	}
-	p := store.Project{ID: old.ID, Path: c.path, Host: "github.com", OwnerID: ownerID, OwnerLogin: o.owner, Repository: c.repository, RepositoryID: old.RepositoryID, AuthorName: c.name, AuthorEmail: c.email}
+	p := store.Project{Identity: mode, ID: old.ID, Path: c.path, Host: "github.com", OwnerID: ownerID, OwnerLogin: o.owner, Repository: c.repository, RepositoryID: old.RepositoryID, AuthorName: c.name, AuthorEmail: c.email}
 	for _, role := range []github.Role{github.Coder, github.Reviewer} {
 		if ctx.Err() != nil {
 			return 0, ctx.Err()
 		}
 		id, target := o.coder, &p.Coder
 		if role == github.Reviewer {
+			if mode == store.SingleBot {
+				break
+			}
 			id, target = o.reviewer, &p.Reviewer
 		}
 		opts := github.Registration{OwnerID: ownerID, Username: o.owner, Role: role, Suffix: o.suffix, Public: o.public}
@@ -172,6 +233,9 @@ func (s registrationServices) register(ctx context.Context, db projectRegistry, 
 	}
 	if ctx.Err() != nil {
 		return 0, ctx.Err()
+	}
+	if err := explainIdentity(guide, mode, p.Coder.BotLogin, p.Coder.BotID); err != nil {
+		return 0, err
 	}
 	id, err := db.Register(ctx, p)
 	if err != nil {
@@ -245,4 +309,19 @@ func verifyRole(ctx context.Context, app github.App, pem []byte, repo string) (g
 	}
 	warnings, err := source.Protection(ctx, repo, branch)
 	return binding, warnings, err
+}
+
+func explainIdentity(w io.Writer, mode store.Identity, login string, id int64) error {
+	review := "native Reviewer bot"
+	if mode.Local() {
+		review = "local review only, no platform approval"
+	}
+	warning := ""
+	if mode == store.Personal {
+		warning = " The personal login may write other repositories or merge changes. Verify branch protections manually."
+	}
+	if _, err := fmt.Fprintf(w, "%s: %s (ID %d) commits, pushes and opens changes. %s.%s\n", mode, login, id, review, warning); err != nil {
+		return registrationFailure("Cannot display project permissions. Check standard error.")
+	}
+	return nil
 }

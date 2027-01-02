@@ -16,7 +16,9 @@ type syncEvidence struct {
 	target, verdict, ci string
 }
 
-func (e syncEvidence) combined() bool { return e.verdict == "CHANGES_REQUESTED" || e.ci == "failed" }
+func (e syncEvidence) combined() bool {
+	return e.verdict == "CHANGES_REQUESTED" || e.verdict == "LOCAL_CHANGES" || e.ci == "failed"
+}
 
 // Admission uses the scheduler's observation. Execution and publication
 // must each verify that the evidence still matches the reserved attempt.
@@ -63,7 +65,7 @@ func (d dispatcher) syncEvidence(ctx context.Context, t store.Task, r *platform.
 	if t.Reviewed && e.verdict == "" {
 		return e, "review_missing"
 	}
-	if e.verdict != "" && e.verdict != "APPROVED" && e.verdict != "CHANGES_REQUESTED" {
+	if e.verdict != "" && e.verdict != "APPROVED" && e.verdict != "CHANGES_REQUESTED" && e.verdict != "LOCAL_CHANGES" && e.verdict != "LOCAL_PASS" {
 		return e, "review_conflict"
 	}
 	if (t.Phase != "Repairing" || t.Turns == 0) && t.RepairRounds >= d.cfg.Repair.MaxRounds {
@@ -133,7 +135,7 @@ func (d dispatcher) syncConflict(ctx context.Context, t store.Task, r platform.R
 	}
 	f.prepared = true
 	f.sync = e
-	f.findings = workflow.RepairContext{Conflict: true, ChangesRequested: e.verdict == "CHANGES_REQUESTED", Failed: e.ci == "failed"}
+	f.findings = workflow.RepairContext{Conflict: true, ChangesRequested: e.verdict == "CHANGES_REQUESTED" || e.verdict == "LOCAL_CHANGES", Failed: e.ci == "failed"}
 	details := prompt.Revision{Repository: d.p.Repository, Issue: t.Issue, PullRequest: t.PullRequest, Branch: t.Branch, Target: t.Target, HeadSHA: t.HeadSHA}
 	if d.lab != nil {
 		details.ProjectID = d.p.RepositoryID

@@ -216,3 +216,25 @@ func cancelHangingPrompt(t *testing.T, s *Server, l *net.TCPListener, explicit b
 	t.Fatalf("missing cancellation: %v", trace.Err())
 	return nil
 }
+
+func TestLocalReviewChunks(t *testing.T) {
+	state := sessionState{id: "A", claimed: true, capture: true}
+	send := func(kind, text string) {
+		t.Helper()
+		if err := state.update([]byte(fmt.Sprintf(`{"sessionId":"A","update":{"sessionUpdate":%q,"content":{"type":"text","text":%q}}}`, kind, text))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send("agent_message_chunk", "replayed")
+	state.busy = true
+	send("agent_thought_chunk", "private")
+	send("agent_message_chunk", "PASS ")
+	send("agent_message_chunk", "123")
+	if state.message != "PASS 123" {
+		t.Fatal("captured replay or missed chunks")
+	}
+	send("agent_message_chunk", strings.Repeat("X", 1025))
+	if state.message != "\x00" {
+		t.Fatal("accepted oversized review")
+	}
+}

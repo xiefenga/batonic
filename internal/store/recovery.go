@@ -119,7 +119,7 @@ var errUnchanged = errors.New("unchanged recovery observation")
 // the remote revision, CI clock, run and next action in the same transaction.
 func (s *Store) Reconcile(ctx context.Context, t Task, r Recovery, o Observation) (Task, error) {
 	switch o.Verdict {
-	case "", "APPROVED", "CHANGES_REQUESTED", "DISMISSED", "CONFLICT":
+	case "", "LOCAL_PASS", "LOCAL_CHANGES", "APPROVED", "CHANGES_REQUESTED", "DISMISSED", "CONFLICT":
 	default:
 		return Task{}, ErrStale
 	}
@@ -197,7 +197,7 @@ func (s *Store) Reconcile(ctx context.Context, t Task, r Recovery, o Observation
 			c.Phase, c.Reason = "Done", ""
 		} else if c.Reason == "" {
 			if c.PullRequest <= 0 || c.SessionID == "" || c.Turns == 0 ||
-				r.Role == "Reviewer" && o.Verdict != "APPROVED" && o.Verdict != "CHANGES_REQUESTED" ||
+				r.Role == "Reviewer" && o.Verdict != "APPROVED" && o.Verdict != "CHANGES_REQUESTED" && o.Verdict != "LOCAL_PASS" && o.Verdict != "LOCAL_CHANGES" ||
 				r.UpdatesBranch() && c.HeadSHA == r.Baseline {
 				return ErrStale
 			}

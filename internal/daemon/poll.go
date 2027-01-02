@@ -63,11 +63,15 @@ func githubDispatcher(db *store.Store, p store.Project, home string, cfg config.
 	if err != nil {
 		return dispatcher{}, err
 	}
+	tokens.LocalReview = p.Identity.Local()
 	d := dispatcher{credentials: current, policy: policy, activities: activities, registration: &p, db: db, p: githubProject(p), cfg: cfg, source: tokens, home: home}
 	d.start = func(ctx context.Context, t store.Task) (coder, error) { return d.launch(ctx, t, id, tokens) }
 	d.remote = tokens
 	d.follow = func(ctx context.Context, t store.Task, purpose, path string) (coder, error) {
 		if purpose == "review" {
+			if d.p.Local {
+				return d.launchLocal(ctx, t, path)
+			}
 			reviewer, read, valid, err := identity(p, github.Reviewer)
 			if err != nil {
 				return nil, errors.Join(errBeforeLaunch, err)
@@ -94,12 +98,13 @@ func (d dispatcher) run(ctx context.Context, number int64, resume Resume) ([]Res
 
 // project holds only the identities needed by the shared dispatcher.
 type project struct {
+	Local                                 bool `json:",omitempty"`
 	ID, RepositoryID, CoderID, ReviewerID int64
 	Path, Host, Repository                string
 }
 
 func githubProject(p store.Project) project {
-	return project{ID: p.ID, RepositoryID: p.RepositoryID, CoderID: p.Coder.BotID, ReviewerID: p.Reviewer.BotID, Path: p.Path, Host: p.Host, Repository: p.Repository}
+	return project{Local: p.Identity.Local(), ID: p.ID, RepositoryID: p.RepositoryID, CoderID: p.Coder.BotID, ReviewerID: p.Reviewer.BotID, Path: p.Path, Host: p.Host, Repository: p.Repository}
 }
 
 type dispatcher struct {

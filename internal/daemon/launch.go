@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"github.com/xiefenga/batonic/internal/agent"
 	"github.com/xiefenga/batonic/internal/credential"
@@ -26,6 +27,10 @@ func identity(p store.Project, role github.Role) (github.ProcessIdentity, *githu
 	binding := github.Binding{
 		Host: p.Host, OwnerID: p.OwnerID, AppID: app.AppID,
 		BotID: app.BotID, RepositoryID: p.RepositoryID, InstallationID: app.InstallationID, Role: role,
+	}
+	if p.Identity == store.Personal && role == github.Coder {
+		binding.Personal = true
+		return github.ProcessIdentity{Binding: binding, Repository: p.Repository, BotLogin: app.BotLogin, OwnerName: p.AuthorName, OwnerEmail: p.AuthorEmail}, github.PersonalSource(binding, p.Repository, app.BotLogin), func() bool { return true }, nil
 	}
 	key := credential.Key{Host: p.Host, OwnerID: p.OwnerID, AppID: app.AppID, Role: string(role)}
 	pem, err := key.Get()
@@ -101,7 +106,11 @@ func (d dispatcher) launchRun(ctx context.Context, t store.Task, id github.Proce
 		return nil, errors.Join(errBeforeLaunch, err)
 	}
 	guard := &turnGuard{d: d, run: t}
+	var fetching atomic.Bool
 	id.Authorize = func(request context.Context) (bool, bool) {
+		if id.Binding.Personal && guard.turn.Load() == nil && !fetching.Load() {
+			return false, false
+		}
 		if t.SyncTarget != "" {
 			return ctx.Err() == nil && t.Phase == "Repairing" && d.compatible(request, t), false
 		}
@@ -117,6 +126,8 @@ func (d dispatcher) launchRun(ctx context.Context, t store.Task, id github.Proce
 		return nil, errors.Join(errBeforeLaunch, err)
 	}
 	server, err := d.startAgent(ctx, t, purpose, path, env, env.Env, func(dir, ref string) error {
+		fetching.Store(true)
+		defer fetching.Store(false)
 		return env.Fetch(ctx, dir, id.Repository, t.Target, ref)
 	})
 	if err != nil {
@@ -171,7 +182,7 @@ func (d dispatcher) agentCommand(name, purpose, path string, launchEnv []string)
 		options["model"] = model
 	}
 	command := agent.Command{
-		Agent: name, Role: role, Path: cfg.Command, Args: cfg.Args, Dir: path,
+		LocalReview: d.p.Local && role == agent.Reviewer, Agent: name, Role: role, Path: cfg.Command, Args: cfg.Args, Dir: path,
 		Env: launchEnv, Options: options, MaxTurns: d.cfg.Execution.MaxTurns,
 	}
 	if err := command.ApplyCodexDefaults(d.home); err != nil {

@@ -20,7 +20,7 @@ func (d dispatcher) pushCommit(ctx context.Context, t store.Task, sha string, al
 	}
 	if d.lab != nil {
 		p := d.lab.project
-		token, err := p.Token("Coder").Get()
+		token, err := labCredential(ctx, p, "Coder")
 		if err != nil {
 			return err
 		}

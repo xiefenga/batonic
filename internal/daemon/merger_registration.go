@@ -24,7 +24,7 @@ func RegisterMerger(ctx context.Context, db *store.Store, path string, appID int
 	b := store.MergerBinding{Generation: rand.Text()}
 	if appID > 0 {
 		p, err := db.Find(ctx, path)
-		if err != nil || appID == p.Coder.AppID || appID == p.Reviewer.AppID {
+		if err != nil || p.Identity.Local() || appID == p.Coder.AppID || appID == p.Reviewer.AppID {
 			return platform.ErrCredential
 		}
 		app, err := github.LookupApp(ctx, p.OwnerID, appID, "Merger", secret)
@@ -40,7 +40,7 @@ func RegisterMerger(ctx context.Context, db *store.Store, path string, appID int
 		b.BotID, b.AppID, b.InstallationID = verified.BotID, appID, verified.InstallationID
 	} else {
 		p, err := db.FindGitLab(ctx, path)
-		if err != nil || appID != 0 {
+		if err != nil || p.Identity.Local() || appID != 0 {
 			return platform.ErrCredential
 		}
 		secret = []byte(strings.TrimSpace(string(secret)))

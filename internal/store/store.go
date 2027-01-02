@@ -67,7 +67,7 @@ func databaseURL(path, options string) string {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-const currentSchemaVersion = 29
+const currentSchemaVersion = 30
 
 // Retry previews numbered their schemas one ahead of the corresponding
 // release. Use the same layout for read-only status and migration so a
@@ -140,8 +140,21 @@ func schemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	return version, nil
 }
 
-func migrate(ctx context.Context, db *sql.DB) error {
-	tx, err := db.BeginTx(ctx, nil)
+func migrate(ctx context.Context, db *sql.DB) (failure error) {
+	// Rebuild both referenced actor tables on the private migration connection.
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err = conn.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
+		return err
+	}
+	defer func() {
+		_, restore := conn.ExecContext(context.WithoutCancel(ctx), "PRAGMA foreign_keys=ON")
+		failure = errors.Join(failure, restore)
+	}()
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("open registration database: %w", err)
 	}
@@ -394,6 +407,15 @@ PRAGMA user_version=24;`); err != nil {
 		if err := migrateGrants(ctx, tx); err != nil {
 			return fmt.Errorf("migrate repair grants: %w", err)
 		}
+		fallthrough
+	case 29:
+		if _, err := tx.ExecContext(ctx, identitySchema); err != nil {
+			return fmt.Errorf("migrate project identities: %w", err)
+		}
+		var invalid bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)").Scan(&invalid); err != nil || invalid {
+			return errors.New("invalid identity migration references")
+		}
 	case currentSchemaVersion:
 	default:
 		return errors.New("unsupported batonic.db version; use a compatible Batonic release")
@@ -406,6 +428,7 @@ PRAGMA user_version=24;`); err != nil {
 
 // Project is a verified GitHub registration. ID is assigned locally.
 type Project struct {
+	Identity                                                    Identity `json:",omitempty"`
 	ID, OwnerID, RepositoryID                                   int64
 	Path, Host, Repository, OwnerLogin, AuthorName, AuthorEmail string
 	Coder, Reviewer                                             App
@@ -430,9 +453,20 @@ func (p Project) valid() bool {
 	return filepath.IsAbs(p.Path) && filepath.Clean(p.Path) == p.Path && p.Host == "github.com" &&
 		owner != "" && repo != "" && !strings.ContainsAny(p.Repository, ":@?#\\ \r\n") && !strings.Contains(repo, "/") &&
 		p.OwnerID > 0 && p.RepositoryID > 0 && p.OwnerLogin != "" && p.AuthorName != "" && p.AuthorEmail != "" &&
-		p.Coder.valid(p.OwnerID, "Coder") && p.Reviewer.valid(p.OwnerID, "Reviewer") &&
-		p.Coder.AppID != p.Reviewer.AppID && p.Coder.BotID != p.Reviewer.BotID &&
-		p.Coder.InstallationID != p.Reviewer.InstallationID && !strings.EqualFold(p.Coder.Slug, p.Reviewer.Slug)
+		p.validActors()
+}
+func (p Project) validActors() bool {
+	switch p.Identity.Mode() {
+	case Personal:
+		return p.Reviewer == (App{}) && p.Coder == (App{BotID: p.OwnerID, BotLogin: p.OwnerLogin})
+	case SingleBot:
+		return p.Reviewer == (App{}) && p.Coder.valid(p.OwnerID, "Coder") && p.Coder.BotID != p.OwnerID
+	case DualBot:
+		return p.Coder.valid(p.OwnerID, "Coder") && p.Reviewer.valid(p.OwnerID, "Reviewer") &&
+			p.Coder.AppID != p.Reviewer.AppID && p.Coder.BotID != p.Reviewer.BotID &&
+			p.Coder.InstallationID != p.Reviewer.InstallationID && !strings.EqualFold(p.Coder.Slug, p.Reviewer.Slug)
+	}
+	return false
 }
 
 // Register atomically saves both roles. A repeated request must match the
@@ -451,6 +485,9 @@ func (s *Store) Register(ctx context.Context, p Project) (int64, error) {
 		if p.ID == 0 {
 			p.ID = current.ID
 		}
+		if p.Identity == DualBot {
+			p.Identity = ""
+		}
 		if current != p {
 			return 0, errors.New("project binding changed; verify the registered owner, repository and Apps")
 		}
@@ -467,11 +504,17 @@ func (s *Store) Register(ctx context.Context, p Project) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("register project; check for duplicate repository bindings: %w", err)
 	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO project_identity VALUES(?,?)", p.ID, p.Identity.Mode()); err != nil {
+		return 0, err
+	}
 	for _, role := range []struct {
 		name string
 		app  App
 	}{{"Coder", p.Coder}, {"Reviewer", p.Reviewer}} {
 		a := role.app
+		if a == (App{}) {
+			continue
+		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO project_apps(project_id,role,app_id,bot_id,installation_id,slug,bot_login,key_ref)
  VALUES(?,?,?,?,?,?,?,?)`, p.ID, role.name, a.AppID, a.BotID, a.InstallationID, a.Slug, a.BotLogin, a.KeyRef)
 		if err != nil {
@@ -498,13 +541,16 @@ func find(ctx context.Context, r reader, path string) (Project, error) {
 	c, v := &p.Coder, &p.Reviewer
 	err := r.QueryRowContext(ctx, `SELECT p.id,p.path,p.host,p.repository,p.repository_id,p.owner_id,p.owner_login,p.author_name,p.author_email,
  c.app_id,c.bot_id,c.installation_id,c.slug,c.bot_login,c.key_ref,
- v.app_id,v.bot_id,v.installation_id,v.slug,v.bot_login,v.key_ref
- FROM projects p
+ coalesce(v.app_id,0),coalesce(v.bot_id,0),coalesce(v.installation_id,0),coalesce(v.slug,''),coalesce(v.bot_login,''),coalesce(v.key_ref,''),i.mode
+ FROM projects p JOIN project_identity i ON i.project_id=p.id
  LEFT JOIN project_apps c ON c.project_id=p.id AND c.role='Coder'
  LEFT JOIN project_apps v ON v.project_id=p.id AND v.role='Reviewer'
  WHERE p.path=?`, path).Scan(&p.ID, &p.Path, &p.Host, &p.Repository, &p.RepositoryID, &p.OwnerID, &p.OwnerLogin, &p.AuthorName, &p.AuthorEmail,
 		&c.AppID, &c.BotID, &c.InstallationID, &c.Slug, &c.BotLogin, &c.KeyRef,
-		&v.AppID, &v.BotID, &v.InstallationID, &v.Slug, &v.BotLogin, &v.KeyRef)
+		&v.AppID, &v.BotID, &v.InstallationID, &v.Slug, &v.BotLogin, &v.KeyRef, &p.Identity)
+	if p.Identity == DualBot {
+		p.Identity = ""
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return Project{}, ErrNotFound
 	}

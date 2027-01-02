@@ -26,7 +26,7 @@ type Reader struct {
 // NewReader binds reads to a verified project and its corresponding credential.
 // Pass the configured trigger labels to detect removal during MR linkage reads.
 func NewReader(b Binding, token string, labels ...string) (*Reader, error) {
-	if b.Role != "Coder" || b.ProjectID <= 0 || b.Bot.ID <= 0 || b.OwnerID <= 0 || b.OwnerID == b.Bot.ID ||
+	if b.Role != "Coder" || b.ProjectID <= 0 || b.Bot.ID <= 0 || b.OwnerID <= 0 || (b.OwnerID == b.Bot.ID) != b.Personal ||
 		b.Owner == "" || !b.ValidRepository() ||
 		token == "" || strings.ContainsAny(token, " \r\n\t\x00") {
 		return nil, errors.New("expected a registered GitLab Coder and project token")
@@ -54,7 +54,7 @@ func (r *Reader) request(ctx context.Context, method, endpoint, token string, ou
 	if err != nil {
 		return nil, errors.New("invalid GitLab endpoint")
 	}
-	req.Header.Set("PRIVATE-TOKEN", token)
+	r.binding.authenticate(req, token)
 	res, err := r.client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
