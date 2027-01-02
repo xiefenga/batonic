@@ -108,14 +108,10 @@ func (d dispatcher) launchRun(ctx context.Context, t store.Task, id github.Proce
 	guard := &turnGuard{d: d, run: t}
 	var fetching atomic.Bool
 	id.Authorize = func(request context.Context) (bool, bool) {
-		if id.Binding.Personal && guard.turn.Load() == nil && !fetching.Load() {
+		if ctx.Err() != nil {
 			return false, false
 		}
-		if t.SyncTarget != "" {
-			return ctx.Err() == nil && t.Phase == "Repairing" && d.compatible(request, t), false
-		}
-		writing := guard.turn.Load() != nil
-		return ctx.Err() == nil && (writing || purpose == "implement" && d.compatible(request, t)), writing
+		return guard.githubAccess(request, purpose, id.Binding.Personal, fetching.Load())
 	}
 	id.AllowToken = guard.allowToken
 	if purpose == "review" {
@@ -135,6 +131,23 @@ func (d dispatcher) launchRun(ctx context.Context, t store.Task, id github.Proce
 	}
 	guard.coder = server
 	return guard, nil
+}
+
+// A personal polling token can push. Only the supervised fetch may receive
+// it during a sync. The supervisor publishes separately after the agent exits.
+func (g *turnGuard) githubAccess(ctx context.Context, purpose string, personal, fetching bool) (bool, bool) {
+	t := g.run
+	writing := g.turn.Load() != nil
+	if t.SyncTarget != "" {
+		if personal && (!fetching || writing) {
+			return false, false
+		}
+		return t.Phase == "Repairing" && g.d.compatible(ctx, t), false
+	}
+	if personal && !writing && !fetching {
+		return false, false
+	}
+	return writing || purpose == "implement" && g.d.compatible(ctx, t), writing
 }
 
 func (d dispatcher) startAgent(ctx context.Context, t store.Task, purpose, path string, env io.Closer, values []string, fetch func(string, string) error) (coder, error) {

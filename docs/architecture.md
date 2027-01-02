@@ -301,3 +301,7 @@ Personal and single-bot registrations use an independent Reviewer session in a d
 Only an explicit result in the active Reviewer turn, bound to the requested run and full head SHA, can produce a local receipt. Ignore replay, thoughts and tool output. Reject missing, malformed or stale results. Turn completion alone proves nothing. Persist the decision with task and run identity in SQLite. Recheck the linked revision and use only matching evidence for CI and bounded repairs. A changed head requires new review. Local acceptance is never native approval or merge authority. Dual-bot review still requires native evidence.
 
 The local protocol accepts a single line such as `PASS <run> <sha>` or `CHANGES <run> <sha> 1:tests,2:correctness`. Record up to 16 one-based diff hunk numbers with categories (correctness, security, regression, tests). Discard free-form text.
+
+Review and repair use the same diff hunk numbering. Start from the coding baseline until the first verified target sync. After that, use the latest verified sync target and confirm it is an ancestor of the head. A pending sync leaves the prior review base intact. GitLab retries check the pinned MR revision and existing local receipt before starting a local Reviewer.
+
+A personal GitHub token retains write access even for reads. During target sync, the managed credential helper can supply it only for the supervised fetch before the agent starts. The supervisor checks ancestry and remote tips before publishing through a separate transport.

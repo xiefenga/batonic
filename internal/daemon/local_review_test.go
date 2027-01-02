@@ -147,6 +147,14 @@ func TestLocalGitLabReview(t *testing.T) {
 	f.mu.Lock()
 	f.head = task.HeadSHA
 	f.mu.Unlock()
+	if id, err := d.lab.retryRevision(ctx, task); err != nil || id <= 0 {
+		t.Fatal("local retry required native approval", id, err)
+	}
+	stale := task
+	stale.HeadSHA = strings.Repeat("a", 40)
+	if _, err := d.lab.retryRevision(ctx, stale); err == nil {
+		t.Fatal("stale local retry")
+	}
 	d.follow = func(_ context.Context, run store.Task, purpose, path string) (coder, error) {
 		return localPeer{&offlineFollowup{offlineTracking: &offlineTracking{offlineCoder: c}, run: run, ref: agent.Reference{Agent: run.Agent, Workspace: path, Role: agent.Reviewer, ID: "local"}}}, nil
 	}
@@ -158,6 +166,9 @@ func TestLocalGitLabReview(t *testing.T) {
 	task, e = db.Task(ctx, p.ID, 42)
 	if e != nil {
 		t.Fatal(e)
+	}
+	if _, err := d.lab.retryRevision(ctx, task); err == nil {
+		t.Fatal("retry despite local receipt")
 	}
 	v, refs, e := db.LocalReview(ctx, task)
 	if e != nil || v != "LOCAL_CHANGES" || refs != "1:tests" || f.approvals != 0 || f.withdrawals != 0 {

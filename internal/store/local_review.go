@@ -37,3 +37,17 @@ func (s *Store) LocalReview(ctx context.Context, t Task) (string, string, error)
 	}
 	return verdict, findings, err
 }
+
+// LocalReviewBase returns the last verified sync target for this change.
+// A pending combined sync still repairs findings on the pre-sync head.
+func (s *Store) LocalReviewBase(ctx context.Context, t Task) (string, error) {
+	var base string
+	err := s.db.QueryRowContext(ctx, `SELECT sy.target FROM target_syncs sy
+ JOIN runs r ON r.id=sy.run_id AND r.task_id=sy.task_id
+ WHERE sy.task_id=? AND r.pull_request=? AND r.purpose='sync' AND r.status='verified'
+ ORDER BY r.id DESC LIMIT 1`, t.ID, t.PullRequest).Scan(&base)
+	if errors.Is(err, sql.ErrNoRows) {
+		return t.BaselineSHA, nil
+	}
+	return base, err
+}

@@ -399,15 +399,19 @@ func (d dispatcher) runFollowup(ctx context.Context, t *store.Task, f *followup,
 			text += "\nCurrent revision findings\n" + strings.Join(actions, "\n")
 		}
 		if d.p.Local {
+			diff, err := d.localDiff(ctx, *t)
+			if err != nil {
+				return "", "uncertain"
+			}
 			if f.purpose == "review" {
-				text = localPrompt(*t)
+				text = localPrompt(*t, diff)
 			} else {
 				verdict, refs, e := d.db.LocalReview(ctx, *t)
 				if e != nil {
 					return "", "uncertain"
 				}
 				if verdict == "LOCAL_CHANGES" {
-					text += "\nLocal review findings (one-based @@ hunk:category across git diff " + t.BaselineSHA + " " + t.HeadSHA + "): " + refs + ". Fix these locally. There are no platform review threads to reply to."
+					text += "\nLocal review findings (one-based @@ hunk:category across " + diff + "): " + refs + ". Fix these locally. There are no platform review threads to reply to."
 				}
 			}
 		}

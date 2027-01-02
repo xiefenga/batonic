@@ -120,13 +120,14 @@ func signJWT(key *rsa.PrivateKey, appID int64, now time.Time) (string, error) {
 	return data + "." + encode(sig), nil
 }
 
-// Token returns a role-scoped installation token. Pass the run context
+// Token returns the registered personal login token or a role-scoped App token. Pass the run context
 // on each use so cancelled runs cannot obtain or renew credentials.
 func (s *TokenSource) Token(ctx context.Context) (string, error) {
 	return s.get(ctx, false)
 }
 
-// PollingToken returns a read-only installation token for the same repository.
+// PollingToken limits App credentials to read access. A personal login retains
+// its write permissions, so callers must also guard read requests.
 func (s *TokenSource) PollingToken(ctx context.Context) (string, error) {
 	return s.get(ctx, true)
 }

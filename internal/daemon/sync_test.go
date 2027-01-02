@@ -88,6 +88,26 @@ func TestTargetSync(t *testing.T) {
 				if peer != nil || purpose != "repair" || run.SyncTarget != target {
 					t.Fatal("unexpected writer")
 				}
+				if mode == "approved" {
+					guard := turnGuard{d: d, run: run}
+					if ok, write := guard.githubAccess(ctx, purpose, true, true); !ok || write {
+						t.Fatal("supervised fetch denied or marked writable")
+					}
+					guard.turn.Store(&run)
+					if ok, write := guard.githubAccess(ctx, purpose, true, false); ok || write {
+						t.Fatal("personal token available during sync prompt")
+					}
+					if ok, write := guard.githubAccess(ctx, purpose, false, false); !ok || write {
+						t.Fatal("expected read-only App token")
+					}
+					guard.turn.Store(nil)
+					if ok, _ := guard.githubAccess(ctx, purpose, true, false); ok {
+						t.Fatal("personal token available after sync prompt")
+					}
+					if diff, e := d.localDiff(ctx, run); e != nil || diff != "git diff "+task.BaselineSHA+" "+task.HeadSHA {
+						t.Fatal(diff, e)
+					}
+				}
 				if _, err := d.workspaceEnv(ctx, run, purpose, path, nil, func(dir, ref string) error { return c.fetchCommand(ctx, dir, "main", ref).Run() }); err != nil {
 					t.Fatal(err)
 				}
@@ -160,6 +180,14 @@ func TestTargetSync(t *testing.T) {
 			next, err := d.db.Task(ctx, d.p.ID, 42)
 			if err != nil || next.HeadSHA == task.HeadSHA || next.HeadSHA != r.revision.HeadSHA || next.Reviewed || next.CIState == "passed" || next.RepairRounds != want || pushes != 1 {
 				t.Fatal(next, err, pushes)
+			}
+			diff, err := d.localDiff(ctx, next)
+			if err != nil || diff != "git diff "+target+" "+next.HeadSHA || next.BaselineSHA != task.BaselineSHA || !strings.Contains(localPrompt(next, diff), diff) {
+				t.Fatal("incorrect review base after sync", diff, err)
+			}
+			next.HeadSHA = task.HeadSHA
+			if _, err := d.localDiff(ctx, next); err == nil {
+				t.Fatal("accepted head without synced target")
 			}
 		})
 	}

@@ -298,6 +298,13 @@ func (s *gitLabSource) checkRevision(ctx context.Context, t store.Task, allowRet
 	if err != nil || strings.EqualFold(r.IssueState, "closed") || r.Merged || r.Closed || r.Conflict || r.BaseSHA != t.BaselineSHA || r.HeadSHA != t.HeadSHA {
 		return 0, gitlab.ErrPullRequestUncertain
 	}
+	if s.project.Identity.Local() {
+		verdict, _, err := s.db.LocalReview(ctx, t)
+		if err != nil || verdict != "" {
+			return 0, gitlab.ErrPullRequestUncertain
+		}
+		return id, nil
+	}
 	round := gitlab.ReviewRound{HeadSHA: t.HeadSHA, Number: int(t.RunID)}
 	evidence, err := s.ReadReview(ctx, p, id, reviewer, round, false, false)
 	if err != nil {
