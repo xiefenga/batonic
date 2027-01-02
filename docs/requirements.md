@@ -2,6 +2,8 @@
 
 [Home](../README.md) · [Architecture](architecture.md) · [Technical decisions and validation](decisions.md) · [Roadmap](roadmap.md) · [简体中文](zh/requirements.md)
 
+New projects default to `personal` with a host-specific CLI login. Both personal and `single-bot` (Coder only) use independent local review. Existing projects retain `dual-bot` with two platform identities and native review. All modes stop on host, repository or numeric actor mismatch. See [registration](registration.md) and the [local review trust boundary](architecture.md#local-review-evidence-and-trust-boundary).
+
 This document describes the first release. The current CLI only displays help and version information.
 
 ## Goal and example
@@ -14,20 +16,20 @@ For example, a teammate assigns issue #42, “Prevent new tasks after a project 
 
 Each developer registers trusted repositories locally. Verify actors by numeric user ID on the correct host. Display names identify the owner, Batonic and the role.
 
-- **GitHub** uses two dedicated Apps per developer. Guide users through registration and installation on selected repositories. Reuse authorized installations where possible.
-- **GitLab** uses two project access token bots per owner and project.
+- **GitHub** in dual-bot mode uses two dedicated Apps per developer. Guide users through registration and installation on selected repositories. Reuse authorized installations where possible.
+- **GitLab** in dual-bot mode uses two project access token bots per owner and project.
 
-Use `{username} Batonic {role}` for GitHub App names and GitLab bot display names, such as `alex Batonic Coder` and `alex Batonic Reviewer`. For both implementation and repair commits, the human owner is the Git author and the Coder bot is the committer. The Coder bot pushes, opens the PR/MR and replies to findings. The independent Reviewer bot submits approvals and change requests. Users cannot switch the Coder to a personal account. Never fall back to personal credentials.
+Use `{username} Batonic {role}` for GitHub App names and GitLab bot display names, such as `alex Batonic Coder` and `alex Batonic Reviewer`. For both implementation and repair commits, the human owner is the Git author and the registered Coder is the committer. The Coder pushes, opens the PR/MR and replies to findings. In dual-bot mode the independent Reviewer bot submits approvals and change requests. Never switch the registered identity or fall back to other credentials.
 
 | Role | Responsibilities |
 |---|---|
 | Human owner | Remains the issue assignee, clarifies requirements and handles exceptions. A person with merge rights makes the final merge decision. |
 | Project member with assignment rights | Can assign an issue to a teammate and apply the trigger label without requiring that teammate to authorize each task again. |
 | Coder | Reads requirements, creates a branch, implements and tests the change, commits, pushes, opens the PR/MR and replies to discussions after repairs. |
-| Reviewer | Reviews the exact commit independently, explains findings, verifies fixes and submits a native verdict. |
+| Reviewer | Reviews the exact commit independently, explains findings, verifies fixes and records a local or native verdict. |
 | Batonic | Discovers work, schedules runs, checks the platform, controls retries and recovers progress. |
 
-Both roles may use the same agent or different agents. Even when they share a model, each must have its own platform identity, session, working directory and credentials. Bot approval cannot replace any human approvals the team requires.
+Both roles may use the same agent or different agents. Even when they share a model, each must have its own session, working directory and credentials. Bot approval cannot replace any human approvals the team requires.
 
 ## Fixed workflow
 
@@ -42,7 +44,7 @@ Both roles may use the same agent or different agents. Even when they share a mo
 
 The Coder chooses a development branch in an isolated worktree, follows repository conventions, tests, commits and pushes. It opens one primary PR/MR per task, normally with `Closes #42`. Repairs reuse the same branch and PR/MR. On GitHub, closing keywords only create a closing link for the default target branch. For other targets, cross-check the issue reference, repository, author and both branches.
 
-Batonic finds the PR/MR through the issue relationship and checks the project, registered Coder bot ID as PR/MR author, branches and head commit. An ambiguous match pauses the task. The platform must confirm the result even if the agent says it has finished. Agents need not return JSON, a special verdict string or the PR/MR number.
+Batonic finds the PR/MR through the issue relationship and checks the project, registered Coder ID as PR/MR author, branches and head commit. An ambiguous match pauses the task. The platform must confirm the result even if the agent says it has finished. Coders need not return JSON, a special verdict string or the PR/MR number.
 
 ### 3. Review and check CI in parallel
 
@@ -52,7 +54,7 @@ On continuation, reread PR/MR conversation comments and inline discussions. Trea
 
 A missing mandatory check alone justifies neither approval nor a change request. If the review environment prevents a check and other evidence adequately covers the requirement, report the limitation as a non-blocking caveat. Approve when all criteria are satisfied. Request changes for demonstrated, actionable blocking defects. If a decision is still impossible, explain what evidence is missing and leave the review without a verdict.
 
-- **GitHub** uses the designated bot’s effective formal review for this SHA. `APPROVED` passes and `CHANGES_REQUESTED` requires repair. `COMMENTED` and `PENDING` provide no verdict. `DISMISSED` invalidates that review. Recheck missing or withdrawn evidence. An open thread alone never triggers a repair.
+- **GitHub** in dual-bot mode uses the designated bot’s effective formal review for this SHA. `APPROVED` passes and `CHANGES_REQUESTED` requires repair. `COMMENTED` and `PENDING` provide no verdict. `DISMISSED` invalidates that review. Recheck missing or withdrawn evidence. An open thread alone never triggers a repair.
 - **GitLab** checks the designated bot’s current approval, unresolved blocking discussions and explicit change requests where supported. Conflicting evidence blocks the task.
 
 Track GitHub checks, commit statuses and Actions or GitLab pipelines for the same revision. Waiting for CI releases the agent slot.
@@ -123,7 +125,7 @@ Use two independent servers for acceptance. Check that address mismatches, proje
 | GitHub reports `reviewDecision: null` with an effective Reviewer approval on the current head and an outdated thread. | Review passes. Show any remaining merge requirements separately. |
 | Bot credentials expire or the actor differs from the registered identity. | Refresh credentials for the same actor or block. |
 | The Coder creates a commit and opens a PR/MR. | `git log --format=fuller` shows the owner as author and the Coder bot as committer. The Coder bot is also the pusher and PR/MR author. |
-| A repair changes only the second line of a two-line file created by the Coder. | Default `git blame` attributes both lines to the owner and shows different commits. The Coder bot replies on the existing PR/MR. Only the independent Reviewer bot supplies the automated verdict. |
+| A repair changes only the second line of a two-line file created by the Coder. | Default `git blame` attributes both lines to the owner and shows different commits. In dual-bot mode the Coder bot replies on the existing PR/MR and only the independent Reviewer bot supplies the automated verdict. Other modes require a fresh local review. |
 | CI starts late, is absent by design or is required but missing. | Batonic waits, skips after confirmation or escalates after timeout, respectively. |
 | Blocking issues remain after three repair rounds. | The task enters Blocked. No fourth round starts. |
 | Restored permissions conflict, a session is lost or human input is required. | The CLI explains the pause. Batonic neither broadens access nor silently creates a replacement session. |

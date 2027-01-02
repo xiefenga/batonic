@@ -46,7 +46,7 @@ func (s *TokenSource) ObservePullRequest(ctx context.Context, repo string, issue
 	if err != nil {
 		return Revision{}, err
 	}
-	if s.binding.Role != Coder || reviewerID <= 0 || reviewerID == s.binding.BotID ||
+	if s.binding.Role != Coder || reviewerID < 0 || (reviewerID == 0) != s.LocalReview || reviewerID == s.binding.BotID ||
 		issue <= 0 || issue > math.MaxInt32 || number <= 0 || number > math.MaxInt32 ||
 		issue == number || target == "" || branch == "" || target == branch {
 		return Revision{}, errors.New("specify the registered GitHub Coder, independent Reviewer, issue, pull request and branches")
@@ -190,7 +190,7 @@ type reviewSnapshot struct {
 }
 
 func (pr reviewSnapshot) valid(b Binding, target, branch string) bool {
-	if pr.Author.Kind != "Bot" || pr.Author.DatabaseID != b.BotID || pr.HeadRepository.DatabaseID != b.RepositoryID ||
+	if pr.Author.Kind != b.authorKind() || pr.Author.DatabaseID != b.BotID || pr.HeadRepository.DatabaseID != b.RepositoryID ||
 		pr.BaseRepository.DatabaseID != b.RepositoryID || pr.BaseRefName != target || pr.HeadRefName != branch || pr.UpdatedAt.IsZero() {
 		return false
 	}

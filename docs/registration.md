@@ -1,10 +1,33 @@
-# Register a trusted GitHub project
+# Register a trusted project
 
 [Home](../README.md) · [Settings](architecture.md#configuration-and-filesystem) · [简体中文](zh/registration.md)
 
-Registration checks your checkout, verifies two GitHub Apps and saves a local binding. It does not start polling, run an agent or merge anything. Register only repositories you trust. Future automation can execute project instructions on your computer.
+Registration checks your checkout, verifies the selected identity and saves a local binding. It does not start polling, run an agent or merge anything. Register only repositories you trust. Future automation can execute project instructions on your computer.
 
 New GitHub and GitLab registrations are disabled for [daemon polling](polling.md#foreground-daemon). Re-registration and token rotation preserve your choice. Stop the daemon before rotating credentials so active runs can finish using the current bindings.
+
+## Choose a project identity
+
+Choose one command in a trusted checkout with a configured Git author name and email. Detection accepts GitHub.com HTTPS or SSH addresses and GitLab.com HTTPS. Supply a trusted `--host` for self-managed GitLab. Managed pushes never use SSH keys.
+
+```sh
+batonic project register .
+batonic project register . --identity personal
+batonic project register . --identity single-bot --owner alex
+batonic project register . --identity dual-bot --owner alex
+batonic project register . --host https://gitlab.example.com --identity personal
+```
+
+- `personal` is the new-project default. Sign in on the matching host with `gh auth login` or `glab auth login`. GitHub requires push permission. GitLab requires at least Developer access and a login allowing API and Git writes. Personal credentials may allow writes to other repositories, merges or protection bypass. Check the account and branch rules before polling. If the CLI cannot return the host token, restore that login. Batonic ignores ambient token overrides and never tries another account.
+- `single-bot` registers only the Coder. Create one GitHub App as below or reuse it with `--coder-app`. For GitLab pipe one Coder project token on stdin. The owner can review the bot's changes where platform policy allows.
+- `dual-bot` uses the two identities below. Upgrades, restarts and repeat registration preserve the saved mode. Explicit App flags without a mode and the legacy `register-gitlab` command default to dual-bot on new projects. Never mix personal and bot credentials. Restore the original binding if account, repository or author changes.
+
+The human owner always authors the commits. The registered Coder commits, pushes, opens the PR/MR and repairs it. The first two modes use independent local review. A local pass in status or history gives no platform approval. Merge on the platform. The two-bot and optional Merger instructions below apply to dual-bot.
+
+## Separate sandbox checks (new modes unverified live)
+
+1. In a dedicated GitHub sandbox exercise each mode. Check initial and repair commits with `git log --format=fuller`, default `git blame`, linked accounts, actual push actors in activity and PR authorship. Verify an unrelated PR by the same person is never claimed.
+2. Repeat in a dedicated GitLab project with project events, MR authorship, target protections, proxy and CA checks. On both hosts change logins, fail CI, restart and advance the head. Verify one repair per round, no native writes from local review and native verdicts for dual-bot. Historical sandbox results do not validate the new modes.
 
 ## Before you start
 
@@ -15,7 +38,7 @@ New GitHub and GitLab registrations are disabled for [daemon polling](polling.md
 ## Register and resume
 
 ```sh
-batonic project register ./checkout --owner alex
+batonic project register ./checkout --identity dual-bot --owner alex
 ```
 
 1. Open the one-time local link on the same machine. Keep the proposed Coder name. If the name is taken, retry with `--app-suffix` and up to eight letters or digits. The loopback form expires after ten minutes. Treat its link as private.

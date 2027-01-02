@@ -257,3 +257,38 @@ func TestVerifyCoderReadFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestPersonalBinding(t *testing.T) {
+	var owner = "alex"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer fixture" || r.Header.Get("Private-Token") != "" {
+			t.Error("wrong authentication")
+		}
+		switch r.URL.Path {
+		case "/api/v4/projects/team/demo":
+			_, _ = fmt.Fprintf(w, `{"id":5,"path_with_namespace":"team/demo","http_url_to_repo":"http://%s/team/demo.git","default_branch":"main","permissions":{"group_access":{"access_level":40}}}`, r.Host)
+		case "/api/v4/user":
+			_, _ = fmt.Fprintf(w, `{"id":1,"state":"active","username":%q,"email":"alex@example.org","bot":false}`, owner)
+		case "/api/v4/users":
+			_, _ = fmt.Fprint(w, `[{"id":1,"username":"alex"}]`)
+		default:
+			t.Error(r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	p := Project{Host: srv.URL, AllowHTTP: true, Personal: true, Repository: "team/demo"}
+	b, _, err := p.Verify(t.Context(), "Coder", "fixture")
+	if err != nil || b.OwnerID != 1 || b.Bot.ID != 1 || b.Owner != "alex" || b.ProjectID != 5 {
+		t.Fatal(b, err)
+	}
+	if _, e := NewReader(b, "fixture"); e != nil {
+		t.Fatal(e)
+	}
+	owner = "other"
+	if _, _, e := b.Verify(t.Context(), "Coder", "fixture"); e == nil {
+		t.Fatal("accepted drift")
+	}
+	if _, _, e := b.Verify(t.Context(), "Reviewer", "fixture"); e == nil {
+		t.Fatal("self review")
+	}
+}

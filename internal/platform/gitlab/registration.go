@@ -18,6 +18,7 @@ import (
 
 // Project identifies the expected GitLab origin, namespace path and human owner.
 type Project struct {
+	Personal                       bool `json:",omitempty"`
 	Host, Repository, Owner, CAPEM string
 	AllowAdvertisedOriginMismatch  bool
 	AllowHTTP                      bool
@@ -159,6 +160,9 @@ type projectInfo struct {
 	Archived    bool
 	MR          string `json:"merge_requests_access_level"`
 	Permissions struct {
+		Group struct {
+			Access int `json:"access_level"`
+		} `json:"group_access"`
 		Project struct {
 			Access int `json:"access_level"`
 		} `json:"project_access"`
@@ -201,6 +205,15 @@ func (p Project) client() (*http.Client, error) {
 	return c, nil
 }
 
+func (p Project) authenticate(req *http.Request, token string) {
+	req.Header.Del("Private-Token")
+	if p.Personal {
+		req.Header.Set("Authorization", "Bearer "+token)
+	} else {
+		req.Header.Set("Private-Token", token)
+	}
+}
+
 func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 func (p Project) verify(ctx context.Context, client *http.Client, role, token string) (Binding, []string, error) {
@@ -211,7 +224,7 @@ func (p Project) verify(ctx context.Context, client *http.Client, role, token st
 		if err != nil {
 			return false
 		}
-		req.Header.Set("PRIVATE-TOKEN", token)
+		p.authenticate(req, token)
 		res, err := c.Do(req)
 		if err != nil {
 			return false
@@ -228,7 +241,7 @@ func (p Project) verify(ctx context.Context, client *http.Client, role, token st
 
 func (p Project) verifyBinding(role, token string, get func(string, any) bool) (Binding, []string, error) {
 	if !p.ValidRepository() ||
-		!regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`).MatchString(p.Owner) ||
+		(!p.Personal || p.Owner != "") && !regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`).MatchString(p.Owner) ||
 		(role != "Coder" && role != "Reviewer" && role != mergerRole) || token == "" || strings.ContainsAny(token, " \t\r\n\x00") {
 		return Binding{}, nil, failure("Check the GitLab origin and HTTP consent, project, username, role and token.")
 	}
@@ -239,6 +252,18 @@ func (p Project) verifyBinding(role, token string, get func(string, any) bool) (
 		return Binding{}, nil, failure("Check the " + role + " project's remote, default branch and merge request settings.")
 	}
 	const developer = 30
+	if p.Personal {
+		var self account
+		if role != "Coder" || max(project.Permissions.Group.Access, project.Permissions.Project.Access) < developer || !get("user", &self) || self.ID <= 0 || self.State != "active" || self.Bot != nil && *self.Bot || p.Owner != "" && p.Owner != self.Username || !regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`).MatchString(self.Username) || !regexp.MustCompile(`^[^@<>[:space:]]+@[^@<>[:space:]]+$`).MatchString(self.Email) || strings.Contains(self.Email, token) || strings.Contains(self.Username, token) {
+			return Binding{}, nil, failure("Verify the active human glab login and Developer access on the trusted host.")
+		}
+		var humans []account
+		if !get("users?username="+url.QueryEscape(self.Username)+"&humans=true", &humans) || len(humans) != 1 || humans[0].ID != self.ID || humans[0].Username != self.Username {
+			return Binding{}, nil, failure("Verify the human glab account.")
+		}
+		p.Owner = self.Username
+		return Binding{p, project.ID, self.ID, role, Bot{self.ID, self.Username, self.Username, self.Email}}, nil, nil
+	}
 	if project.Permissions.Project.Access != developer {
 		return Binding{}, nil, failure("Grant the " + role + " project token the Developer role.")
 	}

@@ -31,6 +31,8 @@ type Reference struct {
 }
 
 type sessionState struct {
+	capture   bool
+	message   string
 	mu        sync.Mutex
 	claimed   bool
 	id        string

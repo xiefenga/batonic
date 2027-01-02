@@ -116,7 +116,18 @@ PRAGMA user_version=17;`
 // A nil CI skips checks. An incomplete read retains findings, never a positive gate.
 func (s *Store) ObserveStatus(ctx context.Context, t Task, reviewer int64, r platform.Revision, ci *platform.CI) error {
 	review := ""
-	if r.HeadSHA == t.HeadSHA && t.HeadSHA != "" && reviewer > 0 {
+	if r.HeadSHA == t.HeadSHA && t.HeadSHA != "" && reviewer == 0 {
+		switch r.Verdict {
+		case "LOCAL_PASS":
+			review = "local pass"
+		case "LOCAL_CHANGES":
+			review = "local changes"
+		case "":
+			if r.ReviewObserved {
+				review = "local pending"
+			}
+		}
+	} else if r.HeadSHA == t.HeadSHA && t.HeadSHA != "" && reviewer > 0 {
 		switch r.Verdict {
 		case "APPROVED":
 			review = "approved"
@@ -175,7 +186,7 @@ func (s *Store) ObserveStatus(ctx context.Context, t Task, reviewer int64, r pla
 		tip = r.TargetSHA
 	}
 	reviewUnknown := review == ""
-	if reviewUnknown && actor == reviewer && old.Review != "approved" {
+	if reviewUnknown && actor == reviewer && old.Review != "approved" && old.Review != "local pass" {
 		review = old.Review
 	}
 	ciUnknown := checks.State == ""

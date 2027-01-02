@@ -2,6 +2,8 @@
 
 [项目首页](../../README.md) · [架构设计](architecture.md) · [技术选型与验证](decisions.md) · [开发路线图](roadmap.md) · [English](../requirements.md)
 
+新项目默认 `personal`，使用指定主机的个人 CLI 登录。`single-bot` 只注册 Coder，二者使用独立本地评审。`dual-bot` 使用两个平台身份并要求原生评审。升级后旧项目仍为双机器人。所有模式都按主机、仓库和数字用户 ID 核验，失败时停止。详见[注册](registration.md)和[本地评审信任边界](architecture.md#本地评审证据与信任边界)。
+
 本文描述首版目标。当前 CLI 仅实现帮助和版本查询。
 
 ## 目标与使用场景
@@ -14,20 +16,20 @@
 
 每位开发者在本机注册可信仓库。按平台实例和数字用户 ID 核验身份，显示名体现负责人、Batonic 和角色。
 
-- **GitHub** 每位开发者使用两个专属 App。引导用户注册并安装到选定仓库，尽量复用已有授权。
-- **GitLab** 每个 Owner 在每个项目使用两个 Project Access Token Bot。
+- **GitHub** 双机器人模式下每位开发者使用两个专属 App。引导用户注册并安装到选定仓库，尽量复用已有授权。
+- **GitLab** 双机器人模式下每个 Owner 在每个项目使用两个 Project Access Token Bot。
 
-GitHub App 名称和 GitLab Bot 显示名统一为 `{username} Batonic {role}`，例如 `alex Batonic Coder` 和 `alex Batonic Reviewer`。首次实现和返修提交的 Git Author 为人类 Owner，Git Committer 为 Coder Bot。推送、创建 PR/MR 和回复审查意见均使用 Coder Bot 身份。独立的 Reviewer Bot 负责批准或请求修改。Coder 不提供个人账号模式，认证失败时不回退到个人凭据。
+GitHub App 名称和 GitLab Bot 显示名统一为 `{username} Batonic {role}`，例如 `alex Batonic Coder` 和 `alex Batonic Reviewer`。首次实现和返修提交的 Git Author 为人类 Owner，Git Committer 为已登记的 Coder。推送、创建 PR/MR 和回复审查意见均使用登记的 Coder 身份。双机器人模式下独立的 Reviewer Bot 负责批准或请求修改。禁止切换登记身份或回退到其他凭据。
 
 | 角色 | 职责 |
 |---|---|
 | 人类负责人（Owner） | 保留为 Issue 的 Assignee，确认需求、处理异常，由具备权限的人作出最终合并决定 |
 | 有派单权限的项目成员 | 可以给其他成员分派 Issue 并加触发标签，无需负责人重复授权每条任务 |
 | Coder | 读取需求，创建分支，编码、测试、提交、推送、创建 PR/MR，返修后回复讨论 |
-| Reviewer | 独立审查指定提交，解释问题，复核修复并提交平台原生审查结论 |
+| Reviewer | 独立审查指定提交，解释问题，复核修复并提交本地或平台原生审查结论 |
 | Batonic | 发现任务、安排执行、核验平台状态、控制重试和恢复进度 |
 
-两个角色可以使用同一种 Agent，也可以使用不同 Agent。即使使用同一个模型，两者的平台身份、会话、工作目录和可用凭据也必须分开。AI 的批准不能取代团队要求的人类审批。
+两个角色可以使用同一种 Agent，也可以使用不同 Agent。即使使用同一个模型，两者的会话、工作目录和可用凭据也必须分开。AI 的批准不能取代团队要求的人类审批。
 
 ## 固定研发流程
 
@@ -42,7 +44,7 @@ GitHub App 名称和 GitLab Bot 显示名统一为 `{username} Batonic {role}`�
 
 Coder 在独立 worktree 中按项目规范选择开发分支、测试、提交和推送。每个 Task 只创建一个主要 PR/MR，通常在描述中写入 `Closes #42`。返修复用原分支和 PR/MR。GitHub 只有在目标为默认分支时才会根据关键词建立关闭关联。其他目标分支需交叉核对 Issue 引用、仓库、作者及源分支和目标分支。
 
-Batonic 根据 Issue 关联查找 PR/MR，并核对项目、PR/MR 作者是否为已登记的 Coder Bot、分支和最新提交。关联有歧义时暂停。即使 Agent 声称完成，仍须以远端事实为准。Agent 无须输出 JSON、特定结论字符串或 PR/MR 编号。
+Batonic 根据 Issue 关联查找 PR/MR，并核对项目、PR/MR 作者是否为已登记的 Coder、分支和最新提交。关联有歧义时暂停。即使 Agent 声称完成，仍须以远端事实为准。Coder 无须输出 JSON、特定结论字符串或 PR/MR 编号。
 
 ### 3. 并行审查和验证
 
@@ -123,7 +125,7 @@ Reviewer 从目标 SHA 的干净检出开始，检查完整差异和 Issue 验�
 | GitHub 返回 `reviewDecision: null`，当前版本有 Reviewer 有效批准，旧讨论已过时但仍开放 | 审查通过，单独提示仓库剩余合并条件 |
 | Bot 凭据过期或实际身份不符 | 刷新同一身份的凭据或阻塞，不切换用户 |
 | Coder 新建提交并发起 PR/MR | `git log --format=fuller` 显示 Owner 为作者、Coder Bot 为提交者。推送者与 PR/MR 作者均为 Coder Bot |
-| Coder 创建了两行文件，返修时只改第二行 | 默认 `git blame` 显示两行来自不同提交，作者均为 Owner。Coder Bot 在原 PR/MR 回复，自动审查结论只认独立的 Reviewer Bot |
+| Coder 创建了两行文件，返修时只改第二行 | 默认 `git blame` 显示两行来自不同提交，作者均为 Owner。双机器人模式下 Coder Bot 在原 PR/MR 回复，自动审查结论只认独立的 Reviewer Bot。其他模式需要重新进行本地评审 |
 | CI 延迟创建、未配置、强制要求但缺失 | 分别等待、确认后跳过、超时转人工 |
 | 三轮返修后仍有阻塞问题 | 进入 Blocked，不启动第四轮 |
 | 恢复时权限冲突、原会话丢失或请求人工输入 | 暂停，CLI 显示原因，不扩大权限、不静默重建 |

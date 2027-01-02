@@ -83,6 +83,12 @@ func (id ProcessIdentity) verify(ctx context.Context, tokens *TokenSource) error
 	if _, err := tokens.DefaultBranch(ctx, id.Repository); err != nil {
 		return err
 	}
+	if id.Binding.Personal {
+		if id.BotLogin != tokens.personalLogin {
+			return errors.New("GitHub login changed")
+		}
+		return nil
+	}
 	slug, ok := strings.CutSuffix(id.BotLogin, "[bot]")
 	if !ok || slug == "" {
 		return errors.New("specify a registered GitHub App bot login")

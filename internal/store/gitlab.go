@@ -25,6 +25,7 @@ PRAGMA user_version=4;`
 
 // GitLabProject stores both roles and a shared credential generation, never tokens.
 type GitLabProject struct {
+	Identity                               Identity `json:",omitempty"`
 	ID                                     int64
 	Path, AuthorName, AuthorEmail, Version string
 	gitlab.Project
@@ -55,14 +56,23 @@ func (s *Store) FindGitLab(ctx context.Context, path string) (GitLabProject, err
 func findGitLab(ctx context.Context, r reader, path string) (GitLabProject, error) {
 	var p GitLabProject
 	err := r.QueryRowContext(ctx, `SELECT p.id,p.path,p.host,p.repository,p.repository_id,p.owner_id,p.owner_login,p.author_name,p.author_email,
- b.coder_id,b.coder_login,b.coder_email,b.reviewer_id,b.reviewer_login,b.reviewer_email,b.credential_version,b.allow_advertised_origin_mismatch,b.allow_http,b.ca_pem
- FROM projects p JOIN gitlab_bots b ON p.id=b.project_id WHERE p.path=?`, path).Scan(&p.ID, &p.Path, &p.Host, &p.Repository, &p.ProjectID, &p.OwnerID, &p.Owner, &p.AuthorName, &p.AuthorEmail,
-		&p.Coder.ID, &p.Coder.Username, &p.Coder.Email, &p.Reviewer.ID, &p.Reviewer.Username, &p.Reviewer.Email, &p.Version, &p.AllowAdvertisedOriginMismatch, &p.AllowHTTP, &p.CAPEM)
+ b.coder_id,b.coder_login,b.coder_email,b.reviewer_id,b.reviewer_login,b.reviewer_email,b.credential_version,b.allow_advertised_origin_mismatch,b.allow_http,b.ca_pem,i.mode
+ FROM projects p JOIN project_identity i ON i.project_id=p.id JOIN gitlab_bots b ON p.id=b.project_id WHERE p.path=?`, path).Scan(&p.ID, &p.Path, &p.Host, &p.Repository, &p.ProjectID, &p.OwnerID, &p.Owner, &p.AuthorName, &p.AuthorEmail,
+		&p.Coder.ID, &p.Coder.Username, &p.Coder.Email, &p.Reviewer.ID, &p.Reviewer.Username, &p.Reviewer.Email, &p.Version, &p.AllowAdvertisedOriginMismatch, &p.AllowHTTP, &p.CAPEM, &p.Identity)
+	if p.Identity == DualBot {
+		p.Identity = ""
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return GitLabProject{}, ErrNotFound
 	}
 	p.Coder.Name = p.Owner + " Batonic Coder"
-	p.Reviewer.Name = p.Owner + " Batonic Reviewer"
+	if !p.Identity.Local() {
+		p.Reviewer.Name = p.Owner + " Batonic Reviewer"
+	}
+	if p.Identity == Personal {
+		p.Personal = true
+		p.Coder.Name = p.Owner
+	}
 	if err != nil || !p.valid() {
 		return GitLabProject{}, errors.New("invalid GitLab registration")
 	}
@@ -70,7 +80,22 @@ func findGitLab(ctx context.Context, r reader, path string) (GitLabProject, erro
 }
 
 func (p GitLabProject) valid() bool {
-	return filepath.IsAbs(p.Path) && filepath.Clean(p.Path) == p.Path && p.AuthorName != "" && p.AuthorEmail != "" && p.Owner != "" && p.ValidRepository() && p.Token("Coder").Reference() != "" && p.Token("Reviewer").Reference() != "" &&
+	return filepath.IsAbs(p.Path) && filepath.Clean(p.Path) == p.Path && p.AuthorName != "" && p.AuthorEmail != "" && p.Owner != "" && p.ValidRepository() && p.ProjectID > 0 && p.OwnerID > 0 && p.Version != "" && p.validActors()
+}
+func (p GitLabProject) validActors() bool {
+	if p.Personal != (p.Identity == Personal) {
+		return false
+	}
+	if p.Identity.Local() {
+		if p.Reviewer != (gitlab.Bot{}) || p.Coder.Email == "" || p.Coder.Username == "" {
+			return false
+		}
+		if p.Personal {
+			return p.Coder.ID == p.OwnerID && p.Owner == p.Coder.Username && p.Coder.Name == p.Owner
+		}
+		return p.Token("Coder").Reference() != "" && p.Coder.ID != p.OwnerID && p.Coder.Name == p.Owner+" Batonic Coder"
+	}
+	return p.Identity.Mode() == DualBot && p.Token("Coder").Reference() != "" && p.Token("Reviewer").Reference() != "" &&
 		p.Coder.ID != p.Reviewer.ID && p.OwnerID != p.Coder.ID && p.OwnerID != p.Reviewer.ID && p.Coder.Username != "" && p.Reviewer.Username != "" && p.Coder.Username != p.Reviewer.Username && p.Coder.Email != "" && p.Reviewer.Email != "" &&
 		p.Coder.Name == p.Owner+" Batonic Coder" && p.Reviewer.Name == p.Owner+" Batonic Reviewer"
 }
@@ -78,6 +103,9 @@ func (p GitLabProject) valid() bool {
 // RegisterGitLab atomically selects both staged credentials if the previous
 // generation and every identity still match.
 func (s *Store) RegisterGitLab(ctx context.Context, p GitLabProject, previous string) (int64, error) {
+	if p.Identity == DualBot {
+		p.Identity = ""
+	}
 	if !p.valid() || p.Version == previous {
 		return 0, errors.New("invalid GitLab binding")
 	}
@@ -89,6 +117,9 @@ func (s *Store) RegisterGitLab(ctx context.Context, p GitLabProject, previous st
 	if previous == "" && p.ID == 0 {
 		err = tx.QueryRowContext(ctx, `INSERT INTO projects(path,host,repository,repository_id,owner_id,owner_login,author_name,author_email)
  VALUES(?,?,?,?,?,?,?,?) RETURNING id`, p.Path, p.Host, p.Repository, p.ProjectID, p.OwnerID, p.Owner, p.AuthorName, p.AuthorEmail).Scan(&p.ID)
+		if err == nil {
+			_, err = tx.ExecContext(ctx, "INSERT INTO project_identity VALUES(?,?)", p.ID, p.Identity.Mode())
+		}
 		if err == nil {
 			_, err = tx.ExecContext(ctx, `INSERT INTO gitlab_bots(project_id,coder_id,coder_login,coder_email,reviewer_id,reviewer_login,reviewer_email,credential_version,allow_advertised_origin_mismatch,allow_http,ca_pem)
  VALUES(?,?,?,?,?,?,?,?,?,?,?)`, p.ID, p.Coder.ID, p.Coder.Username, p.Coder.Email, p.Reviewer.ID, p.Reviewer.Username, p.Reviewer.Email, p.Version, p.AllowAdvertisedOriginMismatch, p.AllowHTTP, p.CAPEM)

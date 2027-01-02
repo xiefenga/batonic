@@ -120,7 +120,7 @@ func (s *TokenSource) discover(ctx context.Context, repo string, issue int64, ta
 // GitHub retains headRefOid even after the branch has been deleted. Verify
 // the current branch target independently before accepting a revision.
 func (pr pullIdentity) matches(binding Binding, target, sha string) bool {
-	return pr.Author.Kind == "Bot" && pr.Author.DatabaseID == binding.BotID &&
+	return pr.Author.Kind == binding.authorKind() && pr.Author.DatabaseID == binding.BotID &&
 		pr.BaseRepository.DatabaseID == binding.RepositoryID && pr.BaseRefName == target &&
 		pr.HeadRefOID == sha && (pr.State == "MERGED" || pr.HeadRef.Target.OID == sha)
 }

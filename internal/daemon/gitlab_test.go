@@ -38,7 +38,7 @@ type labFixture struct {
 	approved, merged, reply, pushedOnly, pendingCI bool
 	recoverReview, conflict, revoke, revoked       bool
 	noteBody                                       string
-	ownerNote                                      bool
+	ownerNote, earlierOwnerNote                    bool
 	revocation                                     string
 	revokedReads                                   int
 	approvals, withdrawals, ciReads, failReads     int
@@ -257,6 +257,12 @@ func (f *labFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			send("[" + f.blocker("12") + "," + f.blocker("35") + "]")
 		} else if f.finding != "" && f.revocation == "optional" {
 			send("[" + f.optionalNote() + "]")
+		} else if f.earlierOwnerNote {
+			notes := `{"id":10,"author":{"id":1},"system":false,"resolvable":false,"body":"Initial evidence"}`
+			if f.ownerNote {
+				notes += `,{"id":11,"author":{"id":1},"system":false,"resolvable":false,"body":"New evidence"}`
+			}
+			send(`[{"id":"owner","notes":[` + notes + `]}]`)
 		} else if f.ownerNote {
 			send(`[{"id":"result","notes":[{"id":11,"author":{"id":1},"system":false,"resolvable":false,"body":"Host tests passed` + f.noteBody + `"}]}]`)
 		} else if f.finding == "" {

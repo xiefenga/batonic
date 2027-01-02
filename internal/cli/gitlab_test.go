@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -339,5 +340,101 @@ func TestPollSelectsRegisteredGitLab(t *testing.T) {
 	testGit(t, dir, "remote", "set-url", "--push", "origin", server.URL+"/team/other.git")
 	if err := Execute(ctx, args, "test", &out, &diag); err == nil || calls.Load() != 0 {
 		t.Fatal("accepted changed GitLab push remote")
+	}
+}
+
+func TestGitLabPersonalCLI(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX glab fixture")
+	}
+	home, dir, bin := t.TempDir(), testCheckout(t), t.TempDir()
+	t.Setenv("BATONIC_HOME", home)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GITLAB_TOKEN", "ambient")
+	var actor atomic.Int64
+	actor.Store(10)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer fixture-token" || r.Method != "GET" {
+			t.Error("unexpected credential or write")
+		}
+		switch r.URL.Path {
+		case "/api/v4/projects/team/demo":
+			_, _ = fmt.Fprintf(w, `{"id":41,"path_with_namespace":"team/demo","http_url_to_repo":"http://%s/team/demo.git","default_branch":"main","permissions":{"project_access":{"access_level":30}}}`, r.Host)
+		case "/api/v4/user":
+			_, _ = fmt.Fprintf(w, `{"id":%d,"state":"active","username":"alex","email":"alex@example.org"}`, actor.Load())
+		case "/api/v4/users":
+			_, _ = fmt.Fprintf(w, `[{"id":%d,"username":"alex"}]`, actor.Load())
+		default:
+			t.Error(r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	testGit(t, dir, "remote", "set-url", "origin", srv.URL+"/team/demo.git")
+	fake := filepath.Join(bin, "glab")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\n[ -z \"$GITLAB_TOKEN\" ] && [ \"$*\" = 'config get token --host "+strings.TrimPrefix(srv.URL, "http://")+"' ] && echo fixture-token\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	run := func(flags ...string) error {
+		cmd := newProjectCommand()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(append([]string{"register", dir, "--host", srv.URL}, flags...))
+		err := cmd.ExecuteContext(t.Context())
+		if strings.Contains(out.String(), "fixture-token") {
+			t.Fatal("leaked token")
+		}
+		return err
+	}
+	if run() == nil {
+		t.Fatal("implicit HTTP")
+	}
+	if e := run("--allow-http"); e != nil {
+		t.Fatal(e)
+	}
+	if e := run("--allow-http"); e != nil {
+		t.Fatal(e)
+	}
+	actor.Add(1)
+	if run("--allow-http") == nil {
+		t.Fatal("account drift")
+	}
+	if e := os.Remove(fake); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(fake, []byte("#!/bin/sh\nexit 1\n"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	if run("--allow-http") == nil {
+		t.Fatal("credential fallback")
+	}
+}
+
+func TestSingleGitLabToken(t *testing.T) {
+	keyring.MockInit()
+	t.Cleanup(keyring.MockRestore)
+	ctx := t.Context()
+	db, e := store.Open(ctx, t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer func() { _ = db.Close() }()
+	c := checkout{t.TempDir(), "team/demo", "Alex", "alex@example.org"}
+	p := gitlab.Project{Host: "https://gitlab.com", Repository: c.repository, Owner: "alex"}
+	check := func(p gitlab.Project, _ context.Context, role, token string) (gitlab.Binding, []string, error) {
+		if role != "Coder" || token != "fixture" {
+			t.Fatal("unexpected role")
+		}
+		return gitlab.Binding{Project: p, ProjectID: 4, OwnerID: 1, Role: role, Bot: gitlab.Bot{ID: 2, Username: "project_4_bot_2", Name: "alex Batonic Coder", Email: "bot@example.org"}}, nil, nil
+	}
+	if _, e = registerGitLabMode(ctx, db, c, p, strings.NewReader("fixture\n"), io.Discard, check, store.SingleBot); e != nil {
+		t.Fatal(e)
+	}
+	saved, e := db.FindGitLab(ctx, c.path)
+	if e != nil || saved.Identity != store.SingleBot || saved.Reviewer.ID != 0 {
+		t.Fatal(saved, e)
+	}
+	if _, e = registerGitLabMode(ctx, db, c, p, strings.NewReader("fixture\nextra\n"), io.Discard, check, store.SingleBot); e == nil {
+		t.Fatal("extra token")
 	}
 }

@@ -209,7 +209,7 @@ func TestCredentialRotation(t *testing.T) {
 	if err := key.Set("old"); err != nil {
 		t.Fatal(err)
 	}
-	d.credentials = tokenCheck(p, "Coder", "old")
+	d.credentials = tokenCheck(t.Context(), p, "Coder", "old")
 	task, _, err := d.claimTask(t.Context(), 42)
 	if err != nil || !d.compatible(t.Context(), task) {
 		t.Fatal("initial binding", err)
@@ -220,7 +220,7 @@ func TestCredentialRotation(t *testing.T) {
 	if d.compatible(t.Context(), task) {
 		t.Fatal("cached credential accepted")
 	}
-	d.credentials = tokenCheck(p, "Coder", "replacement")
+	d.credentials = tokenCheck(t.Context(), p, "Coder", "replacement")
 	if !d.compatible(t.Context(), task) {
 		t.Fatal("rotated credential changed task choices")
 	}

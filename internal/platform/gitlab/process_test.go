@@ -18,11 +18,18 @@ import (
 )
 
 func TestGitLabProcesses(t *testing.T) {
-	for _, role := range []string{"Coder", "Reviewer"} {
+	for _, role := range []string{"Coder", "Reviewer", "Personal"} {
 		t.Run(role, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
 			b := Binding{Project: Project{Host: "https://gitlab.example.org", Repository: "team/sub/demo", Owner: "alex"}, Role: role, Bot: Bot{2, "project_41_bot_" + role, "alex Batonic " + role, "bot@example.org"}}
+			wantIdentity := "Alex <alex@example.org> alex Batonic Coder <bot@example.org>"
+			if role == "Personal" {
+				b.Personal = true
+				b.Role = "Coder"
+				b.Bot = Bot{1, "alex", "alex", "owner@example.org"}
+				wantIdentity = "Alex <alex@example.org> alex <owner@example.org>"
+			}
 			token := "secret-" + b.Bot.Username
 			p, err := b.environment(t.Context(), token, "Alex", "alex@example.org", append(os.Environ(), "GITLAB_TOKEN=personal-secret", "GIT_CONFIG_COUNT=10", "GLAB_TOKEN=personal-secret", "SSH_AUTH_SOCK=personal-secret", "GIT_AUTHOR_NAME=personal-secret"), nil)
 			if err != nil {
@@ -84,7 +91,7 @@ func TestGitLabProcesses(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, err := git("", "log", "-1", "--format=%an <%ae> %cn <%ce>")
-			if err != nil || got != "Alex <alex@example.org> alex Batonic Coder <bot@example.org>" {
+			if err != nil || got != wantIdentity {
 				t.Fatalf("wrong attribution: %s %v", got, err)
 			}
 		})

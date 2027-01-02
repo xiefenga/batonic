@@ -2,6 +2,8 @@
 
 [项目首页](../../README.md) · [需求与验收标准](requirements.md) · [架构设计](architecture.md) · [技术选型与验证](decisions.md) · [English](../roadmap.md)
 
+新项目默认 `personal`，使用指定主机的个人 CLI 登录。`single-bot` 只注册 Coder，二者使用独立本地评审。`dual-bot` 使用两个平台身份并要求原生评审。升级后旧项目仍为双机器人。所有模式都按主机、仓库和数字用户 ID 核验，失败时停止。详见[注册](registration.md)和[本地评审信任边界](architecture.md#本地评审证据与信任边界)。
+
 **M0、M1、M3 和 M4 已完成。** M2 仍有 [#23](https://github.com/xiefenga/batonic/issues/23) 待验收，M5 正在开发，M6 已实现，仍待真实环境及跨平台验证，M7 已完成并通过离线恢复验收，M8 正在开发。独立[技术实验](decisions.md)为设计提供依据。每个阶段都要用 Batonic 自身完成相应验收。
 
 M0 后可并行推进 M1 和 M2，M3 使用两者的实现，其沙箱结果不能证明 M2 的分支保护或组织审批生效。先以前台单项目方式跑通 GitHub，再接入 GitLab，随后扩展为全局 Daemon。开发全过程覆盖 macOS、Windows 和 Linux。

@@ -2,6 +2,8 @@
 
 [项目首页](../../README.md) · [需求与验收标准](requirements.md) · [架构设计](architecture.md) · [开发路线图](roadmap.md) · [English](../decisions.md)
 
+新项目默认 `personal`，使用指定主机的个人 CLI 登录。`single-bot` 只注册 Coder，二者使用独立本地评审。`dual-bot` 使用两个平台身份并要求原生评审。升级后旧项目仍为双机器人。所有模式都按主机、仓库和数字用户 ID 核验，失败时停止。详见[注册](registration.md)和[本地评审信任边界](architecture.md#本地评审证据与信任边界)。
+
 本文记录首版已选方案、选择依据和验证边界。下述实验在独立环境执行，不能据此认定 Batonic 已经实现对应能力。
 
 ## 1. 一个本机 Daemon 管理多个项目
@@ -111,7 +113,7 @@ Go SDK v0.20.0 根包测试通过。上述跨进程探针直接使用 JSON-RPC�
 
 先跑通 GitHub，首版发布前让 GitLab 覆盖相同核心流程。Daemon 直接读取 GitHub REST 和 GraphQL，Agent 使用 Git、`gh` 和 `gh api`。[开发者持有的两个 App](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation) 提供独立身份，无需托管签名服务。禁止在二进制中分发共享私钥。两个代表同一用户的令牌无法实现独立审批。
 
-每位开发者使用两个 App，按 `{username} Batonic {role}` 命名。可复用已有授权，每个仓库仍需核验。[私有 App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/making-a-github-app-public-or-private) 只能安装到所属账号，注册时需提示组织策略和管理员审批要求。
+双机器人模式使用两个 App，按 `{username} Batonic {role}` 命名。可复用已有授权，每个仓库仍需核验。[私有 App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/making-a-github-app-public-or-private) 只能安装到所属账号，注册时需提示组织策略和管理员审批要求。
 
 ### GitHub App 密钥存储
 
@@ -161,7 +163,7 @@ HTTP 会暴露令牌和代码，且无法验证服务端身份。仅允许用户
 
 ### 每人每项目两个 Bot
 
-使用 [Project Access Token](https://docs.gitlab.com/user/project/settings/project_access_tokens/) 创建两个身份，显示名格式为 `{username} Batonic {role}`。用实际用户 ID 区分角色。同一账号的两个个人令牌无法提供这种身份分离。默认由人类合并。守护进程经显式授权提交时必须使用独立的 Merger 身份。
+双机器人模式使用 [Project Access Token](https://docs.gitlab.com/user/project/settings/project_access_tokens/) 创建两个身份，显示名格式为 `{username} Batonic {role}`。用实际用户 ID 区分角色。同一账号的两个个人令牌无法提供这种身份分离。默认由人类合并。守护进程经显式授权提交时必须使用独立的 Merger 身份。
 
 | 身份 | 建议起始角色与 Scope | 注册时应检查 |
 |---|---|---|

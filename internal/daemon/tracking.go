@@ -36,6 +36,20 @@ func (d dispatcher) revision(ctx context.Context, t store.Task) (platform.Revisi
 }
 
 func (d dispatcher) readRevision(ctx context.Context, t store.Task) (platform.Revision, error) {
+	r, err := d.platformRevision(ctx, t)
+	if !d.p.Local {
+		return r, err
+	}
+	r.Verdict, r.ReviewObserved = "", false
+	if err == nil && r.HeadSHA == t.HeadSHA && !r.Closed && !r.Merged {
+		var refs string
+		r.Verdict, refs, err = d.db.LocalReview(ctx, t)
+		r.ReviewObserved = err == nil
+		r.Evidence = platform.EvidenceDigest(r.Evidence, r.Verdict, refs)
+	}
+	return r, err
+}
+func (d dispatcher) platformRevision(ctx context.Context, t store.Task) (platform.Revision, error) {
 	if d.lab != nil {
 		return d.lab.revision(ctx, t)
 	}

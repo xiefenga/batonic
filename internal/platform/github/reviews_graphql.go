@@ -16,7 +16,7 @@ const reviewQuery = `query Revision($owner: String!, $name: String!, $issue: Int
       number state updatedAt mergeable mergedBy { __typename }
       headRefName headRefOid headRef { target { oid } } headRepository { databaseId }
       baseRefName baseRefOid baseRef { target { oid } } baseRepository { databaseId }
-      author { __typename ... on Bot { databaseId } }
+      author { __typename ... on Bot { databaseId } ... on User { databaseId } }
       comments(first: 20, after: $commentCursor) @include(if: $readComments) {
         nodes { id body author { ... on User { databaseId } } }
         pageInfo { hasNextPage endCursor }
@@ -24,7 +24,7 @@ const reviewQuery = `query Revision($owner: String!, $name: String!, $issue: Int
       reviews(first: 100, after: $reviewCursor) @include(if: $readReviews) {
         nodes {
           id state body submittedAt commit { oid }
-          author { __typename ... on Bot { databaseId } }
+          author { __typename ... on Bot { databaseId } ... on User { databaseId } }
         }
         pageInfo { hasNextPage endCursor }
       }

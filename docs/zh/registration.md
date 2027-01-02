@@ -1,10 +1,33 @@
-# 注册可信的 GitHub 项目
+# 注册可信项目
 
 [首页](../../README.md) · [配置](architecture.md) · [English](../registration.md)
 
-注册命令检查本地工作目录、验证两个 GitHub App，并保存本机绑定。它不会启动轮询、运行 Agent 或执行合并。只注册你信任的仓库，后续自动化可能在你的计算机上执行项目指令。
+注册命令检查本地工作目录、验证所选身份，并保存本机绑定。它不会启动轮询、运行 Agent 或执行合并。只注册你信任的仓库，后续自动化可能在你的计算机上执行项目指令。
 
 新注册的 GitHub 和 GitLab 项目默认不启用 [Daemon 轮询](polling.md#前台-daemon)。重新注册和令牌轮换会保留启用状态。请在轮换凭据前先停止 Daemon，让运行中的任务使用当前绑定完成清理。
+
+## 选择项目身份
+
+在可信工作树中选择一条命令。先配置 Git 作者姓名和邮箱。GitHub.com 可识别 HTTPS 和 SSH 地址，GitLab.com 使用 HTTPS。自托管 GitLab 必须明确提供可信的 `--host`。受管推送不使用 SSH 密钥。
+
+```sh
+batonic project register .
+batonic project register . --identity personal
+batonic project register . --identity single-bot --owner alex
+batonic project register . --identity dual-bot --owner alex
+batonic project register . --host https://gitlab.example.com --identity personal
+```
+
+- `personal` 是新项目的默认模式。先用 `gh auth login` 或 `glab auth login` 登录对应主机。GitHub 需要仓库推送权限，GitLab 至少需要 Developer 和可用的 API 与 Git 写权限。个人登录可能有其他仓库的写入权、合并权或绕过保护的权限。轮询前核对账户和分支保护。若 CLI 无法为指定主机返回令牌，先修复登录，不会改用环境令牌或其他账户。
+- `single-bot` 只注册 Coder。GitHub 按下文创建一个 App 或用 `--coder-app` 复用。GitLab 通过标准输入提供一行 Coder 项目令牌。平台允许时 Owner 可亲自评审机器人的变更。
+- `dual-bot` 按下文配置两个身份。原有注册升级、重启和重新注册后保持原模式。新项目仅提供 App 参数或使用旧的 `register-gitlab` 命令时默认双机器人。禁止混用个人和机器人凭据。身份、仓库或作者变化时请恢复原绑定。
+
+人类 Owner 始终是 Git 作者。登记的 Coder 负责提交、推送、创建 PR/MR 和返修。前两种模式使用独立的本地 Reviewer，状态和历史中的本地通过不构成平台批准。请在平台上合并。下文的两个机器人和可选 Merger 配置适用于双机器人。
+
+## 分平台沙箱检查（新模式尚未实测）
+
+1. 在独立 GitHub 沙箱逐一检查三种模式。核对首次提交和修复的 `git log --format=fuller`、默认 `git blame`、关联账户、活动中的实际推送者和 PR 作者。另建同作者的无关 PR，确认不会认领。
+2. 在独立 GitLab 项目重复检查，核对项目事件、MR 作者、目标保护、代理和 CA。两平台均应模拟账户切换、CI 失败、重启和新头提交。核对每轮仅修复一次、本地评审无平台写入、双机器人仍需原生结论。旧沙箱记录不能验证新模式。
 
 ## 准备工作
 
@@ -15,7 +38,7 @@
 ## 注册与继续
 
 ```sh
-batonic project register ./checkout --owner alex
+batonic project register ./checkout --identity dual-bot --owner alex
 ```
 
 1. 在同一台机器上打开一次性本地链接，保留建议的 Coder 名称。如有重名，重试时用 `--app-suffix` 添加最多八个字母或数字。回环地址上的表单十分钟后失效，请勿分享链接。

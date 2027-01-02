@@ -62,6 +62,8 @@ func (d *dashboard) phase(t store.TaskStatus) phase {
 		return phase{"!", "Rejected", "blocked", "Check platform rejection before confirming again", amber}
 	case t.MergeState == "merged":
 		return phase{"◷", "Merged", "waiting", "Waiting for task reconciliation", cyan}
+	case t.Phase == "AwaitingMerge" && review(t) == "Local pass" && !t.ReviewUnknown:
+		return phase{"◷", "Local pass", "waiting", "Check platform approvals and merge on the platform", amber}
 	case t.Phase == "AwaitingMerge" && !t.MergeUnknown && !t.ReviewUnknown && !t.CIUnknown && t.Mergeability != "conflict" && review(t) == "Approved" && (ci(t) == "Pass" || ci(t) == "Absent") && !t.HasFailure:
 		return phase{"✓", "Ready", "ready", "Ready for human merge", mint}
 	case d.eligible(t) && slices.Contains(d.Verifying, t.Activity):
@@ -93,9 +95,9 @@ func (d *dashboard) phase(t store.TaskStatus) phase {
 		}
 		next := "Waiting for current-head review evidence"
 		switch review(t) {
-		case "Changes":
+		case "Changes", "Local changes":
 			next = "Reviewer requested changes - checking repair eligibility"
-		case "Approved":
+		case "Approved", "Local pass":
 			next = "Checking CI and merge requirements for this head"
 		}
 		return phase{"◷", "Verifying", "waiting", next, amber}
@@ -143,6 +145,12 @@ func review(t store.TaskStatus) string {
 	// review_sha records a turn reservation, not a verdict.
 	if t.HeadSHA != "" && t.Reason != "head_changed" {
 		switch t.Review {
+		case "local pass":
+			return "Local pass"
+		case "local changes":
+			return "Local changes"
+		case "local pending":
+			return "Local pending"
 		case "approved":
 			return "Approved"
 		case "changes requested":
@@ -332,9 +340,9 @@ func (d *dashboard) taskLine(r dashboardRow, w int, selected bool) string {
 			}
 		}
 		switch verdict {
-		case "Approved":
+		case "Approved", "Local pass":
 			verdict = d.paint(mint, verdict)
-		case "Changes":
+		case "Changes", "Local changes":
 			verdict = d.paint(rose, verdict)
 		}
 		now := d.at
@@ -470,7 +478,7 @@ func revisionActions(t store.TaskStatus) []string {
 	if t.HeadSHA == "" || t.Reason == "head_changed" || t.Phase == "Done" {
 		return nil
 	}
-	findings := workflow.RepairContext{Conflict: t.Mergeability == "conflict", ChangesRequested: t.Review == "changes requested", Failed: t.CIState == "failed", Infrastructure: t.CIState == "infrastructure"}
+	findings := workflow.RepairContext{Conflict: t.Mergeability == "conflict", ChangesRequested: t.Review == "changes requested" || t.Review == "local changes", Failed: t.CIState == "failed", Infrastructure: t.CIState == "infrastructure"}
 	actions := findings.Actions()
 	if t.HasFailure && t.CIState == "pending" {
 		actions = append(actions, "CI failure pending - wait for checks")

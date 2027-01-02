@@ -2,6 +2,8 @@
 
 [Home](../README.md) · [Requirements and acceptance criteria](requirements.md) · [Architecture](architecture.md) · [Roadmap](roadmap.md) · [简体中文](zh/decisions.md)
 
+New projects default to `personal` with a host-specific CLI login. Both personal and `single-bot` (Coder only) use independent local review. Existing projects retain `dual-bot` with two platform identities and native review. All modes stop on host, repository or numeric actor mismatch. See [registration](registration.md) and the [local review trust boundary](architecture.md#local-review-evidence-and-trust-boundary).
+
 This document records the choices for the first release, their rationale and the limits of current evidence. The experiments below ran in separate environments. Their results do not imply that Batonic already implements these capabilities.
 
 ## 1. One local daemon for multiple projects
@@ -111,7 +113,7 @@ Permission experiments used isolated temporary settings. New [Codex ACP](https:/
 
 Ship GitHub first and bring GitLab to the same core workflow before the first release. The daemon reads GitHub REST and GraphQL directly. Agents use Git, `gh` and `gh api`. A [developer-owned App pair](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation) gives each role a distinct actor without a hosted signing service. Never distribute a shared signing key with the binary. Two tokens acting for the same user cannot provide independent approval.
 
-Use separate Coder and Reviewer Apps named `{username} Batonic {role}`. Reuse authorized installations and verify each repository. A [private App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/making-a-github-app-public-or-private) can only be installed on its owning account. Surface organization policy and administrator approval requirements during registration.
+For dual-bot use separate Coder and Reviewer Apps named `{username} Batonic {role}`. Reuse authorized installations and verify each repository. A [private App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/making-a-github-app-public-or-private) can only be installed on its owning account. Surface organization policy and administrator approval requirements during registration.
 
 ### GitHub App key storage
 
@@ -161,7 +163,7 @@ HTTP exposes tokens and code and cannot authenticate the server. Warn at registr
 
 ### Two bots per person per project
 
-Create two identities with [project access tokens](https://docs.gitlab.com/user/project/settings/project_access_tokens/). Use the display name format `{username} Batonic {role}` and distinguish roles by actual user ID. Two personal tokens for one account share an identity. Human merge is the default. An explicitly authorized daemon submission requires a separate Merger identity.
+For dual-bot create two identities with [project access tokens](https://docs.gitlab.com/user/project/settings/project_access_tokens/). Use the display name format `{username} Batonic {role}` and distinguish roles by actual user ID. Two personal tokens for one account share an identity. Human merge is the default. An explicitly authorized daemon submission requires a separate Merger identity.
 
 | Identity | Suggested initial role and scopes | Registration checks |
 |---|---|---|

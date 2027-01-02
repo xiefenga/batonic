@@ -13,7 +13,7 @@ import (
 const pullFields = `
   number state body headRefName baseRefName headRefOid
   headRef { target { oid } }
-  author { __typename ... on Bot { databaseId } }
+  author { __typename ... on Bot { databaseId } ... on User { databaseId } }
   baseRepository { databaseId }
   headRepository { databaseId }
 `
